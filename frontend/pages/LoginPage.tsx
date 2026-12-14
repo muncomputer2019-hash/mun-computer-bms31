@@ -354,7 +354,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
           captcha: CaptchaChallengeData;
         }>('/api/auth/login-credentials', {
           method: 'POST',
-          timeoutMs: 8000,
+          timeoutMs: 15000,
           body: JSON.stringify({
             userId: cleanId,
             password: cleanPwd,
@@ -374,7 +374,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         sandboxOtpPreview?: string;
       }>('/api/auth/verify-captcha', {
         method: 'POST',
-        timeoutMs: 8000,
+        timeoutMs: 15000,
         body: JSON.stringify({
           challengeId: activeCh1Id,
           captchaId: captcha.challengeId,
@@ -462,7 +462,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         device?: PendingDeviceInfo;
       }>('/api/auth/verify-sms-otp', {
         method: 'POST',
-        timeoutMs: 8000,
+        timeoutMs: 15000,
         body: JSON.stringify({
           challengeId: otpChallengeId,
           otp: cleanOtp,
@@ -561,7 +561,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         };
       }>('/api/auth/verify-totp', {
         method: 'POST',
-        timeoutMs: 8000,
+        timeoutMs: 15000,
         body: JSON.stringify(bodyPayload),
       });
 
