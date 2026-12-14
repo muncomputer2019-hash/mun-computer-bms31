@@ -1444,8 +1444,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       const ch2UsedHash = sha256(`ch2-used:${challenge.id}`);
       const prevHadCh2Used = store.revokedTokenHashes.has(ch2UsedHash);
 
-      const requiresMandatoryTotp =
-        user.role === 'ADMIN' || user.role === 'MANAGER' || store.isMasterAdminUser(user);
+      const requiresMandatoryTotp = false; // Permanently removed per user directive
 
       if (requiresMandatoryTotp) {
         challenge.otpVerifiedAt = Date.now();
