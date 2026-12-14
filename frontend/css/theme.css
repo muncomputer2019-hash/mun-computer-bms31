@@ -1,0 +1,246 @@
+@layer base {
+  :root {
+    --font-sans: "Plus Jakarta Sans", "Noto Sans Bengali", "Noto Sans Devanagari", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    --mun-bg: #ffffff;
+    --mun-surface: #fafafa;
+    --mun-border: #e5e5e5;
+    --mun-ink: #0a0a0a;
+    --mun-muted: #52525b;
+    --mun-blue: #0a2e8a;
+    --mun-red: #dc2626;
+  }
+
+  .dark {
+    --mun-bg: #09090b;
+    --mun-surface: #18181b;
+    --mun-border: #27272a;
+    --mun-ink: #fafafa;
+    --mun-muted: #a1a1aa;
+  }
+
+  html,
+  body {
+    background-color: var(--mun-bg);
+    color: var(--mun-ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@page {
+  size: A4;
+  margin: 14mm 12mm 18mm 12mm;
+  @bottom-left {
+    content: "MUN COMPUTER · Official Business Document";
+    font-family: "Plus Jakarta Sans", sans-serif;
+    font-size: 8pt;
+    color: #52525b;
+  }
+  @bottom-right {
+    content: "Page " counter(page) " of " counter(pages);
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: 8.5pt;
+    font-weight: 600;
+    color: #0a0a0a;
+  }
+}
+
+@page munCr80Page {
+  size: A4 portrait;
+  margin: 12mm;
+  @bottom-left {
+    content: none;
+  }
+  @bottom-right {
+    content: none;
+  }
+}
+
+@media print {
+  html,
+  body {
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+
+  /* Ensure clean crisp tables across multi-page A4 printouts */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  thead {
+    display: table-header-group;
+  }
+  tfoot {
+    display: table-footer-group;
+  }
+  tr,
+  .print-avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  /* When a print preview or dialog modal is open, isolate it from background workspace */
+  body:not(.mun-printing-cr80):has(> .mun-print-modal-backdrop) > *:not(.mun-print-modal-backdrop) {
+    display: none !important;
+  }
+
+  body:not(.mun-printing-cr80) .mun-print-modal-backdrop {
+    position: static !important;
+    inset: auto !important;
+    display: block !important;
+    width: 100% !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+    backdrop-filter: none !important;
+  }
+
+  body:not(.mun-printing-cr80) .mun-print-modal-card {
+    width: 100% !important;
+    max-width: none !important;
+    max-height: none !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  body:not(.mun-printing-cr80) .mun-print-modal-scroll {
+    max-height: none !important;
+    overflow: visible !important;
+    padding: 0 !important;
+  }
+
+  body:not(.mun-printing-cr80) .mun-print-modal-card:has(.mun-print-sheet) .mun-modal-chrome-header {
+    display: none !important;
+  }
+
+  body:not(.mun-printing-cr80) .mun-print-sheet-container {
+    padding: 0 !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+    overflow: visible !important;
+    display: block !important;
+  }
+
+  body:not(.mun-printing-cr80) .mun-print-sheet {
+    max-width: none !important;
+    width: 100% !important;
+    box-shadow: none !important;
+    border-color: #171717 !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  /* Suppress static preview 'Page 1 of 1' label when real @page counters print in footer margin */
+  body:not(.mun-printing-cr80) .mun-preview-page-number {
+    display: none !important;
+  }
+
+  /* Strict A4 Portrait Left-Aligned CR80 PVC ID Card Print Mode (85.60mm x 53.98mm exact footprint) */
+  html:has(body.mun-printing-cr80),
+  body.mun-printing-cr80 {
+    width: auto !important;
+    height: auto !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+  body.mun-printing-cr80 > *:not(#mun-cr80-print-portal) {
+    display: none !important;
+  }
+  #mun-cr80-print-portal {
+    page: munCr80Page;
+    display: flex !important;
+    justify-content: flex-start !important;
+    align-items: flex-start !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+  .mun-cr80-card-sheet {
+    width: 85.60mm !important;
+    height: 53.98mm !important;
+    min-width: 85.60mm !important;
+    max-width: 85.60mm !important;
+    min-height: 53.98mm !important;
+    max-height: 53.98mm !important;
+    box-sizing: border-box !important;
+    overflow: hidden !important;
+    flex: 0 0 auto !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0.35mm solid #0284c7 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  .mun-cr80-card-sheet * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  /* Compact 2-Copy (CUSTOMER COPY + OFFICE COPY) Single-Page A4 Layout */
+  .mun-dual-copy-sheet {
+    border: none !important;
+    padding: 0 !important;
+    font-size: 10px !important;
+    line-height: 1.25 !important;
+  }
+  .mun-dual-copy-panel {
+    padding: 8px 10px !important;
+    border: 1.5px solid #0a0a0a !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+  .mun-cut-divider {
+    margin: 7px 0 !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

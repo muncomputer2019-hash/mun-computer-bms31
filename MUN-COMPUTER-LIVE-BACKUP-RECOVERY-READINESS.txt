@@ -1,0 +1,45 @@
+================================================================================
+MUN COMPUTER ERP — LIVE BACKUP & RECOVERY READINESS AUDIT
+================================================================================
+Scope            : Backup Engine (Phase 08 + Firebase Backup Orchestrator), Multi-Batch Journal,
+                   Cold-Start Hydration, Restore Safety Matrix, and Cloud Run Backup Forwarding
+
+1. VERIFIED LOCAL / MOCK-FIRESTORE CONTROLS
+--------------------------------------------------------------------------------
+[PASS] Full Backup Snapshot & Encryption:
+       - Phase 08 AES-256-GCM encrypted payload + SHA-256 integrity checksum verification verified.
+       - Firebase native backup manifest, chunking, checksum validation, secret stripping, and
+         retention guards verified via `tests/firebase_backup.test.ts` (5/5 PASS).
+[PASS] Step-Up Re-Authentication & Restore Confirmation Guards:
+       - `POST /api/v1/security/restore/execute` rejects missing/expired `reauthenticatedUntil`
+         with HTTP 403 (`STEP_UP_REAUTH_REQUIRED`) and wrong confirmation text with HTTP 422.
+[PASS] Multi-Batch Transaction Journal & Lease Fencing:
+       - `DA-P1-1`..`DA-P1-4` in `tests/devils_advocate_remediation.test.ts` verified worker lease
+         fencing, rollback of intermediate multi-op writes on `FAILED_PARTIAL`, orphan chunk
+         pruning, and preservation of true concurrent writes.
+[PASS] Cold-Start Auto-Recovery & Security Log Hydration:
+       - `hydrateAllStoresFromFirestore` loads `phase03` integrations/maintenance config (`AUD-001`),
+         `securityLogs`, and `auth_audit_logs` (`auditLogs`, `permissionHistory`, `registrationRequests`,
+         plus security log entries) cleanly with zero silent drops.
+       - `tests/runtime_persistence_sync.test.ts` (4/4 PASS) verifies full-app cold-start recovery,
+         `X-Runtime-Was-Cold` tracking, and pre-purge snapshot rejection.
+[PASS] SSRF & Cloud Run Backup Forwarding Hardening (`DA-P2-1`):
+       - Unsafe/loopback/non-HTTPS backup forwarding URLs rejected with HTTP 422; forwarding
+         timeouts/errors redact tokens and return clean HTTP error mappings.
+[PASS] Destructive Purge Safety (`AUD-006`):
+       - Non-demo full purge blocked across `ErpStore.purgeDemoRecords(false)`,
+         `FinanceStore.purgeDemoData(false)`, `purgeDemoDataFromFirebaseAdmin({ demoOnly: false })`,
+         and `POST /api/v1/security/purge-demo-data`.
+
+2. BLOCKED / NOT VERIFIED IN SANDBOX (LIVE INFRASTRUCTURE REQUIRED)
+--------------------------------------------------------------------------------
+[BLOCKED] Live Firebase Firestore & Storage Backup Drill against `appmuncomputerorg`
+          — Live Admin SDK credentials (`FIREBASE_SERVICE_ACCOUNT_JSON`) are not present in sandbox.
+[BLOCKED] Cloud Run Backup Service Live Handshake & GCS Bucket Lifecycle Verification
+          — External Cloud Run URL / IAM service account token / bucket ACLs not accessible locally.
+[BLOCKED] Firebase Local Emulator Rules Execution (`tests/firestore.rules.test.ts`,
+          `tests/firestore.rules.emulator.test.ts`, `tests/storage.rules.emulator.test.ts`)
+          — Java runtime (`java: not found`) is absent in this container; emulator suites are BLOCKED.
+[APPROVAL REQUIRED] Live restore drills or production backup schedule triggers must NOT run against
+          production without explicit operator authorization.
+================================================================================

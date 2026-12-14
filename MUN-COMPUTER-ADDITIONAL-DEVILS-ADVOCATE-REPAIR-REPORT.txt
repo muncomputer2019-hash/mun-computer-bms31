@@ -1,0 +1,53 @@
+================================================================================
+MUN COMPUTER ERP — ADDITIONAL DEVIL'S ADVOCATE REPAIR REPORT
+================================================================================
+Audit Target     : muncomputer786-1 (/app/applet)
+Suite Verified   : tests/devils_advocate_remediation.test.ts + tests/sl007_da_p0_02_session_fail_closed.test.ts
+
+1. DA-P0 REMEDIATIONS (CRITICAL SECURITY)
+--------------------------------------------------------------------------------
+[PASS] DA-P0-1 (Anti-Privilege Escalation / Spoofed Email Guard):
+       Bare email spoofing cannot escalate privileges to Master Admin across stores or API routes.
+       Master Admin authority requires exact identity + UID/employee bindings.
+[PASS] DA-P0-2 (Fail-Closed Session Verification & Zero Log Leakage):
+       Simulated Firestore outages on `registeredDevices`, `auth_sessions`, and `auth_users`
+       cause `verifyActiveSessionInFirebase`, `requireAuth` (`GET /api/users`),
+       `GET /api/auth/session-status`, and `POST /api/auth/refresh` to fail closed with HTTP 503.
+       Captured `console.warn` / `console.error` output contains zero PEM keys, Bearer tokens,
+       or API keys.
+
+2. DA-P1 REMEDIATIONS (CONCURRENCY, JOURNALS & DATA INTEGRITY)
+--------------------------------------------------------------------------------
+[PASS] DA-P1-1 (Journal Lease Fencing):
+       Stale worker writes, chunk deletions, and lease clears are fenced against active owner lease.
+[PASS] DA-P1-2 (Multi-Op Rollback Isolation):
+       Intermediate multi-operation state rolls back cleanly while preserving true concurrent edits.
+[PASS] DA-P1-3 (Partial Failure Auto-Compensation):
+       `flushOpsInBatches()` retains active lease during compensating rollback on `FAILED_PARTIAL`.
+[PASS] DA-P1-4 (Orphan Chunk Garbage Collection):
+       `pruneResolvedBatchJournals()` deletes stale orphan chunks while keeping active/fresh chunks.
+[PASS] DA-P1-5 (Cross-Instance OTP / TOTP Replay Prevention):
+       Verified cross-instance OTP token replay blocking across customer verify-mobile,
+       registration-requests, verify-otp, and reset-password TOTP attempts. Test fixture updated
+       to reset `lastTotpStepUsed` between separate setup logins within the same 30s TOTP window
+       without weakening production TOTP monotonic replay protection.
+[PASS] DA-P1-6 (Canonical Income Persistence):
+       `POST /api/erp/income` writes strictly to canonical `income` collection (not `incomeVouchers`).
+
+3. DA-P2 REMEDIATIONS (SSRF, TIMING-SAFE CAPTCHA & CSS SANITIZATION)
+--------------------------------------------------------------------------------
+[PASS] DA-P2-1 (Cloud Backup Forwarding Hardening):
+       SSRF validation blocks unsafe internal/malformed endpoints with HTTP 422; timeout and error
+       handling redact bearer/cloud backup tokens.
+[PASS] DA-P2-2 (CAPTCHA Timing-Safe Verify & Print Modal Sanitization):
+       Legacy fallback CAPTCHA verification is constant-time; ReportPrintModal uses `textContent`
+       and `escapeCssString` without `innerHTML`.
+
+4. ITEMS REQUIRING EXTERNAL ENVIRONMENT OR HUMAN APPROVAL
+--------------------------------------------------------------------------------
+[BLOCKED] Live Playwright headless Chromium verification (`tests/playwright_chromium_sl24_sl29.mjs`)
+          — Playwright / Chromium browser binary is not installed in this container.
+[BLOCKED] Live Firebase Emulator rules tests — Java runtime is absent in this container.
+[APPROVAL REQUIRED] GitHub push, Vercel deployment (`https://app.muncomputer.org/`), and any
+                    production Firestore / Storage / GCP / env modifications.
+================================================================================

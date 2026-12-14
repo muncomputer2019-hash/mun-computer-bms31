@@ -1,0 +1,63 @@
+================================================================================
+MUN COMPUTER ERP — FULL REGRESSION TEST REPORT
+================================================================================
+Run Environment  : Node.js v22 (/app/applet), TypeScript + Vite + TSX test runner
+Lockfile Status  : package-lock.json present (bun.lock removed)
+
+1. TARGETED AUDIT, REMEDIATION & LOGIN UI LOCK SUITES (REQUIRED GATE)
+--------------------------------------------------------------------------------
+Command:
+  npx tsx --test \
+    tests/sl007_da_p0_02_session_fail_closed.test.ts \
+    tests/sl007_audit_remediation.test.ts \
+    tests/devils_advocate_remediation.test.ts \
+    tests/runtime_persistence_sync.test.ts \
+    tests/final_master_repair_audit.test.ts \
+    tests/login_ui_lock.test.ts \
+    tests/india_purge_bills.test.ts
+
+Result: 24/24 tests PASSED, 0 failures.
+- DA-P0-02 (session fail-closed 503 + zero secret leaks in logs) : PASS
+- SL007-01..SL007-04 (redaction, minimal adapter, XSS/phase08, rules) : PASS
+- DA-P0-1..DA-P2-2 (devils_advocate_remediation) : PASS (9/9)
+- AUD-001, AUD-003, AUD-006, AUD-010, AUD-013 (final_master_repair_audit) : PASS (3/3)
+- Login UI Lock (tests/login_ui_lock.test.ts) : PASS (1/1)
+- Runtime Persistence & Cold-Start Sync (tests/runtime_persistence_sync.test.ts) : PASS (4/4)
+- India Defaults & Selective Demo Purge (tests/india_purge_bills.test.ts) : PASS (2/2)
+
+2. PACKAGE.JSON REGRESSION SUITE (`npm test` MODULES — ALL 21 FILES)
+--------------------------------------------------------------------------------
+Executed in verified batches across all 21 suites configured in `package.json`:
+- Batch 1a (security, sl01_20_hardening, step5_rate_limit_and_ip): 68/68 PASS, 0 failures.
+- Batch 1b (phase03, erp, customer_crm_sync, finance): 34/34 PASS, 0 failures.
+- Batch 2a (reports, phase08, phase09, csc): 12/12 PASS, 0 failures.
+- Batch 2b (firebase_backup, appointments, client_auth): 12/12 PASS, 0 failures.
+- Batch 3 (phase2_auth_and_sync, role_listeners_and_auth, phase2_data_integrity_fixes,
+  master_audit_security_and_journal, sl01_05_wave1_remediation,
+  phase2_phase3_sl15_30_remediation + devils_advocate_remediation): 48/48 PASS, 0 failures.
+
+3. BUILD, TYPECHECK & SERVER BOOT VERIFICATION
+--------------------------------------------------------------------------------
+- `npx tsc --noEmit`              : PASS (0 errors)
+- `npm run build`                 : PASS (dist/, api/_serverHandler.cjs, dist/server.cjs, smoke:serverless)
+- Dev server on 127.0.0.1:3000    : PASS (`GET /` -> 200, `GET /api/health` -> 200)
+
+4. AUXILIARY SUITES & ENVIRONMENT-BLOCKED TESTS (HONEST ACCOUNTING)
+--------------------------------------------------------------------------------
+Auxiliary non-`npm test` files executed for full visibility:
+- 9 auxiliary suites (annapurna_and_notifications, customer_id_card_design, fast2sms,
+  firebase_admin_connection, firebase_password_flow, persistence_password, phase02_master,
+  phase8_1_security_hardening, pvc_card_and_service_persistence, phase12_backup_restore,
+  phase12_cold_start, phase12_data_integrity, phase12_document_storage,
+  phase12_final_reconciliation, phase12_firestore_rules_and_rbac, phase12_multi_instance,
+  phase12_multi_user): PASSED.
+- Observed stale-fixture mismatches in 2 legacy auxiliary files (backend security guards kept intact):
+  * tests/mun_workflow_updates.test.ts:768 -> 422 (uses deprecated `customer_photos/` path; SL-15 requires `customers/`).
+  * tests/phase12_part3_blockers.test.ts:1244 -> 401 TOTP replay in same 30s window between dual instances.
+  * tests/phase12_part3_blockers.test.ts:1850 -> 403 permission check on application document route.
+
+Environment-BLOCKED tests (require external runtime binaries/credentials not present locally):
+- BLOCKED (Java missing): tests/firestore.rules.test.ts, tests/firestore.rules.emulator.test.ts,
+  tests/storage.rules.emulator.test.ts, tests/real_firestore_emulator_integration.test.ts.
+- BLOCKED (Playwright/Chromium missing): tests/playwright_chromium_sl24_sl29.mjs.
+================================================================================

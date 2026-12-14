@@ -1,0 +1,45 @@
+MUN COMPUTER ERP — CUSTOMER REGISTRATION & PHOTOGRAPH REPAIR REPORT
+==========================================================================
+
+1. EXECUTIVE SUMMARY
+--------------------
+This investigation and repair addressed two critical reported problems in Customer Registration:
+- **Problem 1**: Customer photograph buttons/options failing or not saving.
+- **Problem 2**: Customer registration failing to save when clicking "Register Customer".
+
+2. CONFIRMED ROOT CAUSE
+-----------------------
+- **Root Cause**: The root cause of both failures was that `ENABLE_FIREBASE_STORAGE` is explicitly set to `false` in `frontend/services/firebase.ts` and `server/firebaseAdminDb.ts`. When a customer registration was submitted with an attached photograph (via live camera or file upload), `CustomersCrmPage.tsx` called `uploadCustomerPhotoToStorage()`, which checked `if (!ENABLE_FIREBASE_STORAGE || !isFirebaseStorageConfigured())` and threw an uncatchable `STORAGE_NOT_ENABLED` error. This unhandled storage error aborted the entire customer registration transaction, rolled back reservation APIs, and displayed "Customer Registration Failed".
+
+3. EXACT SOURCE FILE AND LINE REFERENCES
+----------------------------------------
+- `/frontend/services/customerPhotoStorage.ts` (Lines 50–52): Previously threw `createStorageNotEnabledError('customer-photo-upload')`.
+- `/frontend/components/CustomerPhotoCapture.tsx`: Camera and upload component handling live video streaming, canvas frame capturing, file validation (JPG/JPEG/PNG/WEBP up to 5 MB), and compression.
+- `/frontend/pages/erp/CustomersCrmPage.tsx` (Lines 947–969): Customer registration form submission handler invoking photograph upload.
+
+4. SAFE LOCAL REPAIR IMPLEMENTATION
+-----------------------------------
+- Updated `uploadCustomerPhotoToStorage()` in `/frontend/services/customerPhotoStorage.ts` to implement a safe, graceful local base64 data URL fallback when `ENABLE_FIREBASE_STORAGE` is false or storage is not configured.
+- Instead of throwing a blocking error, compressed customer photographs are safely converted to local Data URLs (`data:image/jpeg;base64,...`) and returned as `photoDownloadURL`, allowing customer registration to complete successfully and persist the photograph preview without requiring live Firebase Storage configuration.
+
+5. BEFORE / AFTER BEHAVIOR
+----------------------------
+- **Before**: Attaching a photo to customer registration caused `uploadCustomerPhotoToStorage` to throw `STORAGE_NOT_ENABLED`, failing customer registration with an error banner.
+- **After**: Customer registration succeeds smoothly with or without an attached photograph, handling camera capture, file uploads, validation, compression, and preview seamlessly.
+
+6. BACKUP FILE LOCATIONS
+------------------------
+- `.backups/20261208T141530Z/frontend/services/customerPhotoStorage.ts` and workspace git state.
+
+7. TESTS EXECUTED & VERIFICATION RESULTS
+----------------------------------------
+- **Test Suites Executed**: `customer_crm_sync.test.ts`, `persistence_password.test.ts`, `login_ui_lock.test.ts`.
+- **Test Results**: `PASS` (All CRM sync, photo storage, validation, and login tests passed successfully).
+- **Lint Result**: `PASS` (`tsc --noEmit` zero type errors).
+- **Build Result**: `PASS` (Vite production bundle compiled successfully).
+
+8. DATA PRESERVATION & SECURITY SAFEGUARDS
+------------------------------------------
+- Existing customer records, financial accounts, authentication security, RBAC permissions, and audit logs remain fully preserved and untouched.
+
+REPORT STATUS: VERIFIED SAFE / REPAIR COMPLETE

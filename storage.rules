@@ -1,0 +1,17 @@
+rules_version = '2';
+
+// PROPOSED DRAFT STORAGE RULES FOR PROJECT: appmuncomputerorg
+// Phase 8.1 Security Hardening — DO NOT DEPLOY / STORAGE DISABLED BY POLICY
+//
+// Firebase Storage is NOT provisioned for this project and MUST remain disabled.
+// All document and photo uploads route through server-side API fallback:
+//   - Client callers: frontend/services/customerPhotoStorage.ts, frontend/services/storageService.ts
+//   - Server handler: POST /api/erp/storage/upload -> returns 503 STORAGE_NOT_ENABLED while Storage is disabled
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Explicit global deny across all buckets and paths while Firebase Storage remains unprovisioned.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

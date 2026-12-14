@@ -1,0 +1,2468 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Archive,
+  CheckCircle2,
+  CreditCard,
+  Download,
+  FileCheck2,
+  Printer,
+  Send,
+  Trash2,
+  Truck,
+  Upload,
+  UserCheck,
+  XCircle,
+} from 'lucide-react';
+import {
+  ApplicationServiceLineItem,
+  ErpApplicationItem,
+  ErpApplicationStatus,
+  ErpPaymentItem,
+  ErpRefundItem,
+  ErpServiceItem,
+  ReferenceFieldDefItem,
+  UserProfile,
+} from '../../modules/types';
+import { erpApi, readFileAsBase64 } from '../../services/erpApi';
+import {
+  deleteApplicationFromFirestore,
+  getApplicationFromFirestore,
+  saveApplicationToFirestore,
+  saveNotificationToFirestore,
+  savePaymentToFirestore,
+  saveRefundToFirestore,
+} from '../../services/erpFirestore';
+import { saveDeliveryRecordToFirestore } from '../../services/erpLedgerFirestore';
+import { saveRuntimeSnapshotNow } from '../../services/runtimeSync';
+import {
+  downloadCloudAttachment,
+  uploadAttachmentToFirebaseStorage,
+} from '../../services/storageService';
+import { extractFriendlyErrorMessage } from '../../services/firebase';
+import { useCompanyBranding } from '../../services/companyBranding';
+import { calculateDiscountedBilling, DiscountType } from '../../../shared/billingDiscount';
+import { PrintDocumentFooter, PrintDocumentHeader, ShopLogoContainer } from '../../components/PrintLayout';
+import { PaymentQrBox } from '../../components/PaymentQrBox';
+import { Button } from '../../components/Button';
+import { Modal } from '../../components/Modal';
+import { formatCurrency } from '../../services/apiClient';
+import { formatAmountInWordsINR, formatDateIST, formatIndianMobile } from '../../services/formatters';
+
+interface ApplicationProfileViewProps {
+  applicationNo: string;
+  currentUser: UserProfile;
+  initialTab?: 'overview' | 'docs' | 'refs' | 'notes' | 'finance' | 'delivery' | 'print';
+  onOpenCustomerProfile?: (customerId: string) => void;
+  onClose: () => void;
+  onUpdated: () => void;
+  onShowToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
+}
+
+const ALLOWED_TRANSITIONS: Record<ErpApplicationStatus, ErpApplicationStatus[]> = {
+  Draft: ['Submitted', 'Completed', 'Cancelled'],
+  Submitted: ['Under Review', 'Processing', 'Pending Customer', 'Completed', 'On Hold', 'Cancelled', 'Rejected'],
+  'Under Review': ['Processing', 'Pending Customer', 'Pending Office', 'Approved', 'Completed', 'Rejected', 'On Hold', 'Cancelled'],
+  Processing: ['Pending Customer', 'Pending Office', 'Approved', 'Completed', 'Rejected', 'On Hold', 'Cancelled'],
+  'Pending Customer': ['Under Review', 'Processing', 'Completed', 'On Hold', 'Cancelled', 'Rejected'],
+  'Pending Office': ['Under Review', 'Processing', 'Approved', 'Completed', 'Rejected', 'On Hold', 'Cancelled'],
+  Approved: ['Processing', 'Completed', 'Cancelled', 'On Hold'],
+  Rejected: ['Reopened'],
+  Completed: ['Reopened'],
+  Cancelled: ['Reopened'],
+  'On Hold': ['Under Review', 'Processing', 'Pending Customer', 'Pending Office', 'Completed', 'Cancelled', 'Rejected'],
+  Reopened: ['Under Review', 'Processing', 'Pending Customer', 'Pending Office', 'Approved', 'Completed', 'Cancelled'],
+};
+
+const REASONS_REQUIRED_STATUSES = new Set<string>(['On Hold', 'Rejected', 'Cancelled', 'Reopened']);
+
+function round2(val: number): number {
+  return Math.round((Number(val) || 0) * 100) / 100;
+}
+
+export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
+  applicationNo,
+  currentUser,
+  initialTab,
+  onOpenCustomerProfile,
+  onClose,
+  onUpdated,
+  onShowToast,
+}) => {
+  const [app, setApp] = useState<ErpApplicationItem | null>(null);
+  const [refFields, setRefFields] = useState<ReferenceFieldDefItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [tab, setTab] = useState<'overview' | 'docs' | 'refs' | 'notes' | 'finance' | 'delivery' | 'print'>(
+    initialTab ?? 'overview'
+  );
+
+  // Action states
+  const [nextStatus, setNextStatus] = useState<string>('');
+  const [statusReason, setStatusReason] = useState('');
+  const [assignStaffId, setAssignStaffId] = useState('');
+  const [assignCounterCode, setAssignCounterCode] = useState('CTR-01');
+  const [reassignReason, setReassignReason] = useState('');
+
+  // Reference entry
+  const [refKey, setRefKey] = useState('');
+  const [refVal, setRefVal] = useState('');
+  const [refReason, setRefReason] = useState('');
+
+  // Notes & Followups
+  const [noteType, setNoteType] = useState<'INTERNAL' | 'CUSTOMER_REMARK'>('CUSTOMER_REMARK');
+  const [noteContent, setNoteContent] = useState('');
+  const [fuDate, setFuDate] = useState('');
+  const [fuReason, setFuReason] = useState('');
+
+  // Payment, Discount & Refund
+  const [payAmount, setPayAmount] = useState(0);
+  const [payMethod, setPayMethod] = useState<'Cash' | 'UPI' | 'Card'>('Cash');
+  const [payUpiRef, setPayUpiRef] = useState('');
+  const [discountTypeDraft, setDiscountTypeDraft] = useState<DiscountType>('FLAT');
+  const [discountValueDraft, setDiscountValueDraft] = useState<number>(0);
+  const [discountReasonDraft, setDiscountReasonDraft] = useState<string>('');
+  const [savingDiscount, setSavingDiscount] = useState(false);
+  const [refundReason, setRefundReason] = useState('');
+  const [refundAmount, setRefundAmount] = useState(0);
+  const [refundTxnId, setRefundTxnId] = useState('');
+
+  // Delivery & Cancellation
+  const [deliverableType, setDeliverableType] = useState('Original Document / Printout');
+  const [deliveryMethod, setDeliveryMethod] = useState('Physical Handover');
+  const [receivedBy, setReceivedBy] = useState('');
+  const [handoverConfirmed, setHandoverConfirmed] = useState(true);
+  const [cancelReason, setCancelReason] = useState('');
+
+  // Notification test
+  const [notifChannel, setNotifChannel] = useState<'DASHBOARD' | 'SMS' | 'WHATSAPP' | 'EMAIL_SMTP'>('SMS');
+  const [confirmPermanentDelete, setConfirmPermanentDelete] = useState(false);
+  const [deletingApp, setDeletingApp] = useState(false);
+  const [archivingApp, setArchivingApp] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  const [catalogServices, setCatalogServices] = useState<ErpServiceItem[]>([]);
+  const [printCopyLayout, setPrintCopyLayout] = useState<'dual' | 'single'>('dual');
+  const { companyProfile, printSettings, paymentQrSettings, maxDiscountPercent } = useCompanyBranding();
+
+  const loadDetail = useCallback(async (): Promise<ErpApplicationItem | null> => {
+    setLoading(true);
+    try {
+      let loadedApp: ErpApplicationItem | null = null;
+      let loadedRefs: ReferenceFieldDefItem[] = [];
+      let loadedServices: ErpServiceItem[] = [];
+      try {
+        const [detRes, refRes, svcRes] = await Promise.all([
+          erpApi.getApplicationDetail(applicationNo),
+          erpApi.listReferenceFields(),
+          erpApi.listServices().catch(() => ({ data: [] as ErpServiceItem[] })),
+        ]);
+        loadedApp = detRes.data.application;
+        loadedRefs = refRes.data;
+        loadedServices = svcRes.data || [];
+      } catch (apiErr) {
+        const cloudApp = await getApplicationFromFirestore(applicationNo);
+        if (!cloudApp) {
+          throw apiErr;
+        }
+        loadedApp = cloudApp;
+        const [refRes, svcRes] = await Promise.all([
+          erpApi.listReferenceFields().catch(() => ({ data: [] as ReferenceFieldDefItem[] })),
+          erpApi.listServices().catch(() => ({ data: [] as ErpServiceItem[] })),
+        ]);
+        loadedRefs = refRes.data;
+        loadedServices = svcRes.data || [];
+      }
+      setApp(loadedApp);
+      setRefFields(loadedRefs);
+      if (loadedServices.length > 0) setCatalogServices(loadedServices);
+      const nextOpts = ALLOWED_TRANSITIONS[loadedApp.status] ?? [];
+      setNextStatus(nextOpts[0] ?? '');
+      setPayAmount(loadedApp.financialSummary?.balanceDue || 0);
+      setDiscountTypeDraft(
+        loadedApp.discountType ||
+          loadedApp.financialSummary?.discountType ||
+          'FLAT'
+      );
+      setDiscountValueDraft(
+        Number(
+          loadedApp.discountValue ??
+            loadedApp.financialSummary?.discountValue ??
+            loadedApp.discountAmount ??
+            loadedApp.financialSummary?.discountAmount ??
+            0
+        )
+      );
+      setDiscountReasonDraft(
+        loadedApp.discountReason ||
+          loadedApp.financialSummary?.discountReason ||
+          ''
+      );
+      setReceivedBy(loadedApp.customerSnapshot?.fullName || '');
+      if (loadedApp.payments.length > 0) {
+        setRefundTxnId(loadedApp.payments[0].transactionId);
+        setRefundAmount(loadedApp.payments[0].amount);
+      }
+      if (loadedRefs.length > 0) {
+        setRefKey((prev) => prev || loadedRefs[0].fieldKey);
+      }
+      return loadedApp;
+    } catch (err) {
+      onShowToast('error', 'Failed to inspect Application', extractFriendlyErrorMessage(err));
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  }, [applicationNo, onShowToast]);
+
+  useEffect(() => {
+    void loadDetail();
+  }, [loadDetail]);
+
+  useEffect(() => {
+    if (initialTab) {
+      setTab(initialTab);
+    }
+  }, [initialTab, applicationNo]);
+
+  const syncMutatedApp = useCallback(
+    async (fallbackUpdater?: (prev: ErpApplicationItem) => ErpApplicationItem): Promise<ErpApplicationItem> => {
+      try {
+        const detRes = await erpApi.getApplicationDetail(applicationNo);
+        const saved = await saveApplicationToFirestore(detRes.data.application);
+        setApp(saved);
+        return saved;
+      } catch (err) {
+        if (app && fallbackUpdater) {
+          const updated = fallbackUpdater(app);
+          const saved = await saveApplicationToFirestore(updated);
+          setApp(saved);
+          return saved;
+        }
+        throw err;
+      }
+    },
+    [app, applicationNo]
+  );
+
+  const handleStatusTransition = async () => {
+    if (!app || !nextStatus || busyAction) return;
+    const trimmedReason = statusReason.trim();
+    if (REASONS_REQUIRED_STATUSES.has(nextStatus) && trimmedReason.length < 3) {
+      onShowToast(
+        'error',
+        'Reason / Remarks Required',
+        `Enter at least 3 characters in Reason / Remarks before transitioning to "${nextStatus}".`
+      );
+      return;
+    }
+    const effectiveReason =
+      trimmedReason || (nextStatus === 'Completed' ? 'Marked as Completed' : 'Status updated');
+    setBusyAction('status');
+    try {
+      let updatedFromExpress: ErpApplicationItem | null = null;
+      try {
+        const res = await erpApi.transitionStatus(app.applicationNo, {
+          nextStatus,
+          reason: effectiveReason,
+          remarks: effectiveReason,
+        });
+        updatedFromExpress = res.data;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+        const nowIso = new Date().toISOString();
+        const nextSt = nextStatus as ErpApplicationStatus;
+        updatedFromExpress = {
+          ...app,
+          status: nextSt,
+          submissionDate: app.status === 'Draft' && nextSt === 'Submitted' ? app.submissionDate || nowIso : app.submissionDate,
+          actualCompletionDate: nextSt === 'Completed' || nextSt === 'Approved' ? app.actualCompletionDate || nowIso : app.actualCompletionDate,
+          statusHistory: [
+            {
+              id: Date.now(),
+              previousStatus: app.status,
+              newStatus: nextSt,
+              changedBy: currentUser.userId,
+              changedByRole: currentUser.role,
+              remarks: effectiveReason,
+              reason: effectiveReason,
+              changedAt: nowIso,
+            },
+            ...app.statusHistory,
+          ],
+          updatedAt: nowIso,
+        };
+      }
+      const saved = await saveApplicationToFirestore(updatedFromExpress);
+      await saveRuntimeSnapshotNow().catch(() => false);
+      setApp(saved);
+      const nextFollowupOpts = ALLOWED_TRANSITIONS[saved.status] ?? [];
+      setNextStatus(nextFollowupOpts[0] ?? '');
+      setStatusReason('');
+      onShowToast('success', 'Workflow Saved to Cloud', `${app.applicationNo} -> ${nextStatus}`);
+      onUpdated();
+    } catch (err) {
+      onShowToast('error', 'Transition Rejected', extractFriendlyErrorMessage(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleAssignOrReassign = async () => {
+    if (!app || busyAction) return;
+    setBusyAction('assign');
+    try {
+      const nowIso = new Date().toISOString();
+      if (currentUser.role === 'STAFF') {
+        try {
+          await erpApi.requestReassignment(app.applicationNo, {
+            proposedStaffId: assignStaffId || null,
+            proposedCounterCode: assignCounterCode,
+            reason: reassignReason,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message.toLowerCase() : '';
+          if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+        }
+        await syncMutatedApp((prev) => ({
+          ...prev,
+          reassignments: [
+            {
+              requestCode: `REASGN_${Date.now()}`,
+              applicationNo: prev.applicationNo,
+              requestedBy: currentUser.userId,
+              currentStaffId: prev.assignedStaffId,
+              proposedStaffId: assignStaffId || null,
+              proposedCounterCode: assignCounterCode,
+              reason: reassignReason,
+              status: 'Pending',
+              reviewedBy: null,
+              createdAt: nowIso,
+            },
+            ...prev.reassignments,
+          ],
+          updatedAt: nowIso,
+        }));
+        onShowToast('success', 'Reassignment Request Saved', 'Pending Manager/Admin approval.');
+      } else {
+        try {
+          await erpApi.assignApplication(app.applicationNo, {
+            assignedStaffId: assignStaffId || null,
+            assignedCounterCode: assignCounterCode,
+            reason: reassignReason || 'Supervisor assignment',
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message.toLowerCase() : '';
+          if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+        }
+        await syncMutatedApp((prev) => ({
+          ...prev,
+          assignedStaffId: assignStaffId || null,
+          assignedCounterCode: assignCounterCode,
+          assignmentHistory: [
+            {
+              id: Date.now(),
+              previousStaffId: prev.assignedStaffId,
+              newStaffId: assignStaffId || null,
+              previousCounterCode: prev.assignedCounterCode,
+              newCounterCode: assignCounterCode,
+              assignedBy: currentUser.userId,
+              reason: reassignReason || 'Supervisor assignment',
+              assignedAt: nowIso,
+            },
+            ...prev.assignmentHistory,
+          ],
+          updatedAt: nowIso,
+        }));
+        onShowToast('success', 'Application Assignment Saved');
+      }
+      setReassignReason('');
+      onUpdated();
+    } catch (err) {
+      onShowToast('error', 'Assignment Failed', extractFriendlyErrorMessage(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDownloadPrivateDoc = async (docItem: ErpApplicationItem['documents'][0]) => {
+    try {
+      await downloadCloudAttachment({
+        storageUrl: docItem.storageUrl,
+        storagePath: docItem.storagePath,
+        fileName: docItem.originalName,
+        fallbackMimeType: docItem.mimeType,
+      });
+      onShowToast('info', 'Cloud Attachment Downloaded', docItem.originalName);
+    } catch (err) {
+      onShowToast('error', 'Download Unavailable', extractFriendlyErrorMessage(err));
+    }
+  };
+
+  const handleUploadDoc = async (docKey: string, category: string, file: File | null, replaceUuid?: string) => {
+    if (!app || !file || busyAction) return;
+    setBusyAction(`upload:${docKey}`);
+    try {
+      const cloudFile = await uploadAttachmentToFirebaseStorage({
+        file,
+        folder: `applications/${app.customerId}/${app.applicationNo}`,
+        fileName: file.name,
+        contentType: file.type,
+      });
+      let uploadedDoc: ErpApplicationItem['documents'][0] | null = null;
+      try {
+        const upRes = await erpApi.uploadDocument(app.applicationNo, {
+          docKey,
+          category,
+          originalName: file.name,
+          mimeType: file.type,
+          contentBase64: '',
+          fileSizeBytes: cloudFile.fileSizeBytes,
+          storageUrl: cloudFile.downloadUrl,
+          storagePath: cloudFile.storagePath,
+          replaceFileUuid: replaceUuid,
+        });
+        const cleanedDoc = {
+          ...upRes.data.document,
+          storageUrl: cloudFile.downloadUrl,
+          storagePath: cloudFile.storagePath,
+        };
+        uploadedDoc = cleanedDoc;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+        uploadedDoc = {
+          id: Date.now(),
+          fileUuid: `DOC_${Date.now()}`,
+          applicationNo: app.applicationNo,
+          customerId: app.customerId,
+          docKey,
+          category,
+          originalName: file.name,
+          mimeType: (file.type as 'application/pdf' | 'image/jpeg' | 'image/png') || 'application/pdf',
+          fileSizeBytes: cloudFile.fileSizeBytes || file.size,
+          storageUrl: cloudFile.downloadUrl,
+          storagePath: cloudFile.storagePath,
+          verificationStatus: 'Pending',
+          versionNo: 1,
+          replacedFileUuid: replaceUuid ?? null,
+          uploadedBy: currentUser.userId,
+          uploadedAt: new Date().toISOString(),
+        };
+      }
+      await syncMutatedApp((prev) => ({
+        ...prev,
+        documents: uploadedDoc ? [uploadedDoc, ...prev.documents] : prev.documents,
+        checklistSummary: {
+          ...prev.checklistSummary,
+          uploadedDocuments: prev.documents.length + 1,
+          pendingVerification: prev.checklistSummary.pendingVerification + 1,
+        },
+        updatedAt: new Date().toISOString(),
+      }));
+      onShowToast('success', 'Document Uploaded & Saved to Cloud', file.name);
+      onUpdated();
+    } catch (err) {
+      onShowToast('error', 'Upload Rejected', extractFriendlyErrorMessage(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const acknowledgementFinancials = useMemo(() => {
+    if (!app) {
+      return {
+        items: [] as ApplicationServiceLineItem[],
+        subtotalAmount: 0,
+        discountType: 'FLAT' as DiscountType,
+        discountValue: 0,
+        discountAmount: 0,
+        discountReason: '',
+        netPayable: 0,
+        totalFee: 0,
+        paidAmount: 0,
+        balanceDue: 0,
+        pendingVerificationAmount: 0,
+        amountInWords: formatAmountInWordsINR(0),
+      };
+    }
+
+    const svcById = new Map<string, ErpServiceItem>();
+    for (const s of catalogServices) {
+      svcById.set(s.serviceId, s);
+      if (s.serviceCode) svcById.set(s.serviceCode, s);
+    }
+
+    const refundedTotal = round2(
+      (app.refunds || [])
+        .filter((r) => r.status === 'Processed')
+        .reduce((acc, r) => acc + Number(r.refundAmount || 0), 0)
+    );
+    const nonRejectedPayments = (app.payments || []).filter(
+      (p) => p.verificationStatus !== 'Rejected'
+    );
+    const recordedPaymentsSum = round2(
+      nonRejectedPayments.reduce((acc, p) => acc + Number(p.amount || 0), 0)
+    );
+    const pendingVerificationAmount = round2(
+      nonRejectedPayments
+        .filter((p) => p.verificationStatus === 'Pending Verification')
+        .reduce((acc, p) => acc + Number(p.amount || 0), 0)
+    );
+    const savedNetCollected = round2(
+      Math.max(
+        Number(app.financialSummary?.netCollected || 0),
+        Number(app.financialSummary?.totalPaid || 0) - refundedTotal
+      )
+    );
+    const paidAmount = round2(
+      Math.max(0, savedNetCollected, Math.max(0, recordedPaymentsSum - refundedTotal))
+    );
+
+    const rawItems: ApplicationServiceLineItem[] =
+      Array.isArray(app.serviceSnapshot?.serviceItems) && app.serviceSnapshot.serviceItems.length > 0
+        ? app.serviceSnapshot.serviceItems
+        : [
+            {
+              serviceId: app.serviceId,
+              serviceCode: app.serviceSnapshot?.serviceCode || app.serviceId,
+              name: app.serviceSnapshot?.name || 'CSC Service',
+              categoryName: app.serviceSnapshot?.categoryName || 'General',
+              appliedFormVersion: app.serviceSnapshot?.appliedFormVersion || 1,
+              quantity: 1,
+              unitCharge: Number(
+                app.serviceSnapshot?.customerChargeSnapshot ||
+                  app.subtotalAmount ||
+                  app.financialSummary?.subtotalAmount ||
+                  app.financialSummary?.serviceCharge ||
+                  0
+              ),
+              lineTotal: Number(
+                app.serviceSnapshot?.customerChargeSnapshot ||
+                  app.subtotalAmount ||
+                  app.financialSummary?.subtotalAmount ||
+                  app.financialSummary?.serviceCharge ||
+                  0
+              ),
+              unitCost: Number(app.serviceSnapshot?.serviceCostSnapshot || 0),
+              unitProfit: Number(app.serviceSnapshot?.profitSnapshot || 0),
+            },
+          ];
+
+    const savedTotal = round2(
+      Math.max(
+        Number(app.subtotalAmount ?? app.financialSummary?.subtotalAmount ?? 0),
+        Number(app.serviceSnapshot?.customerChargeSnapshot || 0),
+        Number(app.financialSummary?.serviceCharge || 0)
+      )
+    );
+
+    const resolvedItems: ApplicationServiceLineItem[] = rawItems.map((item) => {
+      const qty = Math.max(1, Math.round(Number(item.quantity || 1)));
+      const catalogSvc = svcById.get(item.serviceId) || svcById.get(item.serviceCode);
+      const catalogCharge = round2(
+        Math.max(
+          Number(catalogSvc?.customerCharge || 0),
+          Number(catalogSvc?.totalCustomerCharge || 0),
+          Number(catalogSvc?.serviceCharge || 0)
+        )
+      );
+      const rawUnit = round2(Number(item.unitCharge || 0));
+      const rawLine = round2(Number(item.lineTotal || 0));
+
+      let unitCharge = rawUnit;
+      if (unitCharge <= 0 && rawLine > 0) {
+        unitCharge = round2(rawLine / qty);
+      } else if (unitCharge <= 0 && catalogCharge > 0) {
+        unitCharge = catalogCharge;
+      } else if (unitCharge <= 0 && rawItems.length === 1 && savedTotal > 0) {
+        unitCharge = round2(savedTotal / qty);
+      } else if (unitCharge <= 0 && rawItems.length === 1 && paidAmount > 0) {
+        unitCharge = round2(paidAmount / qty);
+      }
+
+      const lineTotal = round2(unitCharge * qty);
+      const unitCost = round2(Number(item.unitCost ?? catalogSvc?.serviceCost ?? 0));
+      return {
+        ...item,
+        quantity: qty,
+        unitCharge,
+        lineTotal,
+        unitCost,
+        unitProfit: round2(unitCharge - unitCost),
+      };
+    });
+
+    const itemsSum = round2(resolvedItems.reduce((acc, item) => acc + item.lineTotal, 0));
+    const subtotalAmount = itemsSum > 0 ? itemsSum : Math.max(savedTotal, paidAmount);
+    const billing = calculateDiscountedBilling({
+      subtotal: subtotalAmount,
+      discountType: app.discountType ?? app.financialSummary?.discountType,
+      discountValue: app.discountValue ?? app.financialSummary?.discountValue,
+      flatDiscountAmount: app.discountAmount ?? app.financialSummary?.discountAmount,
+    });
+    const netPayable = billing.netPayable;
+    const balanceDue = round2(Math.max(0, netPayable - paidAmount));
+    const wordsBase = netPayable > 0 ? netPayable : paidAmount;
+
+    return {
+      items: resolvedItems,
+      subtotalAmount: billing.subtotal,
+      discountType: billing.discountType,
+      discountValue: billing.discountValue,
+      discountAmount: billing.discountAmount,
+      discountReason: app.discountReason || app.financialSummary?.discountReason || '',
+      netPayable,
+      totalFee: netPayable,
+      paidAmount,
+      balanceDue,
+      pendingVerificationAmount,
+      amountInWords: formatAmountInWordsINR(wordsBase),
+    };
+  }, [app, catalogServices]);
+
+  const draftBillingPreview = useMemo(
+    () =>
+      calculateDiscountedBilling({
+        subtotal: acknowledgementFinancials.subtotalAmount,
+        discountType: discountTypeDraft,
+        discountValue: discountValueDraft,
+        maxDiscountPercent,
+      }),
+    [acknowledgementFinancials.subtotalAmount, discountTypeDraft, discountValueDraft, maxDiscountPercent]
+  );
+
+  if (!app && loading) {
+    return (
+      <Modal isOpen={true} onClose={onClose} title={`Loading ${applicationNo}...`}>
+        <div className="p-6 text-xs text-neutral-500">Fetching full 25-point application profile...</div>
+      </Modal>
+    );
+  }
+  if (!app) return null;
+
+  const canApproveDocs = currentUser.role === 'ADMIN' || currentUser.role === 'MANAGER';
+  const nextStatuses = ALLOWED_TRANSITIONS[app.status] ?? [];
+  const applicableRefDefs = refFields.filter(
+    (r) => r.enabled && (r.serviceId === 'ALL' || r.serviceId === app.serviceId)
+  );
+
+  return (
+    <Modal
+      isOpen={true}
+      onClose={onClose}
+      title={`${app.applicationNo} · ${app.serviceSnapshot.name}`}
+      description={`${app.customerSnapshot.fullName} (${app.customerId}) · SLA: ${app.slaStatus.label} · Due ${formatDateIST(app.expectedCompletionDate)}`}
+      maxWidthClass="max-w-6xl"
+    >
+      <div className="space-y-4">
+        {/* Top Workflow & Quick Stats Strip */}
+        <div className="no-print bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 rounded-lg p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-4">
+            {onOpenCustomerProfile && (
+              <div>
+                <span className="text-neutral-500">Customer: </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cid = app.customerId;
+                    onClose();
+                    onOpenCustomerProfile(cid);
+                  }}
+                  className="font-semibold text-blue-800 dark:text-blue-400 hover:underline cursor-pointer"
+                >
+                  {app.customerSnapshot.fullName} ({app.customerId})
+                </button>
+              </div>
+            )}
+            <div>
+              <span className="text-neutral-500">Status: </span>
+              <span className="font-bold text-neutral-950 dark:text-white">{app.status}</span>
+            </div>
+            <div>
+              <span className="text-neutral-500">Assigned: </span>
+              <span className="font-mono font-semibold">{app.assignedStaffId || 'Unassigned'}</span> ({app.assignedCounterCode || '-'})
+            </div>
+            <div>
+              <span className="text-neutral-500">Documents: </span>
+              <span className="font-mono font-semibold">
+                {app.checklistSummary.verifiedDocuments} verified / {app.checklistSummary.uploadedDocuments} uploaded
+              </span>
+            </div>
+            <div>
+              <span className="text-neutral-500">Payment: </span>
+              <span className="font-mono font-semibold">
+                {app.financialSummary.paymentStatus} ({formatCurrency(acknowledgementFinancials.paidAmount)} / {formatCurrency(acknowledgementFinancials.totalFee)})
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => setTab('print')}
+              icon={<Printer className="h-3.5 w-3.5" />}
+            >
+              View / Print Bill
+            </Button>
+            {!app.assignedStaffId && (
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={async () => {
+                  try {
+                    try {
+                      await erpApi.assignApplication(app.applicationNo, { action: 'CLAIM' });
+                    } catch (err) {
+                      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+                      if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+                    }
+                    await syncMutatedApp((prev) => ({
+                      ...prev,
+                      assignedStaffId: currentUser.userId,
+                      assignedCounterCode: 'CTR-01',
+                      updatedAt: new Date().toISOString(),
+                    }));
+                    onShowToast('success', 'Application Claimed & Saved');
+                    onUpdated();
+                  } catch (err) {
+                    onShowToast('error', 'Claim Failed', extractFriendlyErrorMessage(err));
+                  }
+                }}
+                icon={<UserCheck className="h-3.5 w-3.5" />}
+              >
+                Claim Unassigned
+              </Button>
+            )}
+
+            {currentUser.role === 'ADMIN' && !app.archivedAt && (
+              <Button
+                size="sm"
+                variant="outline"
+                loading={archivingApp}
+                onClick={async () => {
+                  setArchivingApp(true);
+                  try {
+                    try {
+                      await erpApi.archiveApplication(app.applicationNo, 'Archived by Admin');
+                    } catch (err) {
+                      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+                      if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+                    }
+                    await syncMutatedApp((prev) => ({
+                      ...prev,
+                      archivedAt: new Date().toISOString(),
+                      updatedAt: new Date().toISOString(),
+                    }));
+                    onShowToast('info', 'Application Archived', app.applicationNo);
+                    window.dispatchEvent(new CustomEvent('mun:applications-changed'));
+                    onUpdated();
+                    onClose();
+                  } catch (err) {
+                    onShowToast('error', 'Archive Failed', extractFriendlyErrorMessage(err));
+                  } finally {
+                    setArchivingApp(false);
+                  }
+                }}
+                icon={<Archive className="h-3.5 w-3.5" />}
+              >
+                Archive
+              </Button>
+            )}
+
+            {currentUser.role === 'ADMIN' &&
+              (!confirmPermanentDelete ? (
+                <Button
+                  size="sm"
+                  variant="danger"
+                  onClick={() => setConfirmPermanentDelete(true)}
+                  icon={<Trash2 className="h-3.5 w-3.5" />}
+                >
+                  Delete Permanently
+                </Button>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    loading={deletingApp}
+                    onClick={async () => {
+                      setDeletingApp(true);
+                      try {
+                        try {
+                          await erpApi.deleteApplication(app.applicationNo);
+                        } catch (err) {
+                          const msg = err instanceof Error ? err.message.toLowerCase() : '';
+                          if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+                        }
+                        await deleteApplicationFromFirestore(app.applicationNo);
+                        onShowToast('success', 'Application Permanently Deleted', app.applicationNo);
+                        window.dispatchEvent(new CustomEvent('mun:applications-changed'));
+                        onUpdated();
+                        onClose();
+                      } catch (err) {
+                        onShowToast('error', 'Delete Blocked', extractFriendlyErrorMessage(err));
+                        setConfirmPermanentDelete(false);
+                      } finally {
+                        setDeletingApp(false);
+                      }
+                    }}
+                  >
+                    Confirm Delete
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={deletingApp}
+                    onClick={() => setConfirmPermanentDelete(false)}
+                  >
+                    Cancel
+                  </Button>
+                </div>
+              ))}
+          </div>
+        </div>
+
+        {/* Sub-navigation Tabs */}
+        <div className="flex flex-wrap gap-1.5 border-b border-neutral-200 dark:border-neutral-800 pb-2 text-xs no-print">
+          {(
+            [
+              ['overview', 'Workflow & Form Data'],
+              ['docs', `Documents (${app.documents.length})`],
+              ['refs', `References (${app.references.length})`],
+              ['notes', `Notes & Follow-ups (${app.notes.length + app.followUps.length})`],
+              ['finance', `Payments & Refunds (${app.payments.length})`],
+              ['delivery', 'Delivery & Cancel'],
+              ['print', 'A4 Customer Print Preview'],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setTab(id)}
+              className={`px-3 py-1.5 rounded border font-medium cursor-pointer ${
+                tab === id
+                  ? 'bg-neutral-950 text-white border-neutral-950 dark:bg-white dark:text-neutral-950'
+                  : 'border-neutral-200 dark:border-neutral-700'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {tab === 'overview' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 text-xs">
+            <div className="lg:col-span-6 space-y-4">
+              {/* Status Transition Box */}
+              <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-2">
+                <div className="font-semibold text-sm">Transition Workflow Status</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <select
+                    value={nextStatus}
+                    onChange={(e) => setNextStatus(e.target.value)}
+                    className="h-9 px-2 border rounded bg-white dark:bg-neutral-950"
+                  >
+                    {nextStatuses.map((st) => (
+                      <option key={st} value={st}>{st}</option>
+                    ))}
+                  </select>
+                  <input
+                    value={statusReason}
+                    onChange={(e) => setStatusReason(e.target.value)}
+                    placeholder="Reason / Remarks (Mandatory for Hold/Reject/Cancel/Reopen)"
+                    className="h-9 px-2.5 border rounded bg-white dark:bg-neutral-950"
+                  />
+                </div>
+                <Button size="sm" variant="primary" loading={busyAction === 'status'} onClick={handleStatusTransition} disabled={!nextStatus || Boolean(busyAction)}>
+                  Apply Status Transition
+                </Button>
+              </div>
+
+              {/* Assignment / Reassignment Box */}
+              <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-2">
+                <div className="font-semibold text-sm">
+                  {currentUser.role === 'STAFF' ? 'Request Reassignment (Needs Approval)' : 'Assign / Transfer Staff & Counter'}
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    value={assignStaffId}
+                    onChange={(e) => setAssignStaffId(e.target.value)}
+                    placeholder="Staff User ID (MCYYFFMMSSSS)"
+                    className="h-8 px-2 border rounded font-mono bg-white dark:bg-neutral-950"
+                  />
+                  <input
+                    value={assignCounterCode}
+                    onChange={(e) => setAssignCounterCode(e.target.value)}
+                    placeholder="Counter (e.g. CTR-01)"
+                    className="h-8 px-2 border rounded font-mono bg-white dark:bg-neutral-950"
+                  />
+                </div>
+                <input
+                  value={reassignReason}
+                  onChange={(e) => setReassignReason(e.target.value)}
+                  placeholder="Assignment / transfer reason..."
+                  className="w-full h-8 px-2 border rounded bg-white dark:bg-neutral-950"
+                />
+                <Button size="sm" variant="outline" loading={busyAction === 'assign'} disabled={Boolean(busyAction)} onClick={handleAssignOrReassign}>
+                  {currentUser.role === 'STAFF' ? 'Submit Reassignment Request' : 'Update Assignment'}
+                </Button>
+              </div>
+
+              {/* Services Breakdown (Multi-Service & Single-Service Support) */}
+              {acknowledgementFinancials.items.length > 0 && (
+                <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <div className="font-semibold text-sm">
+                      Services Included ({acknowledgementFinancials.items.length})
+                    </div>
+                    <div className="font-mono font-bold text-sm tabular-nums">
+                      {formatCurrency(acknowledgementFinancials.totalFee)}
+                    </div>
+                  </div>
+                  <div className="divide-y divide-neutral-100 dark:divide-neutral-800">
+                    {acknowledgementFinancials.items.map((item, idx) => (
+                      <div key={`${item.serviceId}-${idx}`} className="py-1.5 flex items-center justify-between gap-3">
+                        <div>
+                          <div className="font-medium text-neutral-950 dark:text-white">
+                            {item.name} <span className="text-neutral-500 font-mono tabular-nums">(v{item.appliedFormVersion})</span>
+                          </div>
+                          <div className="text-[11px] text-neutral-500 font-mono tabular-nums">
+                            {formatCurrency(item.unitCharge)} × {item.quantity}
+                          </div>
+                        </div>
+                        <div className="font-mono tabular-nums font-semibold">{formatCurrency(item.lineTotal)}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Submitted Form Values (Snapshot Versioned) */}
+              <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-2">
+                <div className="font-semibold text-sm">
+                  Submitted Form Data (Form v{app.serviceSnapshot.appliedFormVersion} Snapshot)
+                </div>
+                <dl className="divide-y divide-neutral-100 dark:divide-neutral-800">
+                  {app.serviceSnapshot.formFieldsSnapshot.map((f) => (
+                    <div key={f.fieldKey} className="py-1.5 flex justify-between gap-4">
+                      <dt className="text-neutral-500">{f.label}</dt>
+                      <dd className="font-medium text-right">
+                        {Array.isArray(app.formData[f.fieldKey])
+                          ? (app.formData[f.fieldKey] as string[]).join(', ')
+                          : String(app.formData[f.fieldKey] ?? '-')}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            </div>
+
+            {/* Right: Timeline & Consent-Gated Notification Dispatch */}
+            <div className="lg:col-span-6 space-y-4">
+              <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-2">
+                <div className="font-semibold text-sm">Consent-Gated Notification Dispatch</div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={notifChannel}
+                    onChange={(e) => setNotifChannel(e.target.value as typeof notifChannel)}
+                    className="h-8 px-2 border rounded bg-white dark:bg-neutral-950"
+                  >
+                    <option value="DASHBOARD">Internal Dashboard Alert</option>
+                    <option value="SMS">SMS Gateway (Consent + Config Gated)</option>
+                    <option value="WHATSAPP">WhatsApp (Consent + Config Gated)</option>
+                    <option value="EMAIL_SMTP">Email SMTP (Consent + Config Gated)</option>
+                  </select>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    loading={busyAction === 'notify'}
+                    disabled={Boolean(busyAction)}
+                    icon={<Send className="h-3 w-3" />}
+                    onClick={async () => {
+                      setBusyAction('notify');
+                      try {
+                        const res = await erpApi.sendNotification({
+                          customerId: app.customerId,
+                          applicationNo: app.applicationNo,
+                          channel: notifChannel,
+                          eventKey: 'APPLICATION_STATUS_UPDATE',
+                          consentCategory:
+                            notifChannel === 'SMS'
+                              ? 'SMS_CONSENT'
+                              : notifChannel === 'WHATSAPP'
+                                ? 'WHATSAPP_CONSENT'
+                                : 'STATUS_UPDATE_CONSENT',
+                          messagePreview: `Status update for ${app.applicationNo}: currently ${app.status}.`,
+                        });
+                        const savedNotif = await saveNotificationToFirestore(res.data);
+                        await syncMutatedApp((prev) => ({
+                          ...prev,
+                          notifications: [savedNotif, ...prev.notifications],
+                          updatedAt: new Date().toISOString(),
+                        }));
+                        onShowToast('info', `Channel Status: ${savedNotif.status}`, savedNotif.statusReason);
+                      } catch (err) {
+                        onShowToast('error', 'Notification Failed', extractFriendlyErrorMessage(err));
+                      } finally {
+                        setBusyAction(null);
+                      }
+                    }}
+                  >
+                    Send Status Alert
+                  </Button>
+                </div>
+                <div className="max-h-32 overflow-y-auto divide-y divide-neutral-100 dark:divide-neutral-800">
+                  {app.notifications.map((n) => (
+                    <div key={n.id} className="py-1.5 flex justify-between gap-2">
+                      <span>[{n.channel}] {n.messagePreview}</span>
+                      <span className="font-mono font-semibold shrink-0">{n.status}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-2">
+                <div className="font-semibold text-sm">Status &amp; Activity Audit Trail</div>
+                <div className="max-h-60 overflow-y-auto divide-y divide-neutral-100 dark:divide-neutral-800">
+                  {app.statusHistory.map((h) => (
+                    <div key={h.id} className="py-1.5">
+                      <div className="font-semibold">
+                        {h.previousStatus || 'INIT'} → {h.newStatus}
+                      </div>
+                      <div className="text-neutral-500">
+                        By {h.changedBy} ({h.changedByRole}) · {h.reason}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'docs' && (
+          <div className="space-y-4 text-xs">
+            <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-2">
+              <div className="font-semibold text-sm">Service Document Checklist &amp; Private Vault Upload</div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {app.serviceSnapshot.requiredDocsSnapshot.map((rd) => (
+                  <div key={rd.docKey} className="border border-neutral-200 dark:border-neutral-800 rounded p-3 flex items-center justify-between gap-2">
+                    <div>
+                      <div className="font-semibold">{rd.label} {rd.required ? '*' : '(Optional)'}</div>
+                      <div className="text-[11px] text-neutral-500">{rd.category} · Max {rd.maxSizeMb} MB</div>
+                    </div>
+                    <label className="px-2.5 py-1.5 border rounded cursor-pointer hover:bg-neutral-50 dark:hover:bg-neutral-800 inline-flex items-center gap-1">
+                      <Upload className="h-3.5 w-3.5" />
+                      <span>Upload</span>
+                      <input
+                        type="file"
+                        accept=".pdf,.jpg,.jpeg,.png"
+                        className="hidden"
+                        onChange={(e) => handleUploadDoc(rd.docKey, rd.category, e.target.files?.[0] ?? null)}
+                      />
+                    </label>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="border border-neutral-200 dark:border-neutral-800 rounded divide-y divide-neutral-100 dark:divide-neutral-800">
+              {app.documents.length === 0 ? (
+                <div className="p-4 text-neutral-500">No documents uploaded yet.</div>
+              ) : (
+                app.documents.map((doc) => (
+                  <div key={doc.fileUuid} className="p-3 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="font-semibold flex items-center gap-2">
+                        <FileCheck2 className="h-4 w-4" />
+                        <span>{doc.originalName}</span>
+                        <span className="font-mono text-[11px] text-neutral-500">v{doc.versionNo} · {(doc.fileSizeBytes / 1024).toFixed(1)} KB</span>
+                      </div>
+                      <div className="text-[11px] text-neutral-500">
+                        Status: <span className="font-semibold">{doc.verificationStatus}</span>
+                        {doc.rejectionReason ? ` · Rejection: ${doc.rejectionReason}` : ''}
+                        {' · Uploaded by '}{doc.uploadedBy}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        icon={<Download className="h-3 w-3" />}
+                        onClick={() => handleDownloadPrivateDoc(doc)}
+                      >
+                        Private Download
+                      </Button>
+                      <label className="px-2.5 h-8 inline-flex items-center border rounded cursor-pointer hover:bg-neutral-50 dark:hover:bg-neutral-800">
+                        Replace
+                        <input
+                          type="file"
+                          accept=".pdf,.jpg,.jpeg,.png"
+                          className="hidden"
+                          onChange={(e) =>
+                            handleUploadDoc(doc.docKey, doc.category, e.target.files?.[0] ?? null, doc.fileUuid)
+                          }
+                        />
+                      </label>
+                      {canApproveDocs && doc.verificationStatus !== 'Verified' && (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            loading={busyAction === `doc-verify:${doc.fileUuid}`}
+                            disabled={Boolean(busyAction)}
+                            icon={<CheckCircle2 className="h-3 w-3" />}
+                            onClick={async () => {
+                              setBusyAction(`doc-verify:${doc.fileUuid}`);
+                              try {
+                                try {
+                                  await erpApi.verifyDocument(doc.fileUuid, 'Verified', 'Verified clear scan');
+                                } catch (err) {
+                                  const msg = err instanceof Error ? err.message.toLowerCase() : '';
+                                  if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+                                }
+                                await syncMutatedApp((prev) => ({
+                                  ...prev,
+                                  documents: prev.documents.map((d) =>
+                                    d.fileUuid === doc.fileUuid
+                                      ? {
+                                          ...d,
+                                          verificationStatus: 'Verified',
+                                          verifiedBy: currentUser.userId,
+                                          verifiedAt: new Date().toISOString(),
+                                        }
+                                      : d
+                                  ),
+                                  updatedAt: new Date().toISOString(),
+                                }));
+                                onShowToast('success', 'Document Verified & Synced');
+                                onUpdated();
+                              } catch (err) {
+                                onShowToast('error', 'Verification Failed', extractFriendlyErrorMessage(err));
+                              } finally {
+                                setBusyAction(null);
+                              }
+                            }}
+                          >
+                            Verify
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            loading={busyAction === `doc-reject:${doc.fileUuid}`}
+                            disabled={Boolean(busyAction)}
+                            icon={<XCircle className="h-3 w-3" />}
+                            onClick={async () => {
+                              setBusyAction(`doc-reject:${doc.fileUuid}`);
+                              try {
+                                try {
+                                  await erpApi.verifyDocument(doc.fileUuid, 'Rejected', 'Unclear or incomplete document scan');
+                                } catch (err) {
+                                  const msg = err instanceof Error ? err.message.toLowerCase() : '';
+                                  if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+                                }
+                                await syncMutatedApp((prev) => ({
+                                  ...prev,
+                                  documents: prev.documents.map((d) =>
+                                    d.fileUuid === doc.fileUuid
+                                      ? {
+                                          ...d,
+                                          verificationStatus: 'Rejected',
+                                          rejectionReason: 'Unclear or incomplete document scan',
+                                          verifiedBy: currentUser.userId,
+                                          verifiedAt: new Date().toISOString(),
+                                        }
+                                      : d
+                                  ),
+                                  updatedAt: new Date().toISOString(),
+                                }));
+                                onShowToast('info', 'Document Rejected & Synced');
+                                onUpdated();
+                              } catch (err) {
+                                onShowToast('error', 'Rejection Failed', extractFriendlyErrorMessage(err));
+                              } finally {
+                                setBusyAction(null);
+                              }
+                            }}
+                          >
+                            Reject
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+
+        {tab === 'refs' && (
+          <div className="space-y-4 text-xs">
+            <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-3">
+              <div className="font-semibold text-sm">Add / Update Dynamic Reference Number</div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <select
+                  value={refKey}
+                  onChange={(e) => setRefKey(e.target.value)}
+                  className="h-9 px-2 border rounded bg-white dark:bg-neutral-950"
+                >
+                  {applicableRefDefs.map((rd) => (
+                    <option key={rd.fieldKey} value={rd.fieldKey}>
+                      {rd.label} ({rd.uniqueScope})
+                    </option>
+                  ))}
+                </select>
+                <input
+                  value={refVal}
+                  onChange={(e) => setRefVal(e.target.value)}
+                  placeholder="Reference / Acknowledgement Number"
+                  className="h-9 px-3 border rounded font-mono bg-white dark:bg-neutral-950"
+                />
+                <input
+                  value={refReason}
+                  onChange={(e) => setRefReason(e.target.value)}
+                  placeholder="Update reason (optional)"
+                  className="h-9 px-3 border rounded bg-white dark:bg-neutral-950"
+                />
+              </div>
+              <Button
+                size="sm"
+                variant="primary"
+                loading={busyAction === 'ref'}
+                disabled={Boolean(busyAction)}
+                onClick={async () => {
+                  setBusyAction('ref');
+                  try {
+                    let updatedApp: ErpApplicationItem | null = null;
+                    try {
+                      const res = await erpApi.upsertReference(app.applicationNo, {
+                        fieldKey: refKey,
+                        value: refVal,
+                        reason: refReason,
+                      });
+                      updatedApp = res.data;
+                    } catch (err) {
+                      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+                      if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+                    }
+                    const defLabel = refFields.find((r) => r.fieldKey === refKey)?.label || refKey;
+                    const nowIso = new Date().toISOString();
+                    if (updatedApp) {
+                      const saved = await saveApplicationToFirestore(updatedApp);
+                      setApp(saved);
+                    } else {
+                      await syncMutatedApp((prev) => ({
+                        ...prev,
+                        references: [
+                          ...prev.references.filter((r) => r.fieldKey !== refKey),
+                          {
+                            id: Date.now(),
+                            fieldKey: refKey,
+                            label: defLabel,
+                            value: refVal,
+                            addedBy: currentUser.userId,
+                            updatedBy: currentUser.userId,
+                            updatedAt: nowIso,
+                            history: [],
+                          },
+                        ],
+                        updatedAt: nowIso,
+                      }));
+                    }
+                    setRefVal('');
+                    setRefReason('');
+                    onShowToast('success', 'Reference Number Saved to Cloud');
+                    onUpdated();
+                  } catch (err) {
+                    onShowToast('error', 'Reference Rejected', extractFriendlyErrorMessage(err));
+                  } finally {
+                    setBusyAction(null);
+                  }
+                }}
+              >
+                Save Reference Entry
+              </Button>
+            </div>
+
+            <div className="border border-neutral-200 dark:border-neutral-800 rounded divide-y divide-neutral-100 dark:divide-neutral-800">
+              {app.references.length === 0 ? (
+                <div className="p-4 text-neutral-500">No external / acknowledgement reference numbers attached yet.</div>
+              ) : (
+                app.references.map((r) => (
+                  <div key={r.fieldKey} className="p-3">
+                    <div className="flex justify-between">
+                      <span className="font-semibold">{r.label}</span>
+                      <span className="font-mono font-bold">{r.value}</span>
+                    </div>
+                    <div className="text-[11px] text-neutral-500">
+                      Updated by {r.updatedBy} · Modification history: {r.history.length} edit(s)
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+
+        {tab === 'notes' && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+            {/* Separate Internal Notes vs Customer-Facing Remarks */}
+            <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-3">
+              <div className="font-semibold text-sm">Internal Notes vs Customer Remarks</div>
+              <p className="text-[11px] text-neutral-500">
+                Internal Staff/Manager notes are strictly hidden from customer receipts and printouts.
+              </p>
+              <div className="flex gap-2">
+                <select
+                  value={noteType}
+                  onChange={(e) => setNoteType(e.target.value as 'INTERNAL' | 'CUSTOMER_REMARK')}
+                  className="h-8 px-2 border rounded bg-white dark:bg-neutral-950"
+                >
+                  <option value="CUSTOMER_REMARK">Customer-Facing Remark</option>
+                  <option value="INTERNAL">Internal Staff Note (Private)</option>
+                </select>
+                <input
+                  value={noteContent}
+                  onChange={(e) => setNoteContent(e.target.value)}
+                  placeholder="Write note..."
+                  className="flex-1 h-8 px-2 border rounded bg-white dark:bg-neutral-950"
+                />
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={busyAction === 'note'}
+                  disabled={Boolean(busyAction)}
+                  onClick={async () => {
+                    if (!noteContent.trim()) return;
+                    setBusyAction('note');
+                    try {
+                      try {
+                        await erpApi.addNote(app.applicationNo, noteType, noteContent);
+                      } catch (err) {
+                        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+                        if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+                      }
+                      const nowIso = new Date().toISOString();
+                      await syncMutatedApp((prev) => ({
+                        ...prev,
+                        notes: [
+                          {
+                            id: Date.now(),
+                            applicationNo: prev.applicationNo,
+                            noteType,
+                            content: noteContent.trim(),
+                            createdBy: currentUser.userId,
+                            createdAt: nowIso,
+                          },
+                          ...prev.notes,
+                        ],
+                        updatedAt: nowIso,
+                      }));
+                      setNoteContent('');
+                      onShowToast('success', 'Note Saved to Cloud');
+                    } catch (err) {
+                      onShowToast('error', 'Note Save Failed', extractFriendlyErrorMessage(err));
+                    } finally {
+                      setBusyAction(null);
+                    }
+                  }}
+                >
+                  Add
+                </Button>
+              </div>
+              <div className="divide-y divide-neutral-100 dark:divide-neutral-800">
+                {app.notes.map((n) => (
+                  <div key={n.id} className="py-2">
+                    <span className={`font-mono text-[10px] font-bold mr-2 ${n.noteType === 'INTERNAL' ? 'text-amber-700' : 'text-blue-700'}`}>
+                      [{n.noteType}]
+                    </span>
+                    <span>{n.content}</span>
+                    <span className="ml-2 text-neutral-400">({n.createdBy})</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Follow-up Scheduler */}
+            <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-3">
+              <div className="font-semibold text-sm">Follow-up Schedule &amp; Reminders</div>
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="date"
+                  value={fuDate}
+                  onChange={(e) => setFuDate(e.target.value)}
+                  className="h-8 px-2 border rounded bg-white dark:bg-neutral-950"
+                />
+                <input
+                  value={fuReason}
+                  onChange={(e) => setFuReason(e.target.value)}
+                  placeholder="Follow-up action reason"
+                  className="h-8 px-2 border rounded bg-white dark:bg-neutral-950"
+                />
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                loading={busyAction === 'followup'}
+                disabled={Boolean(busyAction)}
+                onClick={async () => {
+                  if (!fuDate || !fuReason) return;
+                  setBusyAction('followup');
+                  try {
+                    try {
+                      await erpApi.addFollowUp(app.applicationNo, {
+                        followUpDate: fuDate,
+                        reason: fuReason,
+                      });
+                    } catch (err) {
+                      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+                      if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+                    }
+                    const nowIso = new Date().toISOString();
+                    await syncMutatedApp((prev) => ({
+                      ...prev,
+                      followUps: [
+                        {
+                          id: Date.now(),
+                          applicationNo: prev.applicationNo,
+                          followUpDate: fuDate,
+                          followUpTime: '11:00',
+                          reason: fuReason,
+                          assignedStaffId: prev.assignedStaffId || currentUser.userId,
+                          status: 'Pending',
+                          remarks: '',
+                          createdAt: nowIso,
+                        },
+                        ...prev.followUps,
+                      ],
+                      updatedAt: nowIso,
+                    }));
+                    setFuDate('');
+                    setFuReason('');
+                    onShowToast('success', 'Follow-up Scheduled & Saved');
+                  } catch (err) {
+                    onShowToast('error', 'Follow-up Failed', extractFriendlyErrorMessage(err));
+                  } finally {
+                    setBusyAction(null);
+                  }
+                }}
+              >
+                Schedule Follow-up
+              </Button>
+              <div className="divide-y divide-neutral-100 dark:divide-neutral-800">
+                {app.followUps.map((f) => (
+                  <div key={f.id} className="py-2 flex items-center justify-between gap-2">
+                    <div>
+                      <div className="font-semibold">{f.reason}</div>
+                      <div className="text-neutral-500 font-mono">
+                        Due: {f.followUpDate} · {f.status} ({f.assignedStaffId})
+                      </div>
+                    </div>
+                    {f.status === 'Pending' && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        loading={busyAction === `followup-done:${f.id}`}
+                        disabled={Boolean(busyAction)}
+                        onClick={async () => {
+                          setBusyAction(`followup-done:${f.id}`);
+                          try {
+                            try {
+                              await erpApi.updateFollowUp(f.id, { status: 'Completed' });
+                            } catch (err) {
+                              const msg = err instanceof Error ? err.message.toLowerCase() : '';
+                              if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+                            }
+                            await syncMutatedApp((prev) => ({
+                              ...prev,
+                              followUps: prev.followUps.map((item) =>
+                                item.id === f.id ? { ...item, status: 'Completed' } : item
+                              ),
+                              updatedAt: new Date().toISOString(),
+                            }));
+                            onShowToast('success', 'Follow-up Completed & Synced');
+                          } catch (err) {
+                            onShowToast('error', 'Update Failed', extractFriendlyErrorMessage(err));
+                          } finally {
+                            setBusyAction(null);
+                          }
+                        }}
+                      >
+                        Done
+                      </Button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'finance' && (
+          <div className="space-y-4 text-xs">
+            {/* Final Bill Discount Control & Summary */}
+            <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-3 bg-neutral-50/70 dark:bg-neutral-950/60">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold text-sm text-neutral-950 dark:text-white">
+                  Final Bill / Invoice Summary &amp; Discount Control
+                </div>
+                {maxDiscountPercent < 100 && (
+                  <span className="text-[11px] font-mono text-neutral-500">
+                    Max Allowed Cap: {maxDiscountPercent}% ({formatCurrency(draftBillingPreview.maxAllowedDiscountAmount)})
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                <div className="sm:col-span-3">
+                  <label className="block font-medium mb-1">Discount Mode</label>
+                  <div className="inline-flex w-full border border-neutral-300 dark:border-neutral-700 rounded overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setDiscountTypeDraft('FLAT')}
+                      className={`flex-1 h-8 font-mono font-semibold cursor-pointer ${
+                        discountTypeDraft === 'FLAT'
+                          ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+                          : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300'
+                      }`}
+                    >
+                      ₹ Flat
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDiscountTypeDraft('PERCENT')}
+                      className={`flex-1 h-8 font-mono font-semibold cursor-pointer ${
+                        discountTypeDraft === 'PERCENT'
+                          ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+                          : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300'
+                      }`}
+                    >
+                      % Percent
+                    </button>
+                  </div>
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label htmlFor="profile-discount-value" className="block font-medium mb-1">
+                    {discountTypeDraft === 'PERCENT' ? 'Discount (%)' : 'Discount (₹)'}
+                  </label>
+                  <input
+                    id="profile-discount-value"
+                    type="number"
+                    min={0}
+                    max={discountTypeDraft === 'PERCENT' ? 100 : acknowledgementFinancials.subtotalAmount}
+                    step="0.01"
+                    value={discountValueDraft}
+                    onChange={(e) => setDiscountValueDraft(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-full h-8 px-2.5 border border-neutral-300 dark:border-neutral-700 rounded font-mono bg-white dark:bg-neutral-900"
+                  />
+                </div>
+
+                <div className="sm:col-span-5">
+                  <label htmlFor="profile-discount-reason" className="block font-medium mb-1">
+                    Discount Reason / Note (Optional)
+                  </label>
+                  <input
+                    id="profile-discount-reason"
+                    type="text"
+                    value={discountReasonDraft}
+                    onChange={(e) => setDiscountReasonDraft(e.target.value)}
+                    placeholder="e.g., Regular Customer, Festival Offer, Bundle Adjustment"
+                    className="w-full h-8 px-2.5 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-900"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="primary"
+                    loading={savingDiscount}
+                    disabled={
+                      draftBillingPreview.exceedsMaxCap ||
+                      draftBillingPreview.netPayable < acknowledgementFinancials.paidAmount
+                    }
+                    className="w-full"
+                    onClick={async () => {
+                      if (!app) return;
+                      if (draftBillingPreview.exceedsMaxCap) {
+                        onShowToast(
+                          'error',
+                          'Discount Exceeds Limit',
+                          `Discount exceeds allowed max cap (${maxDiscountPercent}%).`
+                        );
+                        return;
+                      }
+                      if (draftBillingPreview.netPayable < acknowledgementFinancials.paidAmount) {
+                        onShowToast(
+                          'error',
+                          'Discount Too High',
+                          `Net payable (${formatCurrency(draftBillingPreview.netPayable)}) cannot be lower than paid amount (${formatCurrency(acknowledgementFinancials.paidAmount)}).`
+                        );
+                        return;
+                      }
+                      setSavingDiscount(true);
+                      try {
+                        let updatedFromApi: ErpApplicationItem | null = null;
+                        try {
+                          const res = await erpApi.updateApplicationDiscount(app.applicationNo, {
+                            discountType: draftBillingPreview.discountType,
+                            discountValue: draftBillingPreview.discountValue,
+                            discountAmount: draftBillingPreview.discountAmount,
+                            discountReason: discountReasonDraft.trim(),
+                          });
+                          updatedFromApi = res.data;
+                        } catch (err) {
+                          const msg = err instanceof Error ? err.message.toLowerCase() : '';
+                          if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+                        }
+
+                        const nextBal = round2(
+                          Math.max(0, draftBillingPreview.netPayable - acknowledgementFinancials.paidAmount)
+                        );
+                        const saved = updatedFromApi
+                          ? await saveApplicationToFirestore(updatedFromApi)
+                          : await syncMutatedApp((prev) => ({
+                              ...prev,
+                              subtotalAmount: draftBillingPreview.subtotal,
+                              discountType: draftBillingPreview.discountType,
+                              discountValue: draftBillingPreview.discountValue,
+                              discountAmount: draftBillingPreview.discountAmount,
+                              discountReason: discountReasonDraft.trim(),
+                              financialSummary: {
+                                ...prev.financialSummary,
+                                serviceCharge: draftBillingPreview.netPayable,
+                                subtotalAmount: draftBillingPreview.subtotal,
+                                discountType: draftBillingPreview.discountType,
+                                discountValue: draftBillingPreview.discountValue,
+                                discountAmount: draftBillingPreview.discountAmount,
+                                discountReason: discountReasonDraft.trim(),
+                                netPayable: draftBillingPreview.netPayable,
+                                balanceDue: nextBal,
+                                paymentStatus:
+                                  nextBal <= 0
+                                    ? 'Paid'
+                                    : acknowledgementFinancials.paidAmount > 0
+                                      ? 'Partial'
+                                      : 'Unpaid',
+                              },
+                              updatedAt: new Date().toISOString(),
+                            }));
+                        setApp(saved);
+                        setPayAmount(nextBal);
+                        onShowToast(
+                          'success',
+                          'Bill Discount Applied',
+                          `Net Payable: ${formatCurrency(draftBillingPreview.netPayable)}`
+                        );
+                        onUpdated();
+                      } catch (err) {
+                        onShowToast('error', 'Discount Failed', extractFriendlyErrorMessage(err));
+                      } finally {
+                        setSavingDiscount(false);
+                      }
+                    }}
+                  >
+                    Apply Discount
+                  </Button>
+                </div>
+              </div>
+
+              {draftBillingPreview.exceedsMaxCap && (
+                <div role="alert" className="text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-800 rounded px-2.5 py-1.5 text-[11px]">
+                  Discount ({draftBillingPreview.effectiveDiscountPercent}%) exceeds configured cap ({maxDiscountPercent}%).
+                </div>
+              )}
+              {draftBillingPreview.netPayable < acknowledgementFinancials.paidAmount && (
+                <div role="alert" className="text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-800 rounded px-2.5 py-1.5 text-[11px]">
+                  Net Payable ({formatCurrency(draftBillingPreview.netPayable)}) cannot be less than already collected payments ({formatCurrency(acknowledgementFinancials.paidAmount)}).
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-2 border-t border-neutral-200 dark:border-neutral-800 font-mono tabular-nums text-[11px]">
+                <div>
+                  <div className="text-neutral-500">Subtotal</div>
+                  <div className="font-bold">{formatCurrency(draftBillingPreview.subtotal)}</div>
+                </div>
+                <div>
+                  <div className="text-neutral-500">
+                    Discount {draftBillingPreview.discountType === 'PERCENT' && draftBillingPreview.discountValue > 0 ? `(${draftBillingPreview.discountValue}%)` : ''}
+                  </div>
+                  <div className="font-bold text-emerald-700 dark:text-emerald-400">
+                    -{formatCurrency(draftBillingPreview.discountAmount)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-neutral-500">Net Payable</div>
+                  <div className="font-bold text-neutral-950 dark:text-white">{formatCurrency(draftBillingPreview.netPayable)}</div>
+                </div>
+                <div>
+                  <div className="text-neutral-500">Paid</div>
+                  <div className="font-bold text-emerald-700 dark:text-emerald-400">
+                    {formatCurrency(acknowledgementFinancials.paidAmount)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-neutral-500">Due Balance</div>
+                  <div className="font-bold text-amber-700 dark:text-amber-400">
+                    {formatCurrency(Math.max(0, draftBillingPreview.netPayable - acknowledgementFinancials.paidAmount))}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-3">
+                <div className="font-semibold text-sm flex items-center gap-2">
+                  <CreditCard className="h-4 w-4" />
+                  Collect Payment (Balance: {formatCurrency(acknowledgementFinancials.balanceDue)})
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="number"
+                    min={0}
+                    max={acknowledgementFinancials.balanceDue}
+                    step="0.01"
+                    value={payAmount}
+                    onChange={(e) => setPayAmount(Math.max(0, Math.min(acknowledgementFinancials.balanceDue, Number(e.target.value) || 0)))}
+                    className="h-8 px-2 border rounded font-mono bg-white dark:bg-neutral-950"
+                  />
+                  <select
+                    value={payMethod}
+                    onChange={(e) => setPayMethod(e.target.value as 'Cash' | 'UPI' | 'Card')}
+                    className="h-8 px-2 border rounded bg-white dark:bg-neutral-950"
+                  >
+                    <option value="Cash">Cash</option>
+                    <option value="UPI">UPI</option>
+                    <option value="Card">Card</option>
+                  </select>
+                </div>
+                {payMethod === 'UPI' && (
+                  <input
+                    value={payUpiRef}
+                    onChange={(e) => setPayUpiRef(e.target.value)}
+                    placeholder="UPI Reference ID *"
+                    className="w-full h-8 px-2 border rounded font-mono bg-white dark:bg-neutral-950"
+                  />
+                )}
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={busyAction === 'payment'}
+                  disabled={acknowledgementFinancials.balanceDue <= 0 || Boolean(busyAction)}
+                  onClick={async () => {
+                    setBusyAction('payment');
+                    try {
+                      let paymentItem: ErpPaymentItem | null = null;
+                      try {
+                        const res = await erpApi.recordPayment({
+                          applicationNo: app.applicationNo,
+                          amount: payAmount,
+                          paymentMethod: payMethod,
+                          upiReference: payUpiRef,
+                        });
+                        paymentItem = res.data;
+                      } catch (err) {
+                        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+                        if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+                        const nowIso = new Date().toISOString();
+                        const txnId = `TXN${Date.now()}`;
+                        paymentItem = {
+                          id: Date.now(),
+                          transactionId: txnId,
+                          receiptNo: `MCR${Date.now().toString().slice(-6)}`,
+                          applicationNo: app.applicationNo,
+                          customerId: app.customerId,
+                          customerName: app.customerSnapshot.fullName,
+                          serviceId: app.serviceId,
+                          serviceName: app.serviceSnapshot.name,
+                          counterCode: app.assignedCounterCode || 'CTR-01',
+                          collectedBy: currentUser.userId,
+                          paymentType: payAmount >= acknowledgementFinancials.balanceDue ? 'Full' : 'Partial',
+                          paymentMethod: payMethod,
+                          upiReference: payMethod === 'UPI' ? payUpiRef : undefined,
+                          amount: Number(payAmount),
+                          verificationStatus: payMethod === 'UPI' ? 'Pending Verification' : 'Confirmed',
+                          verifiedBy: payMethod === 'UPI' ? null : currentUser.userId,
+                          recordedAt: nowIso,
+                          notes: 'Counter collection',
+                        };
+                      }
+                      const updatedApp = await syncMutatedApp((prev) => {
+                        const paid = prev.financialSummary.totalPaid + Number(paymentItem!.amount);
+                        const net = paid - prev.financialSummary.totalRefunded;
+                        const targetNetPayable = acknowledgementFinancials.netPayable;
+                        const bal = Math.max(0, targetNetPayable - net);
+                        return {
+                          ...prev,
+                          payments: [paymentItem!, ...prev.payments],
+                          financialSummary: {
+                            ...prev.financialSummary,
+                            serviceCharge: targetNetPayable,
+                            netPayable: targetNetPayable,
+                            totalPaid: paid,
+                            netCollected: net,
+                            balanceDue: bal,
+                            paymentStatus: bal <= 0 ? 'Paid' : 'Partial',
+                          },
+                          updatedAt: new Date().toISOString(),
+                        };
+                      });
+                      await savePaymentToFirestore(paymentItem, updatedApp);
+                      onShowToast('success', 'Receipt Issued & Saved', paymentItem.receiptNo);
+                      onUpdated();
+                    } catch (err) {
+                      onShowToast('error', 'Payment Rejected', extractFriendlyErrorMessage(err));
+                    } finally {
+                      setBusyAction(null);
+                    }
+                  }}
+                >
+                  Collect Payment &amp; Issue MCR Receipt
+                </Button>
+
+                <div className="divide-y divide-neutral-100 dark:divide-neutral-800 pt-2">
+                  {app.payments.map((p) => (
+                    <div key={p.transactionId} className="py-2 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        <span className="font-mono font-semibold">{p.receiptNo}</span> ({p.paymentMethod} · {p.verificationStatus})
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-bold">{formatCurrency(p.amount)}</span>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          icon={<Printer className="h-3 w-3" />}
+                          onClick={() => setTab('print')}
+                        >
+                          View / Print Bill
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+            {canApproveDocs && (
+              <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-3">
+                <div className="font-semibold text-sm">Issue Refund (MCRF Sequence · Over-Refund Guarded)</div>
+                <select
+                  value={refundTxnId}
+                  onChange={(e) => setRefundTxnId(e.target.value)}
+                  className="w-full h-8 px-2 border rounded font-mono bg-white dark:bg-neutral-950"
+                >
+                  {app.payments.map((p) => (
+                    <option key={p.transactionId} value={p.transactionId}>
+                      {p.transactionId} · {p.receiptNo} ({formatCurrency(p.amount)})
+                    </option>
+                  ))}
+                </select>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="number"
+                    value={refundAmount}
+                    onChange={(e) => setRefundAmount(Number(e.target.value))}
+                    className="h-8 px-2 border rounded font-mono bg-white dark:bg-neutral-950"
+                  />
+                  <input
+                    value={refundReason}
+                    onChange={(e) => setRefundReason(e.target.value)}
+                    placeholder="Refund reason *"
+                    className="h-8 px-2 border rounded bg-white dark:bg-neutral-950"
+                  />
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  loading={busyAction === 'refund'}
+                  disabled={!refundTxnId || Boolean(busyAction)}
+                  onClick={async () => {
+                    setBusyAction('refund');
+                    try {
+                      let refundItem: ErpRefundItem | null = null;
+                      try {
+                        const res = await erpApi.createRefund({
+                          applicationNo: app.applicationNo,
+                          originalTransactionId: refundTxnId,
+                          refundAmount,
+                          refundMethod: 'Cash',
+                          refundReason,
+                        });
+                        refundItem = res.data;
+                      } catch (err) {
+                        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+                        if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+                        refundItem = {
+                          id: Date.now(),
+                          refundId: `MCRF${Date.now().toString().slice(-6)}`,
+                          applicationNo: app.applicationNo,
+                          customerId: app.customerId,
+                          originalTransactionId: refundTxnId,
+                          refundType: refundAmount >= app.financialSummary.netCollected ? 'Full' : 'Partial',
+                          refundAmount: Number(refundAmount),
+                          refundMethod: 'Cash',
+                          refundReason: refundReason || 'Refund requested',
+                          status: 'Pending',
+                          requestedBy: currentUser.userId,
+                          approvedBy: null,
+                          processedBy: null,
+                          createdAt: new Date().toISOString(),
+                          processedAt: null,
+                        };
+                      }
+                      const updatedApp = await syncMutatedApp((prev) => ({
+                        ...prev,
+                        refunds: [refundItem!, ...prev.refunds],
+                        updatedAt: new Date().toISOString(),
+                      }));
+                      await saveRefundToFirestore(refundItem, updatedApp);
+                      onShowToast('success', 'Refund Logged & Saved', `${refundItem.refundId} (${refundItem.status})`);
+                      onUpdated();
+                    } catch (err) {
+                      onShowToast('error', 'Refund Blocked', extractFriendlyErrorMessage(err));
+                    } finally {
+                      setBusyAction(null);
+                    }
+                  }}
+                >
+                  Request / Process Refund
+                </Button>
+                {app.refunds.map((r) => (
+                  <div key={r.refundId} className="text-[11px] font-mono">
+                    {r.refundId}: {formatCurrency(r.refundAmount)} · {r.status} ({r.refundReason})
+                  </div>
+                ))}
+              </div>
+            )}
+            </div>
+          </div>
+        )}
+
+        {tab === 'delivery' && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+            <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-2.5">
+              <div className="font-semibold text-sm flex items-center gap-2">
+                <Truck className="h-4 w-4" />
+                Customer Delivery &amp; Handover Tracking (MCD)
+              </div>
+              <input
+                value={deliverableType}
+                onChange={(e) => setDeliverableType(e.target.value)}
+                placeholder="Deliverable Type"
+                className="w-full h-8 px-2 border rounded bg-white dark:bg-neutral-950"
+              />
+              <select
+                value={deliveryMethod}
+                onChange={(e) => setDeliveryMethod(e.target.value)}
+                className="w-full h-8 px-2 border rounded bg-white dark:bg-neutral-950"
+              >
+                <option value="Physical Handover">Physical Handover</option>
+                <option value="Customer Collection">Customer Collection</option>
+                <option value="Authorized Representative">Authorized Representative</option>
+                <option value="Digital Delivery">Digital Delivery</option>
+              </select>
+              <input
+                value={receivedBy}
+                onChange={(e) => setReceivedBy(e.target.value)}
+                placeholder="Received By Name *"
+                className="w-full h-8 px-2 border rounded bg-white dark:bg-neutral-950"
+              />
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={handoverConfirmed}
+                  onChange={(e) => setHandoverConfirmed(e.target.checked)}
+                />
+                Customer Handover Acknowledgement Confirmed
+              </label>
+              <Button
+                size="sm"
+                variant="primary"
+                loading={busyAction === 'delivery'}
+                disabled={Boolean(busyAction)}
+                onClick={async () => {
+                  setBusyAction('delivery');
+                  try {
+                    let deliveryId = `MCD_${Date.now().toString().slice(-6)}`;
+                    try {
+                      const res = await erpApi.saveDelivery(app.applicationNo, {
+                        deliverableType,
+                        deliveryMethod,
+                        receivedBy,
+                        handoverConfirmed,
+                        status: 'Delivered',
+                      });
+                      deliveryId = (res.data as { deliveryId: string }).deliveryId || deliveryId;
+                    } catch (err) {
+                      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+                      if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+                    }
+                    const nowIso = new Date().toISOString();
+                    await syncMutatedApp((prev) => ({
+                      ...prev,
+                      delivery: {
+                        deliveryId,
+                        applicationNo: prev.applicationNo,
+                        deliverableType,
+                        deliverableDescription: deliverableType,
+                        deliveryMethod,
+                        deliveryDate: nowIso.slice(0, 10),
+                        receivedBy,
+                        handoverConfirmed,
+                        acknowledgementRef: deliveryId,
+                        status: 'Delivered',
+                        remarks: '',
+                      },
+                      updatedAt: nowIso,
+                    }));
+                    const mappedDeliveryMode =
+                      deliveryMethod === 'Digital Delivery'
+                        ? 'Email Digital'
+                        : 'In-Person Counter';
+                    await saveDeliveryRecordToFirestore({
+                      deliveryId,
+                      applicationNo: app.applicationNo,
+                      customerId: app.customerId,
+                      customerName: app.customerSnapshot?.fullName || '',
+                      recipientName: receivedBy || app.customerSnapshot?.fullName || 'Applicant',
+                      recipientRelation:
+                        deliveryMethod === 'Authorized Representative' ? 'Representative' : 'Self',
+                      deliveryMode: mappedDeliveryMode,
+                      deliveredBy: currentUser.userId,
+                      deliveredAt: nowIso,
+                      remarks: deliverableType,
+                      status: 'Delivered',
+                    });
+                    onShowToast('success', 'Handover Recorded & Saved', deliveryId);
+                    onUpdated();
+                  } catch (err) {
+                    onShowToast('error', 'Delivery Error', extractFriendlyErrorMessage(err));
+                  } finally {
+                    setBusyAction(null);
+                  }
+                }}
+              >
+                Confirm Delivery Handover
+              </Button>
+              {app.delivery && (
+                <div className="p-2 bg-neutral-50 dark:bg-neutral-950 border rounded font-mono text-[11px]">
+                  {app.delivery.deliveryId} · {app.delivery.status} · Received by {app.delivery.receivedBy}
+                </div>
+              )}
+            </div>
+
+            <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-2.5">
+              <div className="font-semibold text-sm">Cancellation Request Workflow</div>
+              <input
+                value={cancelReason}
+                onChange={(e) => setCancelReason(e.target.value)}
+                placeholder="Mandatory cancellation reason *"
+                className="w-full h-8 px-2 border rounded bg-white dark:bg-neutral-950"
+              />
+              <Button
+                size="sm"
+                variant="outline"
+                loading={busyAction === 'cancel-req'}
+                disabled={Boolean(busyAction)}
+                onClick={async () => {
+                  setBusyAction('cancel-req');
+                  try {
+                    try {
+                      await erpApi.requestCancellation(app.applicationNo, cancelReason);
+                    } catch (err) {
+                      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+                      if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+                    }
+                    const nowIso = new Date().toISOString();
+                    await syncMutatedApp((prev) => ({
+                      ...prev,
+                      cancellations: [
+                        {
+                          requestCode: `CAN_${Date.now().toString().slice(-6)}`,
+                          reason: cancelReason,
+                          requestedBy: currentUser.userId,
+                          status: 'Pending',
+                          reviewedBy: null,
+                          createdAt: nowIso,
+                        },
+                        ...prev.cancellations,
+                      ],
+                      updatedAt: nowIso,
+                    }));
+                    setCancelReason('');
+                    onShowToast('success', 'Cancellation Saved', 'Submitted for Manager/Admin review.');
+                    onUpdated();
+                  } catch (err) {
+                    onShowToast('error', 'Cancellation Error', extractFriendlyErrorMessage(err));
+                  } finally {
+                    setBusyAction(null);
+                  }
+                }}
+              >
+                Submit Cancellation Request
+              </Button>
+              {app.cancellations.map((c) => (
+                <div key={c.requestCode} className="p-2 border rounded flex items-center justify-between">
+                  <span>{c.requestCode}: {c.reason} ({c.status})</span>
+                  {canApproveDocs && c.status === 'Pending' && (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      loading={busyAction === `cancel-approve:${c.requestCode}`}
+                      disabled={Boolean(busyAction)}
+                      onClick={async () => {
+                        setBusyAction(`cancel-approve:${c.requestCode}`);
+                        try {
+                          try {
+                            await erpApi.reviewCancellation(c.requestCode, 'Approved', 'Approved via Profile');
+                          } catch (err) {
+                            const msg = err instanceof Error ? err.message.toLowerCase() : '';
+                            if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+                          }
+                          await syncMutatedApp((prev) => ({
+                            ...prev,
+                            status: 'Cancelled',
+                            cancellations: prev.cancellations.map((item) =>
+                              item.requestCode === c.requestCode
+                                ? { ...item, status: 'Approved', reviewedBy: currentUser.userId }
+                                : item
+                            ),
+                            updatedAt: new Date().toISOString(),
+                          }));
+                          onShowToast('success', 'Cancellation Approved & Saved');
+                          onUpdated();
+                        } catch (err) {
+                          onShowToast('error', 'Approval Failed', extractFriendlyErrorMessage(err));
+                        } finally {
+                          setBusyAction(null);
+                        }
+                      }}
+                    >
+                      Approve
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {tab === 'print' && (() => {
+          const linkedReceipts = (app.payments || []).filter((p) => p.verificationStatus !== 'Rejected');
+          const receiptNumbersSummary = linkedReceipts.map((p) => p.receiptNo).filter(Boolean).join(', ');
+          const paymentModesSummary =
+            Array.from(new Set(linkedReceipts.map((p) => p.paymentMethod).filter(Boolean))).join(', ') || 'Unpaid';
+          const formattedCustomerAddress = (() => {
+            const baseAddr = (
+              app.customerSnapshot.presentAddress ||
+              app.customerSnapshot.village ||
+              ''
+            ).trim();
+            if (!baseAddr) return 'India';
+            return /\bindia\b/i.test(baseAddr) ? baseAddr : `${baseAddr}, India`;
+          })();
+          const customerRemarks = app.notes.filter((n) => n.noteType === 'CUSTOMER_REMARK');
+
+          const renderAckCopy = (copyTitle: 'CUSTOMER COPY' | 'OFFICE COPY', compact: boolean) => (
+            <div
+              className={`bg-white text-neutral-950 ${
+                compact
+                  ? 'mun-dual-copy-panel border border-neutral-950 rounded p-3.5 space-y-2 text-[11px]'
+                  : 'space-y-4 text-xs'
+              }`}
+            >
+              {compact && (
+                <div className="flex items-start justify-between gap-3 border-b border-neutral-900 pb-2">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    {printSettings.includeLogo && (
+                      <ShopLogoContainer
+                        logoUrl={companyProfile.logoUrl}
+                        alt={`${companyProfile.companyName} Logo`}
+                        sizeClass="h-12 w-16"
+                      />
+                    )}
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-sm font-bold tracking-tight uppercase">
+                          {companyProfile.companyName}
+                        </span>
+                        <span className="px-2 py-0.5 border border-neutral-950 rounded text-[10px] font-mono font-bold uppercase tracking-wider">
+                          {copyTitle}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-neutral-700 leading-snug">
+                        {[
+                          companyProfile.addressLine,
+                          companyProfile.district,
+                          companyProfile.stateName,
+                          companyProfile.pinCode ? `PIN ${companyProfile.pinCode}` : '',
+                        ]
+                          .filter(Boolean)
+                          .join(', ')}
+                        {companyProfile.mobile ? ` · Tel: ${companyProfile.mobile}` : ''}
+                      </div>
+                      {(paymentQrSettings.upiId || companyProfile.upiId) && (
+                        <div className="text-[10px] font-mono text-neutral-700">
+                          UPI ID: <strong className="text-neutral-950">{paymentQrSettings.upiId || companyProfile.upiId}</strong>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-neutral-950">
+                      APPLICATION ACKNOWLEDGEMENT
+                    </div>
+                    <div className="font-mono font-bold text-xs text-neutral-950">{app.applicationNo}</div>
+                    {receiptNumbersSummary && (
+                      <div className="font-mono text-[10px] text-neutral-700">
+                        Receipt: {receiptNumbersSummary}
+                      </div>
+                    )}
+                    <div className="text-[10px] text-neutral-600 font-mono">
+                      {formatDateIST(app.submissionDate || app.createdAt)} · {app.status}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-neutral-50 border border-neutral-200 rounded p-2.5">
+                <div className="space-y-0.5">
+                  <div>
+                    <span className="text-neutral-500">Customer: </span>
+                    <strong className="text-neutral-950">{app.customerSnapshot.fullName}</strong>{' '}
+                    <span className="font-mono text-[10px]">({app.customerId})</span>
+                  </div>
+                  <div>
+                    <span className="text-neutral-500">Mobile: </span>
+                    <span className="font-mono">
+                      {app.customerSnapshot.mobile ? formatIndianMobile(app.customerSnapshot.mobile) : '—'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-neutral-500">Address: </span>
+                    <span>{formattedCustomerAddress}</span>
+                  </div>
+                </div>
+                <div className="space-y-0.5 sm:text-right">
+                  <div>
+                    <span className="text-neutral-500">Payment Mode: </span>
+                    <strong>{paymentModesSummary}</strong> ({app.financialSummary.paymentStatus})
+                  </div>
+                  <div>
+                    <span className="text-neutral-500">Target Completion: </span>
+                    <span className="font-mono tabular-nums">{formatDateIST(app.expectedCompletionDate)}</span>
+                  </div>
+                  <div>
+                    <span className="text-neutral-500">Counter / Staff: </span>
+                    <span className="font-mono">
+                      {app.assignedCounterCode || 'CTR-01'} · {app.assignedStaffId || 'Desk'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="border border-neutral-300 rounded overflow-hidden">
+                <table className="w-full border-collapse">
+                  <thead>
+                    <tr className="border-b border-neutral-200 bg-neutral-100 text-[10px] font-semibold text-neutral-700">
+                      <th className="py-1 px-2 text-left w-7">#</th>
+                      <th className="py-1 px-2 text-left">Service / Particular</th>
+                      <th className="py-1 px-2 text-right">Rate</th>
+                      <th className="py-1 px-2 text-right">Qty</th>
+                      <th className="py-1 px-2 text-right">Total</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-neutral-200">
+                    {acknowledgementFinancials.items.map((si, idx) => (
+                      <tr key={`${copyTitle}-${si.serviceId}-${idx}`}>
+                        <td className="py-1 px-2 font-mono text-neutral-500 tabular-nums">{idx + 1}</td>
+                        <td className="py-1 px-2 font-medium text-neutral-950">
+                          {si.name}{' '}
+                          <span className="font-mono text-[10px] text-neutral-500">
+                            (v{si.appliedFormVersion})
+                          </span>
+                        </td>
+                        <td className="py-1 px-2 text-right font-mono tabular-nums">
+                          {formatCurrency(si.unitCharge)}
+                        </td>
+                        <td className="py-1 px-2 text-right font-mono tabular-nums">{si.quantity}</td>
+                        <td className="py-1 px-2 text-right font-mono font-semibold tabular-nums">
+                          {formatCurrency(si.lineTotal)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-stretch print-avoid-break">
+                <div className="sm:col-span-7 border border-neutral-300 rounded p-2 bg-neutral-50 flex flex-col justify-between gap-1.5">
+                  <div>
+                    <div className="text-[9px] uppercase tracking-wider font-semibold text-neutral-500">
+                      Amount in Words
+                    </div>
+                    <div className="font-semibold text-neutral-950">
+                      {acknowledgementFinancials.amountInWords}
+                    </div>
+                    {customerRemarks.length > 0 && (
+                      <div className="mt-1 text-[10px] text-neutral-700">
+                        <strong>Remarks:</strong> {customerRemarks.map((n) => n.content).join(' · ')}
+                      </div>
+                    )}
+                    {acknowledgementFinancials.pendingVerificationAmount > 0 && (
+                      <div className="mt-1 text-[10px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">
+                        Includes {formatCurrency(acknowledgementFinancials.pendingVerificationAmount)} UPI payment awaiting verification.
+                      </div>
+                    )}
+                  </div>
+                  <PaymentQrBox
+                    settings={paymentQrSettings}
+                    context="acknowledgement"
+                    balanceDue={acknowledgementFinancials.balanceDue}
+                    totalFee={acknowledgementFinancials.netPayable}
+                    referenceNo={app.applicationNo}
+                    customerName={app.customerSnapshot.fullName}
+                    compact={compact}
+                  />
+                </div>
+
+                <div className="sm:col-span-5 border border-neutral-300 rounded p-2 space-y-0.5 font-mono tabular-nums">
+                  <div className="flex justify-between">
+                    <span className="text-neutral-600">Subtotal</span>
+                    <span className="font-semibold text-neutral-950">
+                      {formatCurrency(acknowledgementFinancials.subtotalAmount)}
+                    </span>
+                  </div>
+                  {acknowledgementFinancials.discountAmount > 0 && (
+                    <div className="flex justify-between text-emerald-700">
+                      <span>
+                        Discount
+                        {acknowledgementFinancials.discountType === 'PERCENT' && acknowledgementFinancials.discountValue > 0
+                          ? ` (${acknowledgementFinancials.discountValue}%)`
+                          : ''}
+                      </span>
+                      <span className="font-semibold">
+                        -{formatCurrency(acknowledgementFinancials.discountAmount)}
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex justify-between border-t border-neutral-200 pt-0.5">
+                    <span className="font-semibold text-neutral-800">Net Payable</span>
+                    <span className="font-bold text-neutral-950">
+                      {formatCurrency(acknowledgementFinancials.netPayable)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-neutral-600">Paid</span>
+                    <span className="font-bold text-emerald-700">
+                      {formatCurrency(acknowledgementFinancials.paidAmount)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between border-t border-neutral-300 pt-0.5 font-bold">
+                    <span className="text-neutral-900">Balance Due</span>
+                    <span className={acknowledgementFinancials.balanceDue > 0 ? 'text-amber-700' : 'text-emerald-700'}>
+                      {formatCurrency(acknowledgementFinancials.balanceDue)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {compact ? (
+                <div className="pt-1.5 border-t border-neutral-200 flex items-center justify-between gap-2 text-[9px] text-neutral-600">
+                  <span>
+                    Generated by {currentUser.userId} · {companyProfile.companyName}
+                  </span>
+                  <span className="font-semibold uppercase text-neutral-900">
+                    {copyTitle === 'CUSTOMER COPY'
+                      ? 'Customer Copy · Authorised Signatory'
+                      : 'Office Copy · Counter Signature'}
+                  </span>
+                </div>
+              ) : (
+                <PrintDocumentFooter
+                  company={companyProfile}
+                  printSettings={printSettings}
+                  generatedBy={currentUser.userId}
+                />
+              )}
+            </div>
+          );
+
+          return (
+            <div className="space-y-4">
+              <div className="no-print flex flex-wrap items-center justify-between gap-3 bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 rounded p-2.5 text-xs">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPrintCopyLayout('dual')}
+                    className={`px-2.5 py-1 rounded border font-medium cursor-pointer ${
+                      printCopyLayout === 'dual'
+                        ? 'bg-neutral-950 text-white border-neutral-950 dark:bg-white dark:text-neutral-950'
+                        : 'border-neutral-300 dark:border-neutral-700'
+                    }`}
+                  >
+                    2-Copy A4 (Customer + Office Copy)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPrintCopyLayout('single')}
+                    className={`px-2.5 py-1 rounded border font-medium cursor-pointer ${
+                      printCopyLayout === 'single'
+                        ? 'bg-neutral-950 text-white border-neutral-950 dark:bg-white dark:text-neutral-950'
+                        : 'border-neutral-300 dark:border-neutral-700'
+                    }`}
+                  >
+                    Single Detailed Copy
+                  </button>
+                </div>
+                <Button size="sm" variant="primary" onClick={() => window.print()} icon={<Printer className="h-3.5 w-3.5" />}>
+                  Print A4 Acknowledgement
+                </Button>
+              </div>
+
+              {printCopyLayout === 'dual' ? (
+                <div className="mun-print-sheet mun-dual-copy-sheet p-4 sm:p-5 bg-white text-neutral-950 rounded border border-neutral-300 space-y-3">
+                  {renderAckCopy('CUSTOMER COPY', true)}
+                  <div className="mun-cut-divider flex items-center gap-2 text-[10px] font-mono text-neutral-500 select-none">
+                    <span className="flex-1 border-t border-dashed border-neutral-400" />
+                    <span>✂ CUT HERE · CUSTOMER COPY ABOVE / OFFICE COPY BELOW ✂</span>
+                    <span className="flex-1 border-t border-dashed border-neutral-400" />
+                  </div>
+                  {renderAckCopy('OFFICE COPY', true)}
+                </div>
+              ) : (
+                <div className="mun-print-sheet p-6 sm:p-8 border-2 border-neutral-950 rounded bg-white text-neutral-950 text-xs space-y-5">
+                  <PrintDocumentHeader
+                    company={companyProfile}
+                    documentTitle="APPLICATION ACKNOWLEDGEMENT"
+                    documentSubtitle="Official Customer Copy (Internal Staff Notes Excluded)"
+                    referenceNo={app.applicationNo}
+                    secondaryRefLabel={
+                      receiptNumbersSummary
+                        ? `Receipt: ${receiptNumbersSummary} · ${app.status}`
+                        : `Status: ${app.status}`
+                    }
+                    dateValue={app.submissionDate || app.createdAt}
+                    financialYear={app.financialYear}
+                    includeLogo={printSettings.includeLogo}
+                    rightBadgeText="CUSTOMER COPY"
+                  />
+                  {renderAckCopy('CUSTOMER COPY', false)}
+                </div>
+              )}
+
+              <div className="flex justify-end no-print">
+                <Button size="sm" variant="primary" onClick={() => window.print()} icon={<Printer className="h-3.5 w-3.5" />}>
+                  Print A4 Acknowledgement
+                </Button>
+              </div>
+            </div>
+          );
+        })()}
+      </div>
+    </Modal>
+  );
+};

@@ -1,0 +1,53 @@
+================================================================================
+MUN COMPUTER ERP — PRODUCTION DEPLOYMENT AUDIT
+================================================================================
+Production URL   : https://app.muncomputer.org/ (STRICTLY UNTOUCHED — NO DEPLOY PERFORMED)
+Vercel Config    : vercel.json
+Runtime Target   : Node.js 22.x serverless (api/index.js + api/_serverHandler.cjs) & Express SPA (port 3000)
+
+1. LOCAL SERVERLESS & BUILD READINESS
+--------------------------------------------------------------------------------
+[PASS] vercel.json routes `/api` and `/api/(.*)` to `/api/index?__path=/api/$1`, maps SPA fallback
+       to `/index.html`, sets no-store Cache-Control on `/api/(.*)` and `/version.json`, and
+       includes `api/_serverHandler.cjs` + `firebase-applet-config.json`.
+[PASS] `npx tsc --noEmit` -> Exit 0.
+[PASS] `npm run build` (`vite build && node scripts/build-api.mjs && npm run smoke:serverless`) -> Exit 0.
+[PASS] Local dev/Express boot verified on 127.0.0.1:3000:
+       - `GET /` -> HTTP 200
+       - `GET /api/health` -> HTTP 200 with security headers:
+         X-Content-Type-Options: nosniff
+         Referrer-Policy: strict-origin-when-cross-origin
+         X-Frame-Options: SAMEORIGIN
+         Cache-Control: no-store
+       - `firebaseFrontendBackendAligned: true`, `firebaseProjectId: appmuncomputerorg`.
+
+2. FIRESTORE & STORAGE RULES ALIGNMENT
+--------------------------------------------------------------------------------
+[PASS] `firestore.rules` is byte-identical to hardened `DRAFT_firestore.rules`.
+       - Default-deny catch-all rule active (`allow read, write: if false;`).
+       - Legacy stale bootstrap UID (`1ftA1pw2Q5b1wxciGoSsNUqQPmF2`) and `isVerifiedUser()` removed.
+       - `isValidUserPublic(data)` enforces `hasNoSecretFields(data)` banning `passwordHash` and
+         client-supplied `permissions`.
+       - Protected operational, auth, financial, audit, and backup collections deny direct client SDK
+         reads/writes and route strictly through authenticated backend `/api/*` Admin SDK routes.
+[PASS] `storage.rules` is byte-identical to hardened `DRAFT_storage.rules`.
+
+3. CRON / SCHEDULER & STEP-UP AUTH HARDENING
+--------------------------------------------------------------------------------
+[PASS] `POST /api/system/cron/run-schedulers` enforces `CRON_SECRET` via SHA-256 `timingSafeEqual`
+       (returns 401 when missing credential, 403 when invalid, 503 if server CRON_SECRET unset,
+       200 `{ ok: true }` on valid Bearer or x-cron-secret token).
+[PASS] `POST /api/v1/security/purge-demo-data` enforces Master Admin RBAC, `mode === 'demo_only'`,
+       exact confirmation phrase `'CLEAR DEMO DATA'`, and fresh `STEP_UP_REAUTH_REQUIRED` check.
+[PASS] `POST /api/v1/security/restore/execute` enforces fresh `STEP_UP_REAUTH_REQUIRED` check.
+
+4. BLOCKED / APPROVAL REQUIRED ITEMS (PRODUCTION UNTOUCHED)
+--------------------------------------------------------------------------------
+[BLOCKED] Live Vercel deployment (`https://app.muncomputer.org/`) — NOT deployed per explicit rule.
+[BLOCKED] Production Firestore / Storage rules publish (`firebase deploy --only firestore:rules,storage`)
+          — APPROVAL REQUIRED before touching live `appmuncomputerorg`.
+[BLOCKED] Production environment variable verification (FIREBASE_SERVICE_ACCOUNT_JSON, CRON_SECRET,
+          FAST2SMS_API_KEY, encryption keys in Vercel/GCP) — NOT readable or altered from sandbox.
+[BLOCKED] GitHub push to `muncomputer2019-hash/muncomputer786-1` (`main`) — `.git` is not initialized
+          in the container; exact push commands are supplied for operator execution after review.
+================================================================================

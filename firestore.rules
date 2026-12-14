@@ -1,0 +1,595 @@
+rules_version = '2';
+// =============================================================================
+// PHASE 12 — PROPOSED FIRESTORE SECURITY RULES (PREPARATION ONLY — DO NOT PUBLISH)
+// Target Firebase Project : appmuncomputerorg
+// Target Firestore DB     : (default)
+//
+// Core Security Architecture:
+//   1. Global Default-Deny across /{document=**}.
+//   2. MASTER_ADMIN pinned exclusively to:
+//        UID        : Tdzhlv7hycUNYItrcI9G0nAWf112
+//        Email      : sarminakhatun482@gmail.com (email_verified == true)
+//        EmployeeId : MC2627110001
+//   3. MANAGER pinned non-admin identity:
+//        UID        : fVhllWK74PaSS8Hr6ZzSltsx0Az2
+//        Email      : mamunreja482@gmail.com
+//        EmployeeId : MC2627110002
+//      Explicitly excluded from isMasterAdmin(), isAdmin(), /admins, /users listing,
+//      and all automatic administrative or financial privileges.
+//   4. Zero legacy UIDs and zero legacy Gmail bootstrap grants.
+//   5. Zero broad signed-in / role-assumed collection access (no isSignedIn(),
+//      isActiveTeamMember(), isActiveOperator(), or isAdminOrManager() wildcards).
+//   6. Browser-supplied role / permission claims are never trusted.
+//   7. All collections governed by the centralized Dynamic Permission System
+//      (ROLE_PERMISSION_MATRIX, customPermissions, customRoles, temporaryPermissions,
+//      and 3-tier service assignments) plus TOTP, OTP, sessions, financial ledgers,
+//      payroll, security/audit logs, and backups are locked (allow read, write: if false;)
+//      and routed exclusively through authenticated backend /api/* endpoints via
+//      Firebase Admin SDK.
+// =============================================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Hardened Identity & Validation Primitives
+    // =========================================================================
+    function isValidId(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 128 &&
+        id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null &&
+        (!('firebase' in request.auth.token) ||
+         !('sign_in_provider' in request.auth.token.firebase) ||
+         request.auth.token.firebase.sign_in_provider != 'anonymous');
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() &&
+        'email_verified' in request.auth.token &&
+        request.auth.token.email_verified == true;
+    }
+
+    function authEmailLower() {
+      return ('email' in request.auth.token && request.auth.token.email is string)
+        ? request.auth.token.email.lower()
+        : '';
+    }
+
+    function hasUserDoc() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isPinnedManagerIdentity() {
+      return request.auth != null && (
+        request.auth.uid == 'fVhllWK74PaSS8Hr6ZzSltsx0Az2' ||
+        authEmailLower() == 'mamunreja482@gmail.com'
+      );
+    }
+
+    // Exclusive Master Admin authority — pinned to BOTH verified UID & email
+    function isMasterAdmin() {
+      return isEmailVerified() &&
+        request.auth.uid == 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+        authEmailLower() == 'sarminakhatun482@gmail.com' &&
+        !isPinnedManagerIdentity() &&
+        (!hasUserDoc() || (
+          userData().status == 'ACTIVE' &&
+          userData().role == 'ADMIN' &&
+          userData().userId == 'MC2627110001'
+        ));
+    }
+
+    // Pinned Core Manager identity (strictly capped at MANAGER; never ADMIN)
+    function isPinnedCoreManager() {
+      return isEmailVerified() &&
+        request.auth.uid == 'fVhllWK74PaSS8Hr6ZzSltsx0Az2' &&
+        authEmailLower() == 'mamunreja482@gmail.com';
+    }
+
+    // Verified secondary ADMIN marker (can ONLY be written by Master Admin or Admin SDK)
+    function isVerifiedSecondaryAdmin() {
+      return isEmailVerified() &&
+        !isPinnedManagerIdentity() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+        hasUserDoc() &&
+        userData().status == 'ACTIVE' &&
+        userData().role == 'ADMIN' &&
+        userData().userId != 'MC2627110002' &&
+        (!('email' in userData()) || !(userData().email is string) || userData().email.lower() != 'mamunreja482@gmail.com');
+    }
+
+    // Active signed-in user with ACTIVE /users/{uid} doc (used in non-Master-Admin fallback branches)
+    function isActiveUserDoc() {
+      return isSignedIn() && hasUserDoc() && userData().status == 'ACTIVE';
+    }
+
+    // Active verified account check (includes Master Admin even prior to /users doc creation)
+    function isActiveSignedInUser() {
+      return isMasterAdmin() || isActiveUserDoc();
+    }
+
+    function hasNoSecretFields(data) {
+      return !data.keys().hasAny([
+        'apiKey', 'privateKey', 'secret', 'credentialsSecret',
+        'serviceAccountJson', 'accessToken', 'password', 'plaintextPassword',
+        'passwordAlgo', 'totpSecret', 'otpHash'
+      ]) &&
+        !('passwordHash' in data) &&
+        !('totpSecretEncrypted' in data) &&
+        !('recoveryCodeHashes' in data) &&
+        !('lastTotpStepUsed' in data);
+    }
+
+    function isProtectedMasterAdminData(data) {
+      return data.get('isMasterAdmin', false) == true ||
+        data.uid == 'Tdzhlv7hycUNYItrcI9G0nAWf112' ||
+        data.userId == 'MC2627110001' ||
+        ('email' in data && data.email is string && data.email.lower() == 'sarminakhatun482@gmail.com');
+    }
+
+    function isPinnedManagerTarget(userId, data) {
+      return userId == 'fVhllWK74PaSS8Hr6ZzSltsx0Az2' ||
+        data.uid == 'fVhllWK74PaSS8Hr6ZzSltsx0Az2' ||
+        data.userId == 'MC2627110002' ||
+        ('email' in data && data.email is string && data.email.lower() == 'mamunreja482@gmail.com');
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptStr(data, key, maxLen) {
+      return data.get(key, '') is string && data.get(key, '').size() <= maxLen;
+    }
+
+    function isOptBool(data, key) {
+      return data.get(key, false) is bool;
+    }
+
+    function isValidAdminMarker(data) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'userId', 'email', 'role', 'isMasterAdmin', 'grantedBy', 'createdAt', 'updatedAt']) &&
+        hasNoSecretFields(data) &&
+        isValidId(data.uid) &&
+        isBoundedString(data.email, 5, 160) &&
+        data.role == 'ADMIN' &&
+        (!('userId' in data) || isBoundedString(data.userId, 3, 40)) &&
+        isOptBool(data, 'isMasterAdmin') &&
+        (!('grantedBy' in data) || isBoundedString(data.grantedBy, 3, 64)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPublic(data) {
+      return data.keys().hasAll([
+          'uid', 'userId', 'fullName', 'role', 'status', 'branch',
+          'mobileVerified', 'emailVerified', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'userId', 'fullName', 'role', 'status', 'branch',
+          'designation', 'departmentCode', 'joiningDate', 'profilePhotoUrl',
+          'mobile', 'email', 'address', 'emergencyContact',
+          'aadhaarMasked', 'hasAadhaar',
+          'isMasterAdmin', 'isFirstLogin', 'passwordChanged', 'mustChangePassword',
+          'passwordChangedAt', 'isLocked', 'failedLoginAttempts',
+          'createdBy', 'createdByUid', 'lastLoginAt',
+          'mobileVerified', 'emailVerified', 'createdAt', 'updatedAt'
+        ]) &&
+        hasNoSecretFields(data) &&
+        !('permissions' in data) &&
+        !('customPermissions' in data) &&
+        !('customRoleCode' in data) &&
+        isValidId(data.uid) &&
+        isBoundedString(data.userId, 3, 40) &&
+        isBoundedString(data.fullName, 1, 120) &&
+        data.role in ['ADMIN', 'MANAGER', 'STAFF', 'AUDITOR', 'EMPLOYEE', 'CUSTOMER'] &&
+        data.status in ['PENDING', 'ACTIVE', 'SUSPENDED', 'DEACTIVATED', 'REJECTED'] &&
+        isBoundedString(data.branch, 1, 120) &&
+        isOptStr(data, 'designation', 120) &&
+        isOptStr(data, 'departmentCode', 40) &&
+        isOptStr(data, 'joiningDate', 32) &&
+        isOptStr(data, 'profilePhotoUrl', 500) &&
+        isOptStr(data, 'mobile', 32) &&
+        isOptStr(data, 'email', 160) &&
+        isOptStr(data, 'address', 300) &&
+        isOptStr(data, 'emergencyContact', 32) &&
+        isOptStr(data, 'aadhaarMasked', 32) &&
+        isOptBool(data, 'hasAadhaar') &&
+        isOptBool(data, 'isMasterAdmin') &&
+        isOptBool(data, 'isFirstLogin') &&
+        isOptBool(data, 'passwordChanged') &&
+        isOptBool(data, 'mustChangePassword') &&
+        isOptStr(data, 'passwordChangedAt', 64) &&
+        isOptBool(data, 'isLocked') &&
+        (!('failedLoginAttempts' in data) || (data.failedLoginAttempts is number && data.failedLoginAttempts >= 0)) &&
+        isOptStr(data, 'createdBy', 64) &&
+        (!('createdByUid' in data) || isValidId(data.createdByUid)) &&
+        isOptStr(data, 'lastLoginAt', 64) &&
+        data.mobileVerified is bool &&
+        data.emailVerified is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSettingsDoc(data) {
+      return data is map &&
+        data.keys().size() >= 3 &&
+        data.keys().size() <= 40 &&
+        hasNoSecretFields(data) &&
+        isValidId(data.settingKey) &&
+        isValidId(data.updatedByUid) &&
+        isOptStr(data, 'userLanguage', 16) &&
+        isOptStr(data, 'appearanceTheme', 32) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidNotificationReadUpdate(nextData, prevData) {
+      return nextData is map &&
+        hasNoSecretFields(nextData) &&
+        nextData.diff(prevData).affectedKeys().hasOnly(['isRead', 'readAt', 'updatedAt']) &&
+        nextData.isRead == true &&
+        nextData.updatedAt == request.time &&
+        (!('readAt' in nextData) || isBoundedString(nextData.readAt, 8, 64) || nextData.readAt is timestamp);
+    }
+
+    // =========================================================================
+    // 1. Minimal Connection Health Probe
+    // =========================================================================
+    match /test/{docId} {
+      allow get: if isValidId(docId) && docId == 'connection' && isSignedIn();
+    }
+
+    // =========================================================================
+    // 2. Exclusive MASTER_ADMIN Role Authority (/admins)
+    //    Only MASTER_ADMIN (Tdzhlv7hycUNYItrcI9G0nAWf112) may grant/revoke ADMIN markers.
+    //    MANAGER (fVhllWK74PaSS8Hr6ZzSltsx0Az2) is permanently blocked from /admins.
+    // =========================================================================
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (
+        isMasterAdmin() ||
+        (isOwner(userId) && isVerifiedSecondaryAdmin())
+      );
+      allow list: if isMasterAdmin();
+      allow create: if isValidId(userId) &&
+        isMasterAdmin() &&
+        isValidAdminMarker(incoming()) &&
+        incoming().uid == userId &&
+        !isPinnedManagerTarget(userId, incoming()) &&
+        (userId == 'Tdzhlv7hycUNYItrcI9G0nAWf112' || !('isMasterAdmin' in incoming()) || incoming().isMasterAdmin == false) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isMasterAdmin() &&
+        isValidAdminMarker(incoming()) &&
+        incoming().uid == existing().uid &&
+        !isPinnedManagerTarget(userId, incoming()) &&
+        (userId == 'Tdzhlv7hycUNYItrcI9G0nAWf112' || !('isMasterAdmin' in incoming()) || incoming().isMasterAdmin == false) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(userId) &&
+        isMasterAdmin() &&
+        userId != 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+        userId != request.auth.uid;
+    }
+
+    // =========================================================================
+    // 3. Protected User Identity Documents (/users)
+    //    - Directory listing & role/status provisioning: MASTER_ADMIN only
+    //      (or authenticated backend Admin SDK via /api/users*).
+    //    - Self-read: owner get only; self-update: strictly non-privilege fields.
+    //    - Private TOTP/PII & OTP challenges subcollections: strictly DENIED to client.
+    // =========================================================================
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isMasterAdmin());
+      allow list: if isMasterAdmin();
+      allow create: if isValidId(userId) &&
+        isValidUserPublic(incoming()) &&
+        incoming().uid == userId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        !(
+          (incoming().role == 'ADMIN' || ('isMasterAdmin' in incoming() && incoming().isMasterAdmin == true)) &&
+          isPinnedManagerTarget(userId, incoming())
+        ) &&
+        (
+          (userId == 'Tdzhlv7hycUNYItrcI9G0nAWf112' && incoming().role == 'ADMIN' && incoming().userId == 'MC2627110001') ||
+          (!('isMasterAdmin' in incoming()) || incoming().isMasterAdmin == false)
+        ) &&
+        (
+          isMasterAdmin() ||
+          (
+            isOwner(userId) &&
+            isPinnedCoreManager() &&
+            incoming().role == 'MANAGER' &&
+            incoming().status == 'ACTIVE' &&
+            incoming().userId == 'MC2627110002'
+          )
+        );
+      allow update: if isValidId(userId) &&
+        isValidUserPublic(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        !(
+          isProtectedMasterAdminData(existing()) &&
+          (
+            incoming().status != 'ACTIVE' ||
+            incoming().role != 'ADMIN' ||
+            ('isMasterAdmin' in incoming() && incoming().isMasterAdmin != true) ||
+            ('isMasterAdmin' in existing() && existing().isMasterAdmin == true && !('isMasterAdmin' in incoming()))
+          )
+        ) &&
+        !(
+          isPinnedManagerTarget(userId, existing()) &&
+          (incoming().role == 'ADMIN' || ('isMasterAdmin' in incoming() && incoming().isMasterAdmin == true))
+        ) &&
+        (
+          userId == 'Tdzhlv7hycUNYItrcI9G0nAWf112' ||
+          !('isMasterAdmin' in incoming()) ||
+          incoming().isMasterAdmin == false
+        ) &&
+        (
+          isMasterAdmin() ||
+          (
+            isOwner(userId) &&
+            existing().status == 'ACTIVE' &&
+            incoming().role == existing().role &&
+            incoming().status == 'ACTIVE' &&
+            (!('isMasterAdmin' in existing()) || incoming().isMasterAdmin == existing().isMasterAdmin) &&
+            (!('email' in existing()) || incoming().email == existing().email) &&
+            (!('mobile' in existing()) || incoming().mobile == existing().mobile) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName', 'profilePhotoUrl', 'address', 'emergencyContact',
+              'lastLoginAt', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+
+      // TOTP secrets, recovery codes & PII subcollection: Backend Admin SDK only (/api/auth/*)
+      match /private/{docId} {
+        allow read, write: if false;
+      }
+
+      // Login & sensitive OTP challenges: Backend Admin SDK only (/api/auth/*, /api/phase08/otp/*)
+      match /otpChallenges/{challengeId} {
+        allow read, write: if false;
+      }
+    }
+
+    // =========================================================================
+    // 4. Scoped User UI Preferences & Master Admin Settings (/settings)
+    // =========================================================================
+    match /settings/{settingDocId} {
+      allow get: if isValidId(settingDocId) &&
+        settingDocId != 'integrationsConfig' && (
+          isMasterAdmin() ||
+          (isActiveUserDoc() && settingDocId == ('pref_' + request.auth.uid))
+        );
+      allow list: if isMasterAdmin() &&
+        settingDocId != 'integrationsConfig' &&
+        'settingKey' in existing() &&
+        existing().settingKey != 'integrationsConfig';
+      allow create: if isValidId(settingDocId) &&
+        settingDocId != 'integrationsConfig' &&
+        isValidSettingsDoc(incoming()) &&
+        incoming().settingKey == settingDocId &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isMasterAdmin() ||
+          (isActiveUserDoc() && settingDocId == ('pref_' + request.auth.uid) &&
+            incoming().keys().hasOnly(['settingKey', 'userLanguage', 'appearanceTheme', 'updatedByUid', 'createdAt', 'updatedAt']))
+        );
+      allow update: if isValidId(settingDocId) &&
+        settingDocId != 'integrationsConfig' &&
+        isValidSettingsDoc(incoming()) &&
+        incoming().settingKey == existing().settingKey &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        (
+          isMasterAdmin() ||
+          (isActiveUserDoc() && settingDocId == ('pref_' + request.auth.uid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['userLanguage', 'appearanceTheme', 'updatedByUid', 'updatedAt']))
+        );
+      allow delete: if isValidId(settingDocId) &&
+        isMasterAdmin() &&
+        settingDocId != 'integrationsConfig';
+    }
+
+    // =========================================================================
+    // 5. Recipient-Scoped Notifications (/notifications)
+    //    Backend Admin SDK dispatches notifications; recipient may only read own
+    //    notifications and mark isRead = true.
+    // =========================================================================
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && (
+        isMasterAdmin() ||
+        (
+          isActiveUserDoc() &&
+          'recipientUid' in existing() &&
+          existing().recipientUid == request.auth.uid
+        )
+      );
+      allow list: if isMasterAdmin() || (
+        isActiveUserDoc() &&
+        'recipientUid' in existing() &&
+        existing().recipientUid == request.auth.uid
+      );
+      allow create: if false;
+      allow update: if isValidId(notificationId) &&
+        isActiveSignedInUser() &&
+        'recipientUid' in existing() &&
+        existing().recipientUid == request.auth.uid &&
+        isValidNotificationReadUpdate(incoming(), existing());
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 6. Backend Admin-SDK-Only Collections (allow read, write: if false;)
+    //    All operations below route through authenticated backend /api/* routes
+    //    which enforce the centralized Dynamic Permission System, TOTP/OTP rules,
+    //    tamper-evident audit logs, maker-checker finance locks, and 3-tier RBAC.
+    // =========================================================================
+
+    // --- 6A. Sessions, Auth State, Secrets & Sequences ---
+    match /sessions/{sessionId} { allow read, write: if false; }
+    match /auth_users/{docId} { allow read, write: if false; }
+    match /auth_sessions/{docId} { allow read, write: if false; }
+    match /auth_challenges/{docId} { allow read, write: if false; }
+    match /auth_rate_limits/{docId} { allow read, write: if false; }
+    match /auth_audit_logs/{docId} { allow read, write: if false; }
+    match /sequences/{seqId} { allow read, write: if false; }
+    match /masterSettings/{docId} { allow read, write: if false; }
+    match /system_runtime_state/{docId} { allow read, write: if false; }
+    match /storedMediaFiles/{docId} { allow read, write: if false; }
+    match /erp_customers/{docId} { allow read, write: if false; }
+    match /erp_customer_tombstones/{docId} { allow read, write: if false; }
+
+    // --- 6B. Centralized Dynamic RBAC & Governance ---
+    match /departments/{departmentCode} { allow read, write: if false; }
+    match /managerServiceAssignments/{assignmentId} { allow read, write: if false; }
+    match /staffServiceRequests/{requestId} { allow read, write: if false; }
+    match /staffServicePermissions/{permissionId} { allow read, write: if false; }
+    match /serviceApprovalLogs/{logId} { allow read, write: if false; }
+    match /settingsProposals/{proposalId} { allow read, write: if false; }
+
+    // --- 6C. Financial Engine, Banking, Payments, Expenses, Cash & Payroll ---
+    match /financeAccounts/{docId} { allow read, write: if false; }
+    match /financeVouchers/{docId} { allow read, write: if false; }
+    match /financePeriods/{docId} { allow read, write: if false; }
+    match /pnbCspLedger/{docId} { allow read, write: if false; }
+    match /financeSuppliers/{docId} { allow read, write: if false; }
+    match /financeSupplierBills/{docId} { allow read, write: if false; }
+    match /financeBankStatements/{docId} { allow read, write: if false; }
+    match /financeAssetsLoans/{docId} { allow read, write: if false; }
+    match /financeVaultDocs/{docId} { allow read, write: if false; }
+    match /financeTasks/{docId} { allow read, write: if false; }
+    match /financeFraudAlerts/{docId} { allow read, write: if false; }
+    match /payments/{transactionId} { allow read, write: if false; }
+    match /expenses/{voucherNo} { allow read, write: if false; }
+    match /refunds/{refundId} { allow read, write: if false; }
+    match /dailyCashClosings/{closingCode} { allow read, write: if false; }
+    match /invoices/{invoiceNo} { allow read, write: if false; }
+    match /receipts/{receiptNo} { allow read, write: if false; }
+    match /income/{incomeNo} { allow read, write: if false; }
+    match /incomeVouchers/{incomeNo} { allow read, write: if false; }
+    match /employees/{empId} { allow read, write: if false; }
+    match /payrollRuns/{runId} { allow read, write: if false; }
+    match /attendance/{attendanceId} { allow read, write: if false; }
+
+    // --- 6D. Security Logs, Audit Chains, Devices, Backups & Recovery ---
+    match /securityLogs/{logId} { allow read, write: if false; }
+    match /auditLogs/{auditUuid} { allow read, write: if false; }
+    match /reportAuditLogs/{logId} { allow read, write: if false; }
+    match /rewardAuditLogs/{auditId} { allow read, write: if false; }
+    match /systemSecurity/{docId} { allow read, write: if false; }
+    match /securityAlerts/{alertCode} { allow read, write: if false; }
+    match /securityIncidents/{incidentCode} { allow read, write: if false; }
+    match /registeredDevices/{deviceDocId} { allow read, write: if false; }
+    match /deletedRecords/{deletionCode} { allow read, write: if false; }
+    match /systemBackups/{backupCode} { allow read, write: if false; }
+    match /systemRestoreHistory/{restoreCode} { allow read, write: if false; }
+    match /phase08_backup_bundles/{docId} { allow read, write: if false; }
+    match /system_backup_config/{docId} { allow read, write: if false; }
+    match /system_backup_jobs/{jobId} { allow read, write: if false; }
+    match /system_backup_history/{backupId} { allow read, write: if false; }
+    match /system_backup_manifests/{manifestId} { allow read, write: if false; }
+    match /system_restore_history/{restoreId} { allow read, write: if false; }
+    match /system_backup_alerts/{alertId} { allow read, write: if false; }
+    match /system_backup_audit_logs/{logId} { allow read, write: if false; }
+    match /system_backup_locks/{lockId} { allow read, write: if false; }
+
+    // --- 6E. Reporting BI, QA Suite & Rewards Ledger ---
+    match /reportTemplates/{templateCode} { allow read, write: if false; }
+    match /reportArchives/{archiveCode} { allow read, write: if false; }
+    match /reportArchiveBlobs/{docId} { allow read, write: if false; }
+    match /reportSchedules/{scheduleCode} { allow read, write: if false; }
+    match /reportScheduleRuns/{runCode} { allow read, write: if false; }
+    match /qaTestCases/{caseCode} { allow read, write: if false; }
+    match /qaExecutions/{executionCode} { allow read, write: if false; }
+    match /qaBugs/{bugCode} { allow read, write: if false; }
+    match /qaReconciliations/{reconciliationCode} { allow read, write: if false; }
+    match /qaBackupDrills/{drillCode} { allow read, write: if false; }
+    match /qaUatSessions/{uatCode} { allow read, write: if false; }
+    match /qaReleases/{releaseCode} { allow read, write: if false; }
+    match /qaRegistry/{docId} { allow read, write: if false; }
+    match /rewardSettings/{settingId} { allow read, write: if false; }
+    match /rewardScratchCards/{cardId} { allow read, write: if false; }
+    match /rewardReferralEarnings/{earningId} { allow read, write: if false; }
+    match /rewardLedger/{ledgerId} { allow read, write: if false; }
+
+    // --- 6F. Permission-Gated Operational ERP, CSC, PVC, Appointments & Annapurna ---
+    // Firestore Rules cannot evaluate explicit per-user module/report/3-tier service
+    // permissions; routing through /api/* prevents ADMIN/MANAGER/STAFF bypasses.
+    match /customers/{customerId} { allow read, write: if false; }
+    match /applications/{applicationNo} { allow read, write: if false; }
+    match /serviceCategories/{categoryId} { allow read, write: if false; }
+    match /serviceSubcategories/{subId} { allow read, write: if false; }
+    match /services/{serviceId} { allow read, write: if false; }
+    match /deleted_services/{docId} { allow read, write: if false; }
+    match /products/{productId} { allow read, write: if false; }
+    match /serviceRates/{rateId} { allow read, write: if false; }
+    match /branches/{branchCode} { allow read, write: if false; }
+    match /counters/{counterCode} { allow read, write: if false; }
+    match /uploadedDocuments/{docId} { allow read, write: if false; }
+    match /deliveryRecords/{deliveryId} { allow read, write: if false; }
+    match /deliveries/{deliveryId} { allow read, write: if false; }
+    match /feedbacks/{feedbackId} { allow read, write: if false; }
+    match /appointments/{appointmentId} { allow read, write: if false; }
+    match /cscCustomCategories/{catId} { allow read, write: if false; }
+    match /cscServiceOverrides/{serviceId} { allow read, write: if false; }
+    match /cscRateHistory/{entryId} { allow read, write: if false; }
+    match /pvcSlabs/{slabId} { allow read, write: if false; }
+    match /pvcRateHistory/{entryId} { allow read, write: if false; }
+    match /wholesaleShops/{shopId} { allow read, write: if false; }
+    match /cscOrders/{orderId} { allow read, write: if false; }
+    match /pvcOrders/{orderId} { allow read, write: if false; }
+    match /cscGrievances/{trackingId} { allow read, write: if false; }
+    match /cscDocuments/{docId} { allow read, write: if false; }
+    match /annapurnaCases/{caseId} { allow read, write: if false; }
+
+    // --- 6G. Phase 12 Sharded State, Previews, Idempotency & Persistent OTP ---
+    match /otp_challenges/{docId} { allow read, write: if false; }
+    match /idempotencyKeys/{docId} { allow read, write: if false; }
+    match /system_restore_previews/{docId} { allow read, write: if false; }
+    match /financeConfig/{docId} { allow read, write: if false; }
+    match /financeConfigChunks/{docId} { allow read, write: if false; }
+    match /systemSecurityConfig/{docId} { allow read, write: if false; }
+    match /systemSecurityChunks/{docId} { allow read, write: if false; }
+    match /qaRegistryShards/{docId} { allow read, write: if false; }
+    match /phase08_backup_bundle_chunks/{docId} { allow read, write: if false; }
+    match /reportArchiveBlobChunks/{docId} { allow read, write: if false; }
+    match /firestore_operation_journals/{docId} { allow read, write: if false; }
+    match /firestore_operation_journal_chunks/{docId} { allow read, write: if false; }
+    match /auth_captcha_nonces/{docId} { allow read, write: if false; }
+  }
+}

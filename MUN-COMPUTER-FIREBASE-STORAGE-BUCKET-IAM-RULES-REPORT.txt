@@ -1,0 +1,132 @@
+================================================================================
+MUN COMPUTER ERP — FIREBASE STORAGE BUCKET, IAM & RULES REPORT (PHASE 2)
+================================================================================
+Target Project     : appmuncomputerorg
+Target Bucket      : appmuncomputerorg.firebasestorage.app
+Workspace Audited  : /app/applet
+Report Date        : 2026-12-08
+Execution Mode     : PHASE 2 READ-ONLY VERIFICATION (Zero IAM/Rules/Data modifications)
+
+--------------------------------------------------------------------------------
+1. EXECUTIVE SUMMARY
+--------------------------------------------------------------------------------
+1. Bucket exists (`appmuncomputerorg.firebasestorage.app`)          : NOT VERIFIED (No live GCP/Firebase access)
+2. Bucket belongs to `appmuncomputerorg`                             : NOT VERIFIED (No live GCP/Firebase access)
+3. Bucket name matches `appmuncomputerorg.firebasestorage.app`       : PASS (Code target) / NOT VERIFIED (Live GCP)
+4. Admin service account has minimum required permissions            : NOT VERIFIED (No live IAM access)
+5. Admin SDK can access the bucket                                   : NOT VERIFIED (Live) / PASS (Isolated Test Adapter)
+6. Storage Rules enforce global deny for direct client access        : PASS (Repo rules) / NOT VERIFIED (Live & Emulator)
+7. Backend API authentication remains mandatory                      : PASS (Code & automated security tests)
+8. No public photo access or public token URLs are introduced        : PASS (Code & automated security tests)
+
+--------------------------------------------------------------------------------
+2. DETAILED CHECK-BY-CHECK EVIDENCE
+--------------------------------------------------------------------------------
+CHECK 1: Bucket exists (`appmuncomputerorg.firebasestorage.app`)
+Status: NOT VERIFIED
+Evidence:
+- Live Firebase Admin probe (`verifyFirebaseStorageBucket(true)`) returned:
+  `verified: false`, `error: "Firebase Admin Storage SDK is not initialized on this runtime (missing credentials/ADC)."`
+- `firebase projects:list` via installed Firebase CLI (`15.37.0`) failed because no Firebase CLI authentication
+  session or Google Cloud credentials exist in this container.
+- No GCP Console / `gsutil` / `gcloud` access is available in this runtime.
+
+CHECK 2: Bucket belongs to `appmuncomputerorg`
+Status: NOT VERIFIED (Live GCP Ownership) / PASS (Repository Target Constants)
+Evidence:
+- `.firebaserc:3`: `"default": "appmuncomputerorg"`.
+- `shared/photoPolicy.ts:1`: `export const TARGET_FIREBASE_PROJECT_ID = 'appmuncomputerorg';`.
+- `frontend/services/firebase.ts:71`: `export const TARGET_FIREBASE_PROJECT_ID = 'appmuncomputerorg';`.
+- Live project-to-bucket ownership in Google Cloud Storage cannot be confirmed without `appmuncomputerorg` credentials.
+
+CHECK 3: Bucket name matches `appmuncomputerorg.firebasestorage.app`
+Status: PASS (Code Target) / NOT VERIFIED (Live GCP Bucket)
+Evidence:
+- `shared/photoPolicy.ts:2`: `export const TARGET_FIREBASE_STORAGE_BUCKET = 'appmuncomputerorg.firebasestorage.app';`.
+- `server/firebaseAdminDb.ts:289-291`: when resolved project ID is `'appmuncomputerorg'`,
+  `resolveDefaultStorageBucket()` returns `TARGET_FIREBASE_STORAGE_BUCKET` (`'appmuncomputerorg.firebasestorage.app'`)
+  unless overridden by `FIREBASE_STORAGE_BUCKET`.
+- `server/erpRoutes.ts:8559-8565`: `proxy-image` only allows `appmuncomputerorg.firebasestorage.app` and
+  `appmuncomputerorg.appspot.com`.
+- Caveat observed in current unconfigured runtime: `firebase-applet-config.json` specifies
+  `gen-lang-client-0745135870.firebasestorage.app`, which takes effect unless `FIREBASE_PROJECT_ID=appmuncomputerorg`
+  and `FIREBASE_STORAGE_BUCKET=appmuncomputerorg.firebasestorage.app` are explicitly set.
+
+CHECK 4: Firebase Admin service account has minimum required permissions
+Status: NOT VERIFIED
+Evidence:
+- Cannot inspect GCP IAM bindings on `appmuncomputerorg` or `gs://appmuncomputerorg.firebasestorage.app` from this container.
+- Required Operations Performed by Backend Admin SDK (`server/firebaseAdminDb.ts:1045-1283`):
+  - `bucket.exists()` (`line 1048`) -> requires `storage.buckets.get`
+  - `file.exists()` (`lines 1165, 1207, 1245, 1271`) -> requires `storage.objects.get`
+  - `file.getMetadata()` (`lines 1209, 1247`) -> requires `storage.objects.get`
+  - `file.download()` (`line 1209`) -> requires `storage.objects.get`
+  - `file.save(...)` (`line 1156`) -> requires `storage.objects.create` (and `storage.objects.delete` on overwrite)
+  - `file.delete(...)` (`line 1273`) -> requires `storage.objects.delete`
+- Minimum Recommended IAM Binding (Bucket-Scoped on `gs://appmuncomputerorg.firebasestorage.app`, NOT project Owner/Editor):
+  - `roles/storage.objectAdmin` (provides `storage.objects.create/get/list/update/delete`)
+  - PLUS `roles/storage.legacyBucketReader` (provides `storage.buckets.get` required by `bucket.exists()`,
+    without granting broad bucket IAM write/delete). Note: `roles/storage.objectAdmin` alone omits `storage.buckets.get`,
+    which causes `verifyFirebaseStorageBucket()` (`bucket.exists()`) to fail with 403!
+
+CHECK 5: Admin SDK can access the bucket
+Status: NOT VERIFIED (Live Bucket) / PASS (Code & Isolated Adapter Verification)
+Evidence:
+- Live bucket probe: `NOT VERIFIED` (`authMode: 'unconfigured'`, `storageConnected: false`).
+- Isolated test suite execution (`npx tsx --test tests/firebase_storage_permanent_repair.test.ts`):
+  - Executed in this session: 1/1 subtest PASSED (duration 6349ms).
+  - Verified `isFirebaseStorageInitialized()`, `verifyFirebaseStorageBucket(true)`, `uploadBufferToFirebaseStorage()`,
+    `downloadFileFromFirebaseStorage()`, and `deleteFileFromFirebaseStorage()` against `FirebaseStorageTestAdapter`
+    with bucket `appmuncomputerorg.firebasestorage.app`.
+
+CHECK 6: Storage Rules enforce global deny for direct client access
+Status: PASS (Local Repo Rules) / NOT VERIFIED (Live Deployed Rules & Local Emulator)
+Evidence:
+- `storage.rules:10-17`:
+  ```
+  service firebase.storage {
+    match /b/{bucket}/o {
+      match /{allPaths=**} {
+        allow read, write: if false;
+      }
+    }
+  }
+  ```
+- `DRAFT_storage.rules:10-17`: Identical global deny-all (`allow read, write: if false;`).
+- `firebase.json:5-7`: `"storage": { "rules": "storage.rules" }`.
+- `DRAFT_storage_activation.rules:6` is explicitly marked `PREPARATION ONLY — DO NOT DEPLOY TO PRODUCTION`
+  and is NOT referenced by `firebase.json`.
+- Note on Emulator Verification: `tests/storage.rules.emulator.test.ts` exists to verify `storage.rules`,
+  but could NOT execute in this container because Java JDK 21+ is not installed (`java: not found`).
+- Live deployed Storage Rules on Firebase project `appmuncomputerorg`: `NOT VERIFIED` (no Firebase Console/CLI access).
+
+CHECK 7: Backend API authentication remains mandatory
+Status: PASS
+Evidence:
+- `server/erpRoutes.ts:8276`: `POST /api/erp/storage/upload` gated by `requireAuth` + `authorizeStoragePathForActor(actor, storagePath, 'UPLOAD')` (`lines 8113-8274`).
+- `server/erpRoutes.ts:8421`: `GET /api/erp/storage/files/*` gated by `requireAuth` + `authorizeStoragePathForActor(actor, decodedPath, 'DOWNLOAD')`.
+- `server/erpRoutes.ts:8484`: `DELETE /api/erp/storage/files/*` gated by `requireAuth` + `authorizeStoragePathForActor(actor, decodedPath, 'DELETE')`.
+- `server/erpRoutes.ts:8523`: `GET /api/erp/storage/proxy-image` gated by `requireAuth` + bucket allowlist + `authorizeStoragePathForActor(..., 'DOWNLOAD')`.
+- `server/erpRoutes.ts:5989`: `GET /api/erp/documents/:fileUuid/download` gated by `requireAuth` + document/application RBAC.
+- `server/erpRoutes.ts:5780+`: `POST /api/erp/applications/:applicationNo/documents` gated by `requireAuth` + staff/application RBAC.
+- `server/cscRoutes.ts:1381+`: CSC document upload gated by `requireAuth` + CSC operator/customer RBAC.
+- Path traversal (`..`, `%2e`, `\`, `\0`, disallowed roots) is explicitly blocked with HTTP 403/422.
+- Verified in `tests/firebase_storage_permanent_repair.test.ts`: unauthenticated requests return 401; unauthorized roles & cross-customer paths return 403.
+
+CHECK 8: No public photo access or public token URLs are introduced
+Status: PASS
+Evidence:
+- Grep across `server/`, `frontend/`, `shared/` for `getSignedUrl`, `makePublic`, `downloadTokens`,
+  `firebaseStorageDownloadTokens`, `createSignedUrl` returned 0 matches (`NO_PUBLIC_URL_GENERATION`).
+- Grep across `frontend/` for `firebase/storage`, `getDownloadURL`, `uploadBytesResumable`, `firebase-admin`
+  returned 0 matches (`NO_MATCHES_IN_FRONTEND`).
+- `uploadBufferToFirebaseStorage` (`server/firebaseAdminDb.ts:1151-1164`) writes objects with custom metadata
+  `visibility: 'private'`, `cacheControl: 'private, no-store'`, and returns `/api/erp/storage/files/<encodedPath>`
+  (`buildPrivateStorageFileUrl`), never a signed URL or Firebase download-token URL.
+- `GET /api/erp/storage/files/*` (`server/erpRoutes.ts:8478-8480`) returns headers:
+  `X-Content-Type-Options: nosniff`, `Cache-Control: private, no-store, max-age=0`.
+- `frontend/services/firebase.ts:74,237` enforces `ENABLE_FIREBASE_STORAGE = false` and `storage: null`.
+- Legacy Base64 data URLs remain readable in `CustomerAvatar` (`frontend/components/CustomerAvatar.tsx`) and
+  `buildAdminCustomerRecord` (`server/firebaseAdminDb.ts:2627-2632`), while new registrations reject inline Base64
+  (`server/erpRoutes.ts:1020-1023`).
+================================================================================

@@ -1,0 +1,8596 @@
+import { Express, Request, Response } from 'express';
+import crypto from 'node:crypto';
+import { SecurityStore } from './securityStore.js';
+import { Phase03Store } from './phase03Store.js';
+import {
+  addDaysIso,
+  ALLOWED_STATUS_TRANSITIONS,
+  applyPermanentOtpConsentLockToCustomer,
+  DEFAULT_CONSENT_DEFINITIONS,
+  ErpStore,
+  isCustomerOtpConsentLocked,
+  REASONS_REQUIRED_STATUSES,
+} from './erpStore.js';
+import { normalizeServiceName } from '../shared/serviceDedupe.js';
+import {
+  ApplicationDeliveryRecord,
+  ApplicationDocumentRecord,
+  ConsentCategoryKey,
+  DynamicFormFieldDef,
+  ErpApplication,
+  ErpApplicationStatus,
+  ErpCustomer,
+  ErpService,
+  ServiceRequiredDocumentDef,
+  ServiceSubcategory,
+} from './erpTypes.js';
+import {
+  decryptSensitiveField,
+  encryptSensitiveField,
+  hmacOtp,
+  sanitizeText,
+} from './crypto.js';
+import { ModuleKey, PermissionType, SecurityLogRecord, ServerUser } from './types.js';
+import type { FinanceStore } from './finance/financeStore.js';
+import type { CscStore } from './cscStore.js';
+import { calculateDiscountedBilling, DiscountType } from '../shared/billingDiscount.js';
+import { sendFast2SmsTemplateMessage } from './fast2smsService.js';
+import {
+  assertRequiredAdminFirestoreWrite,
+  consumeOtpChallengeInFirebase,
+  deleteErpCustomerFromFirebaseAdmin,
+  deleteFileFromFirebaseStorage,
+  downloadFileFromFirebaseStorage,
+  FirestorePersistenceError,
+  getFirebaseAdminFirestore,
+  getFirebaseStorageFileMetadata,
+  inspectOtpChallengeInFirebase,
+  isFirebaseStorageInitialized,
+  logSafeFirestoreSyncError,
+  markAllNotificationsReadInFirebase,
+  markNotificationReadInFirebase,
+  syncDeletedServiceToFirebase,
+  syncErpCustomerToFirebase,
+  syncNotificationToFirebase,
+  uploadBufferToFirebaseStorage,
+} from './firebaseAdminDb.js';
+import {
+  ALLOWED_CUSTOMER_PHOTO_EXTS,
+  ALLOWED_CUSTOMER_PHOTO_MIMES,
+  ALLOWED_STORAGE_ROOTS,
+  buildPrivateStorageFileUrl,
+  detectDocumentOrImageMimeFromBytes,
+  detectImageMimeFromBytes,
+  extractStoragePathFromPrivateUrl,
+  isPrivateBackendStorageUrl,
+  isSafeCustomerPhotoUrl,
+  isSafeExistingHttpsUrl,
+  isSafeStorageRelativePath,
+  isValidLegacyBase64ImageDataUrl,
+  MAX_CUSTOMER_PHOTO_BYTES,
+  TARGET_FIREBASE_STORAGE_BUCKET,
+} from '../shared/photoPolicy.js';
+import { commitRecordRevision, executeIdempotentMutation, withOperationLock } from './firestoreRepo.js';
+import {
+  filterFeedbacksForActor,
+  generateCustomerReferralCode,
+  previewInvoiceRewards,
+  resolveApplicationPaymentAndRewardsHooks,
+  resolveLinkedErpCustomerForActor,
+  reverseRewardsForInvoice,
+  validateAndBindReferralForNewCustomer,
+} from './rewardsService.js';
+import { getClientIp as getIp } from './clientIp.js';
+
+interface AuthedRequest extends Request {
+  authUser?: ServerUser;
+}
+
+const ALLOWED_MIME_TYPES = new Set(['application/pdf', 'image/jpeg', 'image/png', 'image/webp']);
+const ALLOWED_EXT_MAP: Record<string, string[]> = {
+  'application/pdf': ['pdf'],
+  'image/jpeg': ['jpg', 'jpeg'],
+  'image/jpg': ['jpg', 'jpeg'],
+  'image/png': ['png'],
+  'image/webp': ['webp'],
+};
+const BLOCKED_EXECUTABLE_EXTS = new Set([
+  'exe', 'bat', 'cmd', 'sh', 'msi', 'js', 'vbs', 'ps1', 'com', 'scr', 'dll', 'php', 'py', 'html', 'htm', 'svg',
+]);
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB strictly enforced
+
+function ok(res: Response, data: unknown, message = 'OK', status = 200) {
+  return res.status(status).json({
+    success: true,
+    message,
+    data,
+    meta: { timestamp: new Date().toISOString() },
+  });
+}
+
+function fail(
+  res: Response,
+  message: string,
+  status = 400,
+  errors?: Record<string, string[]>
+) {
+  return res.status(status).json({
+    success: false,
+    message,
+    data: null,
+    meta: { timestamp: new Date().toISOString() },
+    ...(errors ? { errors } : {}),
+  });
+}
+
+function normalizePhone(val: string): string {
+  return String(val || '').replace(/[^\d]/g, '').slice(-10);
+}
+
+function validateCustomerMobileValue(raw: unknown): { valid: boolean; normalized: string; message?: string } {
+  const s = String(raw ?? '').trim();
+  if (!s) {
+    return { valid: false, normalized: '', message: 'Valid 10-digit mobile number is required.' };
+  }
+  const plus91Match = /^\+91[\s-]*(.*)$/.exec(s);
+  if (plus91Match) {
+    const body = plus91Match[1].replace(/[\s-]/g, '');
+    if (!/^[0-9]{10}$/.test(body)) {
+      return { valid: false, normalized: body.slice(0, 10), message: 'Mobile number must be exactly 10 digits.' };
+    }
+    return { valid: true, normalized: body };
+  }
+  if (/^\+[1-9][0-9]{9,13}$/.test(s)) {
+    return { valid: true, normalized: s };
+  }
+  const compact = s.replace(/[\s-]/g, '');
+  if (!/^[0-9]{10}$/.test(compact)) {
+    return {
+      valid: false,
+      normalized: compact.replace(/\D/g, '').slice(0, 10),
+      message: 'Valid 10-digit mobile number is required (0-9 only).',
+    };
+  }
+  return { valid: true, normalized: compact };
+}
+
+function isSafeRemoteHttpsUrl(val: unknown): boolean {
+  return isSafeExistingHttpsUrl(val) || isPrivateBackendStorageUrl(val);
+}
+
+function round2(n: number): number {
+  return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+}
+
+class HttpValidationError extends Error {
+  public readonly statusCode: number;
+  constructor(message: string, statusCode = 422) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+function safeAsyncHandler<Req extends Request = AuthedRequest>(
+  handler: (req: Req, res: Response) => Promise<unknown>
+): (req: Req, res: Response) => void {
+  return (req: Req, res: Response) => {
+    Promise.resolve(handler(req, res)).catch((err) => {
+      console.error(`[ERP Async Route Error] ${req.method} ${req.originalUrl}`, err);
+      if (!res.headersSent) {
+        if (err instanceof FirestorePersistenceError) {
+          return res.status(err.statusCode).json({
+            success: false,
+            message: err.message,
+            data: { code: err.code },
+            meta: { timestamp: new Date().toISOString() },
+          });
+        }
+        if (err instanceof HttpValidationError) {
+          return fail(res, err.message, err.statusCode);
+        }
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Internal server error while processing ERP request.';
+        fail(res, msg, 500);
+      }
+    });
+  };
+}
+
+function resolveErpMutationTopics(method: string, path: string): string[] {
+  const m = method.toUpperCase();
+  if (m !== 'POST' && m !== 'PUT' && m !== 'PATCH' && m !== 'DELETE') {
+    return [];
+  }
+  const cleanPath = path.split('?')[0];
+  if (
+    cleanPath === '/customers/reserve-id' ||
+    cleanPath === '/applications/check-duplicate' ||
+    cleanPath.startsWith('/storage/')
+  ) {
+    return [];
+  }
+  if (cleanPath.startsWith('/customers')) return ['mun:customers-changed'];
+  if (cleanPath.startsWith('/service') || cleanPath.startsWith('/reference-fields')) {
+    return ['mun:services-changed'];
+  }
+  if (
+    cleanPath.startsWith('/applications') ||
+    cleanPath.startsWith('/cancellation-requests') ||
+    cleanPath.startsWith('/reassignment-requests') ||
+    cleanPath.startsWith('/follow-ups') ||
+    cleanPath.startsWith('/documents')
+  ) {
+    return ['mun:applications-changed'];
+  }
+  if (cleanPath.startsWith('/payments')) {
+    return ['mun:payments-changed', 'mun:receipts-changed', 'mun:applications-changed'];
+  }
+  if (cleanPath.startsWith('/refunds')) {
+    return ['mun:refunds-changed', 'mun:payments-changed', 'mun:applications-changed'];
+  }
+  if (cleanPath.startsWith('/expenses')) return ['mun:expenses-changed'];
+  if (cleanPath.startsWith('/income')) return ['mun:income-changed'];
+  if (cleanPath.startsWith('/feedback')) return ['mun:feedbacks-changed'];
+  if (cleanPath.startsWith('/notifications')) return ['mun:notifications-changed'];
+  return [];
+}
+
+export function registerErpRoutes(
+  app: Express,
+  securityStore: SecurityStore,
+  p3: Phase03Store,
+  erp: ErpStore,
+  requireAuth: (req: AuthedRequest, res: Response, next: () => void) => void,
+  financeStore?: FinanceStore,
+  cscStore?: CscStore
+) {
+  const reservedCustomerIds = new Set<string>();
+
+  app.use('/api/erp', (req: Request, res: Response, next: () => void) => {
+    const topics = resolveErpMutationTopics(req.method, req.path || '');
+    if (topics.length > 0) {
+      res.on('finish', () => {
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          const emit = req.app?.locals?.emitServerEvent as
+            | ((topic: string, payload?: Record<string, unknown>) => void)
+            | undefined;
+          if (typeof emit === 'function') {
+            for (const topic of topics) {
+              try {
+                emit(topic, { method: req.method, path: req.path });
+              } catch {
+                // Non-blocking SSE broadcast
+              }
+            }
+          }
+        }
+      });
+    }
+    next();
+  });
+  const dispatchPaymentReceivedNotifications = async (params: {
+    customer: ErpStore['customers'][number] | undefined;
+    applicationNo: string;
+    receiptNo: string;
+    amount: number;
+    paymentMethod: string;
+    verificationStatus: 'Pending Verification' | 'Confirmed' | 'Rejected';
+    actorUserId: string;
+    includeDashboard?: boolean;
+  }) => {
+    const {
+      customer,
+      applicationNo,
+      receiptNo,
+      amount,
+      paymentMethod,
+      verificationStatus,
+      actorUserId,
+      includeDashboard = true,
+    } = params;
+    if (!customer) return;
+    if (includeDashboard) {
+      const dispatch = erp.dispatchNotification({
+        customer,
+        applicationNo,
+        channel: 'DASHBOARD',
+        eventKey: 'PAYMENT_RECEIVED',
+        consentCategory: 'PAYMENT_REMINDER_CONSENT',
+        messagePreview: `Receipt ${receiptNo} issued for ₹${amount} (${paymentMethod}) against ${applicationNo}.`,
+        actorUserId,
+      });
+      await assertRequiredAdminFirestoreWrite('notifications/payment', () =>
+        syncNotificationToFirebase(dispatch)
+      );
+    }
+    if (
+      verificationStatus === 'Confirmed' &&
+      (customer.consents.find((c) => c.category === 'SMS_CONSENT')?.granted ||
+        customer.consents.find((c) => c.category === 'PAYMENT_REMINDER_CONSENT')?.granted) &&
+      customer.mobile
+    ) {
+      void sendFast2SmsTemplateMessage({
+        mobile: customer.mobile,
+        purpose: 'PAYMENT_RECEIVED',
+        variables: [String(amount), receiptNo, applicationNo],
+        fallbackText: `MUN COMPUTER: Payment of Rs.${amount} received (${receiptNo}) for ${applicationNo}.`,
+        runtimeConfig: erp.phase03Store.getSmsGatewayConfig(),
+      }).catch((err) => {
+        console.warn('[Fast2SMS Payment Notice Warning]', err instanceof Error ? err.message : String(err));
+      });
+    }
+  };
+  const checkPerm = (
+    req: AuthedRequest,
+    res: Response,
+    mod: ModuleKey,
+    perm: PermissionType
+  ): ServerUser | null => {
+    const actor = req.authUser;
+    if (!actor) {
+      fail(res, 'Authentication required.', 401);
+      return null;
+    }
+    if (!securityStore.hasPermission(actor, mod, perm)) {
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: 'UNAUTHORIZED_ACCESS',
+        result: 'BLOCKED',
+        ipAddress: getIp(req),
+        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+        summary: `Blocked ${actor.role} access to ERP ${mod}.${perm} (${req.method} ${req.path}).`,
+      });
+      fail(res, `Forbidden: ${actor.role} lacks ${mod}.${perm} permission.`, 403);
+      return null;
+    }
+    return actor;
+  };
+
+  const getStaffAssignedCounterCodes = (userId: string): Set<string> => {
+    const set = new Set<string>();
+    for (const ctr of p3.counters) {
+      if (ctr.assignedUserId === userId) set.add(ctr.counterCode);
+    }
+    return set;
+  };
+
+  const resolveCustomerRecordForActor = (actor: ServerUser) => {
+    const actorMob10 = String(actor.mobile || '').replace(/\D/g, '').slice(-10);
+    return erp.customers.find(
+      (c) =>
+        !c.deletedAt &&
+        (c.portalUid === actor.userId ||
+          (actorMob10.length >= 10 &&
+            String(c.mobile || '').replace(/\D/g, '').slice(-10) === actorMob10))
+    );
+  };
+
+  const isSafeRelativeStoragePath = (raw: string, allowedRoots?: Set<string>): boolean => {
+    return isSafeStorageRelativePath(raw, allowedRoots);
+  };
+
+  const canAccessApplication = (actor: ServerUser, application: ErpApplication): boolean => {
+    if (actor.role === 'CUSTOMER') {
+      const ownCust = resolveCustomerRecordForActor(actor);
+      return Boolean(ownCust && application.customerId === ownCust.customerId);
+    }
+    if (
+      securityStore.isMasterAdminUser(actor) ||
+      securityStore.hasPermission(actor, 'applications', 'APPROVE') ||
+      securityStore.hasPermission(actor, 'applications', 'ASSIGN')
+    ) {
+      return true;
+    }
+    const myCounters = getStaffAssignedCounterCodes(actor.userId);
+    if (application.assignedStaffId === actor.userId) return true;
+    if (application.createdBy === actor.userId) return true;
+    if (!application.assignedStaffId) return true; // Unassigned intake queue (internal team only)
+    if (application.assignedCounterCode && myCounters.has(application.assignedCounterCode)) {
+      return true;
+    }
+    return false;
+  };
+
+  const enrichApplication = (application: ErpApplication, includeInternalNotes = true) => {
+    const checklist = erp.computeDocumentChecklist(application);
+    const sla = erp.computeSlaStatus(application);
+    const docs = erp.documents
+      .filter((d) => d.applicationNo === application.applicationNo && !d.deletedAt)
+      .map((d) => erp.sanitizePublicDocument(d));
+    const appPayments = erp.payments.filter((p) => p.applicationNo === application.applicationNo);
+    const appRefunds = erp.refunds.filter((r) => r.applicationNo === application.applicationNo);
+    const totalPaid = round2(
+      appPayments
+        .filter((p) => p.verificationStatus === 'Confirmed')
+        .reduce((acc, p) => acc + p.amount, 0)
+    );
+    const totalRefunded = round2(
+      appRefunds
+        .filter((r) => r.status === 'Processed')
+        .reduce((acc, r) => acc + r.refundAmount, 0)
+    );
+    const subtotalAmount = round2(
+      application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot
+    );
+    const serviceCharge = round2(application.serviceSnapshot.customerChargeSnapshot ?? subtotalAmount);
+    const govtFeeAmount = round2(Math.max(0, Number(application.govtFeeAmount ?? 0) || 0));
+    const otherChargesAmount = round2(Math.max(0, Number(application.otherChargesAmount ?? 0) || 0));
+    const grossBillAmount = round2(
+      application.grossBillAmount ?? Math.max(subtotalAmount, serviceCharge + govtFeeAmount + otherChargesAmount)
+    );
+    const discountAmount = round2(
+      Math.min(grossBillAmount, Math.max(0, Number(application.discountAmount ?? 0) || 0))
+    );
+    const scratchDiscountAmount = round2(
+      Math.max(0, Number(application.scratchDiscountAmount ?? 0) || 0)
+    );
+    const referralDiscountAmount = round2(
+      Math.max(0, Number(application.referralDiscountAmount ?? 0) || 0)
+    );
+    const totalRewardDiscountAmount = round2(
+      application.totalRewardDiscountAmount ?? scratchDiscountAmount + referralDiscountAmount
+    );
+    const manualDiscountAmount = round2(
+      application.manualDiscountAmount ?? Math.max(0, discountAmount - totalRewardDiscountAmount)
+    );
+    const netPayable = round2(Math.max(0, grossBillAmount - discountAmount));
+    const totalDue = round2(Math.max(0, netPayable - totalPaid));
+    const appFollowUps = erp.followUps.filter((f) => f.applicationNo === application.applicationNo);
+    const appNotes = erp.notes.filter(
+      (n) =>
+        n.applicationNo === application.applicationNo &&
+        (includeInternalNotes ? true : n.noteType === 'CUSTOMER_REMARK')
+    );
+    const delivery =
+      erp.deliveries.find((d) => d.applicationNo === application.applicationNo) || null;
+    const cancellations = erp.cancellationRequests.filter(
+      (c) => c.applicationNo === application.applicationNo
+    );
+    const reassignments = erp.reassignmentRequests.filter(
+      (r) => r.applicationNo === application.applicationNo
+    );
+    const appNotifications = erp.notifications.filter(
+      (n) => n.applicationNo === application.applicationNo
+    );
+    const appActivities = erp.activities.filter(
+      (a) => a.applicationNo === application.applicationNo
+    );
+
+    return {
+      ...application,
+      subtotalAmount: grossBillAmount,
+      govtFeeAmount,
+      otherChargesAmount,
+      grossBillAmount,
+      manualDiscountAmount,
+      scratchDiscountAmount,
+      referralDiscountAmount,
+      totalRewardDiscountAmount,
+      discountType: application.discountType ?? 'FLAT',
+      discountValue: application.discountValue ?? discountAmount,
+      discountAmount,
+      discountReason: application.discountReason ?? undefined,
+      checklistSummary: checklist,
+      slaStatus: sla,
+      documents: docs,
+      financialSummary: {
+        serviceCharge,
+        govtFeeAmount,
+        otherChargesAmount,
+        grossBillAmount,
+        subtotalAmount: grossBillAmount,
+        manualDiscountAmount,
+        scratchDiscountAmount,
+        referralDiscountAmount,
+        totalRewardDiscountAmount,
+        discountType: application.discountType ?? 'FLAT',
+        discountValue: application.discountValue ?? discountAmount,
+        discountAmount,
+        discountReason: application.discountReason ?? undefined,
+        netPayable,
+        serviceCost: application.serviceSnapshot.serviceCostSnapshot,
+        profitAmount: round2(netPayable - application.serviceSnapshot.serviceCostSnapshot),
+        totalPaid,
+        totalRefunded,
+        netCollected: round2(Math.max(0, totalPaid - totalRefunded)),
+        balanceDue: totalDue,
+        paymentStatus:
+          netPayable === 0 && totalRewardDiscountAmount > 0
+            ? 'Fully Paid'
+            : totalPaid === 0
+              ? 'Unpaid'
+              : totalDue <= 0
+                ? totalRefunded > 0
+                  ? 'Refunded'
+                  : 'Fully Paid'
+                : 'Partially Paid',
+      },
+      payments: appPayments,
+      refunds: appRefunds,
+      followUps: appFollowUps,
+      notes: appNotes,
+      delivery,
+      cancellations,
+      reassignments,
+      notifications: appNotifications,
+      activities: appActivities,
+    };
+  };
+
+  // ==========================================================================
+  // 1. CUSTOMER MANAGEMENT & CRM ROUTES
+  // ==========================================================================
+  const resolvePublicVerificationBadge = (
+    verificationStatus?: unknown,
+    mobileOtpVerifiedAt?: unknown
+  ): 'Verified' | 'Pending Verification' | 'Unverified' => {
+    const normalized = String(verificationStatus ?? '')
+      .trim()
+      .toLowerCase();
+    if (
+      normalized === 'pending' ||
+      normalized === 'pending verification' ||
+      normalized === 'verification pending' ||
+      normalized.includes('pending')
+    ) {
+      return 'Pending Verification';
+    }
+    if (
+      normalized === 'unverified' ||
+      normalized === 'rejected' ||
+      normalized === 'consent verified' ||
+      normalized === 'verification expired' ||
+      normalized === 're-verification required' ||
+      normalized.includes('unverified') ||
+      normalized.includes('reject') ||
+      normalized.includes('expired') ||
+      normalized.includes('re-verification') ||
+      normalized === 'unknown'
+    ) {
+      return 'Unverified';
+    }
+    if (
+      normalized === 'verified' ||
+      normalized === 'fully verified' ||
+      normalized === 'otp verified' ||
+      normalized === 'mobile verified'
+    ) {
+      return 'Verified';
+    }
+    if (typeof mobileOtpVerifiedAt === 'string' && mobileOtpVerifiedAt.trim().length > 0 && !normalized) {
+      return 'Verified';
+    }
+    return 'Unverified';
+  };
+
+  const maskPublicMobile = (rawMobile: unknown): string => {
+    const digits = String(rawMobile ?? '').replace(/[^\d]/g, '').slice(-10);
+    if (digits.length < 4) return '—';
+    return `+91 ••••••${digits.slice(-4)}`;
+  };
+
+  const buildPublicAddressDisplay = (rec: Record<string, unknown>): string => {
+    const village = String(rec.village ?? '').trim();
+    const presentAddress = String(rec.presentAddress ?? '').trim();
+    const postOffice = String(rec.postOffice ?? '').trim();
+    const policeStation = String(rec.policeStation ?? '').trim();
+    const district = String(rec.district ?? '').trim();
+    const state = String(rec.state ?? rec.stateName ?? '').trim();
+    const pinCode = String(rec.pinCode ?? '').trim();
+    const country = String(rec.country ?? 'India').trim() || 'India';
+    const parts: string[] = [];
+
+    if (presentAddress && village) {
+      if (presentAddress.toLowerCase().includes(village.toLowerCase())) {
+        parts.push(presentAddress);
+      } else if (village.toLowerCase().includes(presentAddress.toLowerCase())) {
+        parts.push(village);
+      } else {
+        parts.push(village, presentAddress);
+      }
+    } else if (village) {
+      parts.push(village);
+    } else if (presentAddress) {
+      parts.push(presentAddress);
+    }
+
+    const hasToken = (token: string) =>
+      parts.some((p) => p.toLowerCase().includes(token.toLowerCase()));
+    if (postOffice && !hasToken(postOffice)) parts.push(`PO: ${postOffice}`);
+    if (policeStation && !hasToken(policeStation)) parts.push(`PS: ${policeStation}`);
+    if (district && !hasToken(district)) parts.push(district);
+    if (state && !hasToken(state)) parts.push(state);
+
+    const base = parts.filter(Boolean).join(', ');
+    if (!base) return pinCode ? `${country} - ${pinCode}` : country;
+    return pinCode && !base.includes(pinCode) ? `${base} - ${pinCode}` : base;
+  };
+
+  app.get('/api/public/customers/verify/:customerId', safeAsyncHandler<Request>(async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    let rawId = '';
+    try {
+      rawId = decodeURIComponent(String(req.params.customerId ?? '')).trim();
+    } catch {
+      return fail(res, 'Invalid customer ID format.', 400);
+    }
+    if (!/^[A-Za-z0-9_-]{3,64}$/.test(rawId)) {
+      return fail(res, 'Invalid customer ID format.', 400);
+    }
+
+    const lowerId = rawId.toLowerCase();
+    const ramMatched: Record<string, unknown> | null =
+      (erp.customers.find((c) => c.customerId.toLowerCase() === lowerId) as unknown as Record<string, unknown>) ?? null;
+    let fsMatched: Record<string, unknown> | null = null;
+    let isTombstonedInFs = erp.deletedCustomerIds.has(rawId);
+
+    try {
+      const fsDb = getFirebaseAdminFirestore();
+      if (fsDb) {
+        const safeKey = rawId.replace(/[.#$/[\]]/g, '_');
+        const [pubDoc, erpDoc, tombDoc] = await Promise.all([
+          fsDb.collection('customers').doc(safeKey).get(),
+          fsDb.collection('erp_customers').doc(safeKey).get(),
+          fsDb.collection('erp_customer_tombstones').doc(safeKey).get(),
+        ]);
+        if (tombDoc.exists) {
+          isTombstonedInFs = true;
+        }
+        const candidates: Array<Record<string, unknown>> = [];
+        if (pubDoc.exists) {
+          candidates.push({ customerId: pubDoc.id, ...(pubDoc.data() as Record<string, unknown>) });
+        }
+        if (erpDoc.exists) {
+          candidates.push({ customerId: erpDoc.id, ...(erpDoc.data() as Record<string, unknown>) });
+        }
+        if (candidates.length === 0) {
+          const qSnap = await fsDb
+            .collection('customers')
+            .where('customerId', '==', rawId)
+            .limit(1)
+            .get();
+          if (!qSnap.empty) {
+            candidates.push({ customerId: qSnap.docs[0].id, ...(qSnap.docs[0].data() as Record<string, unknown>) });
+          }
+        }
+        if (candidates.length > 0) {
+          candidates.sort((a, b) => {
+            const ta = Date.parse(String(a.updatedAt ?? a.createdAt ?? '')) || 0;
+            const tb = Date.parse(String(b.updatedAt ?? b.createdAt ?? '')) || 0;
+            if (tb !== ta) return tb - ta;
+            const aPhoto = isSafeRemoteHttpsUrl(String(a.photoDownloadURL ?? a.photoUrl ?? '').trim()) ? 1 : 0;
+            const bPhoto = isSafeRemoteHttpsUrl(String(b.photoDownloadURL ?? b.photoUrl ?? '').trim()) ? 1 : 0;
+            return bPhoto - aPhoto;
+          });
+          fsMatched = candidates[0];
+        }
+      }
+    } catch {
+      // Non-blocking fallback if Firestore Admin is inactive
+    }
+
+    let matched: Record<string, unknown> | null = ramMatched;
+    if (fsMatched && ramMatched) {
+      const fsTs = Date.parse(String(fsMatched.updatedAt ?? fsMatched.createdAt ?? '')) || 0;
+      const ramTs = Date.parse(String(ramMatched.updatedAt ?? ramMatched.createdAt ?? '')) || 0;
+      const newer = fsTs >= ramTs ? fsMatched : ramMatched;
+      const older = fsTs >= ramTs ? ramMatched : fsMatched;
+      const newerPhoto = String(newer.photoDownloadURL ?? newer.photoUrl ?? '').trim();
+      const olderPhoto = String(older.photoDownloadURL ?? older.photoUrl ?? '').trim();
+      matched = {
+        ...older,
+        ...newer,
+        photoDownloadURL: isSafeRemoteHttpsUrl(newerPhoto)
+          ? newerPhoto
+          : isSafeRemoteHttpsUrl(olderPhoto)
+          ? olderPhoto
+          : undefined,
+        photoUrl: isSafeRemoteHttpsUrl(newerPhoto)
+          ? newerPhoto
+          : isSafeRemoteHttpsUrl(olderPhoto)
+          ? olderPhoto
+          : undefined,
+        photoStoragePath: newer.photoStoragePath || older.photoStoragePath,
+      };
+    } else if (fsMatched) {
+      matched = fsMatched;
+    }
+
+    if (isTombstonedInFs || !matched || matched.deletedAt || matched.isArchived) {
+      return fail(res, 'Customer ID record not found or archived.', 404);
+    }
+
+    const customerId = String(matched.customerId || rawId).trim();
+    const rawPhoto = String(matched.photoDownloadURL ?? matched.photoUrl ?? '').trim();
+    const safePhotoUrl = isSafeRemoteHttpsUrl(rawPhoto)
+      ? rawPhoto
+      : typeof matched.photoStoragePath === 'string' &&
+        isSafeRelativeStoragePath(matched.photoStoragePath, new Set(['customers']))
+      ? buildPrivateStorageFileUrl(matched.photoStoragePath)
+      : null;
+    const verificationStatus = String(matched.verificationStatus || 'Unverified').trim();
+    const mobileOtpVerifiedAt =
+      typeof matched.mobileOtpVerifiedAt === 'string' && matched.mobileOtpVerifiedAt.trim()
+        ? matched.mobileOtpVerifiedAt.trim()
+        : null;
+    const verificationBadge = resolvePublicVerificationBadge(
+      verificationStatus,
+      mobileOtpVerifiedAt
+    );
+
+    const photoNicVerified = Boolean(
+      (matched as { photoNicVerified?: boolean }).photoNicVerified ?? safePhotoUrl
+    );
+    const photoNicVerifiedAt =
+      typeof (matched as { photoNicVerifiedAt?: unknown }).photoNicVerifiedAt === 'string' &&
+      String((matched as { photoNicVerifiedAt?: string }).photoNicVerifiedAt).trim()
+        ? String((matched as { photoNicVerifiedAt?: string }).photoNicVerifiedAt).trim()
+        : photoNicVerified
+        ? String(matched.updatedAt || matched.createdAt || '').trim() || null
+        : null;
+
+    return ok(
+      res,
+      {
+        customerId,
+        referenceNo: String(
+          matched.referenceNo || `MCR-${customerId.replace(/^MCC-/, '')}`
+        ).trim(),
+        fullName: String(matched.fullName || matched.name || 'Customer').trim(),
+        fatherOrHusbandName: String(matched.fatherOrHusbandName || '').trim(),
+        maskedMobile: maskPublicMobile(matched.mobile ?? matched.phone),
+        village: String(matched.village || '').trim(),
+        district: String(matched.district || '').trim(),
+        pinCode: String(matched.pinCode || '').trim(),
+        addressDisplay: buildPublicAddressDisplay(matched),
+        issuedDate: String(matched.createdAt || '').trim(),
+        accountStatus: String(matched.status || 'Active').trim(),
+        verificationStatus,
+        verificationBadge,
+        mobileOtpVerifiedAt,
+        photoUrl: safePhotoUrl,
+        photoNicVerified,
+        photoNicVerifiedAt,
+      },
+      'Customer verification record fetched.'
+    );
+  }));
+
+  app.get('/api/erp/customers', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'customers', 'VIEW');
+    if (!actor) return;
+
+    const search = String(req.query.q ?? '').trim().toLowerCase();
+    const status = String(req.query.status ?? '').trim();
+    const segment = String(req.query.segment ?? '').trim();
+    const includeDeleted = String(req.query.includeDeleted ?? '') === 'true';
+
+    const filtered = erp.customers.filter((c) => {
+      const archived = Boolean(c.deletedAt || c.isArchived);
+      if (!includeDeleted && archived) return false;
+      if (status && c.status !== status) return false;
+      if (segment && c.segment !== segment) return false;
+      if (search) {
+        const hay = [
+          c.customerId,
+          c.fullName,
+          c.fatherOrHusbandName,
+          c.mobile,
+          c.whatsapp,
+          c.village,
+          c.email,
+          c.panNumber ?? '',
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+
+    const data = filtered.map((c) => {
+      const sanitized = erp.sanitizePublicCustomer(c);
+      const custApps = erp.applications.filter(
+        (a) => a.customerId === c.customerId && !a.archivedAt
+      );
+      const custPayments = erp.payments.filter(
+        (p) => p.customerId === c.customerId && p.verificationStatus === 'Confirmed'
+      );
+      const totalBilled = round2(
+        custApps
+          .filter((a) => a.status !== 'Cancelled')
+          .reduce((acc, a) => {
+            const sub = a.subtotalAmount ?? a.serviceSnapshot.customerChargeSnapshot;
+            const disc = Math.min(sub, Math.max(0, Number(a.discountAmount ?? 0) || 0));
+            return acc + Math.max(0, sub - disc);
+          }, 0)
+      );
+      const totalPaid = round2(custPayments.reduce((acc, p) => acc + p.amount, 0));
+      return {
+        ...sanitized,
+        name: sanitized.fullName,
+        pan: sanitized.panNumber ?? '',
+        aadhaar: sanitized.aadhaarMasked ?? '',
+        totalBusiness: totalPaid,
+        isArchived: Boolean(c.deletedAt || c.isArchived),
+        stats: {
+          applicationCount: custApps.length,
+          activeApplications: custApps.filter(
+            (a) => !['Completed', 'Cancelled', 'Rejected'].includes(a.status)
+          ).length,
+          totalPaid,
+          pendingBalance: round2(Math.max(0, totalBilled - totalPaid)),
+        },
+      };
+    });
+
+    return ok(res, data);
+  });
+
+  app.get('/api/erp/customers/:customerId', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'customers', 'VIEW');
+    if (!actor) return;
+
+    const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
+    if (!customer) return fail(res, 'Customer not found.', 404);
+
+    const custApps = erp.applications
+      .filter((a) => a.customerId === customer.customerId && (canAccessApplication(actor, a)))
+      .map((a) => enrichApplication(a, true));
+    const custDocs = erp.documents
+      .filter((d) => d.customerId === customer.customerId && !d.deletedAt)
+      .map((d) => erp.sanitizePublicDocument(d));
+    const custPayments = erp.payments.filter((p) => p.customerId === customer.customerId);
+    const custRefunds = erp.refunds.filter((r) => r.customerId === customer.customerId);
+    const custDeliveries = erp.deliveries.filter((d) => d.customerId === customer.customerId);
+    const custFollowUps = erp.followUps.filter((f) =>
+      custApps.some((a) => a.applicationNo === f.applicationNo)
+    );
+    const custNotifs = erp.notifications.filter((n) => n.customerId === customer.customerId);
+    const totalBilled = round2(
+      custApps.reduce((s, a) => s + Number(a.financialSummary?.netPayable ?? a.financialSummary?.serviceCharge ?? 0), 0)
+    );
+    const totalPaid = round2(
+      custPayments
+        .filter((p) => p.verificationStatus === 'Confirmed')
+        .reduce((s, p) => s + Number(p.amount || 0), 0)
+    );
+    const balanceDue = round2(Math.max(0, totalBilled - totalPaid));
+    const uniqueVisitDates = new Set(
+      custApps.map((a) => String(a.submissionDate || a.createdAt || '').slice(0, 10)).filter(Boolean)
+    );
+
+    return ok(res, {
+      customer: erp.sanitizePublicCustomer(customer),
+      applications: custApps,
+      documents: custDocs,
+      payments: custPayments,
+      refunds: custRefunds,
+      deliveries: custDeliveries,
+      followUps: custFollowUps,
+      notifications: custNotifs,
+      summary: {
+        totalVisits: uniqueVisitDates.size,
+        totalApplications: custApps.length,
+        totalBilled,
+        totalPaid,
+        balanceDue,
+      },
+    });
+  });
+
+  app.post('/api/erp/customers/reserve-id', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'customers', 'ADD');
+    if (!actor) return;
+
+    const b = req.body ?? {};
+    const errors: Record<string, string[]> = {};
+    const fullName = sanitizeText(String(b.fullName ?? ''));
+    const rawMobile = String(b.mobile ?? '').trim();
+    const village = sanitizeText(String(b.village ?? ''));
+    const mobileCheck = validateCustomerMobileValue(rawMobile);
+    if (fullName && fullName.length < 2) errors.fullName = ['Customer full name must be at least 2 characters.'];
+    if (rawMobile && !mobileCheck.valid) errors.mobile = [mobileCheck.message || 'Valid 10-digit mobile number is required.'];
+    if (village && village.length < 2) errors.village = ['Village / Locality is required.'];
+
+    const rawAadhaar = b.aadhaarNumber ? String(b.aadhaarNumber).replace(/[\s-]/g, '') : '';
+    if (rawAadhaar && !/^\d{12}$/.test(rawAadhaar)) {
+      errors.aadhaarNumber = ['Aadhaar must be exactly 12 digits.'];
+    }
+    const rawPin = b.pinCode !== undefined ? String(b.pinCode).trim() : '';
+    if (rawPin && !/^\d{6}$/.test(rawPin)) {
+      errors.pinCode = ['PIN Code must be exactly 6 digits.'];
+    }
+    const rawPan = (b.panNumber ?? b.pan) ? String(b.panNumber ?? b.pan).trim().toUpperCase() : '';
+    if (rawPan && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(rawPan)) {
+      errors.panNumber = ['PAN must follow standard format AAAAA9999A.'];
+    }
+    if (Object.keys(errors).length > 0) {
+      return fail(res, 'Customer validation failed.', 422, errors);
+    }
+
+    if (rawMobile) {
+      const normMob = normalizePhone(mobileCheck.normalized);
+      const dupMob = erp.customers.find(
+        (c) => !c.deletedAt && normalizePhone(c.mobile) === normMob
+      );
+      const dupAadhaar = rawAadhaar
+        ? erp.customers.find((c) => {
+            if (c.deletedAt || !c.aadhaarEncrypted) return false;
+            try {
+              return decryptSensitiveField(c.aadhaarEncrypted) === rawAadhaar;
+            } catch {
+              return false;
+            }
+          })
+        : undefined;
+
+      if ((dupMob || dupAadhaar) && !b.overrideDuplicateReason) {
+        return fail(
+          res,
+          `Potential duplicate customer detected (${dupMob ? dupMob.customerId + ' matches mobile' : dupAadhaar!.customerId + ' matches Aadhaar'}). Provide authorized override reason to create anyway.`,
+          409
+        );
+      }
+      if (
+        (dupMob || dupAadhaar) &&
+        b.overrideDuplicateReason &&
+        !securityStore.hasPermission(actor, 'customers', 'EDIT') &&
+        !securityStore.isMasterAdminUser(actor)
+      ) {
+        return fail(res, 'Forbidden: Missing customers.EDIT permission to authorize duplicate Customer override.', 403);
+      }
+    }
+
+    const minSequence = Math.max(0, Math.floor(Number(b.minSequence) || 0));
+    if (minSequence > 0) {
+      p3.docSequence.seed('CUSTOMER', 'MCC', p3.docSequence.getCurrentFinancialYear(), minSequence);
+    }
+
+    const customerId = await p3.docSequence.allocateNext('CUSTOMER', 'MCC');
+    reservedCustomerIds.add(customerId);
+    const referenceNo = `MCR-${customerId.replace(/^MCC-/, '')}`;
+    return ok(res, { customerId, referenceNo }, `Reserved Customer ID ${customerId}.`);
+  }));
+
+  app.post('/api/erp/customers', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'customers', 'ADD');
+    if (!actor) return;
+
+    const b = req.body ?? {};
+    const errors: Record<string, string[]> = {};
+    const fullName = sanitizeText(String(b.fullName ?? ''));
+    const rawMobile = String(b.mobile ?? '').trim();
+    const mobileCheck = validateCustomerMobileValue(rawMobile);
+    const mobile = mobileCheck.valid ? mobileCheck.normalized : sanitizeText(rawMobile);
+    const village = sanitizeText(String(b.village ?? ''));
+    if (fullName.length < 2) errors.fullName = ['Customer full name is required.'];
+    if (!mobileCheck.valid) errors.mobile = [mobileCheck.message || 'Valid 10-digit mobile number is required.'];
+    if (village.length < 2) errors.village = ['Village / Locality is required.'];
+
+    const rawWhatsapp = b.whatsapp !== undefined && b.whatsapp !== null ? String(b.whatsapp).trim() : '';
+    if (rawWhatsapp) {
+      const waCheck = validateCustomerMobileValue(rawWhatsapp);
+      if (!waCheck.valid) {
+        errors.whatsapp = ['WhatsApp number must be exactly 10 digits.'];
+      }
+    }
+
+    let aadhaarEncrypted: string | undefined;
+    let aadhaarLast4: string | undefined;
+    const rawAadhaar = b.aadhaarNumber ? String(b.aadhaarNumber).replace(/[\s-]/g, '') : '';
+    if (rawAadhaar) {
+      if (!/^\d{12}$/.test(rawAadhaar)) {
+        errors.aadhaarNumber = ['Aadhaar must be exactly 12 digits.'];
+      } else {
+        aadhaarEncrypted = encryptSensitiveField(rawAadhaar);
+        aadhaarLast4 = rawAadhaar.slice(-4);
+      }
+    }
+
+    const rawPin = b.pinCode !== undefined && b.pinCode !== null ? String(b.pinCode).trim() : '';
+    if (rawPin && !/^\d{6}$/.test(rawPin)) {
+      errors.pinCode = ['PIN Code must be exactly 6 digits.'];
+    }
+
+    const rawPan = (b.panNumber ?? b.pan) ? sanitizeText(String(b.panNumber ?? b.pan).toUpperCase()) : '';
+    if (rawPan && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(rawPan)) {
+      errors.panNumber = ['PAN must follow standard format AAAAA9999A (e.g., ABCDE1234F).'];
+    }
+
+    const requestedReservedId =
+      typeof b.reservedCustomerId === 'string' ? b.reservedCustomerId.trim() : '';
+    const rawPhotoUrlInput = String(b.photoDownloadURL ?? b.photoUrl ?? '').trim();
+    const rawPhotoStoragePathInput = String(b.photoStoragePath ?? '').trim();
+    const rawPhotoStoragePath = rawPhotoStoragePathInput ? sanitizeText(rawPhotoStoragePathInput).slice(0, 300) : '';
+    if (rawPhotoStoragePathInput && !isSafeRelativeStoragePath(rawPhotoStoragePathInput, new Set(['customers']))) {
+      errors.photoStoragePath = ['Photograph storage path must be a valid path inside customers/ without traversal sequences.'];
+    } else if (rawPhotoStoragePathInput) {
+      const pathOwner = rawPhotoStoragePathInput.split('/')[1] || '';
+      if (
+        pathOwner !== 'temp' &&
+        ((requestedReservedId && pathOwner !== requestedReservedId) ||
+          (!requestedReservedId && erp.customers.some((c) => c.customerId === pathOwner)))
+      ) {
+        return fail(res, 'Forbidden: photoStoragePath belongs to another customer record.', 403);
+      }
+    }
+    if (rawPhotoUrlInput && !isSafeRemoteHttpsUrl(rawPhotoUrlInput)) {
+      errors.photoDownloadURL = [
+        'Photograph URL must be an authenticated backend storage path (/api/erp/storage/files/...) or valid HTTPS URL. Inline Base64 is not allowed for new registrations.',
+      ];
+    } else if (rawPhotoUrlInput) {
+      const privPath = extractStoragePathFromPrivateUrl(rawPhotoUrlInput);
+      if (privPath) {
+        const privOwner = privPath.split('/')[1] || '';
+        if (
+          privOwner !== 'temp' &&
+          ((requestedReservedId && privOwner !== requestedReservedId) ||
+            (!requestedReservedId && erp.customers.some((c) => c.customerId === privOwner)))
+        ) {
+          return fail(res, 'Forbidden: photoUrl cannot reference another customer folder.', 403);
+        }
+      }
+    }
+    const rawPhotoUrl =
+      rawPhotoUrlInput ||
+      (rawPhotoStoragePath && !errors.photoStoragePath ? buildPrivateStorageFileUrl(rawPhotoStoragePath) : '');
+
+    if (Object.keys(errors).length > 0) {
+      return fail(res, 'Customer validation failed.', 422, errors);
+    }
+
+    const normMob = normalizePhone(mobile);
+    const rawReferralCode = String(
+      b.referredByCode ?? b.referralCodeUsed ?? b.referredBy ?? ''
+    ).trim();
+
+    const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+    const prevCustomersLen = erp.customers.length;
+    let allocatedReserved = false;
+    let allocatedCustomerId = '';
+
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: 'erp:customers:create',
+        actorUserId: actor.userId,
+        lockKey: 'erp:customers:create',
+        run: async () => {
+          // Duplicate Mobile & Aadhaar Check inside serialized lock (prevents concurrent duplicate creation)
+          const dupMob = erp.customers.find(
+            (c) => !c.deletedAt && normalizePhone(c.mobile) === normMob
+          );
+          const dupAadhaar = aadhaarLast4
+            ? erp.customers.find((c) => {
+                if (c.deletedAt || !c.aadhaarEncrypted) return false;
+                try {
+                  return decryptSensitiveField(c.aadhaarEncrypted) === rawAadhaar;
+                } catch {
+                  return false;
+                }
+              })
+            : undefined;
+
+          if ((dupMob || dupAadhaar) && !b.overrideDuplicateReason) {
+            throw new HttpValidationError(
+              `Potential duplicate customer detected (${dupMob ? dupMob.customerId + ' matches mobile' : dupAadhaar!.customerId + ' matches Aadhaar'}). Provide authorized override reason to create anyway.`,
+              409
+            );
+          }
+
+          if (
+            (dupMob || dupAadhaar) &&
+            b.overrideDuplicateReason &&
+            !securityStore.hasPermission(actor, 'customers', 'EDIT') &&
+            !securityStore.isMasterAdminUser(actor)
+          ) {
+            throw new HttpValidationError(
+              'Forbidden: Missing customers.EDIT permission to authorize duplicate Customer override.',
+              403
+            );
+          }
+
+          const referralCheck = validateAndBindReferralForNewCustomer({
+            erp,
+            referredByCode: rawReferralCode,
+            mobile,
+            email: sanitizeText(String(b.email ?? '')),
+            aadhaarLast4,
+            candidateCustomerId: requestedReservedId || undefined,
+          });
+          if (!referralCheck.valid) {
+            throw new HttpValidationError(referralCheck.error || 'Invalid referral code.', 422);
+          }
+
+          const isWellFormedCustomerId = /^MCC-\d{4}-\d{2}-\d{6}$/.test(requestedReservedId);
+          let customerId: string;
+          if (
+            requestedReservedId &&
+            (reservedCustomerIds.has(requestedReservedId) || isWellFormedCustomerId) &&
+            !erp.customers.some((c) => c.customerId === requestedReservedId)
+          ) {
+            reservedCustomerIds.delete(requestedReservedId);
+            allocatedReserved = true;
+            customerId = requestedReservedId;
+            const seqMatch = /^MCC-(\d{4}-\d{2})-(\d{6})$/.exec(customerId);
+            if (seqMatch) {
+              p3.docSequence.seed('CUSTOMER', 'MCC', seqMatch[1], Number(seqMatch[2]));
+            }
+          } else {
+            customerId = await p3.docSequence.allocateNext('CUSTOMER', 'MCC');
+          }
+          allocatedCustomerId = customerId;
+
+          const referenceNo = sanitizeText(
+            String(b.referenceNo || `MCR-${customerId.replace(/^MCC-/, '')}`)
+          ).slice(0, 64);
+
+          const now = new Date().toISOString();
+          const presentAddress = sanitizeText(String(b.presentAddress ?? `${village}, ${b.district || 'Murshidabad'}`));
+          const sameAsPresent = b.sameAsPresent !== false;
+          const permanentAddress = sameAsPresent
+            ? presentAddress
+            : sanitizeText(String(b.permanentAddress ?? presentAddress));
+
+          const hasExplicitConsents = Array.isArray(b.consents);
+          const requestedConsents = hasExplicitConsents ? b.consents : [];
+          const consents = DEFAULT_CONSENT_DEFINITIONS.map((def) => {
+            const matched = requestedConsents.find((rc: { category?: string }) => rc?.category === def.category);
+            const granted = hasExplicitConsents ? Boolean(matched?.granted) : true;
+            return {
+              category: def.category,
+              label: def.label,
+              granted,
+              recordedAt: granted ? now : null,
+              recordedBy: actor.userId,
+              verificationMethod: (granted ? matched?.verificationMethod || 'Digital Signature' : 'Not Set') as
+                | 'Digital Signature'
+                | 'Printed Signed Form'
+                | 'OTP Confirmed'
+                | 'Not Set',
+            };
+          });
+
+          const allowedSegments = ['Regular', 'General', 'VIP', 'Individual', 'Corporate', 'Government'];
+          const resolvedSegment = (
+            allowedSegments.includes(String(b.segment)) ? String(b.segment) : 'Regular'
+          ) as ErpCustomer['segment'];
+
+          const normalizedWa = rawWhatsapp ? validateCustomerMobileValue(rawWhatsapp).normalized : mobile;
+
+          const newCustomer: ErpCustomer = {
+            id: erp.nextNumericId('customer'),
+            customerId,
+            referenceNo,
+            fullName,
+            fatherOrHusbandName: sanitizeText(String(b.fatherOrHusbandName ?? '')),
+            dob: sanitizeText(String(b.dob ?? '')),
+            gender: (['Male', 'Female', 'Other'].includes(String(b.gender)) ? b.gender : 'Male') as ErpCustomer['gender'],
+            mobile,
+            whatsapp: normalizedWa || mobile,
+            email: sanitizeText(String(b.email ?? '')),
+            aadhaarEncrypted,
+            aadhaarLast4,
+            panNumber: rawPan || undefined,
+            voterId: b.voterId ? sanitizeText(String(b.voterId).toUpperCase()) : undefined,
+            village,
+            postOffice: sanitizeText(String(b.postOffice ?? '')),
+            policeStation: sanitizeText(String(b.policeStation ?? '')),
+            district: sanitizeText(String(b.district ?? 'Murshidabad')),
+            country: sanitizeText(String(b.country ?? 'India')) || 'India',
+            pinCode: rawPin,
+            presentAddress,
+            permanentAddress,
+            sameAsPresent,
+            photoStoragePath: rawPhotoStoragePath || undefined,
+            photoDownloadURL: rawPhotoUrl || undefined,
+            photoUrl: rawPhotoUrl || undefined,
+            photoNicVerified: Boolean(b.photoNicVerified ?? Boolean(rawPhotoUrl)),
+            photoNicVerifiedAt:
+              typeof b.photoNicVerifiedAt === 'string' && b.photoNicVerifiedAt.trim()
+                ? sanitizeText(String(b.photoNicVerifiedAt)).slice(0, 64)
+                : rawPhotoUrl || b.photoNicVerified
+                ? now
+                : null,
+            photoNicVerifiedBy:
+              typeof b.photoNicVerifiedBy === 'string' && b.photoNicVerifiedBy.trim()
+                ? sanitizeText(String(b.photoNicVerifiedBy)).slice(0, 64)
+                : rawPhotoUrl || b.photoNicVerified
+                ? actor.userId
+                : null,
+            segment: resolvedSegment,
+            crmTag: resolvedSegment === 'VIP' ? 'VIP' : 'New',
+            status: 'Active',
+            verificationStatus: consents.every((c) => c.category === 'PROMOTIONAL_CONSENT' || c.granted)
+              ? 'Consent Verified'
+              : 'Unverified',
+            mobileOtpVerifiedAt: null,
+            consents,
+            consentHistory: [],
+            contactHistory: [],
+            notesAndFollowUps: [],
+            statusHistory: [],
+            referralCode: generateCustomerReferralCode(customerId),
+            referredByCustomerId: referralCheck.referrer?.customerId ?? null,
+            referralCodeUsed: referralCheck.referralCodeUsed ?? null,
+            referredAt: referralCheck.referrer ? now : null,
+            referralLocked: Boolean(referralCheck.referrer),
+            isArchived: false,
+            deletedAt: null,
+            createdBy: actor.userId,
+            createdAt: now,
+            updatedAt: now,
+          };
+
+          erp.customers.unshift(newCustomer);
+          await commitRecordRevision({
+            req,
+            collection: 'erp_customers',
+            docId: newCustomer.customerId,
+            record: newCustomer as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          await assertRequiredAdminFirestoreWrite('erp_customers/create', () =>
+            syncErpCustomerToFirebase(newCustomer)
+          );
+
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: b.overrideDuplicateReason ? 'CREATE_CUSTOMER_DUPLICATE_OVERRIDE' : 'CREATE_CUSTOMER',
+            newValue: newCustomer.customerId,
+            reason: b.overrideDuplicateReason ? sanitizeText(String(b.overrideDuplicateReason)) : 'Customer registered',
+            ipAddress: getIp(req),
+          });
+
+          const sanitizedNew = erp.sanitizePublicCustomer(newCustomer);
+          return {
+            customerId: newCustomer.customerId,
+            payload: {
+              ...sanitizedNew,
+              name: sanitizedNew.fullName,
+              pan: sanitizedNew.panNumber ?? '',
+              aadhaar: sanitizedNew.aadhaarMasked ?? '',
+              totalBusiness: 0,
+              isArchived: false,
+            },
+          };
+        },
+      });
+      if (duplicate) {
+        return ok(res, result.payload, `Customer ${result.customerId} already registered (idempotent replay).`, 200);
+      }
+      return ok(res, result.payload, `Customer ${result.customerId} registered.`, 201);
+    } catch (err) {
+      if (erp.customers.length > prevCustomersLen && allocatedCustomerId) {
+        erp.customers = erp.customers.filter((c) => c.customerId !== allocatedCustomerId);
+      }
+      if (allocatedReserved && requestedReservedId) {
+        reservedCustomerIds.add(requestedReservedId);
+      }
+      p3.docSequence.restoreState(prevDocSeqState);
+      throw err;
+    }
+  }));
+
+  app.put('/api/erp/customers/:customerId', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'customers', 'EDIT');
+    if (!actor) return;
+
+    const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
+    if (!customer) return fail(res, 'Customer not found.', 404);
+
+    const b = req.body ?? {};
+    // Enforce permanent referral immutability once registered/locked
+    const attemptedRefOwner =
+      b.referredByCustomerId !== undefined
+        ? String(b.referredByCustomerId ?? '').trim()
+        : undefined;
+    const attemptedRefCode =
+      b.referredByCode !== undefined
+        ? String(b.referredByCode ?? '').trim()
+        : b.referralCodeUsed !== undefined
+          ? String(b.referralCodeUsed ?? '').trim()
+          : undefined;
+    if (
+      (attemptedRefOwner !== undefined &&
+        attemptedRefOwner !== String(customer.referredByCustomerId ?? '')) ||
+      (attemptedRefCode !== undefined &&
+        attemptedRefCode !== String(customer.referralCodeUsed ?? '')) ||
+      b.referralLocked === false
+    ) {
+      return fail(
+        res,
+        'Forbidden: Customer referral attribution is permanently locked after registration and cannot be manually altered.',
+        403
+      );
+    }
+
+    const errors: Record<string, string[]> = {};
+    if (typeof b.pinCode === 'string' && b.pinCode.trim() && !/^\d{6}$/.test(b.pinCode.trim())) {
+      errors.pinCode = ['PIN Code must be exactly 6 digits.'];
+    }
+    if (typeof b.mobile === 'string' && b.mobile.trim() && !/^\d{10}$/.test(b.mobile.trim())) {
+      errors.mobile = ['Mobile number must be exactly 10 digits.'];
+    }
+    if (typeof b.whatsapp === 'string' && b.whatsapp.trim() && !/^\d{10}$/.test(b.whatsapp.trim())) {
+      errors.whatsapp = ['WhatsApp number must be exactly 10 digits.'];
+    }
+    if (typeof b.panNumber === 'string' || typeof b.pan === 'string') {
+      const nextPan = sanitizeText(String(b.panNumber ?? b.pan ?? '').toUpperCase());
+      if (nextPan && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(nextPan)) {
+        errors.panNumber = ['PAN must follow standard format AAAAA9999A.'];
+      }
+    }
+    const nextPhotoUrl =
+      typeof b.photoDownloadURL === 'string'
+        ? b.photoDownloadURL.trim()
+        : typeof b.photoUrl === 'string'
+        ? b.photoUrl.trim()
+        : undefined;
+    const isPreservedLegacyBase64 =
+      Boolean(nextPhotoUrl) &&
+      isValidLegacyBase64ImageDataUrl(nextPhotoUrl) &&
+      (nextPhotoUrl === customer.photoDownloadURL || nextPhotoUrl === customer.photoUrl);
+    if (nextPhotoUrl) {
+      const privatePath = extractStoragePathFromPrivateUrl(nextPhotoUrl);
+      if (privatePath) {
+        const privOwner = privatePath.split('/')[1] || '';
+        if (privOwner !== 'temp' && privOwner !== customer.customerId) {
+          return fail(res, 'Forbidden: photoUrl cannot reference another customer folder.', 403);
+        }
+      } else if (!isSafeRemoteHttpsUrl(nextPhotoUrl) && !isPreservedLegacyBase64) {
+        errors.photoDownloadURL = [
+          'Photograph URL must be an authenticated backend storage path (/api/erp/storage/files/...) or valid HTTPS URL.',
+        ];
+      }
+    }
+    if (Object.keys(errors).length > 0) {
+      return fail(res, 'Customer validation failed.', 422, errors);
+    }
+
+    return withOperationLock(`erp:customers:update:${customer.customerId}`, async () => {
+      const prevCustomerSnap = structuredClone(customer);
+
+      if (typeof b.mobile === 'string' && b.mobile.trim()) {
+        const nextMob = sanitizeText(b.mobile.trim());
+        if (nextMob !== customer.mobile) {
+          customer.contactHistory.unshift({
+            id: customer.contactHistory.length + 1,
+            field: 'mobile',
+            oldValue: customer.mobile,
+            newValue: nextMob,
+            verifiedByOtp: false,
+            adminOverrideReason: 'Updated via Edit Profile form by ' + actor.role,
+            changedBy: actor.userId,
+            changedAt: new Date().toISOString(),
+          });
+          customer.mobile = nextMob;
+        }
+      }
+      if (typeof b.whatsapp === 'string') {
+        const nextWa = sanitizeText(b.whatsapp.trim());
+        if (nextWa && nextWa !== customer.whatsapp) {
+          customer.contactHistory.unshift({
+            id: customer.contactHistory.length + 1,
+            field: 'whatsapp',
+            oldValue: customer.whatsapp,
+            newValue: nextWa,
+            verifiedByOtp: false,
+            adminOverrideReason: 'Updated via Edit Profile form by ' + actor.role,
+            changedBy: actor.userId,
+            changedAt: new Date().toISOString(),
+          });
+          customer.whatsapp = nextWa;
+        }
+      }
+
+      if (typeof b.fullName === 'string' && b.fullName.trim().length >= 2) {
+        customer.fullName = sanitizeText(b.fullName);
+      }
+      if (typeof b.fatherOrHusbandName === 'string') {
+        customer.fatherOrHusbandName = sanitizeText(b.fatherOrHusbandName);
+      }
+      if (typeof b.dob === 'string') customer.dob = sanitizeText(b.dob);
+      if (['Male', 'Female', 'Other'].includes(String(b.gender))) customer.gender = b.gender;
+      if (typeof b.email === 'string') customer.email = sanitizeText(b.email);
+      if (typeof b.village === 'string' && b.village.trim()) customer.village = sanitizeText(b.village);
+      if (typeof b.postOffice === 'string') customer.postOffice = sanitizeText(b.postOffice);
+      if (typeof b.policeStation === 'string') customer.policeStation = sanitizeText(b.policeStation);
+      if (typeof b.district === 'string') customer.district = sanitizeText(b.district);
+      if (typeof b.country === 'string') customer.country = sanitizeText(b.country) || 'India';
+      if (typeof b.pinCode === 'string') customer.pinCode = sanitizeText(b.pinCode.trim());
+      if (typeof b.presentAddress === 'string') customer.presentAddress = sanitizeText(b.presentAddress);
+      if (typeof b.sameAsPresent === 'boolean') customer.sameAsPresent = b.sameAsPresent;
+      if (typeof b.permanentAddress === 'string') {
+        customer.permanentAddress = customer.sameAsPresent
+          ? customer.presentAddress
+          : sanitizeText(b.permanentAddress);
+      }
+      if (typeof b.panNumber === 'string' || typeof b.pan === 'string') {
+        const nextPan = sanitizeText(String(b.panNumber ?? b.pan ?? '').toUpperCase());
+        customer.panNumber = nextPan || undefined;
+      }
+      if (typeof b.photoStoragePath === 'string') {
+        const rawNextPath = b.photoStoragePath.trim();
+        if (rawNextPath) {
+          if (!isSafeRelativeStoragePath(rawNextPath, new Set(['customers']))) {
+            return fail(res, 'Invalid photoStoragePath: must be a safe path inside customers/ without traversal.', 422);
+          }
+          const pathOwnerSeg = rawNextPath.split('/')[1] || '';
+          if (pathOwnerSeg !== 'temp' && pathOwnerSeg !== customer.customerId) {
+            return fail(res, 'Forbidden: photoStoragePath cannot reference another customer folder.', 403);
+          }
+          customer.photoStoragePath = sanitizeText(rawNextPath).slice(0, 300);
+          if (!nextPhotoUrl) {
+            const derived = buildPrivateStorageFileUrl(customer.photoStoragePath);
+            customer.photoDownloadURL = derived;
+            customer.photoUrl = derived;
+            customer.photoNicVerified = true;
+            customer.photoNicVerifiedAt = customer.photoNicVerifiedAt || new Date().toISOString();
+            customer.photoNicVerifiedBy = customer.photoNicVerifiedBy || actor.userId;
+          }
+        } else if (b.clearPhoto === true) {
+          customer.photoStoragePath = undefined;
+        }
+      }
+      if (nextPhotoUrl !== undefined) {
+        if (nextPhotoUrl) {
+          customer.photoDownloadURL = nextPhotoUrl;
+          customer.photoUrl = nextPhotoUrl;
+          customer.photoNicVerified = true;
+          customer.photoNicVerifiedAt =
+            typeof b.photoNicVerifiedAt === 'string' && b.photoNicVerifiedAt.trim()
+              ? sanitizeText(String(b.photoNicVerifiedAt)).slice(0, 64)
+              : new Date().toISOString();
+          customer.photoNicVerifiedBy =
+            typeof b.photoNicVerifiedBy === 'string' && b.photoNicVerifiedBy.trim()
+              ? sanitizeText(String(b.photoNicVerifiedBy)).slice(0, 64)
+              : actor.userId;
+        } else if (b.clearPhoto === true) {
+          customer.photoDownloadURL = undefined;
+          customer.photoUrl = undefined;
+        }
+      }
+      if (b.photoNicVerified === true) {
+        customer.photoNicVerified = true;
+        customer.photoNicVerifiedAt =
+          customer.photoNicVerifiedAt ||
+          (typeof b.photoNicVerifiedAt === 'string' && b.photoNicVerifiedAt.trim()
+            ? sanitizeText(String(b.photoNicVerifiedAt)).slice(0, 64)
+            : new Date().toISOString());
+        customer.photoNicVerifiedBy = customer.photoNicVerifiedBy || actor.userId;
+      } else if (b.photoNicVerified === false && b.clearPhoto === true && !customer.photoDownloadURL && !customer.photoUrl) {
+        customer.photoNicVerified = false;
+        customer.photoNicVerifiedAt = null;
+        customer.photoNicVerifiedBy = null;
+      }
+      if (['Regular', 'General', 'VIP', 'Individual', 'Corporate', 'Government'].includes(String(b.segment))) {
+        customer.segment = b.segment;
+        if (b.segment === 'VIP') customer.crmTag = 'VIP';
+      }
+      if (typeof b.crmTag === 'string') customer.crmTag = b.crmTag;
+
+      if (['Active', 'Inactive', 'Blocked'].includes(String(b.status)) && b.status !== customer.status) {
+        customer.statusHistory.unshift({
+          previousStatus: customer.status,
+          newStatus: b.status,
+          changedBy: actor.userId,
+          reason: sanitizeText(String(b.statusReason ?? 'Status updated by operator')),
+          changedAt: new Date().toISOString(),
+        });
+        customer.status = b.status;
+      }
+
+      customer.updatedAt = new Date().toISOString();
+      try {
+        await commitRecordRevision({
+          req,
+          collection: 'erp_customers',
+          docId: customer.customerId,
+          record: customer as unknown as Record<string, unknown>,
+          actorUserId: actor.userId,
+        });
+        await assertRequiredAdminFirestoreWrite('erp_customers/update', () =>
+          syncErpCustomerToFirebase(customer)
+        );
+      } catch (err) {
+        Object.assign(customer, prevCustomerSnap);
+        throw err;
+      }
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'UPDATE_CUSTOMER',
+        newValue: customer.customerId,
+        ipAddress: getIp(req),
+      });
+
+      return ok(res, erp.sanitizePublicCustomer(customer), 'Customer profile updated.');
+    });
+  }));
+
+  // Mobile / WhatsApp OTP Verification & Change
+  app.post('/api/erp/customers/:customerId/verify-mobile', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'customers', 'EDIT');
+    if (!actor) return;
+
+    const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
+    if (!customer) return fail(res, 'Customer not found.', 404);
+
+    const { newMobile, newWhatsapp, verificationToken, adminOverrideReason } = req.body ?? {};
+
+    let verifiedByOtp = false;
+    let consumedVerificationToken = '';
+    let prevOtpChallengeSnap: typeof securityStore.otpChallenges extends Map<string, infer V> ? V | undefined : never;
+    if (verificationToken) {
+      const tokenId = String(verificationToken).trim();
+      const cloudOtp = await inspectOtpChallengeInFirebase(tokenId).catch(() => null);
+      if (cloudOtp?.checked && cloudOtp.consumed) {
+        securityStore.otpChallenges.delete(tokenId);
+        return fail(res, 'Mobile verification OTP token has already been used.', 422);
+      }
+      let challenge = securityStore.otpChallenges.get(tokenId);
+      if (cloudOtp?.checked && cloudOtp.challenge) {
+        challenge = { ...cloudOtp.challenge };
+        securityStore.otpChallenges.set(tokenId, challenge);
+      }
+      if (
+        !challenge ||
+        !challenge.verified ||
+        challenge.purpose !== 'MOBILE_VERIFICATION' ||
+        challenge.expiresAt <= Date.now()
+      ) {
+        return fail(res, 'Mobile verification OTP token is invalid or not verified.', 422);
+      }
+      consumedVerificationToken = tokenId;
+      prevOtpChallengeSnap = structuredClone(challenge);
+      verifiedByOtp = true;
+    } else if (
+      !adminOverrideReason ||
+      (!securityStore.isMasterAdminUser(actor) &&
+        !securityStore.hasPermission(actor, 'customers', 'MANAGE'))
+    ) {
+      return fail(
+        res,
+        'OTP verification token is required (only authorized Admin may override with documented reason).',
+        422
+      );
+    }
+
+    const prevCustomerSnap = structuredClone(customer);
+
+    const now = new Date().toISOString();
+    if (newMobile && normalizePhone(newMobile) !== normalizePhone(customer.mobile)) {
+      customer.contactHistory.unshift({
+        id: customer.contactHistory.length + 1,
+        field: 'mobile',
+        oldValue: customer.mobile,
+        newValue: sanitizeText(String(newMobile)),
+        verifiedByOtp,
+        adminOverrideReason: adminOverrideReason ? sanitizeText(String(adminOverrideReason)) : undefined,
+        changedBy: actor.userId,
+        changedAt: now,
+      });
+      customer.mobile = sanitizeText(String(newMobile));
+    }
+    if (newWhatsapp && normalizePhone(newWhatsapp) !== normalizePhone(customer.whatsapp)) {
+      customer.contactHistory.unshift({
+        id: customer.contactHistory.length + 1,
+        field: 'whatsapp',
+        oldValue: customer.whatsapp,
+        newValue: sanitizeText(String(newWhatsapp)),
+        verifiedByOtp,
+        adminOverrideReason: adminOverrideReason ? sanitizeText(String(adminOverrideReason)) : undefined,
+        changedBy: actor.userId,
+        changedAt: now,
+      });
+      customer.whatsapp = sanitizeText(String(newWhatsapp));
+    }
+
+    if (verifiedByOtp) {
+      const lockedCustomer = applyPermanentOtpConsentLockToCustomer(
+        {
+          ...customer,
+          mobileOtpVerifiedAt: customer.mobileOtpVerifiedAt || now,
+        },
+        {
+          actorUserId: actor.userId,
+          verifiedAt: customer.mobileOtpVerifiedAt || now,
+          recordHistory: true,
+        }
+      );
+      customer.mobileOtpVerifiedAt = lockedCustomer.mobileOtpVerifiedAt;
+      customer.verificationStatus = lockedCustomer.verificationStatus;
+      customer.consents = lockedCustomer.consents;
+      customer.consentHistory = lockedCustomer.consentHistory;
+    }
+    customer.updatedAt = now;
+    try {
+      if (consumedVerificationToken) {
+        securityStore.otpChallenges.delete(consumedVerificationToken);
+        await assertRequiredAdminFirestoreWrite(`otp_challenges consume ${consumedVerificationToken}`, () =>
+          consumeOtpChallengeInFirebase(consumedVerificationToken, 422)
+        );
+      }
+      await commitRecordRevision({
+        req,
+        collection: 'erp_customers',
+        docId: customer.customerId,
+        record: customer as unknown as Record<string, unknown>,
+        actorUserId: actor.userId,
+      });
+      await assertRequiredAdminFirestoreWrite('erp_customers/verify_mobile', () =>
+        syncErpCustomerToFirebase(customer)
+      );
+    } catch (err) {
+      Object.assign(customer, prevCustomerSnap);
+      if (consumedVerificationToken && prevOtpChallengeSnap) {
+        securityStore.otpChallenges.set(consumedVerificationToken, prevOtpChallengeSnap);
+      }
+      throw err;
+    }
+
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: verifiedByOtp ? 'CUSTOMER_MOBILE_OTP_VERIFIED' : 'CUSTOMER_CONTACT_ADMIN_OVERRIDE',
+      newValue: `${customer.customerId} -> ${customer.mobile}`,
+      reason: adminOverrideReason ? sanitizeText(String(adminOverrideReason)) : 'OTP verified & all 7 consents permanently locked',
+      ipAddress: getIp(req),
+    });
+
+    return ok(res, erp.sanitizePublicCustomer(customer), 'Customer contact verification recorded.');
+  }));
+
+  // 7 Separate Customer Consent Categories Update
+  app.put('/api/erp/customers/:customerId/consents', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'customers', 'EDIT');
+    if (!actor) return;
+
+    const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
+    if (!customer) return fail(res, 'Customer not found.', 404);
+
+    if (isCustomerOtpConsentLocked(customer)) {
+      const locked = applyPermanentOtpConsentLockToCustomer(customer, {
+        actorUserId: actor.userId,
+      });
+      customer.verificationStatus = locked.verificationStatus;
+      customer.mobileOtpVerifiedAt = locked.mobileOtpVerifiedAt;
+      customer.consents = locked.consents;
+      customer.consentHistory = locked.consentHistory;
+      await assertRequiredAdminFirestoreWrite('erp_customers/consent_lock', () =>
+        syncErpCustomerToFirebase(customer)
+      );
+      return fail(
+        res,
+        'Customer OTP verification & all 7 consents are permanently verified and locked. Locked consents cannot be revoked or modified.',
+        409
+      );
+    }
+
+    const { updates, verificationMethod, notes } = req.body ?? {};
+    if (!Array.isArray(updates) || updates.length === 0) {
+      return fail(res, 'Consent updates array is required.', 422);
+    }
+    const prevCustomerSnap = structuredClone(customer);
+
+    const now = new Date().toISOString();
+    const method = [
+      'Digital Signature',
+      'Printed Signed Form',
+      'OTP Confirmed',
+      'OTP Verified + Digital Signature',
+    ].includes(String(verificationMethod))
+      ? verificationMethod
+      : 'Digital Signature';
+
+    if (!Array.isArray(customer.consents) || customer.consents.length < DEFAULT_CONSENT_DEFINITIONS.length) {
+      customer.consents = DEFAULT_CONSENT_DEFINITIONS.map((def) => {
+        const prev = Array.isArray(customer.consents)
+          ? customer.consents.find((c) => c.category === def.category)
+          : undefined;
+        return (
+          prev ?? {
+            category: def.category,
+            label: def.label,
+            granted: false,
+            recordedAt: null,
+            recordedBy: actor.userId,
+            verificationMethod: 'Not Set',
+          }
+        );
+      });
+    }
+
+    for (const upd of updates) {
+      const cat = upd.category as ConsentCategoryKey;
+      const existing = customer.consents.find((c) => c.category === cat);
+      if (!existing || existing.locked) continue;
+      const newVal = Boolean(upd.granted);
+      if (existing.granted !== newVal) {
+        customer.consentHistory.unshift({
+          id: customer.consentHistory.length + 1,
+          category: cat,
+          previousGranted: existing.granted,
+          newGranted: newVal,
+          actorUserId: actor.userId,
+          method,
+          notes: sanitizeText(String(notes ?? 'Customer consent updated')),
+          recordedAt: now,
+        });
+      }
+      existing.granted = newVal;
+      existing.recordedAt = now;
+      existing.recordedBy = actor.userId;
+      existing.verificationMethod = method;
+    }
+
+    const privacyOk = customer.consents.find((c) => c.category === 'DATA_PRIVACY_CONSENT')?.granted;
+    if (customer.mobileOtpVerifiedAt && privacyOk) {
+      customer.verificationStatus = 'Fully Verified';
+    } else if (privacyOk) {
+      customer.verificationStatus = 'Consent Verified';
+    }
+    customer.updatedAt = now;
+    try {
+      await commitRecordRevision({
+        req,
+        collection: 'erp_customers',
+        docId: customer.customerId,
+        record: customer as unknown as Record<string, unknown>,
+        actorUserId: actor.userId,
+      });
+      await assertRequiredAdminFirestoreWrite('erp_customers/consents', () =>
+        syncErpCustomerToFirebase(customer)
+      );
+    } catch (err) {
+      Object.assign(customer, prevCustomerSnap);
+      throw err;
+    }
+
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'UPDATE_CUSTOMER_CONSENTS',
+      newValue: customer.customerId,
+      reason: sanitizeText(String(notes ?? method)),
+      ipAddress: getIp(req),
+    });
+
+    return ok(res, erp.sanitizePublicCustomer(customer), 'Customer consent preferences saved.');
+  }));
+
+  app.post('/api/erp/customers/:customerId/notes', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'customers', 'EDIT');
+    if (!actor) return;
+
+    const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
+    if (!customer) return fail(res, 'Customer not found.', 404);
+
+    const { type, text, followUpDate, status } = req.body ?? {};
+    if (!text || String(text).trim().length < 2) {
+      return fail(res, 'Note text is required.', 422);
+    }
+
+    const prevCustomerSnap = structuredClone(customer);
+    customer.notesAndFollowUps.unshift({
+      id: customer.notesAndFollowUps.length + 1,
+      type: type === 'FOLLOW_UP' ? 'FOLLOW_UP' : 'INTERNAL_NOTE',
+      text: sanitizeText(String(text)),
+      followUpDate: followUpDate ? sanitizeText(String(followUpDate)) : undefined,
+      status: type === 'FOLLOW_UP' ? status || 'Pending' : undefined,
+      assignedStaffId: actor.userId,
+      authorUserId: actor.userId,
+      createdAt: new Date().toISOString(),
+    });
+    customer.updatedAt = new Date().toISOString();
+    try {
+      await commitRecordRevision({
+        req,
+        collection: 'erp_customers',
+        docId: customer.customerId,
+        record: customer as unknown as Record<string, unknown>,
+        actorUserId: actor.userId,
+      });
+      await assertRequiredAdminFirestoreWrite('erp_customers/notes', () =>
+        syncErpCustomerToFirebase(customer)
+      );
+    } catch (err) {
+      Object.assign(customer, prevCustomerSnap);
+      throw err;
+    }
+
+    return ok(res, erp.sanitizePublicCustomer(customer), 'Customer CRM note added.', 201);
+  }));
+
+  app.get('/api/erp/customers/:customerId/aadhaar', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'customers', 'MANAGE')
+    ) {
+      return fail(res, 'Forbidden: Missing customers.MANAGE permission to decrypt customer Aadhaar numbers.', 403);
+    }
+    const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
+    if (!customer || !customer.aadhaarEncrypted) {
+      return fail(res, 'No Aadhaar stored for this customer.', 404);
+    }
+    const plain = decryptSensitiveField(customer.aadhaarEncrypted);
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'AUTHORIZED_CUSTOMER_AADHAAR_DECRYPT',
+      newValue: customer.customerId,
+      reason: 'Authorized Admin verification (number omitted from logs)',
+      ipAddress: getIp(req),
+    });
+    return ok(res, {
+      customerId: customer.customerId,
+      aadhaarFormatted: `${plain.slice(0, 4)}-${plain.slice(4, 8)}-${plain.slice(8, 12)}`,
+    });
+  });
+
+  app.post('/api/erp/customers/:customerId/soft-delete', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'customers', 'DELETE');
+    if (!actor) return;
+    const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
+    if (!customer) return fail(res, 'Customer not found.', 404);
+    const prevCustomerSnap = structuredClone(customer);
+    customer.isArchived = true;
+    customer.deletedAt = new Date().toISOString();
+    customer.deletedBy = actor.userId;
+    customer.updatedAt = customer.deletedAt;
+    try {
+      await commitRecordRevision({
+        req,
+        collection: 'erp_customers',
+        docId: customer.customerId,
+        record: customer as unknown as Record<string, unknown>,
+        actorUserId: actor.userId,
+      });
+      await assertRequiredAdminFirestoreWrite('erp_customers/soft_delete', () =>
+        syncErpCustomerToFirebase(customer)
+      );
+    } catch (err) {
+      Object.assign(customer, prevCustomerSnap);
+      throw err;
+    }
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'SOFT_DELETE_CUSTOMER',
+      newValue: customer.customerId,
+      reason: sanitizeText(String(req.body?.reason ?? 'Archived by Admin')),
+      ipAddress: getIp(req),
+    });
+    return ok(res, { archived: true, customerId: customer.customerId }, 'Customer archived (soft deleted).');
+  }));
+
+  app.post('/api/erp/customers/:customerId/restore', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'customers', 'DELETE');
+    if (!actor) return;
+    const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
+    if (!customer) return fail(res, 'Customer not found.', 404);
+    const prevCustomerSnap = structuredClone(customer);
+    customer.isArchived = false;
+    customer.deletedAt = null;
+    customer.deletedBy = null;
+    customer.updatedAt = new Date().toISOString();
+    try {
+      await commitRecordRevision({
+        req,
+        collection: 'erp_customers',
+        docId: customer.customerId,
+        record: customer as unknown as Record<string, unknown>,
+        actorUserId: actor.userId,
+      });
+      await assertRequiredAdminFirestoreWrite('erp_customers/restore', () =>
+        syncErpCustomerToFirebase(customer)
+      );
+    } catch (err) {
+      Object.assign(customer, prevCustomerSnap);
+      throw err;
+    }
+    return ok(res, erp.sanitizePublicCustomer(customer), 'Customer restored from archive.');
+  }));
+
+  app.delete('/api/erp/customers/:customerId', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'customers', 'DELETE');
+    if (!actor) return;
+    if (
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'customers', 'MANAGE')
+    ) {
+      return fail(res, 'Forbidden: Missing customers.MANAGE permission to permanently delete customers.', 403);
+    }
+    const customerId = decodeURIComponent(req.params.customerId);
+    const idx = erp.customers.findIndex((c) => c.customerId === customerId);
+    if (idx === -1) return fail(res, 'Customer not found.', 404);
+
+    const hasActiveApps = erp.applications.some(
+      (a) => a.customerId === customerId && !a.archivedAt
+    );
+    const hasConfirmedPayments = erp.payments.some(
+      (p) => p.customerId === customerId && p.verificationStatus === 'Confirmed'
+    );
+    if (hasActiveApps || hasConfirmedPayments) {
+      return fail(
+        res,
+        'Cannot permanently delete customer with active applications or confirmed financial payments. Archive the customer or linked applications first.',
+        409
+      );
+    }
+
+    const removed = erp.customers.splice(idx, 1)[0];
+    const prevApps = erp.applications;
+    const prevDocs = erp.documents;
+    erp.deletedCustomerIds.add(removed.customerId);
+    // Clean up archived-only linked drafts if any
+    erp.applications = erp.applications.filter((a) => a.customerId !== removed.customerId);
+    erp.documents = erp.documents.filter((d) => d.customerId !== removed.customerId);
+    try {
+      await assertRequiredAdminFirestoreWrite('erp_customers/delete', () =>
+        deleteErpCustomerFromFirebaseAdmin(removed.customerId)
+      );
+    } catch (err) {
+      erp.customers.splice(idx, 0, removed);
+      erp.deletedCustomerIds.delete(removed.customerId);
+      erp.applications = prevApps;
+      erp.documents = prevDocs;
+      throw err;
+    }
+
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'DELETE_CUSTOMER_PERMANENT',
+      newValue: removed.customerId,
+      reason: sanitizeText(String(req.body?.reason ?? 'Permanently deleted by Admin')),
+      ipAddress: getIp(req),
+    });
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      eventType: 'CUSTOMER_DELETED',
+      result: 'SUCCESS',
+      ipAddress: getIp(req),
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary: `Permanently deleted customer ${removed.customerId} (${removed.fullName}).`,
+    });
+    return ok(
+      res,
+      { deleted: true, customerId: removed.customerId },
+      `Customer ${removed.customerId} deleted permanently.`
+    );
+  }));
+
+  app.get('/api/erp/tombstones', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const canView =
+      securityStore.hasPermission(actor, 'services', 'VIEW') ||
+      securityStore.hasPermission(actor, 'customers', 'VIEW');
+    if (!canView) {
+      return fail(res, 'Forbidden: Missing customers.VIEW or services.VIEW permission.', 403);
+    }
+    return ok(res, erp.getTombstones());
+  });
+
+  // Idempotent customer rehydration across serverless cold starts or multi-instance requests
+  app.post('/api/erp/customers/sync', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const canSyncCustomers =
+      actor.role !== 'CUSTOMER' &&
+      (securityStore.hasPermission(actor, 'customers', 'ADD') ||
+        securityStore.hasPermission(actor, 'customers', 'EDIT'));
+    if (!canSyncCustomers) {
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: 'UNAUTHORIZED_ACCESS',
+        result: 'BLOCKED',
+        ipAddress: getIp(req),
+        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+        summary: `Blocked ${actor.role} ${actor.userId} from syncing customers without ADD/EDIT permission.`,
+      });
+      return fail(res, 'Forbidden: customers.ADD or customers.EDIT permission required to sync customers.', 403);
+    }
+
+    return withOperationLock('erp:customers:sync', async () => {
+    const rawList = Array.isArray(req.body?.customers) ? req.body.customers.slice(0, 500) : [];
+    const canEditExisting = securityStore.hasPermission(actor, 'customers', 'EDIT');
+    const prevCustomersSnap = structuredClone(erp.customers);
+    const prevDeletedIds = new Set(erp.deletedCustomerIds);
+    const skippedTombstonedIds: string[] = [];
+    const syncedRecords: ErpCustomer[] = [];
+    const allowedSegments = new Set(['Regular', 'General', 'VIP', 'Individual', 'Corporate', 'Government']);
+    const allowedStatuses = new Set(['Active', 'Inactive', 'Blocked']);
+    const allowedGenders = new Set(['Male', 'Female', 'Other']);
+
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const raw = item as Record<string, unknown>;
+      const customerId = sanitizeText(String(raw.customerId ?? '')).slice(0, 64);
+      if (!/^[A-Za-z0-9_-]{4,64}$/.test(customerId)) continue;
+
+      const allowUntombstone =
+        raw.allowUntombstone === true &&
+        (securityStore.isMasterAdminUser(actor) ||
+          securityStore.hasPermission(actor, 'customers', 'EDIT'));
+      if (erp.deletedCustomerIds.has(customerId)) {
+        if (allowUntombstone) {
+          erp.deletedCustomerIds.delete(customerId);
+        } else {
+          skippedTombstonedIds.push(customerId);
+          continue;
+        }
+      }
+
+      const fullName = sanitizeText(String(raw.fullName ?? raw.name ?? '')).slice(0, 120);
+      const mobileCheck = validateCustomerMobileValue(raw.mobile);
+      if (fullName.length < 2 || !mobileCheck.valid) continue;
+
+      const existing = erp.customers.find((c) => c.customerId === customerId);
+      const now = new Date().toISOString();
+      const rawPin = raw.pinCode ? String(raw.pinCode).trim() : '';
+      const safePin = /^\d{6}$/.test(rawPin) ? rawPin : '';
+      const rawPan = (raw.panNumber ?? raw.pan) ? sanitizeText(String(raw.panNumber ?? raw.pan).toUpperCase()) : '';
+      const safePan = /^[A-Z]{5}[0-9]{4}[A-Z]$/.test(rawPan) ? rawPan : undefined;
+      const rawMasked = String(raw.aadhaarMasked ?? raw.aadhaar ?? '').trim();
+      const maskedMatch = /(\d{4})$/.exec(rawMasked.replace(/\D/g, ''));
+      const aadhaarLast4 = maskedMatch ? maskedMatch[1] : undefined;
+      const rawPhotoUrl = String(raw.photoDownloadURL ?? raw.photoUrl ?? '').trim();
+      const rawPhotoPath = typeof raw.photoStoragePath === 'string' ? raw.photoStoragePath.trim() : '';
+      const photoPathOwnerSeg = rawPhotoPath ? rawPhotoPath.split('/')[1] || '' : '';
+      const safePhotoPath =
+        rawPhotoPath &&
+        isSafeRelativeStoragePath(rawPhotoPath, new Set(['customers'])) &&
+        (photoPathOwnerSeg === 'temp' || photoPathOwnerSeg === customerId)
+          ? sanitizeText(rawPhotoPath).slice(0, 300)
+          : undefined;
+      const safePhotoUrl = isSafeCustomerPhotoUrl(rawPhotoUrl, { allowLegacyBase64: true })
+        ? rawPhotoUrl
+        : safePhotoPath
+        ? buildPrivateStorageFileUrl(safePhotoPath)
+        : undefined;
+      const deletedAt =
+        typeof raw.deletedAt === 'string' && raw.deletedAt.trim().length > 0
+          ? raw.deletedAt.trim()
+          : null;
+      const isArchived = Boolean(raw.isArchived || deletedAt);
+      const segment = (allowedSegments.has(String(raw.segment))
+        ? String(raw.segment)
+        : 'Regular') as ErpCustomer['segment'];
+      const rawStatusLower = String(raw.status ?? '').trim().toLowerCase();
+      const status = (
+        rawStatusLower === 'inactive'
+          ? 'Inactive'
+          : rawStatusLower === 'blocked'
+            ? 'Blocked'
+            : 'Active'
+      ) as ErpCustomer['status'];
+      const gender = (allowedGenders.has(String(raw.gender))
+        ? String(raw.gender)
+        : 'Male') as ErpCustomer['gender'];
+
+      const rawConsents = Array.isArray(raw.consents) ? raw.consents : [];
+      const consents = DEFAULT_CONSENT_DEFINITIONS.map((def) => {
+        const matched = rawConsents.find(
+          (rc: unknown) =>
+            rc && typeof rc === 'object' && (rc as { category?: string }).category === def.category
+        ) as
+          | {
+              granted?: boolean;
+              recordedAt?: string | null;
+              recordedBy?: string;
+              verificationMethod?: string;
+              locked?: boolean;
+              lockedAt?: string | null;
+            }
+          | undefined;
+        const granted = matched ? Boolean(matched.granted) : true;
+        return {
+          category: def.category,
+          label: def.label,
+          granted,
+          recordedAt: matched?.recordedAt ?? (granted ? now : null),
+          recordedBy: matched?.recordedBy || actor.userId,
+          verificationMethod: ([
+            'Digital Signature',
+            'Printed Signed Form',
+            'OTP Confirmed',
+            'OTP Verified + Digital Signature',
+            'Not Set',
+          ].includes(String(matched?.verificationMethod))
+            ? matched!.verificationMethod
+            : granted
+            ? 'Digital Signature'
+            : 'Not Set') as
+            | 'Digital Signature'
+            | 'Printed Signed Form'
+            | 'OTP Confirmed'
+            | 'OTP Verified + Digital Signature'
+            | 'Not Set',
+          ...(matched?.locked ? { locked: true, lockedAt: matched.lockedAt ?? matched.recordedAt ?? now } : {}),
+        };
+      });
+
+      const referenceNo = sanitizeText(
+        String(raw.referenceNo || `MCR-${customerId.replace(/^MCC-/, '')}`)
+      ).slice(0, 64);
+
+      if (!existing) {
+        const village = sanitizeText(String(raw.village ?? 'Local Area')).slice(0, 120) || 'Local Area';
+        const district = sanitizeText(String(raw.district ?? 'Murshidabad')).slice(0, 120) || 'Murshidabad';
+        const presentAddress = sanitizeText(String(raw.presentAddress ?? `${village}, ${district}`)).slice(0, 300);
+        const sameAsPresent = raw.sameAsPresent !== false;
+        const permanentAddress = sameAsPresent
+          ? presentAddress
+          : sanitizeText(String(raw.permanentAddress ?? presentAddress)).slice(0, 300);
+        const waCheck = raw.whatsapp ? validateCustomerMobileValue(raw.whatsapp) : null;
+
+        const rawCrmTag = sanitizeText(String(raw.crmTag || (segment === 'VIP' ? 'VIP' : 'New')));
+        const crmTag: ErpCustomer['crmTag'] = (
+          [
+            'New',
+            'Regular',
+            'VIP',
+            'Active',
+            'Inactive',
+            'Follow-up Required',
+            'Pending Payment',
+            'Service Completed',
+          ].includes(rawCrmTag)
+            ? rawCrmTag
+            : segment === 'VIP'
+            ? 'VIP'
+            : 'New'
+        ) as ErpCustomer['crmTag'];
+        const rawVerificationStatus = sanitizeText(
+          String(raw.verificationStatus || 'Consent Verified')
+        );
+        const mappedVerificationStatus =
+          rawVerificationStatus === 'OTP Verified' ? 'Fully Verified' : rawVerificationStatus;
+        const verificationStatus: ErpCustomer['verificationStatus'] = (
+          [
+            'Unverified',
+            'Mobile Verified',
+            'Consent Verified',
+            'Fully Verified',
+            'Verification Expired',
+            'Re-verification Required',
+          ].includes(mappedVerificationStatus)
+            ? mappedVerificationStatus
+            : 'Consent Verified'
+        ) as ErpCustomer['verificationStatus'];
+
+        const baseRestoredCustomer: ErpCustomer = {
+          id: erp.nextNumericId('customer'),
+          customerId,
+          referenceNo,
+          fullName,
+          fatherOrHusbandName: sanitizeText(String(raw.fatherOrHusbandName ?? '')).slice(0, 120),
+          dob: sanitizeText(String(raw.dob ?? '')).slice(0, 32),
+          gender,
+          mobile: mobileCheck.normalized,
+          whatsapp: waCheck?.valid ? waCheck.normalized : mobileCheck.normalized,
+          email: sanitizeText(String(raw.email ?? '')).slice(0, 160),
+          aadhaarLast4,
+          panNumber: safePan,
+          voterId: raw.voterId ? sanitizeText(String(raw.voterId).toUpperCase()).slice(0, 32) : undefined,
+          village,
+          postOffice: sanitizeText(String(raw.postOffice ?? '')).slice(0, 120),
+          policeStation: sanitizeText(String(raw.policeStation ?? '')).slice(0, 120),
+          district,
+          pinCode: safePin,
+          presentAddress,
+          permanentAddress,
+          sameAsPresent,
+          photoStoragePath: safePhotoPath,
+          photoDownloadURL: safePhotoUrl,
+          photoUrl: safePhotoUrl,
+          photoNicVerified:
+            typeof raw.photoNicVerified === 'boolean'
+              ? raw.photoNicVerified
+              : Boolean(safePhotoUrl),
+          photoNicVerifiedAt:
+            typeof raw.photoNicVerifiedAt === 'string' && raw.photoNicVerifiedAt.trim()
+              ? raw.photoNicVerifiedAt.trim()
+              : safePhotoUrl
+              ? typeof raw.updatedAt === 'string' && raw.updatedAt
+                ? raw.updatedAt
+                : now
+              : null,
+          photoNicVerifiedBy:
+            typeof raw.photoNicVerifiedBy === 'string' && raw.photoNicVerifiedBy.trim()
+              ? raw.photoNicVerifiedBy.trim()
+              : safePhotoUrl
+              ? sanitizeText(String(raw.createdBy || actor.userId)).slice(0, 64)
+              : null,
+          mergedIntoCustomerId:
+            typeof raw.mergedIntoCustomerId === 'string' && raw.mergedIntoCustomerId.trim()
+              ? raw.mergedIntoCustomerId.trim()
+              : null,
+          mergedAt:
+            typeof raw.mergedAt === 'string' && raw.mergedAt.trim() ? raw.mergedAt.trim() : null,
+          mergedFromCustomerIds: Array.isArray(raw.mergedFromCustomerIds)
+            ? raw.mergedFromCustomerIds.map((x) => String(x)).filter(Boolean)
+            : [],
+          segment,
+          crmTag,
+          status,
+          verificationStatus,
+          mobileOtpVerifiedAt:
+            typeof raw.mobileOtpVerifiedAt === 'string' && raw.mobileOtpVerifiedAt.trim().length > 0
+              ? raw.mobileOtpVerifiedAt
+              : null,
+          consents,
+          consentHistory: Array.isArray(raw.consentHistory)
+            ? (raw.consentHistory as ErpCustomer['consentHistory']).slice(0, 100)
+            : [],
+          contactHistory: Array.isArray(raw.contactHistory)
+            ? (raw.contactHistory as ErpCustomer['contactHistory']).slice(0, 50)
+            : [],
+          notesAndFollowUps: Array.isArray(raw.notesAndFollowUps)
+            ? (raw.notesAndFollowUps as ErpCustomer['notesAndFollowUps']).slice(0, 100)
+            : [],
+          statusHistory: Array.isArray(raw.statusHistory)
+            ? (raw.statusHistory as ErpCustomer['statusHistory']).slice(0, 50)
+            : [],
+          isArchived,
+          deletedAt,
+          deletedBy: typeof raw.deletedBy === 'string' ? raw.deletedBy : null,
+          createdBy: sanitizeText(String(raw.createdBy || actor.userId)).slice(0, 64),
+          createdAt:
+            typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : now,
+          updatedAt:
+            typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : now,
+        };
+        const restoredCustomer = isCustomerOtpConsentLocked(baseRestoredCustomer)
+          ? applyPermanentOtpConsentLockToCustomer(baseRestoredCustomer, {
+              actorUserId: baseRestoredCustomer.createdBy,
+            })
+          : baseRestoredCustomer;
+        erp.customers.unshift(restoredCustomer);
+        erp.seedCustomerSequenceFromId(customerId);
+        syncedRecords.push(restoredCustomer);
+      } else if (canEditExisting) {
+        const incomingTime = Date.parse(String(raw.updatedAt || raw.createdAt || '')) || 0;
+        const existingTime = Date.parse(existing.updatedAt || existing.createdAt || '') || 0;
+        const existingLocked = isCustomerOtpConsentLocked(existing);
+        const incomingLocked = isCustomerOtpConsentLocked({
+          verificationStatus: String(raw.verificationStatus || '') as ErpCustomer['verificationStatus'],
+          mobileOtpVerifiedAt: typeof raw.mobileOtpVerifiedAt === 'string' ? raw.mobileOtpVerifiedAt : null,
+          consents,
+        });
+        let changed = false;
+
+        if (incomingTime > existingTime) {
+          existing.fullName = fullName;
+          existing.referenceNo = existing.referenceNo || referenceNo;
+          if (safePhotoPath && !existing.photoStoragePath) existing.photoStoragePath = safePhotoPath;
+          if (safePhotoUrl && !existing.photoDownloadURL) {
+            existing.photoDownloadURL = safePhotoUrl;
+            existing.photoUrl = safePhotoUrl;
+          }
+          existing.segment = segment;
+          existing.status = status;
+          existing.isArchived = isArchived;
+          existing.deletedAt = deletedAt;
+          existing.updatedAt = String(raw.updatedAt);
+          if (!existingLocked && !incomingLocked && rawConsents.length > 0) {
+            existing.consents = consents;
+            const privacyOk = existing.consents.find((c) => c.category === 'DATA_PRIVACY_CONSENT')?.granted;
+            existing.verificationStatus = privacyOk ? 'Consent Verified' : 'Unverified';
+          }
+          changed = true;
+        }
+
+        if (existingLocked || incomingLocked) {
+          const verifiedAt =
+            existing.mobileOtpVerifiedAt ||
+            (typeof raw.mobileOtpVerifiedAt === 'string' && raw.mobileOtpVerifiedAt.trim().length > 0
+              ? raw.mobileOtpVerifiedAt
+              : undefined) ||
+            now;
+          const lockedCustomer = applyPermanentOtpConsentLockToCustomer(
+            {
+              ...existing,
+              mobileOtpVerifiedAt: verifiedAt,
+              consents: incomingLocked && !existingLocked ? consents : existing.consents,
+              consentHistory:
+                Array.isArray(raw.consentHistory) && raw.consentHistory.length > existing.consentHistory.length
+                  ? (raw.consentHistory as ErpCustomer['consentHistory']).slice(0, 100)
+                  : existing.consentHistory,
+              contactHistory:
+                Array.isArray(raw.contactHistory) && raw.contactHistory.length > existing.contactHistory.length
+                  ? (raw.contactHistory as ErpCustomer['contactHistory']).slice(0, 50)
+                  : existing.contactHistory,
+            },
+            { actorUserId: actor.userId, verifiedAt }
+          );
+          existing.mobileOtpVerifiedAt = lockedCustomer.mobileOtpVerifiedAt;
+          existing.verificationStatus = lockedCustomer.verificationStatus;
+          existing.consents = lockedCustomer.consents;
+          existing.consentHistory = lockedCustomer.consentHistory;
+          existing.contactHistory = lockedCustomer.contactHistory;
+          changed = true;
+        }
+
+        if (changed) {
+          syncedRecords.push(existing);
+        }
+      }
+    }
+
+    try {
+      for (const rec of syncedRecords) {
+        await commitRecordRevision({
+          req,
+          collection: 'erp_customers',
+          docId: rec.customerId,
+          record: rec as unknown as Record<string, unknown>,
+          actorUserId: actor.userId,
+          requireExpectedIfExisting: false,
+        });
+        await assertRequiredAdminFirestoreWrite('erp_customers/sync', () =>
+          syncErpCustomerToFirebase(rec)
+        );
+      }
+    } catch (err) {
+      erp.customers = prevCustomersSnap;
+      erp.deletedCustomerIds = prevDeletedIds;
+      throw err;
+    }
+
+    if (syncedRecords.length > 0) {
+      erp.customers.sort((a, b) => {
+        const aTime = Date.parse(a.createdAt || '') || 0;
+        const bTime = Date.parse(b.createdAt || '') || 0;
+        if (bTime !== aTime) return bTime - aTime;
+        return (b.id || 0) - (a.id || 0);
+      });
+    }
+
+    return ok(
+      res,
+      {
+        syncedCount: syncedRecords.length,
+        skippedTombstonedIds,
+        customers: syncedRecords.map((c) => erp.sanitizePublicCustomer(c)),
+      },
+      `Synchronized ${syncedRecords.length} customer record(s).`
+    );
+    });
+  }));
+
+  // Non-destructive Verified Customer Recovery endpoint (untombstones verified IDs & restores missing customers from active applications)
+  app.post('/api/erp/customers/recover-verified', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'customers', 'VIEW');
+    if (!actor) return;
+    if (
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'customers', 'EDIT')
+    ) {
+      return fail(res, 'Forbidden: Missing customers.EDIT permission to recover verified customer records.', 403);
+    }
+
+    return withOperationLock('erp:customers:recover-verified', async () => {
+    const requestedIds = Array.isArray(req.body?.customerIds)
+      ? req.body.customerIds
+          .map((id: unknown) => sanitizeText(String(id ?? '')).slice(0, 64))
+          .filter((id: string) => /^[A-Za-z0-9_-]{4,64}$/.test(id))
+      : [];
+
+    const prevCustomersSnap = structuredClone(erp.customers);
+    const prevDeletedIds = new Set(erp.deletedCustomerIds);
+    const touchedCustomers: ErpCustomer[] = [];
+
+    let untombstonedCount = 0;
+    for (const cid of requestedIds) {
+      if (erp.deletedCustomerIds.delete(cid)) {
+        untombstonedCount += 1;
+      }
+    }
+
+    let unarchivedCount = 0;
+    for (const c of erp.customers) {
+      const isVerified =
+        Boolean(c.mobileOtpVerifiedAt) ||
+        c.verificationStatus === 'Fully Verified' ||
+        c.verificationStatus === 'Consent Verified' ||
+        c.photoNicVerified === true;
+      if (isVerified && (c.isArchived || c.deletedAt) && requestedIds.includes(c.customerId)) {
+        c.isArchived = false;
+        c.deletedAt = null;
+        c.deletedBy = null;
+        c.status = c.status === 'Blocked' ? 'Blocked' : 'Active';
+        c.updatedAt = new Date().toISOString();
+        unarchivedCount += 1;
+        touchedCustomers.push(c);
+      }
+    }
+
+    let reconstructedFromAppsCount = 0;
+    const knownIds = new Set(erp.customers.map((c) => c.customerId));
+    for (const appItem of erp.applications) {
+      if (appItem.archivedAt || !appItem.customerId || knownIds.has(appItem.customerId)) continue;
+      const snap = appItem.customerSnapshot;
+      if (!snap?.fullName || !snap?.mobile) continue;
+      const mobileCheck = validateCustomerMobileValue(snap.mobile);
+      if (!mobileCheck.valid) continue;
+      erp.deletedCustomerIds.delete(appItem.customerId);
+      const now = new Date().toISOString();
+      const restored: ErpCustomer = {
+        id: erp.nextNumericId('customer'),
+        customerId: appItem.customerId,
+        referenceNo: `MCR-${appItem.customerId.replace(/^MCC-/, '')}`,
+        fullName: sanitizeText(snap.fullName).slice(0, 120),
+        fatherOrHusbandName: sanitizeText(snap.fatherOrHusbandName || '').slice(0, 120),
+        dob: sanitizeText(snap.dob || '').slice(0, 32),
+        gender: snap.gender === 'Female' || snap.gender === 'Other' ? snap.gender : 'Male',
+        mobile: mobileCheck.normalized,
+        whatsapp: mobileCheck.normalized,
+        email: '',
+        village: sanitizeText(snap.village || 'Local Area').slice(0, 120) || 'Local Area',
+        postOffice: '',
+        policeStation: '',
+        district: 'Murshidabad',
+        pinCode: '',
+        presentAddress: sanitizeText(snap.presentAddress || snap.village || '').slice(0, 300),
+        permanentAddress: sanitizeText(snap.presentAddress || snap.village || '').slice(0, 300),
+        sameAsPresent: true,
+        segment: 'Regular',
+        crmTag: 'Active',
+        status: 'Active',
+        verificationStatus: 'Consent Verified',
+        mobileOtpVerifiedAt: null,
+        consents: DEFAULT_CONSENT_DEFINITIONS.map((def) => ({
+          category: def.category,
+          label: def.label,
+          granted: true,
+          recordedAt: appItem.createdAt || now,
+          recordedBy: actor.userId,
+          verificationMethod: 'Digital Signature',
+        })),
+        consentHistory: [],
+        contactHistory: [],
+        notesAndFollowUps: [],
+        statusHistory: [],
+        isArchived: false,
+        deletedAt: null,
+        deletedBy: null,
+        createdBy: appItem.createdBy || actor.userId,
+        createdAt: appItem.createdAt || now,
+        updatedAt: now,
+      };
+      erp.customers.unshift(restored);
+      erp.seedCustomerSequenceFromId(restored.customerId);
+      knownIds.add(restored.customerId);
+      reconstructedFromAppsCount += 1;
+      touchedCustomers.push(restored);
+    }
+
+    try {
+      for (const rec of touchedCustomers) {
+        await commitRecordRevision({
+          req,
+          collection: 'erp_customers',
+          docId: rec.customerId,
+          record: rec as unknown as Record<string, unknown>,
+          actorUserId: actor.userId,
+          requireExpectedIfExisting: false,
+        });
+        await assertRequiredAdminFirestoreWrite('erp_customers/recover_verified', () =>
+          syncErpCustomerToFirebase(rec)
+        );
+      }
+    } catch (err) {
+      erp.customers = prevCustomersSnap;
+      erp.deletedCustomerIds = prevDeletedIds;
+      throw err;
+    }
+
+    if (untombstonedCount > 0 || unarchivedCount > 0 || reconstructedFromAppsCount > 0) {
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'RECOVER_VERIFIED_CUSTOMERS',
+        newValue: `untombstoned=${untombstonedCount}, unarchived=${unarchivedCount}, reconstructed=${reconstructedFromAppsCount}`,
+        reason: 'Authorized verified customer recovery',
+        ipAddress: getIp(req),
+      });
+    }
+
+    return ok(
+      res,
+      {
+        untombstonedCount,
+        unarchivedCount,
+        reconstructedFromAppsCount,
+        totalCustomers: erp.customers.filter((c) => !c.isArchived && !c.deletedAt).length,
+        customers: erp.customers
+          .filter((c) => !c.isArchived && !c.deletedAt)
+          .map((c) => erp.sanitizePublicCustomer(c)),
+      },
+      'Verified customer recovery completed.'
+    );
+    });
+  }));
+
+  // Admin Customer Merge (supports multi-record merge, surviving field resolution, and CSC + ERP relinking)
+  app.post('/api/erp/customers/merge', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'customers', 'EDIT');
+    if (!actor) return;
+    const {
+      primaryCustomerId,
+      duplicateCustomerId,
+      duplicateCustomerIds,
+      resolvedFields,
+      reason,
+    } = req.body ?? {};
+
+    const rawDuplicateIds: string[] = Array.isArray(duplicateCustomerIds)
+      ? duplicateCustomerIds.map((id: unknown) => String(id || '').trim()).filter(Boolean)
+      : duplicateCustomerId
+      ? [String(duplicateCustomerId).trim()]
+      : [];
+    const uniqueDupIds = Array.from(new Set(rawDuplicateIds)).filter(
+      (id) => id !== primaryCustomerId
+    );
+
+    if (!primaryCustomerId || uniqueDupIds.length === 0) {
+      return fail(
+        res,
+        'Distinct primaryCustomerId and at least one duplicateCustomerId are required.',
+        422
+      );
+    }
+
+    const { duplicate: idempReplay, result: mergeResult } = await executeIdempotentMutation({
+      req,
+      res,
+      scope: `erp:customers:merge:${primaryCustomerId}`,
+      actorUserId: actor.userId,
+      lockKey: `erp:customers:merge:${primaryCustomerId}`,
+      run: async () => {
+        const primary = erp.customers.find(
+          (c) => c.customerId === primaryCustomerId && !c.deletedAt && !c.isArchived
+        );
+        if (!primary) {
+          throw new HttpValidationError('Primary registered customer must exist and not be archived.', 404);
+        }
+
+        const duplicates = uniqueDupIds
+          .map((id) => erp.customers.find((c) => c.customerId === id && !c.deletedAt && !c.isArchived))
+          .filter((c): c is ErpCustomer => Boolean(c));
+
+        if (duplicates.length !== uniqueDupIds.length) {
+          throw new HttpValidationError('All selected duplicate customers must exist and not be archived.', 404);
+        }
+
+        const prevPrimary = structuredClone(primary);
+        const prevDups = duplicates.map((d) => structuredClone(d));
+        const prevApps = structuredClone(erp.applications);
+        const prevPayments = structuredClone(erp.payments);
+        const prevDocs = structuredClone(erp.documents);
+        const prevRefunds = structuredClone(erp.refunds);
+        const prevDeliveries = structuredClone(erp.deliveries);
+        const prevCscSnap = cscStore ? structuredClone(cscStore.exportSnapshot()) : null;
+
+        try {
+          const now = new Date().toISOString();
+          if (resolvedFields && typeof resolvedFields === 'object') {
+            const rf = resolvedFields as Record<string, unknown>;
+            if (typeof rf.fullName === 'string' && rf.fullName.trim().length >= 2) {
+              primary.fullName = sanitizeText(rf.fullName);
+            }
+            if (typeof rf.mobile === 'string' && rf.mobile.trim()) {
+              const mobCheck = validateCustomerMobileValue(rf.mobile.trim());
+              if (mobCheck.valid) primary.mobile = mobCheck.normalized;
+            }
+            if (typeof rf.whatsapp === 'string' && rf.whatsapp.trim()) {
+              const waCheck = validateCustomerMobileValue(rf.whatsapp.trim());
+              if (waCheck.valid) primary.whatsapp = waCheck.normalized;
+            }
+            if (typeof rf.village === 'string' && rf.village.trim()) {
+              primary.village = sanitizeText(rf.village);
+            }
+            if (typeof rf.presentAddress === 'string' && rf.presentAddress.trim()) {
+              primary.presentAddress = sanitizeText(rf.presentAddress);
+              if (primary.sameAsPresent) primary.permanentAddress = primary.presentAddress;
+            }
+            if (typeof rf.pinCode === 'string' && /^\d{6}$/.test(rf.pinCode.trim())) {
+              primary.pinCode = rf.pinCode.trim();
+            }
+            if (typeof rf.district === 'string' && rf.district.trim()) {
+              primary.district = sanitizeText(rf.district);
+            }
+            if (
+              ['Regular', 'General', 'VIP', 'Individual', 'Corporate', 'Government'].includes(
+                String(rf.segment)
+              )
+            ) {
+              primary.segment = rf.segment as ErpCustomer['segment'];
+            }
+            if (
+              typeof rf.photoDownloadURL === 'string' &&
+              isSafeCustomerPhotoUrl(rf.photoDownloadURL.trim(), { allowLegacyBase64: true })
+            ) {
+              primary.photoDownloadURL = rf.photoDownloadURL.trim();
+              primary.photoUrl = rf.photoDownloadURL.trim();
+            }
+            if (typeof rf.photoStoragePath === 'string' && rf.photoStoragePath.trim()) {
+              const mergePhotoPath = rf.photoStoragePath.trim();
+              if (!isSafeRelativeStoragePath(mergePhotoPath, new Set(['customers']))) {
+                throw new HttpValidationError(
+                  'Invalid photoStoragePath: must be a safe path inside customers/ without traversal.',
+                  422
+                );
+              }
+              const allowedMergeOwners = new Set([
+                'temp',
+                primary.customerId,
+                ...duplicates.map((d) => d.customerId),
+              ]);
+              const mergeOwnerSeg = mergePhotoPath.split('/')[1] || '';
+              if (!allowedMergeOwners.has(mergeOwnerSeg)) {
+                throw new HttpValidationError(
+                  'Forbidden: photoStoragePath cannot reference another customer folder.',
+                  403
+                );
+              }
+              primary.photoStoragePath = sanitizeText(mergePhotoPath).slice(0, 300);
+            }
+          }
+
+          for (const dup of duplicates) {
+            if (!primary.photoDownloadURL && dup.photoDownloadURL) {
+              primary.photoDownloadURL = dup.photoDownloadURL;
+              primary.photoUrl = dup.photoUrl || dup.photoDownloadURL;
+              primary.photoStoragePath = primary.photoStoragePath || dup.photoStoragePath;
+            }
+            if (dup.photoNicVerified && !primary.photoNicVerified) {
+              primary.photoNicVerified = true;
+              primary.photoNicVerifiedAt = dup.photoNicVerifiedAt || now;
+              primary.photoNicVerifiedBy = dup.photoNicVerifiedBy || actor.userId;
+            }
+          }
+
+          let movedApps = 0;
+          let movedPayments = 0;
+          let movedCscOrders = 0;
+          let movedPvcOrders = 0;
+          let movedGrievances = 0;
+
+          for (const duplicate of duplicates) {
+            for (const a of erp.applications) {
+              if (a.customerId === duplicate.customerId) {
+                a.customerId = primary.customerId;
+                a.customerSnapshot.customerId = primary.customerId;
+                a.customerSnapshot.fullName = primary.fullName;
+                a.customerSnapshot.mobile = primary.mobile;
+                movedApps += 1;
+              }
+            }
+            for (const p of erp.payments) {
+              if (p.customerId === duplicate.customerId) {
+                p.customerId = primary.customerId;
+                p.customerName = primary.fullName;
+                movedPayments += 1;
+              }
+            }
+            for (const d of erp.documents) {
+              if (d.customerId === duplicate.customerId) d.customerId = primary.customerId;
+            }
+            for (const r of erp.refunds) {
+              if (r.customerId === duplicate.customerId) r.customerId = primary.customerId;
+            }
+            for (const del of erp.deliveries) {
+              if (del.customerId === duplicate.customerId) del.customerId = primary.customerId;
+            }
+            if (cscStore) {
+              const cscCounts = cscStore.relinkCustomer(
+                duplicate.customerId,
+                primary.customerId,
+                primary.fullName
+              );
+              movedCscOrders += cscCounts.relinkedCscOrders;
+              movedPvcOrders += cscCounts.relinkedPvcOrders;
+              movedGrievances += cscCounts.relinkedGrievances;
+            }
+
+            if (duplicate.status !== 'Inactive') {
+              duplicate.statusHistory.unshift({
+                previousStatus: duplicate.status,
+                newStatus: 'Inactive',
+                changedBy: actor.userId,
+                reason: sanitizeText(String(reason ?? `Merged into ${primary.customerId}`)),
+                changedAt: now,
+              });
+            }
+            duplicate.mergedIntoCustomerId = primary.customerId;
+            duplicate.mergedAt = now;
+            duplicate.status = 'Inactive';
+            duplicate.isArchived = false;
+            duplicate.deletedAt = null;
+            duplicate.updatedAt = now;
+
+            await commitRecordRevision({
+              req,
+              collection: 'erp_customers',
+              docId: duplicate.customerId,
+              record: duplicate as unknown as Record<string, unknown>,
+              actorUserId: actor.userId,
+              requireExpectedIfExisting: false,
+            });
+            await assertRequiredAdminFirestoreWrite('erp_customers/merge_duplicate', () =>
+              syncErpCustomerToFirebase(duplicate)
+            );
+          }
+
+          primary.mergedFromCustomerIds = Array.from(
+            new Set([...(primary.mergedFromCustomerIds ?? []), ...duplicates.map((d) => d.customerId)])
+          );
+          primary.updatedAt = now;
+
+          await commitRecordRevision({
+            req,
+            collection: 'erp_customers',
+            docId: primary.customerId,
+            record: primary as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+          });
+          await assertRequiredAdminFirestoreWrite('erp_customers/merge_primary', () =>
+            syncErpCustomerToFirebase(primary)
+          );
+
+          const mergeReason = sanitizeText(
+            String(
+              reason ??
+                `Merged ${duplicates.map((d) => d.customerId).join(', ')} (${movedApps} app(s), ${movedPvcOrders} PVC order(s), ${movedCscOrders} order(s)) into ${primary.customerId}`
+            )
+          );
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: 'MERGE_CUSTOMERS',
+            previousValue: duplicates.map((d) => d.customerId).join(','),
+            newValue: primary.customerId,
+            reason: mergeReason,
+            ipAddress: getIp(req),
+          });
+
+          return {
+            primaryCustomer: erp.sanitizePublicCustomer(primary),
+            mergedDuplicates: duplicates.map((d) => erp.sanitizePublicCustomer(d)),
+            mergedDuplicateId: duplicates[0]?.customerId,
+            mergedDuplicateIds: duplicates.map((d) => d.customerId),
+            relinkedApplicationsCount: movedApps,
+            relinkedCounts: {
+              applications: movedApps,
+              payments: movedPayments,
+              pvcOrders: movedPvcOrders,
+              cscOrders: movedCscOrders,
+              grievances: movedGrievances,
+            },
+          };
+        } catch (err) {
+          Object.assign(primary, prevPrimary);
+          duplicates.forEach((d, idx) => Object.assign(d, prevDups[idx]));
+          erp.applications = prevApps;
+          erp.payments = prevPayments;
+          erp.documents = prevDocs;
+          erp.refunds = prevRefunds;
+          erp.deliveries = prevDeliveries;
+          if (cscStore && prevCscSnap) cscStore.hydrateSnapshot(prevCscSnap);
+          throw err;
+        }
+      },
+    });
+
+    if (idempReplay) {
+      return ok(res, mergeResult, `Merge into ${primaryCustomerId} already completed (idempotent replay).`, 200);
+    }
+    return ok(
+      res,
+      mergeResult,
+      `Merged ${mergeResult.mergedDuplicateIds.length} duplicate customer(s) into ${primaryCustomerId}.`
+    );
+  }));
+
+  // Bulk Customer CSV/Excel Import (Preview & Commit)
+  app.post('/api/erp/customers/bulk-import', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'customers', 'ADD');
+    if (!actor) return;
+
+    const { rows, commit } = req.body ?? {};
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return fail(res, 'Rows array is required for customer bulk import.', 422);
+    }
+
+    const { duplicate, result } = await executeIdempotentMutation({
+      req,
+      res,
+      scope: 'erp:customers:bulk-import',
+      actorUserId: actor.userId,
+      lockKey: 'erp:customers:create',
+      run: async () => {
+        const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+        const prevCustomersLen = erp.customers.length;
+        const preview = [];
+        const createdIds: string[] = [];
+        const createdRecords: ErpCustomer[] = [];
+
+        try {
+          for (let i = 0; i < rows.length; i++) {
+            const r = rows[i] ?? {};
+            const fullName = sanitizeText(String(r.fullName ?? ''));
+            const mobile = sanitizeText(String(r.mobile ?? ''));
+            const village = sanitizeText(String(r.village ?? ''));
+            const norm = normalizePhone(mobile);
+
+            const rowErrors: string[] = [];
+            if (fullName.length < 2) rowErrors.push('Full Name missing');
+            if (norm.length < 10) rowErrors.push('Invalid 10-digit Mobile');
+            if (village.length < 2) rowErrors.push('Village missing');
+            if (
+              norm.length >= 10 &&
+              erp.customers.some((c) => !c.deletedAt && normalizePhone(c.mobile) === norm)
+            ) {
+              rowErrors.push('Duplicate mobile already exists');
+            }
+
+            preview.push({
+              rowNumber: i + 1,
+              fullName,
+              mobile,
+              village,
+              valid: rowErrors.length === 0,
+              errors: rowErrors,
+            });
+
+            if (commit === true && rowErrors.length === 0) {
+              const customerId = await p3.docSequence.allocateNext('CUSTOMER', 'MCC');
+              const referenceNo = `MCR-${customerId.replace(/^MCC-/, '')}`;
+              const now = new Date().toISOString();
+              const bulkCustomer: ErpCustomer = {
+                id: erp.nextNumericId('customer'),
+                customerId,
+                referenceNo,
+                fullName,
+                fatherOrHusbandName: sanitizeText(String(r.fatherOrHusbandName ?? '')),
+                dob: sanitizeText(String(r.dob ?? '')),
+                gender: 'Male',
+                mobile,
+                whatsapp: sanitizeText(String(r.whatsapp ?? mobile)),
+                email: sanitizeText(String(r.email ?? '')),
+                village,
+                postOffice: sanitizeText(String(r.postOffice ?? '')),
+                policeStation: sanitizeText(String(r.policeStation ?? '')),
+                district: sanitizeText(String(r.district ?? 'Murshidabad')),
+                country: sanitizeText(String(r.country ?? 'India')) || 'India',
+                pinCode: sanitizeText(String(r.pinCode ?? '')),
+                presentAddress: `${village}, ${sanitizeText(String(r.district ?? 'Murshidabad'))}`,
+                permanentAddress: `${village}, ${sanitizeText(String(r.district ?? 'Murshidabad'))}`,
+                sameAsPresent: true,
+                segment: 'Individual',
+                crmTag: 'New',
+                status: 'Active',
+                verificationStatus: 'Unverified',
+                mobileOtpVerifiedAt: null,
+                consents: DEFAULT_CONSENT_DEFINITIONS.map((def) => ({
+                  category: def.category,
+                  label: def.label,
+                  granted: false,
+                  recordedAt: null,
+                  recordedBy: actor.userId,
+                  verificationMethod: 'Not Set',
+                })),
+                consentHistory: [],
+                contactHistory: [],
+                notesAndFollowUps: [],
+                statusHistory: [],
+                referralCode: generateCustomerReferralCode(customerId),
+                referredByCustomerId: null,
+                referralCodeUsed: null,
+                referredAt: null,
+                referralLocked: false,
+                isArchived: false,
+                deletedAt: null,
+                createdBy: actor.userId,
+                createdAt: now,
+                updatedAt: now,
+              };
+              erp.customers.unshift(bulkCustomer);
+              createdRecords.push(bulkCustomer);
+              createdIds.push(customerId);
+            }
+          }
+
+          for (const rec of createdRecords) {
+            await commitRecordRevision({
+              req,
+              collection: 'erp_customers',
+              docId: rec.customerId,
+              record: rec as unknown as Record<string, unknown>,
+              actorUserId: actor.userId,
+              requireExpectedIfExisting: false,
+            });
+            await assertRequiredAdminFirestoreWrite('erp_customers/bulk_import', () =>
+              syncErpCustomerToFirebase(rec)
+            );
+          }
+
+          return {
+            mode: commit === true ? 'COMMITTED' : 'PREVIEW',
+            totalRows: rows.length,
+            validCount: preview.filter((p) => p.valid).length,
+            invalidCount: preview.filter((p) => !p.valid).length,
+            createdIds,
+            preview,
+          };
+        } catch (err) {
+          if (erp.customers.length > prevCustomersLen && createdIds.length > 0) {
+            const idSet = new Set(createdIds);
+            erp.customers = erp.customers.filter((c) => !idSet.has(c.customerId));
+          }
+          p3.docSequence.restoreState(prevDocSeqState);
+          throw err;
+        }
+      },
+    });
+
+    if (duplicate) {
+      return ok(res, result, `Bulk import already processed (idempotent replay).`, 200);
+    }
+    return ok(
+      res,
+      result,
+      commit === true
+        ? `Imported ${result.createdIds.length} valid customer(s).`
+        : 'Bulk import validation preview ready.'
+    );
+  }));
+
+  // ==========================================================================
+  // 2. SERVICE CATEGORIES, SUBCATEGORIES, CATALOG, DYNAMIC FORM BUILDER & SLA
+  // ==========================================================================
+  const parseNonNegativeAmount = (raw: unknown, fallback = 0): number | null => {
+    if (raw === undefined || raw === null || raw === '') return fallback;
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num < 0) return null;
+    return Math.round(num * 100) / 100;
+  };
+
+  const sanitizeFormFields = (rawFields: unknown[]): DynamicFormFieldDef[] => {
+    return rawFields.map((raw, idx) => {
+      const f = (raw && typeof raw === 'object' ? raw : {}) as Partial<DynamicFormFieldDef>;
+      const rawKey = sanitizeText(String(f.fieldKey || f.label || `field_${idx + 1}`))
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '');
+      const validTypes = new Set([
+        'short_text',
+        'long_text',
+        'number',
+        'date',
+        'mobile',
+        'email',
+        'dropdown',
+        'radio',
+        'checkbox',
+        'multi_select',
+        'file_upload',
+        'aadhaar',
+        'pan',
+        'address',
+        'yes_no',
+      ]);
+      const fieldType = validTypes.has(String(f.fieldType))
+        ? (f.fieldType as DynamicFormFieldDef['fieldType'])
+        : 'short_text';
+      const cleaned: DynamicFormFieldDef = {
+        fieldKey: rawKey || `field_${idx + 1}`,
+        label: sanitizeText(String(f.label || `Field ${idx + 1}`)).slice(0, 120),
+        fieldType,
+        required: Boolean(f.required),
+        displayOrder:
+          f.displayOrder !== undefined && Number.isFinite(Number(f.displayOrder))
+            ? Number(f.displayOrder)
+            : idx + 1,
+        enabled: f.enabled !== false,
+      };
+      if (f.description) cleaned.description = sanitizeText(String(f.description)).slice(0, 240);
+      if (f.defaultValue) cleaned.defaultValue = sanitizeText(String(f.defaultValue)).slice(0, 120);
+      if (Array.isArray(f.options)) {
+        const opts = f.options.map((o) => sanitizeText(String(o))).filter(Boolean);
+        if (opts.length > 0) cleaned.options = opts;
+      }
+      if (f.minLength !== undefined && Number.isFinite(Number(f.minLength))) cleaned.minLength = Number(f.minLength);
+      if (f.maxLength !== undefined && Number.isFinite(Number(f.maxLength))) cleaned.maxLength = Number(f.maxLength);
+      if (f.minValue !== undefined && Number.isFinite(Number(f.minValue))) cleaned.minValue = Number(f.minValue);
+      if (f.maxValue !== undefined && Number.isFinite(Number(f.maxValue))) cleaned.maxValue = Number(f.maxValue);
+      return cleaned;
+    });
+  };
+
+  const sanitizeRequiredDocuments = (rawDocs: unknown[]): ServiceRequiredDocumentDef[] => {
+    const allowedFmtSet = new Set(['PDF', 'JPG', 'JPEG', 'PNG']);
+    return rawDocs.slice(0, 30).map((raw, idx) => {
+      const d = (raw && typeof raw === 'object' ? raw : {}) as Partial<ServiceRequiredDocumentDef>;
+      const label = sanitizeText(String(d.label || `Document ${idx + 1}`)).slice(0, 120);
+      const rawKey = sanitizeText(String(d.docKey || label || `doc_${idx + 1}`))
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '');
+      const rawFormats = Array.isArray(d.allowedFormats)
+        ? d.allowedFormats
+            .map((fmt) => String(fmt).toUpperCase())
+            .filter((fmt): fmt is 'PDF' | 'JPG' | 'JPEG' | 'PNG' => allowedFmtSet.has(fmt))
+        : [];
+      return {
+        docKey: rawKey || `doc_${idx + 1}`,
+        label: label || `Document ${idx + 1}`,
+        category: sanitizeText(String(d.category || 'Identity / Support')).slice(0, 80),
+        required: d.required !== false,
+        allowMultiple: Boolean(d.allowMultiple),
+        allowedFormats: rawFormats.length > 0 ? rawFormats : ['PDF', 'JPG', 'JPEG', 'PNG'],
+        maxSizeMb:
+          d.maxSizeMb !== undefined && Number.isFinite(Number(d.maxSizeMb))
+            ? Math.min(25, Math.max(1, Number(d.maxSizeMb)))
+            : 10,
+        instructions: sanitizeText(String(d.instructions || 'Upload clear readable scan.')).slice(0, 300),
+        enabled: d.enabled !== false,
+      };
+    });
+  };
+
+  const VALID_RULE_TRIGGERS = new Set([
+    'APPLICATION_CREATED',
+    'APPLICATION_SUBMITTED',
+    'STATUS_CHANGED',
+    'DOCUMENT_UPLOADED',
+    'DOCUMENT_VERIFIED',
+    'DOCUMENT_REJECTED',
+    'PAYMENT_RECEIVED',
+    'PAYMENT_PENDING',
+    'FOLLOWUP_DUE',
+    'SLA_WARNING',
+    'SLA_BREACH',
+    'APPLICATION_COMPLETED',
+    'DELIVERY_READY',
+    'REFUND_PROCESSED',
+  ]);
+
+  const VALID_RULE_ACTIONS = new Set([
+    'ASSIGN_STAFF',
+    'ASSIGN_COUNTER',
+    'CREATE_FOLLOWUP',
+    'CREATE_REMINDER',
+    'GENERATE_NOTIFICATION',
+    'ESCALATE_INTERNAL',
+    'GENERATE_REF_NO',
+  ]);
+
+  const sanitizeAutomationRules = (
+    rawRules: unknown[],
+    existingRules: ErpService['automationRules'] = []
+  ): ErpService['automationRules'] => {
+    return rawRules.slice(0, 20).map((raw, idx) => {
+      const r = (raw && typeof raw === 'object' ? raw : {}) as Partial<ErpService['automationRules'][number]>;
+      const id = sanitizeText(String(r.id || `AUTO-RULE-${idx + 1}`)).slice(0, 64) || `AUTO-RULE-${idx + 1}`;
+      const prior = existingRules.find((er) => er.id === id);
+      const trigger = VALID_RULE_TRIGGERS.has(String(r.trigger))
+        ? (r.trigger as ErpService['automationRules'][number]['trigger'])
+        : 'APPLICATION_SUBMITTED';
+      const actionType = VALID_RULE_ACTIONS.has(String(r.actionType))
+        ? (r.actionType as ErpService['automationRules'][number]['actionType'])
+        : 'GENERATE_NOTIFICATION';
+      return {
+        id,
+        name: sanitizeText(String(r.name || `Automation Rule ${idx + 1}`)).slice(0, 120),
+        trigger,
+        conditionStatus: r.conditionStatus || 'ANY',
+        actionType,
+        actionParam: sanitizeText(String(r.actionParam || '')).slice(0, 120),
+        enabled: r.enabled !== false,
+        versionNo: Number(r.versionNo ?? prior?.versionNo ?? 1),
+        executionCount: Number(prior?.executionCount ?? r.executionCount ?? 0),
+        lastRunAt: prior?.lastRunAt ?? r.lastRunAt ?? null,
+        lastError: prior?.lastError ?? r.lastError ?? null,
+      };
+    });
+  };
+
+  const sanitizeSlaConfig = (
+    rawSla: Record<string, unknown> | undefined,
+    base?: ErpService['sla']
+  ): ErpService['sla'] => {
+    const fallback: ErpService['sla'] = base ?? {
+      processingMode: 'FIXED',
+      expectedDays: 3,
+      minDays: 1,
+      maxDays: 5,
+      dayType: 'WORKING',
+      excludeHolidays: true,
+      startEvent: 'ON_SUBMIT',
+      pauseOnStatuses: ['Pending Customer', 'Pending Office', 'On Hold'],
+      warningThresholdPct: 75,
+      breachThresholdHours: 72,
+      escalateToManagerAtWarning: true,
+      escalateToAdminAtBreach: true,
+    };
+    if (!rawSla || typeof rawSla !== 'object') return { ...fallback };
+    const expectedDays =
+      rawSla.expectedDays !== undefined && Number.isFinite(Number(rawSla.expectedDays))
+        ? Math.max(1, Math.round(Number(rawSla.expectedDays)))
+        : fallback.expectedDays;
+    const minDays =
+      rawSla.minDays !== undefined && Number.isFinite(Number(rawSla.minDays))
+        ? Math.max(1, Math.round(Number(rawSla.minDays)))
+        : fallback.minDays;
+    const maxDays =
+      rawSla.maxDays !== undefined && Number.isFinite(Number(rawSla.maxDays))
+        ? Math.max(minDays, Math.round(Number(rawSla.maxDays)))
+        : Math.max(minDays, fallback.maxDays);
+    const pauseOnStatuses = Array.isArray(rawSla.pauseOnStatuses)
+      ? (rawSla.pauseOnStatuses.map(String) as ErpApplicationStatus[])
+      : fallback.pauseOnStatuses;
+    return {
+      processingMode: rawSla.processingMode === 'RANGE' ? 'RANGE' : rawSla.processingMode === 'FIXED' ? 'FIXED' : fallback.processingMode,
+      expectedDays,
+      minDays,
+      maxDays,
+      dayType: rawSla.dayType === 'CALENDAR' ? 'CALENDAR' : rawSla.dayType === 'WORKING' ? 'WORKING' : fallback.dayType,
+      excludeHolidays:
+        rawSla.excludeHolidays !== undefined ? Boolean(rawSla.excludeHolidays) : fallback.excludeHolidays,
+      startEvent: rawSla.startEvent === 'ON_ASSIGN' ? 'ON_ASSIGN' : rawSla.startEvent === 'ON_SUBMIT' ? 'ON_SUBMIT' : fallback.startEvent,
+      pauseOnStatuses: pauseOnStatuses.length > 0 ? pauseOnStatuses : ['Pending Customer', 'Pending Office', 'On Hold'],
+      warningThresholdPct:
+        rawSla.warningThresholdPct !== undefined && Number.isFinite(Number(rawSla.warningThresholdPct))
+          ? Math.min(99, Math.max(10, Math.round(Number(rawSla.warningThresholdPct))))
+          : fallback.warningThresholdPct,
+      breachThresholdHours:
+        rawSla.breachThresholdHours !== undefined && Number.isFinite(Number(rawSla.breachThresholdHours))
+          ? Math.max(1, Math.round(Number(rawSla.breachThresholdHours)))
+          : fallback.breachThresholdHours,
+      escalateToManagerAtWarning:
+        rawSla.escalateToManagerAtWarning !== undefined
+          ? Boolean(rawSla.escalateToManagerAtWarning)
+          : fallback.escalateToManagerAtWarning,
+      escalateToAdminAtBreach:
+        rawSla.escalateToAdminAtBreach !== undefined
+          ? Boolean(rawSla.escalateToAdminAtBreach)
+          : fallback.escalateToAdminAtBreach,
+    };
+  };
+
+  const buildSlaSummary = (sla: ErpService['sla']): string => {
+    const dur = sla.processingMode === 'RANGE' ? `${sla.minDays}-${sla.maxDays}d` : `${sla.expectedDays}d`;
+    return `${sla.processingMode} ${dur} (${sla.dayType}, ${sla.startEvent}, hol:${sla.excludeHolidays ? 'excl' : 'incl'})`;
+  };
+
+  app.post('/api/erp/services/sync-catalog', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'EDIT');
+    if (!actor) return;
+    const restoreDeleted = Boolean(req.body?.restoreDeleted);
+    erp.syncCatalog675(actor.userId, { restoreDeleted });
+    if (restoreDeleted) {
+      const firestore = getFirebaseAdminFirestore();
+      if (firestore) {
+        const snap = await firestore.collection('deleted_services').get();
+        if (!snap.empty) {
+          const batch = firestore.batch();
+          snap.forEach((d) => batch.delete(d.ref));
+          await assertRequiredAdminFirestoreWrite('Catalog deleted_services batch delete', () =>
+            batch.commit()
+          );
+        }
+      }
+    }
+    const activeServices = erp.services.filter((s) => !s.deletedAt);
+    const sortedCodes = [...activeServices]
+      .sort((a, b) => (a.displayOrder ?? a.id) - (b.displayOrder ?? b.id))
+      .map((s) => s.serviceCode);
+    const codeRange =
+      sortedCodes.length > 0
+        ? `${sortedCodes[0]} to ${sortedCodes[sortedCodes.length - 1]}`
+        : 'MC2627SRV-001';
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'SYNC_675_CATALOG',
+      newValue: `${erp.serviceCategories.length} categories, ${erp.serviceSubcategories.length} subcategories, ${activeServices.length} services (${codeRange})`,
+      ipAddress: getIp(req),
+    });
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      eventType: 'SERVICE_CATALOG_SYNCED',
+      result: 'SUCCESS',
+      ipAddress: getIp(req),
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary: `Synced master catalog: ${erp.serviceCategories.length} categories, ${erp.serviceSubcategories.length} subcategories, ${activeServices.length} services.`,
+    });
+    return ok(
+      res,
+      {
+        categoriesCount: erp.serviceCategories.length,
+        subcategoriesCount: erp.serviceSubcategories.length,
+        servicesCount: activeServices.length,
+        codeRange,
+        legacyRemovedCount: 0,
+      },
+      `Synced ${activeServices.length} services (${codeRange}) across ${erp.serviceCategories.length} categories.`
+    );
+  }));
+
+  app.post('/api/erp/services/cleanup-duplicates', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'EDIT');
+    if (!actor) return;
+    const result = erp.deduplicateServicesByName();
+    if (result.removedCount > 0) {
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'CLEANUP_DUPLICATE_SERVICES',
+        newValue: `Removed ${result.removedCount} duplicate service(s), kept ${result.keptCount} master record(s)`,
+        ipAddress: getIp(req),
+      });
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: 'SERVICE_DUPLICATES_CLEANED',
+        result: 'SUCCESS',
+        ipAddress: getIp(req),
+        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+        summary: `Cleaned ${result.removedCount} same-name duplicate service(s): ${result.removedCodes.join(', ')}.`,
+      });
+    }
+    const serialMap = erp.getActiveServiceSerialMap();
+    const services = erp.services
+      .filter((s) => !s.deletedAt)
+      .sort((a, b) => (a.displayOrder ?? a.id) - (b.displayOrder ?? b.id) || a.id - b.id)
+      .map((s) => erp.withServiceSerial(s, serialMap));
+    return ok(
+      res,
+      { ...result, services },
+      result.removedCount > 0
+        ? `Removed ${result.removedCount} duplicate service(s); ${result.keptCount} unique service(s) kept.`
+        : 'No duplicate service names found.'
+    );
+  });
+
+  app.post('/api/erp/services/audit-log', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const canWriteServiceAudit =
+      actor.role !== 'CUSTOMER' &&
+      (securityStore.hasPermission(actor, 'services', 'ADD') ||
+        securityStore.hasPermission(actor, 'services', 'EDIT') ||
+        securityStore.isMasterAdminUser(actor));
+    if (!canWriteServiceAudit) {
+      return fail(res, 'Forbidden: services.ADD or services.EDIT permission required to record service catalog audits.', 403);
+    }
+    const summary = sanitizeText(String(req.body?.summary || 'Service catalog audit')).slice(0, 400);
+    const rawEventType = sanitizeText(String(req.body?.eventType || 'SERVICE_CATALOG_SYNCED')).slice(0, 80);
+    const allowedServiceEvents: ReadonlySet<SecurityLogRecord['eventType']> = new Set([
+      'SERVICE_CREATED',
+      'SERVICE_UPDATED',
+      'SERVICE_DELETED',
+      'SERVICE_CATEGORY_CHANGED',
+      'SERVICE_FORM_PUBLISHED',
+      'SERVICE_CATALOG_SYNCED',
+      'SERVICE_DUPLICATES_CLEANED',
+    ]);
+    const eventType: SecurityLogRecord['eventType'] = allowedServiceEvents.has(
+      rawEventType as SecurityLogRecord['eventType']
+    )
+      ? (rawEventType as SecurityLogRecord['eventType'])
+      : 'SERVICE_CATALOG_SYNCED';
+    const logEntry = securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      eventType,
+      result: 'SUCCESS',
+      ipAddress: getIp(req),
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary,
+    });
+    return ok(res, logEntry, 'Service audit log recorded.', 201);
+  });
+
+  app.get('/api/erp/service-categories', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'VIEW');
+    if (!actor) return;
+    const sorted = [...erp.serviceCategories].sort(
+      (a, b) => (a.displayOrder ?? a.id) - (b.displayOrder ?? b.id)
+    );
+    return ok(res, sorted);
+  });
+
+  app.post('/api/erp/service-categories', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'ADD');
+    if (!actor) return;
+    const { name, description, displayOrder } = req.body ?? {};
+    if (!name || String(name).trim().length < 2) {
+      return fail(res, 'Category name must be at least 2 characters.', 422);
+    }
+    const cleanName = sanitizeText(String(name));
+    const existing = erp.serviceCategories.find(
+      (c) => c.name.toLowerCase() === cleanName.toLowerCase()
+    );
+    if (existing) {
+      return fail(res, 'Service Category name already exists.', 409);
+    }
+
+    const id = erp.nextNumericId('category');
+    const now = new Date().toISOString();
+    let seqNum = id;
+    let code = `CAT-${String(seqNum).padStart(2, '0')}`;
+    while (erp.serviceCategories.some((c) => c.code === code) || erp.deletedCategoryCodes.has(code)) {
+      seqNum += 1;
+      code = `CAT-${String(seqNum).padStart(2, '0')}`;
+    }
+
+    const cat = {
+      id,
+      code,
+      name: cleanName,
+      description: sanitizeText(String(description ?? '')),
+      displayOrder:
+        displayOrder !== undefined && Number.isFinite(Number(displayOrder))
+          ? Number(displayOrder)
+          : erp.serviceCategories.length + 1,
+      status: 'active' as const,
+      proposedBy: actor.userId,
+      approvedBy: actor.userId,
+      createdBy: actor.userId,
+      updatedBy: actor.userId,
+      createdAt: now,
+      updatedAt: now,
+    };
+    erp.serviceCategories.push(cat);
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'CREATE_CATEGORY',
+      newValue: `${cat.code} (${cat.name})`,
+      ipAddress: getIp(req),
+    });
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      eventType: 'SERVICE_CATEGORY_CHANGED',
+      result: 'SUCCESS',
+      ipAddress: getIp(req),
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary: `Created Service Category ${cat.code} (${cat.name}).`,
+    });
+    return ok(res, cat, `Service Category "${cat.name}" created.`, 201);
+  });
+
+  app.put('/api/erp/service-categories/:id', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'EDIT');
+    if (!actor) return;
+    const catId = Number(req.params.id);
+    const cat = erp.serviceCategories.find((c) => c.id === catId);
+    if (!cat) return fail(res, 'Category not found.', 404);
+
+    const b = req.body ?? {};
+    const now = new Date().toISOString();
+    if (typeof b.name === 'string') {
+      const cleanName = sanitizeText(b.name);
+      if (cleanName.length < 2) {
+        return fail(res, 'Category name must be at least 2 characters.', 422);
+      }
+      const dup = erp.serviceCategories.find(
+        (c) => c.id !== catId && c.name.toLowerCase() === cleanName.toLowerCase()
+      );
+      if (dup) {
+        return fail(res, 'Another Service Category already uses this name.', 409);
+      }
+      cat.name = cleanName;
+      for (const sub of erp.serviceSubcategories) {
+        if (sub.categoryId === cat.id) sub.categoryName = cleanName;
+      }
+      for (const svc of erp.services) {
+        if (svc.categoryId === cat.id) svc.categoryName = cleanName;
+      }
+    }
+    if (typeof b.description === 'string') cat.description = sanitizeText(b.description);
+    if (b.displayOrder !== undefined && Number.isFinite(Number(b.displayOrder))) {
+      cat.displayOrder = Number(b.displayOrder);
+    }
+    if (['active', 'pending_approval', 'archived'].includes(String(b.status))) {
+      cat.status = b.status;
+    }
+    cat.updatedBy = actor.userId;
+    cat.updatedAt = now;
+
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'UPDATE_CATEGORY',
+      newValue: `${cat.code} (${cat.name})`,
+      ipAddress: getIp(req),
+    });
+    return ok(res, cat, `Service Category "${cat.name}" updated.`);
+  });
+
+  app.delete('/api/erp/service-categories/:id', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'DELETE');
+    if (!actor) return;
+    const catId = Number(req.params.id);
+    const idx = erp.serviceCategories.findIndex((c) => c.id === catId);
+    if (idx === -1) return fail(res, 'Category not found.', 404);
+
+    const hasSubcategories = erp.serviceSubcategories.some((sc) => sc.categoryId === catId);
+    const hasServices = erp.services.some((s) => s.categoryId === catId && !s.deletedAt);
+    if (hasSubcategories || hasServices) {
+      return fail(
+        res,
+        'Cannot delete category while subcategories or services are linked to it. Remove or reassign them first.',
+        409
+      );
+    }
+
+    const removed = erp.serviceCategories.splice(idx, 1)[0];
+    erp.deletedCategoryCodes.add(removed.code);
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'DELETE_CATEGORY',
+      newValue: `${removed.code} (${removed.name})`,
+      ipAddress: getIp(req),
+    });
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      eventType: 'SERVICE_CATEGORY_CHANGED',
+      result: 'SUCCESS',
+      ipAddress: getIp(req),
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary: `Deleted Service Category ${removed.code} (${removed.name}).`,
+    });
+    return ok(res, { deleted: true, id: removed.id }, `Category "${removed.name}" deleted permanently.`);
+  });
+
+  app.post('/api/erp/service-categories/:id/approve', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'APPROVE');
+    if (!actor) return;
+    const cat = erp.serviceCategories.find((c) => c.id === Number(req.params.id));
+    if (!cat) return fail(res, 'Category not found.', 404);
+    cat.status = req.body?.action === 'ARCHIVE' ? 'archived' : 'active';
+    cat.approvedBy = actor.userId;
+    cat.updatedBy = actor.userId;
+    cat.updatedAt = new Date().toISOString();
+    return ok(res, cat, `Category "${cat.name}" updated to ${cat.status}.`);
+  });
+
+  app.get('/api/erp/service-subcategories', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const canView =
+      securityStore.hasPermission(actor, 'services', 'VIEW') ||
+      securityStore.hasPermission(actor, 'applications', 'VIEW') ||
+      securityStore.hasPermission(actor, 'appointments', 'VIEW');
+    if (!canView) {
+      return fail(res, 'Forbidden: Missing services.VIEW permission.', 403);
+    }
+    const categoryId = req.query.categoryId ? Number(req.query.categoryId) : null;
+    const list = erp.serviceSubcategories
+      .filter((sc) => (categoryId ? sc.categoryId === categoryId : true))
+      .sort((a, b) => a.categoryId - b.categoryId || a.displayOrder - b.displayOrder || a.id - b.id);
+    return ok(res, list);
+  });
+
+  app.post('/api/erp/service-subcategories', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'ADD');
+    if (!actor) return;
+    const b = req.body ?? {};
+    const categoryId = Number(b.categoryId);
+    const parentCat = erp.serviceCategories.find((c) => c.id === categoryId);
+    if (!parentCat) {
+      return fail(res, 'Valid parent Category ID is required.', 422);
+    }
+    const cleanName = sanitizeText(String(b.name ?? ''));
+    if (cleanName.length < 2) {
+      return fail(res, 'Subcategory name must be at least 2 characters.', 422);
+    }
+    const dup = erp.serviceSubcategories.find(
+      (sc) => sc.categoryId === categoryId && sc.name.toLowerCase() === cleanName.toLowerCase()
+    );
+    if (dup) {
+      return fail(res, `Subcategory "${cleanName}" already exists under ${parentCat.name}.`, 409);
+    }
+
+    const id = erp.nextNumericId('subcategory');
+    const now = new Date().toISOString();
+    const countInCat = erp.serviceSubcategories.filter((sc) => sc.categoryId === categoryId).length + 1;
+    let code = `SUB-${String(categoryId).padStart(2, '0')}-${String(countInCat).padStart(2, '0')}`;
+    while (erp.serviceSubcategories.some((sc) => sc.code === code)) {
+      code = `SUB-${String(categoryId).padStart(2, '0')}-${String(id).padStart(3, '0')}`;
+    }
+
+    const created = {
+      id,
+      code,
+      categoryId: parentCat.id,
+      categoryName: parentCat.name,
+      name: cleanName,
+      description: sanitizeText(String(b.description ?? '')),
+      displayOrder:
+        b.displayOrder !== undefined && Number.isFinite(Number(b.displayOrder))
+          ? Number(b.displayOrder)
+          : countInCat,
+      status: 'active' as const,
+      createdBy: actor.userId,
+      updatedBy: actor.userId,
+      createdAt: now,
+      updatedAt: now,
+    };
+    erp.serviceSubcategories.push(created);
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'CREATE_SUBCATEGORY',
+      newValue: `${created.code} (${created.name})`,
+      ipAddress: getIp(req),
+    });
+    return ok(res, created, `Subcategory "${created.name}" created.`, 201);
+  });
+
+  app.put('/api/erp/service-subcategories/:id', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'EDIT');
+    if (!actor) return;
+    const subId = Number(req.params.id);
+    const sub = erp.serviceSubcategories.find((sc) => sc.id === subId);
+    if (!sub) return fail(res, 'Subcategory not found.', 404);
+
+    const b = req.body ?? {};
+    const targetCategoryId = b.categoryId !== undefined ? Number(b.categoryId) : sub.categoryId;
+    const parentCat = erp.serviceCategories.find((c) => c.id === targetCategoryId);
+    if (!parentCat) {
+      return fail(res, 'Valid parent Category ID is required.', 422);
+    }
+
+    if (typeof b.name === 'string') {
+      const cleanName = sanitizeText(b.name);
+      if (cleanName.length < 2) {
+        return fail(res, 'Subcategory name must be at least 2 characters.', 422);
+      }
+      const dup = erp.serviceSubcategories.find(
+        (sc) =>
+          sc.id !== subId &&
+          sc.categoryId === parentCat.id &&
+          sc.name.toLowerCase() === cleanName.toLowerCase()
+      );
+      if (dup) {
+        return fail(res, `Subcategory "${cleanName}" already exists under ${parentCat.name}.`, 409);
+      }
+      sub.name = cleanName;
+    }
+
+    sub.categoryId = parentCat.id;
+    sub.categoryName = parentCat.name;
+    if (typeof b.description === 'string') sub.description = sanitizeText(b.description);
+    if (b.displayOrder !== undefined && Number.isFinite(Number(b.displayOrder))) {
+      sub.displayOrder = Number(b.displayOrder);
+    }
+    if (['active', 'archived'].includes(String(b.status))) {
+      sub.status = b.status;
+    }
+    sub.updatedBy = actor.userId;
+    sub.updatedAt = new Date().toISOString();
+
+    for (const svc of erp.services) {
+      if (svc.subcategoryId === sub.id) {
+        svc.subcategoryName = sub.name;
+        svc.categoryId = parentCat.id;
+        svc.categoryName = parentCat.name;
+      }
+    }
+
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'UPDATE_SUBCATEGORY',
+      newValue: `${sub.code} (${sub.name})`,
+      ipAddress: getIp(req),
+    });
+    return ok(res, sub, `Subcategory "${sub.name}" updated.`);
+  });
+
+  app.delete('/api/erp/service-subcategories/:id', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'DELETE');
+    if (!actor) return;
+    const subId = Number(req.params.id);
+    const idx = erp.serviceSubcategories.findIndex((sc) => sc.id === subId);
+    if (idx === -1) return fail(res, 'Subcategory not found.', 404);
+
+    const hasServices = erp.services.some((s) => s.subcategoryId === subId && !s.deletedAt);
+    if (hasServices) {
+      return fail(
+        res,
+        'Cannot delete subcategory while services are linked to it. Reassign or remove linked services first.',
+        409
+      );
+    }
+
+    const removed = erp.serviceSubcategories.splice(idx, 1)[0];
+    erp.deletedSubcategoryCodes.add(removed.code);
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'DELETE_SUBCATEGORY',
+      newValue: `${removed.code} (${removed.name})`,
+      ipAddress: getIp(req),
+    });
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      eventType: 'SERVICE_CATEGORY_CHANGED',
+      result: 'SUCCESS',
+      ipAddress: getIp(req),
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary: `Deleted Service Subcategory ${removed.code} (${removed.name}).`,
+    });
+    return ok(res, { deleted: true, id: removed.id }, `Subcategory "${removed.name}" deleted permanently.`);
+  });
+
+  app.get('/api/erp/services', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'VIEW');
+    if (!actor) return;
+
+    const includeDeleted = String(req.query.includeDeleted ?? '') === 'true';
+    const categoryIdFilter = req.query.categoryId ? Number(req.query.categoryId) : null;
+    const subcategoryIdFilter = req.query.subcategoryId ? Number(req.query.subcategoryId) : null;
+    const statusFilter = String(req.query.status ?? '').trim();
+    const search = String(req.query.q ?? '').trim().toLowerCase();
+
+    const serialMap = erp.getActiveServiceSerialMap();
+
+    const list = erp.services
+      .filter((s) => (includeDeleted ? true : !s.deletedAt))
+      .filter((s) => (categoryIdFilter ? s.categoryId === categoryIdFilter : true))
+      .filter((s) => (subcategoryIdFilter ? s.subcategoryId === subcategoryIdFilter : true))
+      .filter((s) => (statusFilter ? s.status === statusFilter : true))
+      .filter((s) => {
+        if (!search) return true;
+        const serialNo = serialMap.get(s.serviceId) ?? '';
+        return (
+          s.name.toLowerCase().includes(search) ||
+          s.serviceCode.toLowerCase().includes(search) ||
+          s.serviceId.toLowerCase().includes(search) ||
+          serialNo.includes(search) ||
+          s.categoryName.toLowerCase().includes(search) ||
+          (s.subcategoryName || '').toLowerCase().includes(search)
+        );
+      })
+      .sort((a, b) => (a.displayOrder ?? a.id) - (b.displayOrder ?? b.id) || a.id - b.id)
+      .map((s) => {
+        const linkedApps = erp.applications.filter(
+          (a) => a.serviceId === s.serviceId && !a.archivedAt
+        );
+        return {
+          ...erp.withServiceSerial(s, serialMap),
+          applicationCount: linkedApps.length,
+        };
+      });
+
+    return ok(res, list);
+  });
+
+  app.post('/api/erp/services', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'ADD');
+    if (!actor) return;
+
+    const b = req.body ?? {};
+    const name = sanitizeText(String(b.name ?? ''));
+    if (name.length < 2) {
+      return fail(res, 'Service name must be at least 2 characters.', 422);
+    }
+
+    const category = erp.serviceCategories.find((c) => c.id === Number(b.categoryId));
+    if (!category) {
+      return fail(res, 'Valid Category is required.', 422);
+    }
+
+    let subcategory: ServiceSubcategory | undefined;
+    if (b.subcategoryId !== undefined && b.subcategoryId !== null && b.subcategoryId !== '') {
+      subcategory = erp.serviceSubcategories.find(
+        (sc) => sc.id === Number(b.subcategoryId) && sc.categoryId === category.id
+      );
+      if (!subcategory) {
+        return fail(res, 'Selected Subcategory does not belong to the chosen Category.', 422);
+      }
+    } else {
+      subcategory = erp.serviceSubcategories.find((sc) => sc.categoryId === category.id);
+    }
+
+    const normNewName = normalizeServiceName(name);
+    const dup = erp.services.find(
+      (s) => !s.deletedAt && normalizeServiceName(s.name) === normNewName
+    );
+    if (dup) {
+      return fail(
+        res,
+        `Service "${name}" already exists (${dup.serviceCode} · ${dup.categoryName}). Duplicate service names are not allowed.`,
+        409
+      );
+    }
+
+    const serviceChargeInput = b.serviceCharge !== undefined ? b.serviceCharge : b.customerCharge;
+    const serviceCharge = parseNonNegativeAmount(serviceChargeInput, 0);
+    const serviceCost = parseNonNegativeAmount(b.serviceCost, 0);
+    const govtFee = parseNonNegativeAmount(b.govtFee, 0);
+    const additionalCharges = parseNonNegativeAmount(b.additionalCharges, 0);
+
+    if (
+      serviceCharge === null ||
+      serviceCost === null ||
+      govtFee === null ||
+      additionalCharges === null
+    ) {
+      return fail(res, 'Service charge, service cost, government fee, and additional charges must be valid numbers >= 0.', 422);
+    }
+
+    const totalCustomerCharge = Math.round((serviceCharge + govtFee + additionalCharges) * 100) / 100;
+    const profitAmount = Math.round((serviceCharge + additionalCharges - serviceCost) * 100) / 100;
+
+    // Server-side transactional MC{FY}SRV-{NNN} code generation (never reuse, read-only after generation)
+    const allocated = await erp.allocateNextServiceCode(
+      typeof b.financialYearCode === 'string' ? b.financialYearCode : undefined
+    );
+    let serviceId = await p3.docSequence.allocateNext('SERVICE', 'MCS');
+    while (erp.services.some((s) => s.serviceId === serviceId)) {
+      serviceId = await p3.docSequence.allocateNext('SERVICE', 'MCS');
+    }
+    const now = new Date().toISOString();
+    const rawFields = Array.isArray(b.fields) && b.fields.length > 0
+      ? b.fields
+      : [
+          {
+            fieldKey: 'applicant_name',
+            label: 'Applicant Full Name',
+            fieldType: 'short_text',
+            required: true,
+            displayOrder: 1,
+            enabled: true,
+          },
+          {
+            fieldKey: 'applicant_mobile',
+            label: 'Mobile Number',
+            fieldType: 'mobile',
+            required: true,
+            displayOrder: 2,
+            enabled: true,
+          },
+          {
+            fieldKey: 'applicant_notes',
+            label: 'Applicant Details / Request Notes',
+            fieldType: 'long_text',
+            required: false,
+            displayOrder: 3,
+            enabled: true,
+          },
+        ];
+    const fields = sanitizeFormFields(rawFields);
+
+    const requiredDocs = Array.isArray(b.requiredDocuments)
+      ? sanitizeRequiredDocuments(b.requiredDocuments)
+      : [];
+
+    const automationRules = Array.isArray(b.automationRules)
+      ? sanitizeAutomationRules(b.automationRules)
+      : [];
+
+    const serviceInstructions = sanitizeText(
+      String(
+        b.serviceInstructions ??
+          b.termsAndConditions ??
+          'MUN COMPUTER provides private filing & digital assistance; statutory outcomes are governed by respective authorities.'
+      )
+    );
+
+    const status = (
+      ['Active', 'Inactive', 'Temporarily Suspended', 'Archived'].includes(String(b.status))
+        ? b.status
+        : 'Active'
+    ) as ErpService['status'];
+    const availability = (
+      ['Available', 'Unavailable'].includes(String(b.availability))
+        ? b.availability
+        : status === 'Active'
+          ? 'Available'
+          : 'Unavailable'
+    ) as ErpService['availability'];
+
+    const activeCount = erp.services.filter((s) => !s.deletedAt).length;
+
+    const created: ErpService = {
+      id: erp.nextNumericId('service'),
+      serviceId,
+      serviceCode: allocated.serviceCode,
+      name,
+      categoryId: category.id,
+      categoryName: category.name,
+      subcategoryId: subcategory?.id,
+      subcategoryName: subcategory?.name,
+      description: sanitizeText(String(b.description ?? '')),
+      serviceCharge,
+      serviceCost,
+      govtFee,
+      additionalCharges,
+      totalCustomerCharge,
+      customerCharge: totalCustomerCharge,
+      profitAmount,
+      status,
+      availability,
+      serviceInstructions,
+      termsAndConditions: serviceInstructions,
+      displayOrder:
+        b.displayOrder !== undefined && Number.isFinite(Number(b.displayOrder))
+          ? Number(b.displayOrder)
+          : activeCount + 1,
+      sla: sanitizeSlaConfig(b.sla),
+      requiredDocuments: requiredDocs,
+      currentFormVersion: 1,
+      formVersions: [
+        {
+          versionNo: 1,
+          publishedAt: now,
+          publishedBy: actor.userId,
+          status: 'published',
+          fields,
+        },
+      ],
+      automationRules,
+      processingTimeHistory: [],
+      deletedAt: null,
+      createdBy: actor.userId,
+      updatedBy: actor.userId,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    erp.services.push(created);
+    erp.reindexServiceDisplayOrder();
+
+    // Keep Phase 03 Service Rate catalog synchronized
+    p3.serviceRates.push({
+      id: p3.serviceRates.length + 1,
+      serviceCode: created.serviceCode,
+      serviceName: created.name,
+      category: created.categoryName,
+      customerCharge: created.totalCustomerCharge,
+      serviceCost: created.serviceCost,
+      profitAmount: created.profitAmount,
+      currentVersion: 1,
+      effectiveDate: now.slice(0, 10),
+      status: created.status === 'Active' ? 'active' : 'inactive',
+      versions: [
+        {
+          versionNo: 1,
+          customerCharge: created.totalCustomerCharge,
+          serviceCost: created.serviceCost,
+          profitAmount: created.profitAmount,
+          effectiveDate: now.slice(0, 10),
+          changeReason: 'Created from Services Catalog',
+          approvalStatus: 'Approved',
+          proposedBy: actor.userId,
+          approvedBy: actor.userId,
+          createdAt: now,
+        },
+      ],
+    });
+
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'CREATE_SERVICE',
+      newValue: `${created.serviceCode} (${created.name})`,
+      ipAddress: getIp(req),
+    });
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      eventType: 'SERVICE_CREATED',
+      result: 'SUCCESS',
+      ipAddress: getIp(req),
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary: `Created Service ${created.serviceCode} (${created.serviceId}) — ${created.name} [S.No ${created.serialNumber}].`,
+    });
+
+    return ok(res, erp.withServiceSerial(created), `Service ${created.serviceCode} created.`, 201);
+  }));
+
+  app.put('/api/erp/services/:serviceId', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'EDIT');
+    if (!actor) return;
+
+    const svc = erp.services.find((s) => s.serviceId === req.params.serviceId);
+    if (!svc) return fail(res, 'Service not found.', 404);
+
+    const b = req.body ?? {};
+    const now = new Date().toISOString();
+
+    let nextName = svc.name;
+    if (typeof b.name === 'string') {
+      const cleanName = sanitizeText(b.name);
+      if (cleanName.length < 2) {
+        return fail(res, 'Service name must be at least 2 characters.', 422);
+      }
+      nextName = cleanName;
+    }
+
+    let nextCatId = svc.categoryId;
+    let nextCatName = svc.categoryName;
+    if (b.categoryId !== undefined) {
+      const cat = erp.serviceCategories.find((c) => c.id === Number(b.categoryId));
+      if (!cat) return fail(res, 'Selected Category not found.', 422);
+      nextCatId = cat.id;
+      nextCatName = cat.name;
+    }
+
+    let nextSubId = svc.subcategoryId;
+    let nextSubName = svc.subcategoryName;
+    if (b.subcategoryId !== undefined) {
+      if (b.subcategoryId === null || b.subcategoryId === '') {
+        nextSubId = undefined;
+        nextSubName = undefined;
+      } else {
+        const sub = erp.serviceSubcategories.find(
+          (sc) => sc.id === Number(b.subcategoryId) && sc.categoryId === nextCatId
+        );
+        if (!sub) {
+          return fail(res, 'Selected Subcategory does not belong to the chosen Category.', 422);
+        }
+        nextSubId = sub.id;
+        nextSubName = sub.name;
+      }
+    }
+
+    const normNextName = normalizeServiceName(nextName);
+    const dup = erp.services.find(
+      (s) =>
+        !s.deletedAt &&
+        s.serviceId !== svc.serviceId &&
+        normalizeServiceName(s.name) === normNextName
+    );
+    if (dup) {
+      return fail(
+        res,
+        `Another service "${nextName}" already exists (${dup.serviceCode} · ${dup.categoryName}). Duplicate service names are not allowed.`,
+        409
+      );
+    }
+
+    svc.name = nextName;
+    svc.categoryId = nextCatId;
+    svc.categoryName = nextCatName;
+    svc.subcategoryId = nextSubId;
+    svc.subcategoryName = nextSubName;
+
+    if (typeof b.description === 'string') svc.description = sanitizeText(b.description);
+    if (typeof b.serviceInstructions === 'string') {
+      svc.serviceInstructions = sanitizeText(b.serviceInstructions);
+      svc.termsAndConditions = svc.serviceInstructions;
+    } else if (typeof b.termsAndConditions === 'string') {
+      svc.termsAndConditions = sanitizeText(b.termsAndConditions);
+      svc.serviceInstructions = svc.termsAndConditions;
+    }
+
+    if (b.displayOrder !== undefined && Number.isFinite(Number(b.displayOrder))) {
+      svc.displayOrder = Number(b.displayOrder);
+    }
+
+    // Preserve explicit 0 values and compute Total Customer Charge = Service Charge + Govt Fee + Additional Charges
+    const nextServiceCharge =
+      b.serviceCharge !== undefined
+        ? parseNonNegativeAmount(b.serviceCharge, svc.serviceCharge)
+        : b.customerCharge !== undefined &&
+            b.govtFee === undefined &&
+            b.additionalCharges === undefined
+          ? parseNonNegativeAmount(b.customerCharge, svc.serviceCharge)
+          : svc.serviceCharge;
+    const nextServiceCost =
+      b.serviceCost !== undefined ? parseNonNegativeAmount(b.serviceCost, svc.serviceCost) : svc.serviceCost;
+    const nextGovtFee =
+      b.govtFee !== undefined ? parseNonNegativeAmount(b.govtFee, svc.govtFee) : svc.govtFee;
+    const nextAdditionalCharges =
+      b.additionalCharges !== undefined
+        ? parseNonNegativeAmount(b.additionalCharges, svc.additionalCharges)
+        : svc.additionalCharges;
+
+    if (
+      nextServiceCharge === null ||
+      nextServiceCost === null ||
+      nextGovtFee === null ||
+      nextAdditionalCharges === null
+    ) {
+      return fail(res, 'Rate fields must be valid numbers >= 0.', 422);
+    }
+
+    svc.serviceCharge = nextServiceCharge;
+    svc.serviceCost = nextServiceCost;
+    svc.govtFee = nextGovtFee;
+    svc.additionalCharges = nextAdditionalCharges;
+    svc.totalCustomerCharge =
+      Math.round((nextServiceCharge + nextGovtFee + nextAdditionalCharges) * 100) / 100;
+    svc.customerCharge = svc.totalCustomerCharge;
+    svc.profitAmount =
+      Math.round((nextServiceCharge + nextAdditionalCharges - nextServiceCost) * 100) / 100;
+
+    if (['Active', 'Inactive', 'Temporarily Suspended', 'Archived'].includes(String(b.status))) {
+      svc.status = b.status;
+      if (b.availability === undefined) {
+        svc.availability = svc.status === 'Active' ? 'Available' : 'Unavailable';
+      }
+    }
+    if (['Available', 'Unavailable'].includes(String(b.availability))) {
+      svc.availability = b.availability;
+    }
+    if (b.sla && typeof b.sla === 'object') {
+      const prevSummary = buildSlaSummary(svc.sla);
+      svc.sla = sanitizeSlaConfig(b.sla, svc.sla);
+      const newSummary = buildSlaSummary(svc.sla);
+      if (prevSummary !== newSummary) {
+        svc.processingTimeHistory.unshift({
+          previousSummary: prevSummary,
+          newSummary,
+          changedBy: actor.userId,
+          changedAt: now,
+        });
+      }
+    }
+    if (Array.isArray(b.requiredDocuments)) {
+      svc.requiredDocuments = sanitizeRequiredDocuments(b.requiredDocuments);
+    }
+    if (Array.isArray(b.automationRules)) {
+      svc.automationRules = sanitizeAutomationRules(b.automationRules, svc.automationRules);
+    }
+    // serviceCode & serviceId are strictly read-only after generation — never overwritten
+    svc.updatedBy = actor.userId;
+    svc.updatedAt = now;
+
+    // Sync Phase 03 Service Rate without mutating historical applications or payments
+    const p3Rate = p3.serviceRates.find((r) => r.serviceCode === svc.serviceCode);
+    if (p3Rate) {
+      p3Rate.serviceName = svc.name;
+      p3Rate.category = svc.categoryName;
+      p3Rate.customerCharge = svc.totalCustomerCharge;
+      p3Rate.serviceCost = svc.serviceCost;
+      p3Rate.profitAmount = svc.profitAmount;
+      p3Rate.status = svc.status === 'Active' ? 'active' : 'inactive';
+      p3Rate.currentVersion += 1;
+      p3Rate.versions.unshift({
+        versionNo: p3Rate.currentVersion,
+        customerCharge: svc.totalCustomerCharge,
+        serviceCost: svc.serviceCost,
+        profitAmount: svc.profitAmount,
+        effectiveDate: now.slice(0, 10),
+        changeReason: 'Synced from Services Catalog',
+        approvalStatus: 'Approved',
+        proposedBy: actor.userId,
+        approvedBy: actor.userId,
+        createdAt: now,
+      });
+    }
+
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'UPDATE_SERVICE',
+      newValue: `${svc.serviceCode} (Total: ₹${svc.totalCustomerCharge}, Profit: ₹${svc.profitAmount})`,
+      ipAddress: getIp(req),
+    });
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      eventType: 'SERVICE_UPDATED',
+      result: 'SUCCESS',
+      ipAddress: getIp(req),
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary: `Updated Service ${svc.serviceCode} (${svc.name}): Charge ₹${svc.totalCustomerCharge}, Status ${svc.status}.`,
+    });
+
+    return ok(
+      res,
+      erp.withServiceSerial(svc),
+      'Service updated; service code locked and historical applications preserve prior snapshots.'
+    );
+  });
+
+  app.patch('/api/erp/services/:serviceId/status', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'EDIT');
+    if (!actor) return;
+    const svc = erp.services.find((s) => s.serviceId === decodeURIComponent(req.params.serviceId));
+    if (!svc) return fail(res, 'Service not found.', 404);
+
+    const requested = String(req.body?.status ?? '');
+    const nextStatus = (
+      ['Active', 'Inactive', 'Temporarily Suspended', 'Archived'].includes(requested)
+        ? requested
+        : 'Active'
+    ) as ErpService['status'];
+    svc.status = nextStatus;
+    svc.availability = nextStatus === 'Active' ? 'Available' : 'Unavailable';
+    svc.updatedBy = actor.userId;
+    svc.updatedAt = new Date().toISOString();
+
+    const p3Rate = p3.serviceRates.find((r) => r.serviceCode === svc.serviceCode);
+    if (p3Rate) {
+      p3Rate.status = nextStatus === 'Active' ? 'active' : 'inactive';
+    }
+
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: nextStatus === 'Active' ? 'ACTIVATE_SERVICE' : 'DEACTIVATE_SERVICE',
+      newValue: `${svc.serviceCode} -> ${nextStatus}`,
+      ipAddress: getIp(req),
+    });
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      eventType: 'SERVICE_UPDATED',
+      result: 'SUCCESS',
+      ipAddress: getIp(req),
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary: `Service ${svc.serviceCode} (${svc.name}) status changed to ${nextStatus}.`,
+    });
+
+    return ok(res, erp.withServiceSerial(svc), `Service ${svc.serviceCode} marked ${nextStatus}.`);
+  });
+
+  app.delete('/api/erp/services/:serviceId', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'DELETE');
+    if (!actor) return;
+
+    const serviceId = decodeURIComponent(req.params.serviceId);
+    const idx = erp.services.findIndex((s) => s.serviceId === serviceId || s.serviceCode === serviceId);
+    if (idx === -1) {
+      return fail(res, 'Service not found.', 404);
+    }
+    const target = erp.services[idx];
+    const hasHistoricalApps = erp.applications.some((a) => a.serviceId === target.serviceId);
+    const hasHistoricalPayments = erp.payments.some((p) => p.serviceId === target.serviceId);
+    const cscOrders = Array.isArray(req.app?.locals?.cscStore?.orders)
+      ? (req.app.locals.cscStore.orders as Array<{ selectedServiceId?: string; items?: Array<{ serviceId?: string }> }>)
+      : [];
+    const hasCscOrders = cscOrders.some(
+      (o) =>
+        o.selectedServiceId === target.serviceId ||
+        o.selectedServiceId === target.serviceCode ||
+        (Array.isArray(o.items) &&
+          o.items.some((it) => it.serviceId === target.serviceId || it.serviceId === target.serviceCode))
+    );
+
+    if (hasHistoricalApps || hasHistoricalPayments || hasCscOrders) {
+      return fail(
+        res,
+        `Cannot permanently delete service ${target.serviceCode} because historical applications/payments/orders reference it. Deactivate the service instead to preserve historical records.`,
+        409
+      );
+    }
+
+    const removed = erp.services.splice(idx, 1)[0];
+    const prevRateSnap = structuredClone(p3.serviceRates);
+    const prevOrder = erp.services.map((s) => s.displayOrder);
+    erp.deletedServiceIds.add(removed.serviceId);
+    erp.deletedServiceCodes.add(removed.serviceCode);
+    try {
+      await assertRequiredAdminFirestoreWrite('deleted_services/create', () =>
+        syncDeletedServiceToFirebase(removed.serviceId, removed.serviceCode)
+      );
+    } catch (err) {
+      erp.services.splice(idx, 0, removed);
+      erp.deletedServiceIds.delete(removed.serviceId);
+      erp.deletedServiceCodes.delete(removed.serviceCode);
+      p3.serviceRates = prevRateSnap;
+      erp.services.forEach((s, i) => {
+        if (prevOrder[i] !== undefined) s.displayOrder = prevOrder[i];
+      });
+      throw err;
+    }
+    const p3Idx = p3.serviceRates.findIndex((r) => r.serviceCode === removed.serviceCode || r.serviceName === removed.name);
+    if (p3Idx !== -1) {
+      p3.serviceRates.splice(p3Idx, 1);
+    }
+    erp.reindexServiceDisplayOrder();
+
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'DELETE_SERVICE',
+      newValue: `${removed.serviceId} (${removed.serviceCode})`,
+      ipAddress: getIp(req),
+    });
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      eventType: 'SERVICE_DELETED',
+      result: 'SUCCESS',
+      ipAddress: getIp(req),
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary: `Deleted Service ${removed.serviceCode} (${removed.serviceId} - ${removed.name}) and reindexed remaining serial numbers.`,
+    });
+    return ok(
+      res,
+      {
+        deleted: true,
+        serviceId: removed.serviceId,
+        serviceCode: removed.serviceCode,
+        reindexedCount: erp.services.filter((s) => !s.deletedAt).length,
+      },
+      `Service ${removed.serviceCode} deleted permanently.`
+    );
+  }));
+
+  // Publish new version of Service Dynamic Form Builder (Preserves old versions!)
+  app.post('/api/erp/services/:serviceId/form-versions', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'EDIT');
+    if (!actor) return;
+
+    const svc = erp.services.find((s) => s.serviceId === req.params.serviceId);
+    if (!svc) return fail(res, 'Service not found.', 404);
+
+    const { fields } = req.body ?? {};
+    if (!Array.isArray(fields) || fields.length === 0) {
+      return fail(res, 'At least one form field definition is required.', 422);
+    }
+
+    // Archive older published markers visually while preserving exact snapshot
+    const nextVersionNo = svc.currentFormVersion + 1;
+    const now = new Date().toISOString();
+    const cleanedFields = sanitizeFormFields(fields);
+
+    svc.formVersions.push({
+      versionNo: nextVersionNo,
+      publishedAt: now,
+      publishedBy: actor.userId,
+      status: 'published',
+      fields: cleanedFields,
+    });
+    svc.currentFormVersion = nextVersionNo;
+    svc.updatedAt = now;
+    svc.updatedBy = actor.userId;
+
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'PUBLISH_FORM_VERSION',
+      newValue: `${svc.serviceId} v${nextVersionNo}`,
+      ipAddress: getIp(req),
+    });
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      eventType: 'SERVICE_FORM_PUBLISHED',
+      result: 'SUCCESS',
+      ipAddress: getIp(req),
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary: `Published Dynamic Form v${nextVersionNo} (${cleanedFields.length} fields) for ${svc.serviceCode}.`,
+    });
+
+    return ok(
+      res,
+      erp.withServiceSerial(svc),
+      `Published Dynamic Form v${nextVersionNo} for ${svc.name}. Existing applications retain prior form snapshots.`,
+      201
+    );
+  });
+
+  // ==========================================================================
+  // 3. REFERENCE FIELD CONFIGURATION (ADMIN MANAGES, STAFF/MANAGER ENTRY)
+  // ==========================================================================
+  app.get('/api/erp/reference-fields', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'VIEW');
+    if (!actor) return;
+    return ok(res, erp.referenceFields);
+  });
+
+  app.post('/api/erp/reference-fields', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'EDIT');
+    if (!actor) return;
+    const { fieldKey, label, inputType, serviceId, required, uniqueScope } = req.body ?? {};
+    const cleanKey = sanitizeText(String(fieldKey ?? '')).replace(/\s+/g, '_').toLowerCase();
+    if (!cleanKey || !label) {
+      return fail(res, 'fieldKey and label are required.', 422);
+    }
+    if (erp.referenceFields.some((r) => r.fieldKey === cleanKey)) {
+      return fail(res, 'Reference fieldKey already exists.', 409);
+    }
+
+    const def = {
+      id: erp.nextNumericId('refField'),
+      fieldKey: cleanKey,
+      label: sanitizeText(String(label)),
+      inputType: (['text', 'number', 'date'].includes(String(inputType)) ? inputType : 'text') as 'text' | 'number' | 'date',
+      serviceId: serviceId ? String(serviceId) : 'ALL',
+      required: Boolean(required),
+      uniqueScope: (['NONE', 'GLOBAL', 'PER_SERVICE'].includes(String(uniqueScope)) ? uniqueScope : 'NONE') as 'NONE' | 'GLOBAL' | 'PER_SERVICE',
+      enabled: true,
+      createdBy: actor.userId,
+      createdAt: new Date().toISOString(),
+    };
+    erp.referenceFields.push(def);
+    return ok(res, def, `Reference field "${def.label}" added.`, 201);
+  });
+
+  app.patch('/api/erp/reference-fields/:id', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'EDIT');
+    if (!actor) return;
+    const def = erp.referenceFields.find((r) => r.id === Number(req.params.id));
+    if (!def) return fail(res, 'Reference field not found.', 404);
+    const b = req.body ?? {};
+    if (typeof b.enabled === 'boolean') def.enabled = b.enabled;
+    if (typeof b.required === 'boolean') def.required = b.required;
+    if (typeof b.label === 'string' && b.label.trim()) def.label = sanitizeText(b.label);
+    if (['NONE', 'GLOBAL', 'PER_SERVICE'].includes(String(b.uniqueScope))) def.uniqueScope = b.uniqueScope;
+    if (typeof b.serviceId === 'string') def.serviceId = b.serviceId;
+    return ok(res, def, 'Reference field configuration updated (historical values retained).');
+  });
+
+  // ==========================================================================
+  // 4. APPLICATION WORKFLOW, DUPLICATE CHECK, ASSIGNMENTS, DOCS & HANDOVER
+  // ==========================================================================
+  app.get('/api/erp/dashboard-summary', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (
+      actor.role === 'CUSTOMER' ||
+      actor.role === 'EMPLOYEE' ||
+      !securityStore.hasPermission(actor, 'dashboard', 'VIEW')
+    ) {
+      return fail(res, 'Forbidden: Missing dashboard.VIEW permission.', 403);
+    }
+    const visibleApps = erp.applications.filter(
+      (a) => !a.archivedAt && canAccessApplication(actor, a)
+    );
+    const pendingFollowUps = erp.followUps.filter((f) => {
+      if (f.status !== 'Pending') return false;
+      if (actor.role === 'STAFF' && f.assignedStaffId !== actor.userId) return false;
+      return true;
+    });
+    const pendingDocApps = visibleApps.filter((a) => {
+      const chk = erp.computeDocumentChecklist(a);
+      return chk.pendingVerification > 0 || chk.missingCount > 0;
+    });
+    const unassignedApps = visibleApps.filter((a) => !a.assignedStaffId);
+    const overdueApps = visibleApps.filter((a) => erp.computeSlaStatus(a).label === 'Overdue');
+
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayPayments = erp.payments.filter(
+      (p) => p.verificationStatus === 'Confirmed' && p.recordedAt.startsWith(todayStr)
+    );
+    const allConfirmedPayments = erp.payments.filter((p) => p.verificationStatus === 'Confirmed');
+    const totalRevenue = allConfirmedPayments.reduce((s, p) => s + p.amount, 0);
+    const todayRevenue = todayPayments.reduce((s, p) => s + p.amount, 0);
+    const totalExpenses = erp.expenses.reduce((s, e) => s + e.amount, 0);
+
+    return ok(res, {
+      kpis: {
+        totalCustomers: erp.customers.filter((c) => !c.deletedAt && c.isArchived !== true).length,
+        totalApplications: visibleApps.length,
+        activeApplications: visibleApps.filter(
+          (a) => !['Completed', 'Cancelled', 'Rejected'].includes(a.status)
+        ).length,
+        pendingApplications: visibleApps.filter((a) =>
+          ['Submitted', 'Under Review', 'Pending Customer', 'Pending Office', 'On Hold'].includes(a.status)
+        ).length,
+        completedApplications: visibleApps.filter((a) => a.status === 'Completed').length,
+        rejectedOrCancelled: visibleApps.filter((a) => ['Rejected', 'Cancelled'].includes(a.status)).length,
+        todayCollection: todayRevenue,
+        totalCollection: totalRevenue,
+        totalExpenses,
+        netCashBalance: totalRevenue - totalExpenses,
+      },
+      reminders: {
+        pendingFollowUps: pendingFollowUps.length,
+        missingOrPendingDocs: pendingDocApps.length,
+        unassignedApplications: unassignedApps.length,
+        overdueSlaApplications: overdueApps.length,
+        pendingReassignments: erp.reassignmentRequests.filter((r) => r.status === 'Pending').length,
+        pendingCancellations: erp.cancellationRequests.filter((c) => c.status === 'Pending').length,
+      },
+      recentApplications: visibleApps.slice(0, 8).map((a) => enrichApplication(a, true)),
+      recentPayments: erp.payments.slice(0, 8),
+      recentNotifications: erp.notifications.slice(0, 8),
+      applicationStatusBreakdown: visibleApps.reduce<Record<string, number>>((acc, a) => {
+        acc[a.status] = (acc[a.status] || 0) + 1;
+        return acc;
+      }, {}),
+    });
+  });
+
+  app.post('/api/erp/applications/check-duplicate', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'ADD');
+    if (!actor) return;
+    const { customerId, serviceId, serviceIds } = req.body ?? {};
+    const targetIds = new Set<string>(
+      Array.isArray(serviceIds)
+        ? serviceIds.map((id) => String(id)).filter(Boolean)
+        : serviceId
+          ? [String(serviceId)]
+          : []
+    );
+    const matches = erp.applications.filter(
+      (a) =>
+        !a.archivedAt &&
+        a.customerId === customerId &&
+        (targetIds.has(a.serviceId) ||
+          (a.serviceSnapshot.serviceItems || []).some((si) => targetIds.has(si.serviceId))) &&
+        !['Completed', 'Cancelled', 'Rejected'].includes(a.status)
+    );
+    return ok(res, {
+      hasDuplicate: matches.length > 0,
+      matches: matches.map((m) => ({
+        applicationNo: m.applicationNo,
+        status: m.status,
+        createdAt: m.createdAt,
+      })),
+    });
+  });
+
+  app.get('/api/erp/applications', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'VIEW');
+    if (!actor) return;
+
+    const search = String(req.query.q ?? '').trim().toLowerCase();
+    const status = String(req.query.status ?? '').trim();
+    const serviceId = String(req.query.serviceId ?? '').trim();
+    const customerId = String(req.query.customerId ?? '').trim();
+    const counterCode = String(req.query.counterCode ?? '').trim();
+    const scope = String(req.query.scope ?? 'all'); // all | mine | unassigned | pending_docs | overdue
+    const includeArchived = String(req.query.includeArchived ?? '') === 'true';
+
+    const list = erp.applications.filter((a) => {
+      if (!includeArchived && a.archivedAt) return false;
+      if (!canAccessApplication(actor, a)) return false;
+
+      if (scope === 'mine' && a.assignedStaffId !== actor.userId) return false;
+      if (scope === 'unassigned' && a.assignedStaffId !== null) return false;
+      if (scope === 'pending_docs') {
+        const chk = erp.computeDocumentChecklist(a);
+        if (chk.missingCount === 0 && chk.pendingVerification === 0) return false;
+      }
+      if (scope === 'overdue' && erp.computeSlaStatus(a).label !== 'Overdue') return false;
+
+      if (status && a.status !== status) return false;
+      if (
+        serviceId &&
+        a.serviceId !== serviceId &&
+        !(a.serviceSnapshot.serviceItems || []).some((si) => si.serviceId === serviceId)
+      ) {
+        return false;
+      }
+      if (customerId && a.customerId !== customerId) return false;
+      if (counterCode && a.assignedCounterCode !== counterCode) return false;
+
+      if (search) {
+        const refString = a.references.map((r) => `${r.label} ${r.value}`).join(' ');
+        const lineServices = (a.serviceSnapshot.serviceItems || []).map((si) => si.name).join(' ');
+        const hay = [
+          a.applicationNo,
+          a.customerId,
+          a.customerSnapshot.fullName,
+          a.customerSnapshot.mobile,
+          a.customerSnapshot.village,
+          a.serviceSnapshot.name,
+          lineServices,
+          a.assignedStaffId ?? '',
+          a.assignedCounterCode ?? '',
+          refString,
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+
+    return ok(
+      res,
+      list.map((a) => enrichApplication(a, true))
+    );
+  });
+
+  app.get('/api/erp/applications/:appNo', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'VIEW');
+    if (!actor) return;
+
+    const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
+    if (!application) return fail(res, 'Application not found.', 404);
+    if (!canAccessApplication(actor, application)) {
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: 'UNAUTHORIZED_ACCESS',
+        result: 'BLOCKED',
+        ipAddress: getIp(req),
+        deviceInfo: 'ERP Record Access',
+        summary: `Staff ${actor.userId} blocked from accessing another staff application ${application.applicationNo}.`,
+      });
+      return fail(res, 'Forbidden: you are not assigned to this application.', 403);
+    }
+
+    const customer = erp.customers.find((c) => c.customerId === application.customerId) || null;
+    return ok(res, {
+      application: enrichApplication(application, true),
+      customer: customer ? erp.sanitizePublicCustomer(customer) : null,
+    });
+  });
+
+  app.post('/api/erp/applications', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'ADD');
+    if (!actor) return;
+
+    const b = req.body ?? {};
+    const requestedCustomerId = String(b.customerId ?? '').trim();
+    if (!requestedCustomerId) {
+      return fail(res, 'No Customer ID is bound. Please select or register an active Customer.', 422);
+    }
+    const matchingCustomer =
+      erp.customers.find((c) => c.customerId === requestedCustomerId) ??
+      erp.customers.find((c) => c.customerId.toUpperCase() === requestedCustomerId.toUpperCase());
+    if (!matchingCustomer) {
+      return fail(res, 'Customer record not found. Please select or register an active Customer.', 422);
+    }
+    if (matchingCustomer.deletedAt || matchingCustomer.isArchived) {
+      return fail(res, 'Customer selection is invalid because this customer record was archived or deleted.', 422);
+    }
+    const normalizedCustomerStatus = String(matchingCustomer.status ?? '').trim().toLowerCase();
+    if (normalizedCustomerStatus && normalizedCustomerStatus !== 'active') {
+      return fail(
+        res,
+        `Customer status is inactive (${matchingCustomer.status}). Only Active customers can submit applications.`,
+        422
+      );
+    }
+    const customer = matchingCustomer;
+
+    const requestedRaw: Array<{ serviceId: string; quantity?: number; unitCharge?: number }> =
+      Array.isArray(b.serviceItems) && b.serviceItems.length > 0
+        ? b.serviceItems
+        : b.serviceId
+          ? [
+              {
+                serviceId: String(b.serviceId),
+                quantity: Number(b.quantity ?? 1),
+                unitCharge: b.unitCharge !== undefined ? Number(b.unitCharge) : undefined,
+              },
+            ]
+          : [];
+
+    if (requestedRaw.length === 0) {
+      return fail(res, 'At least one valid active Service is required.', 422);
+    }
+
+    const resolvedItems: Array<{
+      service: (typeof erp.services)[number];
+      quantity: number;
+      unitCharge: number;
+      formVersion: (typeof erp.services)[number]['formVersions'][number];
+    }> = [];
+
+    for (const rawItem of requestedRaw) {
+      const sid = String(rawItem?.serviceId ?? '').trim();
+      if (!sid) continue;
+      const qty = Math.max(1, Math.min(99, Math.round(Number(rawItem?.quantity ?? 1) || 1)));
+
+      const svc = erp.services.find((s) => s.serviceId === sid && !s.deletedAt);
+      if (!svc) return fail(res, `Valid active Service "${sid}" is required.`, 422);
+      if (svc.status !== 'Active' || svc.availability !== 'Available') {
+        return fail(res, `Service "${svc.name}" is currently ${svc.status} / ${svc.availability}.`, 422);
+      }
+      const svcPerm = securityStore.canExecuteServiceOrder(actor, svc.serviceId, 'EXECUTE');
+      if (!svcPerm.allowed) {
+        securityStore.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: 'UNAUTHORIZED_ACCESS',
+          result: 'BLOCKED',
+          ipAddress: getIp(req),
+          deviceInfo: 'ERP Service Execution',
+          summary: `Blocked ${actor.role} ${actor.userId} executing ${svc.serviceId}: ${svcPerm.reason}`,
+        });
+        return fail(res, `Forbidden: ${svcPerm.reason}`, 403);
+      }
+
+      let effectiveUnitCharge = round2(Number(svc.customerCharge || 0));
+      if (rawItem?.unitCharge !== undefined && rawItem?.unitCharge !== null && !Number.isNaN(Number(rawItem.unitCharge))) {
+        const overrideCharge = Number(rawItem.unitCharge);
+        if (!Number.isFinite(overrideCharge) || overrideCharge < 0) {
+          return fail(res, 'Unit charge override must be a valid non-negative number.', 422);
+        }
+        effectiveUnitCharge = round2(overrideCharge);
+      }
+
+      const formVer =
+        svc.formVersions.find((v) => v.versionNo === svc.currentFormVersion) ??
+        svc.formVersions[svc.formVersions.length - 1];
+      resolvedItems.push({
+        service: svc,
+        quantity: qty,
+        unitCharge: effectiveUnitCharge,
+        formVersion: formVer,
+      });
+    }
+
+    if (resolvedItems.length === 0) {
+      return fail(res, 'Valid active Service is required.', 422);
+    }
+
+    const primaryItem = resolvedItems[0];
+    const service = primaryItem.service;
+    const formVersion = primaryItem.formVersion;
+
+    // Merge enabled dynamic form fields across all selected services (deduplicated by fieldKey)
+    const fieldByKey = new Map<string, (typeof formVersion.fields)[number]>();
+    for (const item of resolvedItems) {
+      const itemFields = item.formVersion?.fields ?? [];
+      for (const f of itemFields) {
+        if (!fieldByKey.has(f.fieldKey)) {
+          fieldByKey.set(f.fieldKey, f);
+        }
+      }
+    }
+    const formFields = Array.from(fieldByKey.values()).sort(
+      (a, b2) => (a.displayOrder ?? 0) - (b2.displayOrder ?? 0)
+    );
+
+    const mode: 'Draft' | 'Submitted' = b.submitMode === 'Draft' ? 'Draft' : 'Submitted';
+
+    // Validate Dynamic Form Data against published version schema
+    const validation = erp.validateDynamicFormData(
+      formFields,
+      b.formData && typeof b.formData === 'object' ? b.formData : {},
+      mode === 'Submitted'
+    );
+    if (!validation.valid) {
+      const errorBag: Record<string, string[]> = {};
+      for (const [k, v] of Object.entries(validation.errors)) errorBag[k] = [v];
+      return fail(res, 'Service form validation failed.', 422, errorBag);
+    }
+
+    // Duplicate Detection across selected services
+    const selectedServiceIds = new Set(resolvedItems.map((i) => i.service.serviceId));
+    const dupApps = erp.applications.filter(
+      (a) =>
+        !a.archivedAt &&
+        a.customerId === customer.customerId &&
+        (selectedServiceIds.has(a.serviceId) ||
+          (a.serviceSnapshot.serviceItems || []).some((si) => selectedServiceIds.has(si.serviceId))) &&
+        !['Completed', 'Cancelled', 'Rejected'].includes(a.status)
+    );
+    if (dupApps.length > 0 && !b.duplicateOverrideReason) {
+      return fail(
+        res,
+        `Duplicate active application detected (${dupApps[0].applicationNo}). Confirm with duplicateOverrideReason to continue.`,
+        409
+      );
+    }
+
+    // Validate optional initial document metadata first, then reject binary Base64 payloads while Storage is disabled
+    const initialDocsInput = Array.isArray(b.initialDocuments) ? b.initialDocuments : [];
+    for (const d of initialDocsInput) {
+      const mime = String(d.mimeType ?? '');
+      const name = String(d.originalName ?? '');
+      const ext = name.split('.').pop()?.toLowerCase() ?? '';
+      const declaredBytes = Number(d.fileSizeBytes ?? d.sizeBytes ?? 0);
+      if (BLOCKED_EXECUTABLE_EXTS.has(ext) || !ALLOWED_MIME_TYPES.has(mime) || !(ALLOWED_EXT_MAP[mime] ?? []).includes(ext)) {
+        return fail(res, `File "${name}" rejected: only PDF, JPG, JPEG, PNG are allowed.`, 422);
+      }
+      if (declaredBytes <= 0 || declaredBytes > MAX_UPLOAD_BYTES) {
+        return fail(res, `File "${name}" exceeds 10 MB limit or is empty.`, 422);
+      }
+      const hasInlineBinary =
+        typeof d?.contentBase64 === 'string' && d.contentBase64.trim().length > 0;
+      if (hasInlineBinary) {
+        return res.status(503).json({
+          success: false,
+          message:
+            'Binary file uploads are unavailable because Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',
+          data: { code: 'STORAGE_NOT_ENABLED' },
+          meta: { timestamp: new Date().toISOString() },
+        });
+      }
+    }
+
+    // Compute combined service charges, costs & line-item snapshots
+    const serviceItemsSnapshot = resolvedItems.map((item) => ({
+      serviceId: item.service.serviceId,
+      serviceCode: item.service.serviceCode,
+      name: item.service.name,
+      categoryName: item.service.categoryName,
+      appliedFormVersion: item.formVersion.versionNo,
+      quantity: item.quantity,
+      unitCharge: item.unitCharge,
+      lineTotal: round2(item.unitCharge * item.quantity),
+      unitCost: item.service.serviceCost,
+      unitProfit: round2(item.unitCharge - item.service.serviceCost),
+    }));
+
+    const totalCustomerCharge = round2(
+      serviceItemsSnapshot.reduce((sum, item) => sum + item.lineTotal, 0)
+    );
+    const govtFeeAmount = round2(Math.max(0, Number(b.govtFeeAmount ?? 0) || 0));
+    const otherChargesAmount = round2(Math.max(0, Number(b.otherChargesAmount ?? 0) || 0));
+    const grossBillAmount = round2(totalCustomerCharge + govtFeeAmount + otherChargesAmount);
+
+    const maxDiscountPercent = p3.globalConfig?.maxDiscountPercent;
+    const requestedDiscountType: DiscountType =
+      String(b.discountType || '').toUpperCase() === 'PERCENT' ? 'PERCENT' : 'FLAT';
+    const requestedDiscountValue =
+      b.discountValue !== undefined
+        ? Number(b.discountValue)
+        : b.discountAmount !== undefined
+        ? Number(b.discountAmount)
+        : 0;
+    const billing = calculateDiscountedBilling({
+      subtotal: grossBillAmount,
+      discountType: requestedDiscountType,
+      discountValue: requestedDiscountValue,
+      flatDiscountAmount:
+        b.discountAmount !== undefined && b.discountValue === undefined
+          ? Number(b.discountAmount)
+          : undefined,
+      maxDiscountPercent,
+    });
+    if (billing.exceedsMaxCap) {
+      return fail(
+        res,
+        `Discount of ${billing.effectiveDiscountPercent}% exceeds maximum allowed discount cap (${maxDiscountPercent}%).`,
+        422
+      );
+    }
+
+    const rewardsPreview = previewInvoiceRewards(erp, {
+      customerId: customer.customerId,
+      serviceIds: resolvedItems.map((i) => i.service.serviceId),
+      serviceChargeAmount: totalCustomerCharge,
+      govtFeeAmount,
+      otherChargesAmount,
+      manualDiscountType: billing.discountType,
+      manualDiscountValue: billing.discountValue,
+      useScratchReward: b.useScratchReward,
+      useReferralReward: b.useReferralReward,
+      applyRewards: b.applyRewards,
+    });
+
+    const manualDiscountAmount = billing.discountAmount;
+    const scratchDiscountAmount = rewardsPreview.scratchDiscountAmount;
+    const referralDiscountAmount = rewardsPreview.referralDiscountAmount;
+    const totalRewardDiscountAmount = rewardsPreview.totalRewardDiscountAmount;
+    const combinedDiscountAmount = round2(
+      Math.min(grossBillAmount, manualDiscountAmount + totalRewardDiscountAmount)
+    );
+    const finalNetPayable = round2(Math.max(0, grossBillAmount - combinedDiscountAmount));
+
+    const discountReason = sanitizeText(String(b.discountReason ?? '')).slice(0, 200);
+    const totalServiceCost = round2(
+      serviceItemsSnapshot.reduce((sum, item) => sum + item.unitCost * item.quantity, 0)
+    );
+    const totalProfitAmount = round2(finalNetPayable - totalServiceCost);
+    const combinedServiceName = serviceItemsSnapshot
+      .map((item) => (item.quantity > 1 ? `${item.name} × ${item.quantity}` : item.name))
+      .join(' + ');
+
+    const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+    const prevAppsLen = erp.applications.length;
+    const prevDocsLen = erp.documents.length;
+    const prevPaymentsLen = erp.payments.length;
+    const prevScratchCards = structuredClone(erp.scratchCards);
+    const prevRewardLedger = structuredClone(erp.rewardLedger);
+    const prevNotificationsLen = erp.notifications.length;
+    let createdAppNo = '';
+    let createdPaymentTxnId = '';
+
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: 'erp:applications:create',
+        actorUserId: actor.userId,
+        lockKey: `erp:applications:create:${customer.customerId}`,
+        run: async () => {
+          // Atomic Server-side Sequence Allocation (MCA-2026-27-NNNNNN)
+          const applicationNo = await p3.docSequence.allocateNext('APPLICATION', p3.globalConfig.prefixes.APPLICATION);
+          createdAppNo = applicationNo;
+          const fy = p3.docSequence.getCurrentFinancialYear();
+          const now = new Date().toISOString();
+          const expectedDays = Math.max(
+            ...resolvedItems.map((item) =>
+              item.service.sla.processingMode === 'RANGE'
+                ? item.service.sla.maxDays
+                : item.service.sla.expectedDays
+            )
+          );
+          const expectedCompletionDate = addDaysIso(now, expectedDays);
+
+          const assignedStaffId = b.assignedStaffId ? sanitizeText(String(b.assignedStaffId)) : actor.userId;
+          const assignedCounterCode = b.assignedCounterCode
+            ? sanitizeText(String(b.assignedCounterCode))
+            : 'CTR-01';
+
+          const newApp: ErpApplication = {
+            id: erp.nextNumericId('app'),
+            applicationNo,
+            financialYear: fy,
+            customerId: customer.customerId,
+            customerSnapshot: {
+              customerId: customer.customerId,
+              fullName: customer.fullName,
+              fatherOrHusbandName: customer.fatherOrHusbandName,
+              dob: customer.dob,
+              gender: customer.gender,
+              mobile: customer.mobile,
+              whatsapp: customer.whatsapp,
+              village: customer.village,
+              presentAddress: customer.presentAddress,
+            },
+            serviceId: service.serviceId,
+            serviceSnapshot: {
+              serviceId: service.serviceId,
+              serviceCode:
+                resolvedItems.length > 1
+                  ? `${service.serviceCode} (+${resolvedItems.length - 1})`
+                  : service.serviceCode,
+              name: combinedServiceName,
+              categoryName: Array.from(new Set(resolvedItems.map((i) => i.service.categoryName))).join(', '),
+              appliedFormVersion: formVersion.versionNo,
+              formFieldsSnapshot: JSON.parse(JSON.stringify(formFields)),
+              requiredDocsSnapshot: JSON.parse(JSON.stringify(service.requiredDocuments)),
+              customerChargeSnapshot: totalCustomerCharge,
+              serviceCostSnapshot: totalServiceCost,
+              profitSnapshot: totalProfitAmount,
+              termsSnapshot: service.termsAndConditions,
+              serviceItems: serviceItemsSnapshot,
+            },
+            subtotalAmount: grossBillAmount,
+            govtFeeAmount,
+            otherChargesAmount,
+            grossBillAmount,
+            manualDiscountAmount,
+            scratchDiscountAmount,
+            referralDiscountAmount,
+            totalRewardDiscountAmount,
+            rewardsConsentGranted: Boolean(
+              b.rewardsConsentGranted ?? b.applyRewards ?? (totalRewardDiscountAmount > 0)
+            ),
+            rewardsRedeemedApplied: false,
+            discountType: billing.discountType,
+            discountValue: billing.discountValue,
+            discountAmount: combinedDiscountAmount,
+            discountReason:
+              discountReason ||
+              (totalRewardDiscountAmount > 0
+                ? `Rewards applied (Scratch ₹${scratchDiscountAmount}, Referral ₹${referralDiscountAmount})`
+                : undefined),
+            formData: validation.cleaned,
+            status: mode,
+            assignedStaffId,
+            assignedCounterCode,
+            submissionDate: mode === 'Submitted' ? now : null,
+            expectedCompletionDate,
+            actualCompletionDate: null,
+            slaPausedMinutes: 0,
+            mandatoryDocExceptionReason: null,
+            duplicateOverrideReason: b.duplicateOverrideReason
+              ? sanitizeText(String(b.duplicateOverrideReason))
+              : null,
+            references: [],
+            statusHistory: [
+              {
+                id: erp.nextNumericId('statusEvt'),
+                previousStatus: null,
+                newStatus: mode,
+                changedBy: actor.userId,
+                changedByRole: actor.role,
+                remarks: mode === 'Draft' ? 'Saved as Draft application' : 'Application formally submitted',
+                reason: 'Initial creation',
+                changedAt: now,
+              },
+            ],
+            assignmentHistory: [
+              {
+                id: erp.nextNumericId('assign'),
+                previousStaffId: null,
+                newStaffId: assignedStaffId,
+                previousCounterCode: null,
+                newCounterCode: assignedCounterCode,
+                assignedBy: actor.userId,
+                reason: 'Initial application intake assignment',
+                assignedAt: now,
+              },
+            ],
+            archivedAt: null,
+            archivedBy: null,
+            deletionProposalStatus: 'None',
+            createdBy: actor.userId,
+            createdAt: now,
+            updatedAt: now,
+          };
+
+          erp.applications.unshift(newApp);
+
+          for (const d of initialDocsInput) {
+            const mime = d.mimeType as 'application/pdf' | 'image/jpeg' | 'image/png';
+            erp.documents.unshift({
+              id: erp.nextNumericId('doc'),
+              fileUuid: crypto.randomUUID(),
+              applicationNo,
+              customerId: customer.customerId,
+              docKey: sanitizeText(String(d.docKey || 'supporting_doc')),
+              category: sanitizeText(String(d.category || 'Supporting Document')),
+              originalName: sanitizeText(String(d.originalName)),
+              mimeType: mime,
+              fileSizeBytes: Number(d.fileSizeBytes ?? d.sizeBytes ?? 0),
+              contentBase64: undefined,
+              storageUrl:
+                typeof d.storageUrl === 'string' && d.storageUrl.trim()
+                  ? sanitizeText(d.storageUrl.trim()).slice(0, 1000)
+                  : undefined,
+              storagePath:
+                typeof d.storagePath === 'string' && d.storagePath.trim()
+                  ? sanitizeText(d.storagePath.trim()).slice(0, 300)
+                  : undefined,
+              verificationStatus: 'Pending',
+              versionNo: 1,
+              uploadedBy: actor.userId,
+              uploadedAt: now,
+              deletedAt: null,
+              verificationHistory: [
+                {
+                  status: 'Pending',
+                  actor: actor.userId,
+                  reason: 'Document metadata recorded during application creation',
+                  at: now,
+                },
+              ],
+            });
+          }
+
+          let initialPaymentTxnId = '';
+          let initialPaymentInvoiceNo: string | undefined;
+          let initialPaymentConfirmed = false;
+          let createdPaymentRecord: (typeof erp.payments)[number] | null = null;
+          if (b.initialPayment && Number(b.initialPayment.amount) > 0) {
+            const amt = round2(Math.min(finalNetPayable, Number(b.initialPayment.amount)));
+            if (Number.isFinite(amt) && amt > 0 && amt <= 10_000_000) {
+              const method = (['Cash', 'UPI', 'Card', 'Bank Transfer', 'Other'].includes(
+                String(b.initialPayment.paymentMethod)
+              )
+                ? b.initialPayment.paymentMethod
+                : 'Cash') as 'Cash' | 'UPI' | 'Card' | 'Bank Transfer' | 'Other';
+              const receiptNo = await p3.docSequence.allocateNext('RECEIPT', p3.globalConfig.prefixes.RECEIPT);
+              const invoiceNo =
+                amt >= finalNetPayable
+                  ? await p3.docSequence.allocateNext('INVOICE', p3.globalConfig.prefixes.INVOICE)
+                  : undefined;
+              const initialPaymentRecord = {
+                id: erp.nextNumericId('payment'),
+                transactionId: `TXN-${Date.now().toString().slice(-8)}-${erp.payments.length + 1}`,
+                receiptNo,
+                invoiceNo,
+                applicationNo,
+                customerId: customer.customerId,
+                customerName: customer.fullName,
+                serviceId: service.serviceId,
+                serviceName: combinedServiceName,
+                counterCode: assignedCounterCode,
+                collectedBy: actor.userId,
+                paymentType: (amt >= finalNetPayable ? 'Full' : 'Advance') as
+                  | 'Advance'
+                  | 'Partial'
+                  | 'Full',
+                paymentMethod: method,
+                upiReference: b.initialPayment.upiReference
+                  ? sanitizeText(String(b.initialPayment.upiReference))
+                  : undefined,
+                amount: amt,
+                verificationStatus: (method === 'UPI' ? 'Pending Verification' : 'Confirmed') as
+                  | 'Pending Verification'
+                  | 'Confirmed',
+                verifiedBy: method === 'UPI' ? null : actor.userId,
+                verifiedAt: method === 'UPI' ? null : now,
+                recordedAt: now,
+                notes: sanitizeText(String(b.initialPayment.notes ?? 'Initial intake payment')),
+              };
+              erp.payments.unshift(initialPaymentRecord);
+              createdPaymentRecord = initialPaymentRecord;
+              createdPaymentTxnId = initialPaymentRecord.transactionId;
+              initialPaymentTxnId = initialPaymentRecord.transactionId;
+              initialPaymentInvoiceNo = invoiceNo;
+              initialPaymentConfirmed = initialPaymentRecord.verificationStatus === 'Confirmed';
+              await dispatchPaymentReceivedNotifications({
+                customer,
+                applicationNo,
+                receiptNo: initialPaymentRecord.receiptNo,
+                amount: initialPaymentRecord.amount,
+                paymentMethod: initialPaymentRecord.paymentMethod,
+                verificationStatus: initialPaymentRecord.verificationStatus,
+                actorUserId: actor.userId,
+                includeDashboard: true,
+              });
+            }
+          }
+
+          if (
+            initialPaymentConfirmed ||
+            (finalNetPayable === 0 && totalRewardDiscountAmount > 0 && mode === 'Submitted')
+          ) {
+            const zeroInv =
+              !initialPaymentInvoiceNo && finalNetPayable === 0
+                ? await p3.docSequence.allocateNext('INVOICE', p3.globalConfig.prefixes.INVOICE)
+                : initialPaymentInvoiceNo;
+            await resolveApplicationPaymentAndRewardsHooks({
+              erp,
+              application: newApp,
+              actorUserId: actor.userId,
+              paymentTxnId: initialPaymentTxnId || `REWARD-SETTLED-${applicationNo}`,
+              invoiceNo: zeroInv,
+            });
+          }
+
+          erp.runAutomationsForEvent({
+            trigger: mode === 'Submitted' ? 'APPLICATION_SUBMITTED' : 'APPLICATION_CREATED',
+            app: newApp,
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+          });
+          const createDashNotif = erp.dispatchNotification({
+            customer,
+            applicationNo,
+            channel: 'DASHBOARD',
+            eventKey: mode === 'Submitted' ? 'APPLICATION_SUBMITTED' : 'APPLICATION_CREATED',
+            consentCategory: 'STATUS_UPDATE_CONSENT',
+            messagePreview: `Application ${applicationNo} (${combinedServiceName}) created with status ${mode}.`,
+            actorUserId: actor.userId,
+          });
+          await assertRequiredAdminFirestoreWrite('notifications/application_create', () =>
+            syncNotificationToFirebase({
+              ...createDashNotif,
+              recipientUid: customer.portalUid || '',
+              recipientUserId: customer.portalUid || '',
+              createdByUid: actor.firebaseUid || actor.userId,
+              isRead: false,
+              readAt: null,
+            })
+          );
+          if (mode === 'Submitted') {
+            const smsNotif = erp.dispatchNotification({
+              customer,
+              applicationNo,
+              channel: 'SMS',
+              eventKey: 'APPLICATION_SUBMITTED',
+              consentCategory: 'SMS_CONSENT',
+              messagePreview: `Dear ${customer.fullName}, your application ${applicationNo} for ${combinedServiceName} is Submitted.`,
+              actorUserId: actor.userId,
+            });
+            await assertRequiredAdminFirestoreWrite('notifications/application_submit_sms', () =>
+              syncNotificationToFirebase({
+                ...smsNotif,
+                recipientUid: customer.portalUid || '',
+                recipientUserId: customer.portalUid || '',
+                createdByUid: actor.firebaseUid || actor.userId,
+                isRead: false,
+                readAt: null,
+              })
+            );
+            if (customer.consents.find((c) => c.category === 'SMS_CONSENT')?.granted && customer.mobile) {
+              void sendFast2SmsTemplateMessage({
+                mobile: customer.mobile,
+                purpose: 'SERVICE_REQUEST',
+                variables: [applicationNo, combinedServiceName],
+                fallbackText: `Dear ${customer.fullName}, your service request ${applicationNo} (${combinedServiceName}) is registered at MUN COMPUTER.`,
+                runtimeConfig: erp.phase03Store.getSmsGatewayConfig(),
+              }).catch((err) => {
+                console.warn('[Fast2SMS Warning] application create SMS:', err instanceof Error ? err.message : String(err));
+              });
+            }
+          }
+
+          await commitRecordRevision({
+            req,
+            collection: 'applications',
+            docId: newApp.applicationNo,
+            record: newApp as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          if (createdPaymentRecord) {
+            await commitRecordRevision({
+              req,
+              collection: 'payments',
+              docId: createdPaymentRecord.transactionId,
+              record: createdPaymentRecord as unknown as Record<string, unknown>,
+              actorUserId: actor.userId,
+              requireExpectedIfExisting: false,
+            });
+          }
+
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: mode === 'Submitted' ? 'CREATE_AND_SUBMIT_APPLICATION' : 'CREATE_DRAFT_APPLICATION',
+            applicationNo,
+            newValue: `${serviceItemsSnapshot.map((i) => `${i.serviceId}x${i.quantity}`).join(',')} -> ${customer.customerId}`,
+            reason: b.duplicateOverrideReason
+              ? `Duplicate override: ${sanitizeText(String(b.duplicateOverrideReason))}`
+              : 'Application registered',
+            ipAddress: getIp(req),
+          });
+
+          return {
+            applicationNo: newApp.applicationNo,
+            payload: enrichApplication(newApp, true),
+          };
+        },
+      });
+
+      if (duplicate) {
+        return ok(res, result.payload, `Application ${result.applicationNo} already created (idempotent replay).`, 200);
+      }
+      return ok(res, result.payload, `Application ${result.applicationNo} (${mode}) created.`, 201);
+    } catch (err) {
+      if (erp.applications.length > prevAppsLen && createdAppNo) {
+        erp.applications = erp.applications.filter((a) => a.applicationNo !== createdAppNo);
+      }
+      if (erp.documents.length > prevDocsLen && createdAppNo) {
+        erp.documents = erp.documents.filter((d) => d.applicationNo !== createdAppNo);
+      }
+      if (erp.payments.length > prevPaymentsLen && createdPaymentTxnId) {
+        erp.payments = erp.payments.filter((p) => p.transactionId !== createdPaymentTxnId);
+      }
+      erp.scratchCards = prevScratchCards;
+      erp.rewardLedger = prevRewardLedger;
+      if (erp.notifications.length > prevNotificationsLen) {
+        erp.notifications.splice(0, erp.notifications.length - prevNotificationsLen);
+      }
+      p3.docSequence.restoreState(prevDocSeqState);
+      throw err;
+    }
+  }));
+
+  // Validated 12-Status Workflow Transition Engine
+  app.post('/api/erp/applications/:appNo/status', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'EDIT');
+    if (!actor) return;
+
+    const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
+    if (!application) return fail(res, 'Application not found.', 404);
+    if (!canAccessApplication(actor, application)) {
+      return fail(res, 'Forbidden: cannot modify another staff application.', 403);
+    }
+
+    const { nextStatus, reason, remarks } = req.body ?? {};
+    const targetStatus = nextStatus as ErpApplicationStatus;
+
+    if (
+      REASONS_REQUIRED_STATUSES.includes(targetStatus) &&
+      (!reason || String(reason).trim().length < 3)
+    ) {
+      return fail(res, `A mandatory reason is required to transition to "${targetStatus}".`, 422);
+    }
+
+    // Reopening Rejected / Completed / Cancelled requires APPROVE permission (Admin / Manager)
+    if (
+      targetStatus === 'Reopened' &&
+      !securityStore.hasPermission(actor, 'applications', 'APPROVE')
+    ) {
+      return fail(res, 'Forbidden: Reopening closed applications requires Manager or Admin approval.', 403);
+    }
+
+    return withOperationLock(`erp:applications:${application.applicationNo}`, async () => {
+      const allowedNext = ALLOWED_STATUS_TRANSITIONS[application.status] ?? [];
+      if (!allowedNext.includes(targetStatus)) {
+        return fail(
+          res,
+          `Invalid workflow transition: "${application.status}" cannot transition directly to "${targetStatus}".`,
+          422
+        );
+      }
+
+      const prevApp = structuredClone(application);
+      const prevScratchCards = structuredClone(erp.scratchCards);
+      const prevRewardLedger = structuredClone(erp.rewardLedger);
+      const prevNotificationsLen = erp.notifications.length;
+
+      try {
+        if (application.status === 'Draft' && targetStatus === 'Submitted') {
+          application.submissionDate = new Date().toISOString();
+        }
+
+        const prevStatus = application.status;
+        const now = new Date().toISOString();
+        application.status = targetStatus;
+        if (targetStatus === 'Completed' || targetStatus === 'Approved') {
+          application.actualCompletionDate = application.actualCompletionDate ?? now;
+        }
+        application.updatedAt = now;
+
+        const trimmedReason = String(reason ?? '').trim();
+        const effectiveReason =
+          sanitizeText(trimmedReason) ||
+          (targetStatus === 'Completed' ? 'Marked as Completed' : 'Status workflow update');
+
+        if (targetStatus === 'Cancelled' || targetStatus === 'Rejected') {
+          await reverseRewardsForInvoice(erp, {
+            invoiceRef: application.applicationNo,
+            reason: effectiveReason || `Application ${targetStatus}`,
+            actorUserId: actor.userId,
+          });
+        }
+
+        application.statusHistory.unshift({
+          id: erp.nextNumericId('statusEvt'),
+          previousStatus: prevStatus,
+          newStatus: targetStatus,
+          changedBy: actor.userId,
+          changedByRole: actor.role,
+          remarks: sanitizeText(String(remarks ?? '')),
+          reason: effectiveReason,
+          changedAt: now,
+        });
+
+        await commitRecordRevision({
+          req,
+          collection: 'applications',
+          docId: application.applicationNo,
+          record: application as unknown as Record<string, unknown>,
+          actorUserId: actor.userId,
+        });
+
+        erp.runAutomationsForEvent({
+          trigger: targetStatus === 'Completed' ? 'APPLICATION_COMPLETED' : 'STATUS_CHANGED',
+          app: application,
+          actorUserId: actor.userId,
+          actorRole: actor.role,
+        });
+
+        const customer = erp.customers.find((c) => c.customerId === application.customerId);
+        if (customer) {
+          const statusNotif = erp.dispatchNotification({
+            customer,
+            applicationNo: application.applicationNo,
+            channel: 'DASHBOARD',
+            eventKey: 'STATUS_CHANGED',
+            consentCategory: 'STATUS_UPDATE_CONSENT',
+            messagePreview: `${application.applicationNo}: ${prevStatus} → ${targetStatus}.`,
+            actorUserId: actor.userId,
+          });
+          await assertRequiredAdminFirestoreWrite('notifications/application_status', () =>
+            syncNotificationToFirebase({
+              ...statusNotif,
+              recipientUid: customer.portalUid || '',
+              recipientUserId: customer.portalUid || '',
+              createdByUid: actor.firebaseUid || actor.userId,
+              isRead: false,
+              readAt: null,
+            })
+          );
+          if (
+            (targetStatus === 'Completed' || targetStatus === 'Approved') &&
+            customer.consents.find((c) => c.category === 'SMS_CONSENT')?.granted &&
+            customer.mobile
+          ) {
+            void sendFast2SmsTemplateMessage({
+              mobile: customer.mobile,
+              purpose: 'TASK_COMPLETED',
+              variables: [application.applicationNo, application.serviceSnapshot.name],
+              fallbackText: `Dear ${customer.fullName}, your service ${application.applicationNo} (${application.serviceSnapshot.name}) is ${targetStatus} at MUN COMPUTER.`,
+              runtimeConfig: erp.phase03Store.getSmsGatewayConfig(),
+            }).catch((err) => {
+              console.warn('[Fast2SMS Warning] application status SMS:', err instanceof Error ? err.message : String(err));
+            });
+          }
+        }
+
+        erp.addActivity({
+          actorUserId: actor.userId,
+          actorRole: actor.role,
+          action: 'STATUS_TRANSITION',
+          applicationNo: application.applicationNo,
+          previousValue: prevStatus,
+          newValue: targetStatus,
+          reason: effectiveReason || sanitizeText(String(remarks ?? '')),
+          ipAddress: getIp(req),
+        });
+
+        return ok(
+          res,
+          enrichApplication(application, true),
+          `Application ${application.applicationNo} moved from ${prevStatus} to ${targetStatus}.`
+        );
+      } catch (err) {
+        Object.assign(application, prevApp);
+        erp.scratchCards = prevScratchCards;
+        erp.rewardLedger = prevRewardLedger;
+        if (erp.notifications.length > prevNotificationsLen) {
+          erp.notifications.splice(0, erp.notifications.length - prevNotificationsLen);
+        }
+        throw err;
+      }
+    });
+  }));
+
+  // Update Application Form Data (preserves version schema)
+  app.put('/api/erp/applications/:appNo/form-data', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'EDIT');
+    if (!actor) return;
+
+    const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
+    if (!application) return fail(res, 'Application not found.', 404);
+    if (!canAccessApplication(actor, application)) {
+      return fail(res, 'Forbidden: cannot edit unassigned/other staff application.', 403);
+    }
+
+    const validation = erp.validateDynamicFormData(
+      application.serviceSnapshot.formFieldsSnapshot,
+      req.body?.formData ?? {},
+      application.status !== 'Draft'
+    );
+    if (!validation.valid) {
+      const errorBag: Record<string, string[]> = {};
+      for (const [k, v] of Object.entries(validation.errors)) errorBag[k] = [v];
+      return fail(res, 'Form data validation failed.', 422, errorBag);
+    }
+
+    const prevApp = structuredClone(application);
+    try {
+      application.formData = validation.cleaned;
+      application.updatedAt = new Date().toISOString();
+
+      await commitRecordRevision({
+        req,
+        collection: 'applications',
+        docId: application.applicationNo,
+        record: application as unknown as Record<string, unknown>,
+        actorUserId: actor.userId,
+      });
+
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'UPDATE_APPLICATION_FORM_DATA',
+        applicationNo: application.applicationNo,
+        ipAddress: getIp(req),
+      });
+
+      return ok(res, enrichApplication(application, true), 'Application form fields updated.');
+    } catch (err) {
+      Object.assign(application, prevApp);
+      throw err;
+    }
+  }));
+
+  app.patch('/api/erp/applications/:appNo/discount', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'EDIT');
+    if (!actor) return;
+
+    const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
+    if (!application) return fail(res, 'Application not found.', 404);
+    if (!canAccessApplication(actor, application)) {
+      return fail(res, 'Forbidden: cannot modify another staff application.', 403);
+    }
+
+    const b = req.body ?? {};
+    const subtotalAmount = round2(
+      application.grossBillAmount ?? application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot
+    );
+    const maxDiscountPercent = p3.globalConfig?.maxDiscountPercent;
+    const requestedDiscountType: DiscountType =
+      String(b.discountType || '').toUpperCase() === 'PERCENT' ? 'PERCENT' : 'FLAT';
+    const requestedDiscountValue =
+      b.discountValue !== undefined
+        ? Number(b.discountValue)
+        : b.discountAmount !== undefined
+        ? Number(b.discountAmount)
+        : 0;
+    const billing = calculateDiscountedBilling({
+      subtotal: subtotalAmount,
+      discountType: requestedDiscountType,
+      discountValue: requestedDiscountValue,
+      flatDiscountAmount:
+        b.discountAmount !== undefined && b.discountValue === undefined
+          ? Number(b.discountAmount)
+          : undefined,
+      maxDiscountPercent,
+    });
+    if (billing.exceedsMaxCap) {
+      return fail(
+        res,
+        `Discount of ${billing.effectiveDiscountPercent}% exceeds maximum allowed discount cap (${maxDiscountPercent}%).`,
+        422
+      );
+    }
+
+    const rewardTotal = round2(
+      Math.max(
+        0,
+        Number(
+          application.totalRewardDiscountAmount ??
+            Number(application.scratchDiscountAmount ?? 0) + Number(application.referralDiscountAmount ?? 0)
+        )
+      )
+    );
+    const combinedDiscount = round2(Math.min(subtotalAmount, billing.discountAmount + rewardTotal));
+    const finalNetPayable = round2(Math.max(0, subtotalAmount - combinedDiscount));
+
+    const confirmedPaid = round2(
+      erp.payments
+        .filter((p) => p.applicationNo === application.applicationNo && p.verificationStatus === 'Confirmed')
+        .reduce((acc, p) => acc + p.amount, 0)
+    );
+    if (finalNetPayable < confirmedPaid) {
+      return fail(
+        res,
+        `Net payable ₹${finalNetPayable} cannot be lower than already confirmed payments ₹${confirmedPaid}.`,
+        422
+      );
+    }
+
+    const prevApp = structuredClone(application);
+    try {
+      const discountReason = sanitizeText(String(b.discountReason ?? '')).slice(0, 200);
+      application.grossBillAmount = subtotalAmount;
+      application.subtotalAmount = subtotalAmount;
+      application.manualDiscountAmount = billing.discountAmount;
+      application.discountType = billing.discountType;
+      application.discountValue = billing.discountValue;
+      application.discountAmount = combinedDiscount;
+      application.discountReason = discountReason || undefined;
+      application.serviceSnapshot.profitSnapshot = round2(
+        finalNetPayable - application.serviceSnapshot.serviceCostSnapshot
+      );
+      application.updatedAt = new Date().toISOString();
+
+      await commitRecordRevision({
+        req,
+        collection: 'applications',
+        docId: application.applicationNo,
+        record: application as unknown as Record<string, unknown>,
+        actorUserId: actor.userId,
+      });
+
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'UPDATE_APPLICATION_DISCOUNT',
+        applicationNo: application.applicationNo,
+        newValue: `${billing.discountType}:${billing.discountValue} (-₹${billing.discountAmount}, total -₹${combinedDiscount})`,
+        reason: discountReason || 'Billing discount updated',
+        ipAddress: getIp(req),
+      });
+
+      return ok(res, enrichApplication(application, true), 'Application billing discount updated.');
+    } catch (err) {
+      Object.assign(application, prevApp);
+      throw err;
+    }
+  }));
+
+  // Assignment & Staff Self-Claim Engine
+  app.post('/api/erp/applications/:appNo/assign', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'EDIT');
+    if (!actor) return;
+
+    const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
+    if (!application) return fail(res, 'Application not found.', 404);
+
+    const { assignedStaffId, assignedCounterCode, reason, action } = req.body ?? {};
+    const now = new Date().toISOString();
+
+    // Staff self-claim unassigned application
+    if (action === 'CLAIM') {
+      if (application.assignedStaffId && application.assignedStaffId !== actor.userId) {
+        return fail(res, 'Application is already assigned to another staff member.', 403);
+      }
+      const prevApp = structuredClone(application);
+      try {
+        const prevStaff = application.assignedStaffId;
+        application.assignedStaffId = actor.userId;
+        application.assignedCounterCode =
+          assignedCounterCode || application.assignedCounterCode || 'CTR-01';
+        application.updatedAt = now;
+        application.assignmentHistory.unshift({
+          id: erp.nextNumericId('assign'),
+          previousStaffId: prevStaff,
+          newStaffId: actor.userId,
+          previousCounterCode: application.assignedCounterCode,
+          newCounterCode: application.assignedCounterCode,
+          assignedBy: actor.userId,
+          reason: sanitizeText(String(reason ?? 'Staff claimed unassigned application')),
+          assignedAt: now,
+        });
+        await commitRecordRevision({
+          req,
+          collection: 'applications',
+          docId: application.applicationNo,
+          record: application as unknown as Record<string, unknown>,
+          actorUserId: actor.userId,
+        });
+        erp.addActivity({
+          actorUserId: actor.userId,
+          actorRole: actor.role,
+          action: 'CLAIM_APPLICATION',
+          applicationNo: application.applicationNo,
+          newValue: actor.userId,
+          ipAddress: getIp(req),
+        });
+        return ok(res, enrichApplication(application, true), `Claimed by ${actor.userId}.`);
+      } catch (err) {
+        Object.assign(application, prevApp);
+        throw err;
+      }
+    }
+
+    // Direct Assign / Reassign requires applications.ASSIGN or applications.APPROVE permission
+    if (
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'applications', 'ASSIGN') &&
+      !securityStore.hasPermission(actor, 'applications', 'APPROVE')
+    ) {
+      return fail(
+        res,
+        'Forbidden: Missing applications.ASSIGN permission to transfer applications. Submit a Reassignment Request instead.',
+        403
+      );
+    }
+
+    const prevApp = structuredClone(application);
+    try {
+      const prevStaff = application.assignedStaffId;
+      const prevCtr = application.assignedCounterCode;
+      application.assignedStaffId = assignedStaffId ? sanitizeText(String(assignedStaffId)) : null;
+      application.assignedCounterCode = assignedCounterCode
+        ? sanitizeText(String(assignedCounterCode))
+        : application.assignedCounterCode;
+      application.updatedAt = now;
+
+      application.assignmentHistory.unshift({
+        id: erp.nextNumericId('assign'),
+        previousStaffId: prevStaff,
+        newStaffId: application.assignedStaffId,
+        previousCounterCode: prevCtr,
+        newCounterCode: application.assignedCounterCode,
+        assignedBy: actor.userId,
+        reason: sanitizeText(String(reason ?? 'Assigned by supervisor')),
+        assignedAt: now,
+      });
+
+      await commitRecordRevision({
+        req,
+        collection: 'applications',
+        docId: application.applicationNo,
+        record: application as unknown as Record<string, unknown>,
+        actorUserId: actor.userId,
+      });
+
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'ASSIGN_APPLICATION',
+        applicationNo: application.applicationNo,
+        previousValue: `${prevStaff ?? 'Unassigned'} (${prevCtr ?? '-'})`,
+        newValue: `${application.assignedStaffId ?? 'Unassigned'} (${application.assignedCounterCode ?? '-'})`,
+        reason: sanitizeText(String(reason ?? '')),
+        ipAddress: getIp(req),
+      });
+
+      return ok(res, enrichApplication(application, true), 'Application assignment updated.');
+    } catch (err) {
+      Object.assign(application, prevApp);
+      throw err;
+    }
+  }));
+
+  // Reassignment Request Workflow (Staff Requests -> Manager/Admin Approves)
+  app.get('/api/erp/reassignment-requests', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'VIEW');
+    if (!actor) return;
+    const canSeeAllReassign =
+      securityStore.isMasterAdminUser(actor) ||
+      securityStore.hasPermission(actor, 'applications', 'ASSIGN') ||
+      securityStore.hasPermission(actor, 'applications', 'APPROVE');
+    const list = canSeeAllReassign
+      ? erp.reassignmentRequests
+      : erp.reassignmentRequests.filter((r) => r.requestedBy === actor.userId);
+    return ok(res, list);
+  });
+
+  app.post('/api/erp/applications/:appNo/reassignment-requests', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'EDIT');
+    if (!actor) return;
+
+    const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
+    if (!application) return fail(res, 'Application not found.', 404);
+    if (!canAccessApplication(actor, application)) {
+      return fail(res, 'Forbidden: cannot request transfer for an application outside your access.', 403);
+    }
+
+    const { proposedStaffId, proposedCounterCode, reason } = req.body ?? {};
+    if (!reason || String(reason).trim().length < 3) {
+      return fail(res, 'Reason for reassignment request is required.', 422);
+    }
+
+    const reqItem = {
+      id: erp.nextNumericId('reassignReq'),
+      requestCode: `REASS-${String(erp.reassignmentRequests.length + 1).padStart(4, '0')}`,
+      applicationNo: application.applicationNo,
+      requestedBy: actor.userId,
+      currentStaffId: application.assignedStaffId,
+      proposedStaffId: proposedStaffId ? sanitizeText(String(proposedStaffId)) : null,
+      proposedCounterCode: proposedCounterCode ? sanitizeText(String(proposedCounterCode)) : null,
+      reason: sanitizeText(String(reason)),
+      status: 'Pending' as const,
+      reviewedBy: null,
+      reviewNotes: null,
+      createdAt: new Date().toISOString(),
+      reviewedAt: null,
+    };
+    erp.reassignmentRequests.unshift(reqItem);
+
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'SUBMIT_REASSIGNMENT_REQUEST',
+      applicationNo: application.applicationNo,
+      newValue: `${reqItem.requestCode} -> ${reqItem.proposedStaffId ?? 'Queue'}`,
+      reason: reqItem.reason,
+      ipAddress: getIp(req),
+    });
+
+    return ok(res, reqItem, 'Reassignment request submitted for Manager/Admin review.', 201);
+  });
+
+  app.post('/api/erp/reassignment-requests/:requestCode/review', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (!securityStore.hasPermission(actor, 'applications', 'APPROVE')) {
+      return fail(res, 'Forbidden: only Manager or Admin may review reassignment requests.', 403);
+    }
+    const reqItem = erp.reassignmentRequests.find((r) => r.requestCode === req.params.requestCode);
+    if (!reqItem) return fail(res, 'Reassignment request not found.', 404);
+    if (reqItem.status !== 'Pending') return fail(res, 'Request has already been reviewed.', 400);
+
+    const { decision, reviewNotes } = req.body ?? {};
+    if (!['Approved', 'Rejected'].includes(String(decision))) {
+      return fail(res, 'Decision must be Approved or Rejected.', 422);
+    }
+
+    const now = new Date().toISOString();
+    reqItem.status = decision;
+    reqItem.reviewedBy = actor.userId;
+    reqItem.reviewNotes = sanitizeText(String(reviewNotes ?? ''));
+    reqItem.reviewedAt = now;
+
+    if (decision === 'Approved') {
+      const application = erp.applications.find((a) => a.applicationNo === reqItem.applicationNo);
+      if (application) {
+        const prevStaff = application.assignedStaffId;
+        const prevCtr = application.assignedCounterCode;
+        application.assignedStaffId = reqItem.proposedStaffId;
+        if (reqItem.proposedCounterCode) application.assignedCounterCode = reqItem.proposedCounterCode;
+        application.updatedAt = now;
+        application.assignmentHistory.unshift({
+          id: erp.nextNumericId('assign'),
+          previousStaffId: prevStaff,
+          newStaffId: application.assignedStaffId,
+          previousCounterCode: prevCtr,
+          newCounterCode: application.assignedCounterCode,
+          assignedBy: actor.userId,
+          reason: `Reassignment Approved (${reqItem.requestCode}): ${reqItem.reason}`,
+          assignedAt: now,
+        });
+      }
+    }
+
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: `REASSIGNMENT_${decision.toUpperCase()}`,
+      applicationNo: reqItem.applicationNo,
+      newValue: reqItem.requestCode,
+      reason: reqItem.reviewNotes || decision,
+      ipAddress: getIp(req),
+    });
+
+    return ok(res, reqItem, `Reassignment request ${reqItem.requestCode} ${decision}.`);
+  });
+
+  // Dynamic Reference Numbers per Application (with Uniqueness Check + History)
+  app.post('/api/erp/applications/:appNo/references', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'EDIT');
+    if (!actor) return;
+
+    const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
+    if (!application) return fail(res, 'Application not found.', 404);
+    if (!canAccessApplication(actor, application)) {
+      return fail(res, 'Forbidden: cannot edit reference numbers on another staff application.', 403);
+    }
+
+    const { fieldKey, value, reason } = req.body ?? {};
+    const def = erp.referenceFields.find((r) => r.fieldKey === fieldKey && r.enabled);
+    if (!def) {
+      return fail(res, 'Reference field is invalid or disabled.', 422);
+    }
+    if (def.serviceId !== 'ALL' && def.serviceId !== application.serviceId) {
+      return fail(res, `Reference field "${def.label}" does not apply to this service.`, 422);
+    }
+    const cleanVal = sanitizeText(String(value ?? ''));
+    if (!cleanVal) {
+      return fail(res, 'Reference value is required.', 422);
+    }
+
+    // Uniqueness enforcement
+    if (def.uniqueScope !== 'NONE') {
+      const conflict = erp.applications.find((other) => {
+        if (other.applicationNo === application.applicationNo || other.archivedAt) return false;
+        if (def.uniqueScope === 'PER_SERVICE' && other.serviceId !== application.serviceId) return false;
+        return other.references.some(
+          (ref) => ref.fieldKey === def.fieldKey && ref.value.toLowerCase() === cleanVal.toLowerCase()
+        );
+      });
+      if (conflict) {
+        return fail(
+          res,
+          `Duplicate ${def.label}: "${cleanVal}" is already linked to ${conflict.applicationNo}.`,
+          409
+        );
+      }
+    }
+
+    const now = new Date().toISOString();
+    const existing = application.references.find((r) => r.fieldKey === def.fieldKey);
+    if (existing) {
+      if (existing.value !== cleanVal) {
+        existing.history.unshift({
+          previousValue: existing.value,
+          newValue: cleanVal,
+          changedBy: actor.userId,
+          changedAt: now,
+          reason: sanitizeText(String(reason ?? 'Reference updated')),
+        });
+        existing.value = cleanVal;
+        existing.updatedBy = actor.userId;
+        existing.updatedAt = now;
+      }
+    } else {
+      application.references.push({
+        id: erp.nextNumericId('appRef'),
+        fieldKey: def.fieldKey,
+        label: def.label,
+        value: cleanVal,
+        addedBy: actor.userId,
+        addedAt: now,
+        updatedBy: actor.userId,
+        updatedAt: now,
+        history: [],
+      });
+    }
+    application.updatedAt = now;
+
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'UPSERT_REFERENCE_NUMBER',
+      applicationNo: application.applicationNo,
+      newValue: `${def.label}: ${cleanVal}`,
+      reason: reason ? sanitizeText(String(reason)) : undefined,
+      ipAddress: getIp(req),
+    });
+
+    return ok(res, enrichApplication(application, true), `${def.label} saved.`);
+  });
+
+  // Smart Private Document Upload, Authenticated Download & Verification
+  app.post('/api/erp/applications/:appNo/documents', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'documents', 'ADD');
+    if (!actor) return;
+
+    const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
+    if (!application) return fail(res, 'Application not found.', 404);
+    if (!canAccessApplication(actor, application)) {
+      return fail(res, 'Forbidden: cannot upload documents to another staff application.', 403);
+    }
+
+    const {
+      docKey,
+      category,
+      originalName,
+      mimeType,
+      contentBase64,
+      replaceFileUuid,
+      expiryDate,
+      storageUrl,
+      storagePath,
+      fileSizeBytes,
+    } = req.body ?? {};
+    const nameStr = String(originalName ?? '').trim();
+    const mimeStr = String(mimeType ?? '').trim().toLowerCase();
+    const ext = nameStr.split('.').pop()?.toLowerCase() ?? '';
+
+    if (
+      !nameStr ||
+      BLOCKED_EXECUTABLE_EXTS.has(ext) ||
+      !ALLOWED_MIME_TYPES.has(mimeStr) ||
+      !(ALLOWED_EXT_MAP[mimeStr] ?? []).includes(ext)
+    ) {
+      return fail(
+        res,
+        'Invalid or unsafe file format. Only PDF, JPG, JPEG, WEBP, and PNG documents are permitted.',
+        422
+      );
+    }
+
+    const rawBase64 = String(contentBase64 ?? '').replace(/^data:[^;]+;base64,/, '').trim();
+    let uploadedBinaryMeta: { storagePath: string; privateFileUrl: string; fileSizeBytes: number } | null = null;
+    if (rawBase64.length > 0) {
+      if (!isFirebaseStorageInitialized()) {
+        return res.status(503).json({
+          success: false,
+          message:
+            'Binary file upload is disabled because Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Register file metadata with storagePath/storageUrl once Storage is activated.',
+          data: { code: 'STORAGE_NOT_ENABLED' },
+          meta: { timestamp: new Date().toISOString() },
+        });
+      }
+      const buffer = Buffer.from(rawBase64, 'base64');
+      if (buffer.length <= 0 || buffer.length > MAX_UPLOAD_BYTES) {
+        return fail(res, 'File is empty or exceeds maximum 10 MB upload limit.', 422);
+      }
+      const detected = detectDocumentOrImageMimeFromBytes(buffer);
+      const expectedNormalized = mimeStr === 'image/jpg' ? 'image/jpeg' : mimeStr;
+      if (!detected || detected !== expectedNormalized) {
+        return fail(res, 'File content signature does not match declared document MIME type.', 422);
+      }
+      const safeDocName = sanitizeText(nameStr).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'document.bin';
+      const targetPath = `applications/${application.applicationNo}/${Date.now()}_${safeDocName}`;
+      uploadedBinaryMeta = await uploadBufferToFirebaseStorage({
+        storagePath: targetPath,
+        buffer,
+        contentType: expectedNormalized,
+        originalName: safeDocName,
+        uploadedByUserId: actor.userId,
+        customMetadata: {
+          applicationNo: application.applicationNo,
+          customerId: application.customerId,
+          docKey: sanitizeText(String(docKey || 'supporting_doc')),
+        },
+      });
+    }
+
+    const rawStorageUrl = uploadedBinaryMeta
+      ? uploadedBinaryMeta.privateFileUrl
+      : typeof storageUrl === 'string'
+      ? storageUrl.trim()
+      : '';
+    if (
+      rawStorageUrl &&
+      !uploadedBinaryMeta &&
+      !/^https:\/\/[^\s"'<>]+$/i.test(rawStorageUrl) &&
+      !isPrivateBackendStorageUrl(rawStorageUrl)
+    ) {
+      return fail(res, 'Invalid storageUrl: only authenticated storage URLs or HTTPS URLs are permitted.', 422);
+    }
+    const cleanStorageUrl = rawStorageUrl ? rawStorageUrl.slice(0, 1000) : undefined;
+
+    const rawStoragePath = uploadedBinaryMeta
+      ? uploadedBinaryMeta.storagePath
+      : typeof storagePath === 'string'
+      ? storagePath.trim()
+      : '';
+    if (rawStoragePath) {
+      if (!isSafeRelativeStoragePath(rawStoragePath, new Set(['applications', 'documents', 'customers']))) {
+        return fail(res, 'Invalid storagePath: path traversal or disallowed root folder detected.', 422);
+      }
+      const allowedAppPrefixes = [
+        `applications/${application.applicationNo}/`,
+        `applications/${application.customerId}/${application.applicationNo}/`,
+        `customers/${application.customerId}/`,
+        `documents/${application.applicationNo}/`,
+        `documents/${application.customerId}/`,
+      ];
+      const isTopLevelDocumentsFile = /^documents\/[^/]+$/.test(rawStoragePath);
+      if (!isTopLevelDocumentsFile && !allowedAppPrefixes.some((p) => rawStoragePath.startsWith(p))) {
+        return fail(
+          res,
+          'Forbidden: storagePath must be scoped to this application or its owning customer.',
+          403
+        );
+      }
+    }
+    const cleanStoragePath = rawStoragePath ? sanitizeText(rawStoragePath).slice(0, 300) : undefined;
+    const resolvedBytes = Number(uploadedBinaryMeta?.fileSizeBytes ?? fileSizeBytes ?? 0);
+    if (!Number.isFinite(resolvedBytes) || resolvedBytes < 0) {
+      return fail(res, 'Invalid fileSizeBytes.', 422);
+    }
+    if (resolvedBytes <= 0 && !cleanStorageUrl && !cleanStoragePath) {
+      return fail(res, 'File metadata (fileSizeBytes with storagePath/storageUrl) is required.', 422);
+    }
+    if (resolvedBytes > MAX_UPLOAD_BYTES) {
+      return fail(res, 'File exceeds maximum 10 MB upload limit.', 422);
+    }
+
+    let versionNo = 1;
+    let replacedUuid: string | null = null;
+    if (replaceFileUuid) {
+      const targetUuid = String(replaceFileUuid).trim();
+      const oldDoc = erp.documents.find((d) => d.fileUuid === targetUuid && !d.deletedAt);
+      if (!oldDoc) {
+        return fail(res, 'Document to replace was not found or is already deleted.', 404);
+      }
+      // SL-18 & SL-19: Prevent cross-application / cross-customer document soft-delete IDOR
+      if (
+        oldDoc.applicationNo !== application.applicationNo ||
+        oldDoc.customerId !== application.customerId
+      ) {
+        securityStore.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: 'UNAUTHORIZED_ACCESS',
+          result: 'BLOCKED',
+          ipAddress: getIp(req),
+          deviceInfo: 'Document Replace IDOR Guard',
+          summary: `Blocked ${actor.role} ${actor.userId} attempting cross-application document replace of ${targetUuid} via ${application.applicationNo}.`,
+        });
+        return fail(res, 'Forbidden: cannot replace or soft-delete a document belonging to another application or customer.', 403);
+      }
+      versionNo = oldDoc.versionNo + 1;
+      replacedUuid = oldDoc.fileUuid;
+      oldDoc.deletedAt = new Date().toISOString();
+    }
+
+    const now = new Date().toISOString();
+    const newDoc: ApplicationDocumentRecord = {
+      id: erp.nextNumericId('doc'),
+      fileUuid: crypto.randomUUID(),
+      applicationNo: application.applicationNo,
+      customerId: application.customerId,
+      docKey: sanitizeText(String(docKey || 'supporting_doc')),
+      category: sanitizeText(String(category || 'Supporting Document')),
+      originalName: sanitizeText(nameStr),
+      mimeType: (mimeStr === 'image/jpg' ? 'image/jpeg' : mimeStr) as 'application/pdf' | 'image/jpeg' | 'image/png',
+      fileSizeBytes: resolvedBytes,
+      contentBase64: undefined,
+      storageUrl: cleanStorageUrl,
+      storagePath: cleanStoragePath,
+      verificationStatus: 'Pending',
+      versionNo,
+      replacedFileUuid: replacedUuid,
+      expiryDate: expiryDate ? sanitizeText(String(expiryDate)) : null,
+      uploadedBy: actor.userId,
+      uploadedAt: now,
+      deletedAt: null,
+      verificationHistory: [
+        {
+          status: 'Pending',
+          actor: actor.userId,
+          reason: replacedUuid ? `Replacement metadata v${versionNo} recorded` : 'Document metadata recorded',
+          at: now,
+        },
+      ],
+    };
+
+    erp.documents.unshift(newDoc);
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: replacedUuid ? 'REPLACE_APPLICATION_DOCUMENT' : 'UPLOAD_APPLICATION_DOCUMENT',
+      applicationNo: application.applicationNo,
+      newValue: `${newDoc.originalName} (${newDoc.fileUuid})`,
+      ipAddress: getIp(req),
+    });
+
+    return ok(
+      res,
+      {
+        document: erp.sanitizePublicDocument(newDoc),
+        checklistSummary: erp.computeDocumentChecklist(application),
+      },
+      uploadedBinaryMeta
+        ? 'Document uploaded to private Firebase Storage and recorded.'
+        : 'Document metadata registered.',
+      201
+    );
+  }));
+
+  app.get('/api/erp/documents/:fileUuid/download', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'documents', 'VIEW');
+    if (!actor) return;
+
+    const doc = erp.documents.find((d) => d.fileUuid === req.params.fileUuid && !d.deletedAt);
+    if (!doc) return fail(res, 'Document not found.', 404);
+
+    // SL-16 & SL-19: Fail closed if parent application is missing/orphaned (except Master Admin)
+    const application = erp.applications.find((a) => a.applicationNo === doc.applicationNo);
+    if (!application) {
+      if (!securityStore.isMasterAdminUser(actor)) {
+        return fail(res, 'Forbidden: orphaned document download restricted to Master Admin.', 403);
+      }
+    } else if (!canAccessApplication(actor, application)) {
+      return fail(res, 'Forbidden: unauthorized document download.', 403);
+    }
+
+    if (!isFirebaseStorageInitialized()) {
+      return res.status(503).json({
+        success: false,
+        message: 'Document file downloads are unavailable because Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',
+        data: {
+          code: 'STORAGE_NOT_ENABLED',
+          fileUuid: doc.fileUuid,
+          originalName: doc.originalName,
+          mimeType: doc.mimeType,
+          fileSizeBytes: doc.fileSizeBytes,
+        },
+        meta: { timestamp: new Date().toISOString() },
+      });
+    }
+
+    if (!doc.storagePath || !isSafeRelativeStoragePath(doc.storagePath, ALLOWED_STORAGE_ROOTS)) {
+      return fail(res, 'Document binary storagePath is not recorded for this metadata-only entry.', 404);
+    }
+    const found = await downloadFileFromFirebaseStorage(doc.storagePath);
+    if (!found) {
+      return fail(res, 'Document object not found in private Firebase Storage.', 404);
+    }
+    const safeMime = ALLOWED_MIME_TYPES.has(found.contentType.toLowerCase())
+      ? found.contentType
+      : 'application/octet-stream';
+    const safeDownloadName = sanitizeText(doc.originalName || 'document').replace(/[^a-zA-Z0-9._-]/g, '_');
+    res.setHeader('Content-Type', safeMime);
+    res.setHeader('Content-Length', String(found.sizeBytes));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.setHeader('Content-Disposition', `inline; filename="${safeDownloadName}"`);
+    return res.status(200).send(found.buffer);
+  }));
+
+  app.post('/api/erp/documents/:fileUuid/verify', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const canVerify =
+      actor.role !== 'CUSTOMER' &&
+      (securityStore.isMasterAdminUser(actor) ||
+        securityStore.hasPermission(actor, 'applications', 'APPROVE') ||
+        securityStore.hasPermission(actor, 'documents', 'APPROVE') ||
+        securityStore.hasPermission(actor, 'documents', 'EDIT'));
+    if (!canVerify) {
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: 'UNAUTHORIZED_ACCESS',
+        result: 'BLOCKED',
+        ipAddress: getIp(req),
+        deviceInfo: 'Document Verify',
+        summary: `Blocked ${actor.role} ${actor.userId} from verifying document ${req.params.fileUuid}.`,
+      });
+      return fail(res, 'Forbidden: Document verification requires Manager, Admin, or APPROVE permission.', 403);
+    }
+
+    const doc = erp.documents.find((d) => d.fileUuid === req.params.fileUuid && !d.deletedAt);
+    if (!doc) return fail(res, 'Active document not found.', 404);
+    const parentApp = erp.applications.find((a) => a.applicationNo === doc.applicationNo);
+    if (!parentApp && !securityStore.isMasterAdminUser(actor)) {
+      return fail(res, 'Forbidden: orphaned document verification restricted to Master Admin.', 403);
+    }
+    if (parentApp && !canAccessApplication(actor, parentApp)) {
+      return fail(res, 'Forbidden: cannot verify document belonging to an unauthorized application.', 403);
+    }
+
+    const { status, reason } = req.body ?? {};
+    if (!['Verified', 'Rejected'].includes(String(status))) {
+      return fail(res, 'Verification status must be Verified or Rejected.', 422);
+    }
+    if (status === 'Rejected' && (!reason || String(reason).trim().length < 3)) {
+      return fail(res, 'Rejection reason is mandatory when rejecting a document.', 422);
+    }
+
+    const now = new Date().toISOString();
+    doc.verificationStatus = status;
+    doc.rejectionReason = status === 'Rejected' ? sanitizeText(String(reason)) : undefined;
+    doc.verifiedBy = actor.userId;
+    doc.verifiedAt = now;
+    doc.verificationHistory.unshift({
+      status,
+      actor: actor.userId,
+      reason: sanitizeText(String(reason ?? 'Verified ok')),
+      at: now,
+    });
+
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: status === 'Verified' ? 'VERIFY_DOCUMENT' : 'REJECT_DOCUMENT',
+      applicationNo: doc.applicationNo,
+      newValue: `${doc.originalName}: ${status}`,
+      reason: reason ? sanitizeText(String(reason)) : undefined,
+      ipAddress: getIp(req),
+    });
+
+    return ok(res, erp.sanitizePublicDocument(doc), `Document marked ${status}.`);
+  });
+
+  // Follow-ups & Reminders
+  app.post('/api/erp/applications/:appNo/follow-ups', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'EDIT');
+    if (!actor) return;
+
+    const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
+    if (!application) return fail(res, 'Application not found.', 404);
+    if (!canAccessApplication(actor, application)) return fail(res, 'Forbidden.', 403);
+
+    const { followUpDate, followUpTime, reason, remarks, assignedStaffId } = req.body ?? {};
+    if (!followUpDate || !reason) {
+      return fail(res, 'Follow-up date and reason are required.', 422);
+    }
+
+    const now = new Date().toISOString();
+    const item = {
+      id: erp.nextNumericId('followUp'),
+      applicationNo: application.applicationNo,
+      followUpDate: sanitizeText(String(followUpDate)),
+      followUpTime: sanitizeText(String(followUpTime || '11:00')),
+      reason: sanitizeText(String(reason)),
+      assignedStaffId: sanitizeText(String(assignedStaffId || application.assignedStaffId || actor.userId)),
+      status: 'Pending' as const,
+      remarks: sanitizeText(String(remarks || '')),
+      createdBy: actor.userId,
+      createdAt: now,
+      updatedAt: now,
+    };
+    erp.followUps.unshift(item);
+
+    return ok(res, item, 'Follow-up scheduled.', 201);
+  });
+
+  app.patch('/api/erp/follow-ups/:id', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'EDIT');
+    if (!actor) return;
+
+    const item = erp.followUps.find((f) => f.id === Number(req.params.id));
+    if (!item) return fail(res, 'Follow-up not found.', 404);
+    if (['Pending', 'Completed', 'Rescheduled', 'Cancelled'].includes(String(req.body?.status))) {
+      item.status = req.body.status;
+    }
+    if (req.body?.nextFollowUpDate) {
+      item.nextFollowUpDate = sanitizeText(String(req.body.nextFollowUpDate));
+      item.followUpDate = item.nextFollowUpDate;
+    }
+    if (req.body?.remarks) item.remarks = sanitizeText(String(req.body.remarks));
+    item.updatedAt = new Date().toISOString();
+    return ok(res, item, 'Follow-up updated.');
+  });
+
+  // Separate Internal Notes vs Customer-Facing Remarks
+  app.post('/api/erp/applications/:appNo/notes', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'EDIT');
+    if (!actor) return;
+
+    const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
+    if (!application) return fail(res, 'Application not found.', 404);
+    if (!canAccessApplication(actor, application)) return fail(res, 'Forbidden.', 403);
+
+    const { noteType, content } = req.body ?? {};
+    if (!['INTERNAL', 'CUSTOMER_REMARK'].includes(String(noteType))) {
+      return fail(res, 'noteType must be INTERNAL or CUSTOMER_REMARK.', 422);
+    }
+    if (!content || String(content).trim().length < 2) {
+      return fail(res, 'Note content is required.', 422);
+    }
+
+    const note = {
+      id: erp.nextNumericId('note'),
+      applicationNo: application.applicationNo,
+      noteType,
+      content: sanitizeText(String(content)),
+      createdBy: actor.userId,
+      createdAt: new Date().toISOString(),
+      editHistory: [],
+    };
+    erp.notes.unshift(note);
+    return ok(res, note, `${noteType === 'INTERNAL' ? 'Internal note' : 'Customer remark'} added.`, 201);
+  });
+
+  // Customer Delivery & Handover Tracking (MCD-YYYY-YY-NNNNNN)
+  app.post('/api/erp/applications/:appNo/delivery', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'EDIT');
+    if (!actor) return;
+
+    const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
+    if (!application) return fail(res, 'Application not found.', 404);
+    if (!canAccessApplication(actor, application)) return fail(res, 'Forbidden.', 403);
+
+    const b = req.body ?? {};
+    if (!b.deliverableType || !b.deliveryMethod || !b.receivedBy) {
+      return fail(res, 'Deliverable type, delivery method, and receiver name are required.', 422);
+    }
+    if (b.status === 'Delivered' && !b.handoverConfirmed) {
+      return fail(res, 'Handover confirmation checkbox/acknowledgement is required before marking Delivered.', 422);
+    }
+
+    const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+    const prevApp = structuredClone(application);
+    const prevDeliveriesLen = erp.deliveries.length;
+    const now = new Date().toISOString();
+    const foundExisting = erp.deliveries.find((d) => d.applicationNo === application.applicationNo);
+    const prevExisting = foundExisting ? structuredClone(foundExisting) : null;
+    let existing = foundExisting;
+    let createdNewDelivery = false;
+
+    try {
+      if (!existing) {
+        createdNewDelivery = true;
+        const deliveryId = await p3.docSequence.allocateNext('DELIVERY', 'MCD');
+        existing = {
+          id: erp.nextNumericId('delivery'),
+          deliveryId,
+          applicationNo: application.applicationNo,
+          customerId: application.customerId,
+          serviceId: application.serviceId,
+          assignedStaffId: application.assignedStaffId,
+          counterCode: application.assignedCounterCode,
+          deliverableType: sanitizeText(String(b.deliverableType)),
+          deliverableDescription: sanitizeText(String(b.deliverableDescription ?? '')),
+          deliveryMethod: b.deliveryMethod,
+          deliveryDate: sanitizeText(String(b.deliveryDate ?? now.slice(0, 10))),
+          deliveryTime: sanitizeText(String(b.deliveryTime ?? now.slice(11, 16))),
+          preparedBy: actor.userId,
+          deliveredBy: b.status === 'Delivered' ? actor.userId : null,
+          receivedBy: sanitizeText(String(b.receivedBy)),
+          representativeDetails: b.representativeDetails ? sanitizeText(String(b.representativeDetails)) : undefined,
+          handoverConfirmed: Boolean(b.handoverConfirmed),
+          otpConfirmed: Boolean(b.otpConfirmed),
+          acknowledgementRef: sanitizeText(String(b.acknowledgementRef ?? `ACK-${deliveryId}`)),
+          status: b.status || 'Delivered',
+          remarks: sanitizeText(String(b.remarks ?? '')),
+          createdAt: now,
+          updatedAt: now,
+        };
+        erp.deliveries.unshift(existing);
+      } else {
+        existing.deliverableType = sanitizeText(String(b.deliverableType));
+        existing.deliverableDescription = sanitizeText(String(b.deliverableDescription ?? existing.deliverableDescription));
+        existing.deliveryMethod = b.deliveryMethod;
+        existing.receivedBy = sanitizeText(String(b.receivedBy));
+        existing.handoverConfirmed = Boolean(b.handoverConfirmed);
+        existing.status = b.status || existing.status;
+        existing.deliveredBy = existing.status === 'Delivered' ? actor.userId : existing.deliveredBy;
+        existing.remarks = sanitizeText(String(b.remarks ?? existing.remarks));
+        existing.updatedAt = now;
+      }
+
+      if (existing.status === 'Delivered' && application.status === 'Approved') {
+        application.status = 'Completed';
+        application.actualCompletionDate = now;
+        application.updatedAt = now;
+        application.statusHistory.unshift({
+          id: erp.nextNumericId('statusEvt'),
+          previousStatus: 'Approved',
+          newStatus: 'Completed',
+          changedBy: actor.userId,
+          changedByRole: actor.role,
+          remarks: `Delivered via ${existing.deliveryId}`,
+          reason: 'Customer handover confirmed',
+          changedAt: now,
+        });
+        await commitRecordRevision({
+          req,
+          collection: 'applications',
+          docId: application.applicationNo,
+          record: application as unknown as Record<string, unknown>,
+          actorUserId: actor.userId,
+        });
+      }
+
+      await commitRecordRevision({
+        req,
+        collection: 'deliveries',
+        docId: existing.deliveryId,
+        record: existing as unknown as Record<string, unknown>,
+        actorUserId: actor.userId,
+        requireExpectedIfExisting: !createdNewDelivery,
+      });
+
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'RECORD_DELIVERY_HANDOVER',
+        applicationNo: application.applicationNo,
+        newValue: `${existing.deliveryId} (${existing.status}) -> ${existing.receivedBy}`,
+        ipAddress: getIp(req),
+      });
+
+      return ok(res, existing, `Delivery ${existing.deliveryId} saved (${existing.status}).`, 201);
+    } catch (err) {
+      if (createdNewDelivery && erp.deliveries.length > prevDeliveriesLen) {
+        erp.deliveries = erp.deliveries.filter((d) => d.deliveryId !== existing?.deliveryId);
+      } else if (foundExisting && prevExisting) {
+        Object.assign(foundExisting, prevExisting);
+      }
+      Object.assign(application, prevApp);
+      p3.docSequence.restoreState(prevDocSeqState);
+      throw err;
+    }
+  }));
+
+  // Cancellation Request & Approval
+  app.post('/api/erp/applications/:appNo/cancellation-requests', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'EDIT');
+    if (!actor) return;
+
+    const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
+    if (!application) return fail(res, 'Application not found.', 404);
+    if (!canAccessApplication(actor, application)) return fail(res, 'Forbidden.', 403);
+
+    const { reason } = req.body ?? {};
+    if (!reason || String(reason).trim().length < 4) {
+      return fail(res, 'Cancellation reason is mandatory.', 422);
+    }
+
+    const reqItem = {
+      id: erp.nextNumericId('cancelReq'),
+      requestCode: `CANC-${String(erp.cancellationRequests.length + 1).padStart(4, '0')}`,
+      applicationNo: application.applicationNo,
+      reason: sanitizeText(String(reason)),
+      requestedBy: actor.userId,
+      status: 'Pending' as const,
+      reviewedBy: null,
+      reviewRemarks: null,
+      createdAt: new Date().toISOString(),
+      reviewedAt: null,
+    };
+    erp.cancellationRequests.unshift(reqItem);
+    return ok(res, reqItem, 'Cancellation request submitted for Manager/Admin review.', 201);
+  });
+
+  app.post('/api/erp/cancellation-requests/:requestCode/review', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (!securityStore.hasPermission(actor, 'applications', 'APPROVE')) {
+      return fail(res, 'Forbidden: only Manager or Admin may review cancellation requests.', 403);
+    }
+    const reqItem = erp.cancellationRequests.find((c) => c.requestCode === req.params.requestCode);
+    if (!reqItem) return fail(res, 'Cancellation request not found.', 404);
+
+    const { decision, reviewRemarks } = req.body ?? {};
+    if (!['Approved', 'Rejected'].includes(String(decision))) {
+      return fail(res, 'Decision must be Approved or Rejected.', 422);
+    }
+
+    const now = new Date().toISOString();
+    reqItem.status = decision;
+    reqItem.reviewedBy = actor.userId;
+    reqItem.reviewRemarks = sanitizeText(String(reviewRemarks ?? ''));
+    reqItem.reviewedAt = now;
+
+    if (decision === 'Approved') {
+      const appItem = erp.applications.find((a) => a.applicationNo === reqItem.applicationNo);
+      if (appItem && appItem.status !== 'Cancelled') {
+        const prev = appItem.status;
+        appItem.status = 'Cancelled';
+        appItem.updatedAt = now;
+        appItem.statusHistory.unshift({
+          id: erp.nextNumericId('statusEvt'),
+          previousStatus: prev,
+          newStatus: 'Cancelled',
+          changedBy: actor.userId,
+          changedByRole: actor.role,
+          remarks: reqItem.reviewRemarks || 'Cancellation request approved',
+          reason: reqItem.reason,
+          changedAt: now,
+        });
+        await reverseRewardsForInvoice(erp, {
+          invoiceRef: appItem.applicationNo,
+          reason: reqItem.reason || 'Cancellation request approved',
+          actorUserId: actor.userId,
+        });
+      }
+    }
+
+    return ok(res, reqItem, `Cancellation request ${decision}.`);
+  }));
+
+  // Archive / Soft-Delete Application
+  app.post('/api/erp/applications/:appNo/archive', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'EDIT');
+    if (!actor) return;
+    const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
+    if (!application) return fail(res, 'Application not found.', 404);
+
+    if (
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'applications', 'DELETE')
+    ) {
+      application.deletionProposalStatus = 'Pending';
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'PROPOSE_APPLICATION_ARCHIVE',
+        applicationNo: application.applicationNo,
+        reason: sanitizeText(String(req.body?.reason ?? 'Requested archival')),
+        ipAddress: getIp(req),
+      });
+      return ok(res, { proposed: true }, 'Archive proposal submitted for Admin confirmation.');
+    }
+
+    application.archivedAt = new Date().toISOString();
+    application.archivedBy = actor.userId;
+    application.deletionProposalStatus = 'None';
+    return ok(res, { archived: true }, `Application ${application.applicationNo} archived.`);
+  });
+
+  app.delete('/api/erp/applications/:appNo', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'DELETE');
+    if (!actor) return;
+    const appNo = decodeURIComponent(req.params.appNo);
+    const idx = erp.applications.findIndex((a) => a.applicationNo === appNo);
+    if (idx === -1) return fail(res, 'Application not found.', 404);
+
+    const hasConfirmedPayments = erp.payments.some(
+      (p) => p.applicationNo === appNo && p.verificationStatus === 'Confirmed'
+    );
+    if (hasConfirmedPayments) {
+      return fail(
+        res,
+        `Cannot permanently delete ${appNo} because it has confirmed payment receipts. Archive it instead to preserve accounting audit trail.`,
+        409
+      );
+    }
+
+    const removed = erp.applications.splice(idx, 1)[0];
+    erp.deletedApplicationNos.add(removed.applicationNo);
+    erp.documents = erp.documents.filter((d) => d.applicationNo !== removed.applicationNo);
+    erp.notes = erp.notes.filter((n) => n.applicationNo !== removed.applicationNo);
+    erp.followUps = erp.followUps.filter((f) => f.applicationNo !== removed.applicationNo);
+    erp.deliveries = erp.deliveries.filter((d) => d.applicationNo !== removed.applicationNo);
+    erp.reassignmentRequests = erp.reassignmentRequests.filter(
+      (r) => r.applicationNo !== removed.applicationNo
+    );
+    erp.cancellationRequests = erp.cancellationRequests.filter(
+      (c) => c.applicationNo !== removed.applicationNo
+    );
+    erp.payments = erp.payments.filter((p) => p.applicationNo !== removed.applicationNo);
+
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'DELETE_APPLICATION_PERMANENT',
+      applicationNo: removed.applicationNo,
+      ipAddress: getIp(req),
+    });
+    return ok(
+      res,
+      { deleted: true, applicationNo: removed.applicationNo },
+      `Application ${removed.applicationNo} deleted permanently.`
+    );
+  });
+
+  // ==========================================================================
+  // 5. FINANCIAL LEDGER: PAYMENTS, UPI VERIFICATION, REFUNDS, DELIVERIES, INVOICES & RECEIPTS
+  // ==========================================================================
+  app.get('/api/erp/deliveries', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'VIEW');
+    if (!actor) return;
+    if (actor.role === 'CUSTOMER') {
+      const custIds = new Set(
+        erp.customers
+          .filter(
+            (c) =>
+              (actor.mobile && c.mobile === actor.mobile) ||
+              (actor.email && c.email && c.email.toLowerCase() === actor.email.toLowerCase()) ||
+              c.customerId === actor.userId
+          )
+          .map((c) => c.customerId)
+      );
+      return ok(res, erp.deliveries.filter((d) => custIds.has(d.customerId)));
+    }
+    const items = erp.deliveries.filter((d) => {
+      const appItem = erp.applications.find((a) => a.applicationNo === d.applicationNo);
+      return appItem ? canAccessApplication(actor, appItem) : true;
+    });
+    return ok(res, items);
+  });
+
+  app.get('/api/erp/invoices', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'invoices', 'VIEW');
+    if (!actor) return;
+    const customerMap = new Map(erp.customers.map((c) => [c.customerId, c.fullName]));
+    const byInvoiceNo = new Map<string, Record<string, unknown>>();
+    for (const appItem of erp.applications) {
+      if (appItem.archivedAt) continue;
+      if (actor.role === 'CUSTOMER') {
+        const cust = erp.customers.find((c) => c.customerId === appItem.customerId);
+        const owns =
+          (actor.mobile && cust?.mobile === actor.mobile) ||
+          (actor.email && cust?.email?.toLowerCase() === actor.email.toLowerCase()) ||
+          appItem.customerId === actor.userId;
+        if (!owns) continue;
+      }
+      const appPayments = erp.payments.filter(
+        (p) => p.applicationNo === appItem.applicationNo && p.verificationStatus === 'Confirmed'
+      );
+      const paidAmount = round2(appPayments.reduce((s, p) => s + p.amount, 0));
+      const subtotal = round2(appItem.subtotalAmount ?? appItem.serviceSnapshot.customerChargeSnapshot ?? 0);
+      const discountAmount = round2(Math.max(0, Number(appItem.discountAmount ?? 0) || 0));
+      const netTotal = round2(Math.max(0, subtotal - discountAmount));
+      const balanceDue = round2(Math.max(0, netTotal - paidAmount));
+      const invoiceNo =
+        appPayments.find((p) => p.invoiceNo)?.invoiceNo ||
+        `INV-${appItem.applicationNo}`;
+      const status =
+        appItem.status === 'Cancelled'
+          ? 'Cancelled'
+          : balanceDue <= 0
+            ? 'Paid'
+            : paidAmount > 0
+              ? 'Partial'
+              : 'Unpaid';
+      byInvoiceNo.set(invoiceNo, {
+        invoiceNo,
+        applicationNo: appItem.applicationNo,
+        customerId: appItem.customerId,
+        customerName: appItem.customerSnapshot?.fullName || customerMap.get(appItem.customerId) || 'Customer',
+        serviceId: appItem.serviceId,
+        serviceName: appItem.serviceSnapshot?.name || 'CSC Service',
+        subtotal,
+        discountType: appItem.discountType || 'FLAT',
+        discountValue: appItem.discountValue ?? discountAmount,
+        discountAmount,
+        discountReason: appItem.discountReason,
+        taxAmount: 0,
+        totalAmount: netTotal,
+        paidAmount,
+        balanceDue,
+        issuedDate: String(appItem.createdAt || new Date().toISOString()).slice(0, 10),
+        status,
+        createdAt: appItem.createdAt,
+        updatedAt: appItem.updatedAt || appItem.createdAt,
+      });
+    }
+    return ok(res, Array.from(byInvoiceNo.values()));
+  });
+
+  app.get('/api/erp/receipts', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'receipts', 'VIEW');
+    if (!actor) return;
+    const customerMap = new Map(erp.customers.map((c) => [c.customerId, c.fullName]));
+    const items = erp.payments
+      .filter((p) => {
+        if (actor.role !== 'CUSTOMER') return true;
+        const cust = erp.customers.find((c) => c.customerId === p.customerId);
+        return (
+          (actor.mobile && cust?.mobile === actor.mobile) ||
+          (actor.email && cust?.email?.toLowerCase() === actor.email.toLowerCase()) ||
+          p.customerId === actor.userId
+        );
+      })
+      .map((p) => ({
+        receiptNo: p.receiptNo || p.transactionId,
+        transactionId: p.transactionId,
+        invoiceNo: p.invoiceNo,
+        applicationNo: p.applicationNo,
+        customerId: p.customerId,
+        customerName: p.customerName || customerMap.get(p.customerId) || 'Customer',
+        serviceName: p.serviceName || 'CSC Service',
+        paymentMethod: p.paymentMethod || 'Cash',
+        amount: p.amount,
+        collectedBy: p.collectedBy,
+        issuedAt: p.recordedAt,
+        status: p.verificationStatus === 'Rejected' ? 'Voided' : 'Issued',
+        notes: p.notes,
+        createdAt: p.recordedAt,
+        updatedAt: p.editedAt || p.verifiedAt || p.recordedAt,
+      }));
+    return ok(res, items);
+  });
+
+  app.get('/api/erp/payments', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const canSeeFinance =
+      actor.role !== 'CUSTOMER' &&
+      actor.role !== 'EMPLOYEE' &&
+      (securityStore.hasPermission(actor, 'transactions', 'VIEW') ||
+        securityStore.hasPermission(actor, 'receipts', 'VIEW'));
+    if (!canSeeFinance) {
+      return fail(res, 'Forbidden: Missing transactions.VIEW or receipts.VIEW permission.', 403);
+    }
+
+    return ok(res, {
+      payments: erp.payments,
+      refunds: erp.refunds,
+      expenses: erp.expenses,
+    });
+  });
+
+  app.post('/api/erp/payments', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'receipts', 'ADD');
+    if (!actor) return;
+
+    const { applicationNo, amount, paymentType, paymentMethod, upiReference, counterCode, notes } =
+      req.body ?? {};
+    const application = erp.applications.find((a) => a.applicationNo === applicationNo);
+    if (!application) return fail(res, 'Application not found.', 404);
+
+    const amt = round2(Number(amount));
+    if (!Number.isFinite(amt) || amt <= 0) {
+      return fail(res, 'Payment amount must be greater than zero.', 422);
+    }
+
+    const method = (['Cash', 'UPI', 'Card', 'Bank Transfer', 'Other'].includes(String(paymentMethod))
+      ? paymentMethod
+      : 'Cash') as 'Cash' | 'UPI' | 'Card' | 'Bank Transfer' | 'Other';
+    const cleanUpiRef = method === 'UPI' ? sanitizeText(String(upiReference ?? '')).trim() : '';
+    if (method === 'UPI' && cleanUpiRef.length < 4) {
+      return fail(res, 'UPI Transaction Reference ID is required for UPI settlements.', 422);
+    }
+
+    const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+    const prevApp = structuredClone(application);
+    const prevPaymentsLen = erp.payments.length;
+    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
+    const prevScratchCards = structuredClone(erp.scratchCards);
+    const prevRewardLedger = structuredClone(erp.rewardLedger);
+    const prevNotificationsLen = erp.notifications.length;
+    let createdTxnId = '';
+
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: 'erp:payments:create',
+        actorUserId: actor.userId,
+        lockKey: `erp:payments:${application.applicationNo}`,
+        run: async () => {
+          const alreadyPaid = round2(
+            erp.payments
+              .filter((p) => p.applicationNo === application.applicationNo && p.verificationStatus === 'Confirmed')
+              .reduce((s, p) => s + p.amount, 0)
+          );
+          const appSubtotal = round2(
+            application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot
+          );
+          const appDiscount = round2(
+            Math.min(appSubtotal, Math.max(0, Number(application.discountAmount ?? 0) || 0))
+          );
+          const appNetPayable = round2(Math.max(0, appSubtotal - appDiscount));
+          const maxPayable = round2(appNetPayable - alreadyPaid);
+          if (amt > maxPayable) {
+            throw new HttpValidationError(
+              `Payment ₹${amt} exceeds remaining application balance ₹${Math.max(0, maxPayable)}.`,
+              422
+            );
+          }
+
+          if (method === 'UPI' && cleanUpiRef) {
+            const dupUpi = erp.payments.find(
+              (p) =>
+                p.verificationStatus !== 'Rejected' &&
+                String(p.upiReference || '').trim().toLowerCase() === cleanUpiRef.toLowerCase()
+            );
+            if (dupUpi) {
+              throw new HttpValidationError(
+                `Duplicate UPI Reference (${cleanUpiRef}) already recorded on ${dupUpi.receiptNo}.`,
+                409
+              );
+            }
+          }
+
+          const now = new Date().toISOString();
+          const receiptNo = await p3.docSequence.allocateNext('RECEIPT', p3.globalConfig.prefixes.RECEIPT);
+          const becomesFull = round2(alreadyPaid + amt) >= appNetPayable;
+          const invoiceNo = becomesFull
+            ? await p3.docSequence.allocateNext('INVOICE', p3.globalConfig.prefixes.INVOICE)
+            : undefined;
+
+          const customer = erp.customers.find((c) => c.customerId === application.customerId);
+          const paymentNumId = erp.nextNumericId('payment');
+          const payment = {
+            id: paymentNumId,
+            transactionId: `TXN-${Date.now().toString().slice(-6)}-${String(paymentNumId).padStart(4, '0')}`,
+            receiptNo,
+            invoiceNo,
+            applicationNo: application.applicationNo,
+            customerId: application.customerId,
+            customerName: application.customerSnapshot.fullName,
+            serviceId: application.serviceId,
+            serviceName: application.serviceSnapshot.name,
+            counterCode: sanitizeText(String(counterCode || application.assignedCounterCode || 'CTR-01')),
+            collectedBy: actor.userId,
+            paymentType: (['Advance', 'Partial', 'Full'].includes(String(paymentType))
+              ? paymentType
+              : becomesFull
+                ? 'Full'
+                : 'Partial') as 'Advance' | 'Partial' | 'Full',
+            paymentMethod: method,
+            upiReference: cleanUpiRef || undefined,
+            amount: amt,
+            verificationStatus: (method === 'UPI' ? 'Pending Verification' : 'Confirmed') as
+              | 'Pending Verification'
+              | 'Confirmed',
+            verifiedBy: method === 'UPI' ? null : actor.userId,
+            verifiedAt: method === 'UPI' ? null : now,
+            recordedAt: now,
+            notes: sanitizeText(String(notes ?? '')),
+          };
+
+          createdTxnId = payment.transactionId;
+          erp.payments.unshift(payment);
+
+          if (financeStore && payment.verificationStatus === 'Confirmed') {
+            try {
+              financeStore.syncErpPaymentToGl(payment.transactionId, actor.userId);
+            } catch (err) {
+              throw new HttpValidationError(
+                err instanceof Error ? err.message : 'GL Period Lock blocked payment posting.',
+                422
+              );
+            }
+          }
+
+          if (payment.verificationStatus === 'Confirmed') {
+            await resolveApplicationPaymentAndRewardsHooks({
+              erp,
+              application,
+              actorUserId: actor.userId,
+              paymentTxnId: payment.transactionId,
+              invoiceNo: payment.invoiceNo,
+            });
+          }
+
+          application.updatedAt = now;
+          await commitRecordRevision({
+            req,
+            collection: 'applications',
+            docId: application.applicationNo,
+            record: application as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+          });
+          await commitRecordRevision({
+            req,
+            collection: 'payments',
+            docId: payment.transactionId,
+            record: payment as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+
+          if (customer) {
+            await dispatchPaymentReceivedNotifications({
+              customer,
+              applicationNo: application.applicationNo,
+              receiptNo,
+              amount: amt,
+              paymentMethod: method,
+              verificationStatus: payment.verificationStatus,
+              actorUserId: actor.userId,
+              includeDashboard: true,
+            });
+          }
+
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: 'RECORD_PAYMENT',
+            applicationNo: application.applicationNo,
+            newValue: `${receiptNo} · ₹${amt} (${method})`,
+            ipAddress: getIp(req),
+          });
+
+          return { payment, receiptNo };
+        },
+      });
+
+      if (duplicate) {
+        return ok(res, result.payment, `Payment ${result.receiptNo} already recorded (idempotent replay).`, 200);
+      }
+      return ok(res, result.payment, `Payment recorded (${result.receiptNo}).`, 201);
+    } catch (err) {
+      if (erp.payments.length > prevPaymentsLen && createdTxnId) {
+        erp.payments = erp.payments.filter((p) => p.transactionId !== createdTxnId);
+      }
+      Object.assign(application, prevApp);
+      if (financeStore && prevFinSnap) {
+        financeStore.hydrateSnapshot(prevFinSnap);
+      }
+      erp.scratchCards = prevScratchCards;
+      erp.rewardLedger = prevRewardLedger;
+      if (erp.notifications.length > prevNotificationsLen) {
+        erp.notifications.splice(0, erp.notifications.length - prevNotificationsLen);
+      }
+      p3.docSequence.restoreState(prevDocSeqState);
+      throw err;
+    }
+  }));
+
+  app.post('/api/erp/payments/:transactionId/verify', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (
+      !securityStore.hasPermission(actor, 'transactions', 'FINANCIAL') &&
+      !securityStore.hasPermission(actor, 'approvals', 'APPROVE')
+    ) {
+      return fail(res, 'Forbidden: UPI settlement verification requires transactions.FINANCIAL or approvals.APPROVE permission.', 403);
+    }
+
+    const payment = erp.payments.find((p) => p.transactionId === req.params.transactionId);
+    if (!payment) return fail(res, 'Transaction not found.', 404);
+    const { decision } = req.body ?? {};
+    if (!['Confirmed', 'Rejected'].includes(String(decision))) {
+      return fail(res, 'Decision must be Confirmed or Rejected.', 422);
+    }
+
+    const application = erp.applications.find((a) => a.applicationNo === payment.applicationNo) || null;
+    const prevPayment = structuredClone(payment);
+    const prevApp = application ? structuredClone(application) : null;
+    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
+    const prevScratchCards = structuredClone(erp.scratchCards);
+    const prevRewardLedger = structuredClone(erp.rewardLedger);
+    const prevNotificationsLen = erp.notifications.length;
+
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `erp:payments:verify:${payment.transactionId}`,
+        actorUserId: actor.userId,
+        lockKey: `erp:payments:verify:${payment.transactionId}`,
+        run: async () => {
+          const prevStatus = payment.verificationStatus;
+          if (prevStatus === decision) {
+            return payment;
+          }
+          payment.verificationStatus = decision;
+          payment.verifiedBy = actor.userId;
+          payment.verifiedAt = new Date().toISOString();
+          if (financeStore) {
+            financeStore.resyncErpPaymentToGl(payment.transactionId, actor.userId);
+          }
+          if (decision === 'Confirmed' && prevStatus !== 'Confirmed') {
+            const customer = erp.customers.find((c) => c.customerId === payment.customerId);
+            await dispatchPaymentReceivedNotifications({
+              customer,
+              applicationNo: payment.applicationNo,
+              receiptNo: payment.receiptNo,
+              amount: payment.amount,
+              paymentMethod: payment.paymentMethod,
+              verificationStatus: 'Confirmed',
+              actorUserId: actor.userId,
+              includeDashboard: true,
+            });
+            if (application) {
+              await resolveApplicationPaymentAndRewardsHooks({
+                erp,
+                application,
+                actorUserId: actor.userId,
+                paymentTxnId: payment.transactionId,
+                invoiceNo: payment.invoiceNo,
+              });
+            }
+          } else if (decision === 'Rejected' && prevStatus === 'Confirmed' && application) {
+            await reverseRewardsForInvoice(erp, {
+              invoiceRef: application.applicationNo,
+              reason: `Payment ${payment.transactionId} rejected`,
+              actorUserId: actor.userId,
+            });
+          }
+
+          await commitRecordRevision({
+            req,
+            collection: 'payments',
+            docId: payment.transactionId,
+            record: payment as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+          });
+          if (application) {
+            application.updatedAt = new Date().toISOString();
+            await commitRecordRevision({
+              req,
+              collection: 'applications',
+              docId: application.applicationNo,
+              record: application as unknown as Record<string, unknown>,
+              actorUserId: actor.userId,
+            });
+          }
+          return payment;
+        },
+      });
+
+      if (duplicate) {
+        return ok(res, result, `Transaction ${result.transactionId} already verified (idempotent replay).`, 200);
+      }
+      return ok(res, result, `Transaction ${result.transactionId} marked ${decision}.`);
+    } catch (err) {
+      Object.assign(payment, prevPayment);
+      if (application && prevApp) {
+        Object.assign(application, prevApp);
+      }
+      if (financeStore && prevFinSnap) {
+        financeStore.hydrateSnapshot(prevFinSnap);
+      }
+      erp.scratchCards = prevScratchCards;
+      erp.rewardLedger = prevRewardLedger;
+      if (erp.notifications.length > prevNotificationsLen) {
+        erp.notifications.splice(0, erp.notifications.length - prevNotificationsLen);
+      }
+      throw err;
+    }
+  }));
+
+  app.put('/api/erp/payments/:transactionId', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (
+      !securityStore.hasPermission(actor, 'transactions', 'FINANCIAL') &&
+      !securityStore.hasPermission(actor, 'approvals', 'APPROVE')
+    ) {
+      return fail(res, 'Forbidden: editing payment receipts requires transactions.FINANCIAL or approvals.APPROVE permission.', 403);
+    }
+
+    const txnId = decodeURIComponent(req.params.transactionId);
+    const payment = erp.payments.find(
+      (p) => p.transactionId === txnId || p.receiptNo === txnId
+    );
+    if (!payment) return fail(res, 'Transaction / Receipt not found.', 404);
+
+    const b = req.body ?? {};
+    const nextAmount =
+      b.amount !== undefined ? round2(Number(b.amount)) : payment.amount;
+    if (!Number.isFinite(nextAmount) || nextAmount <= 0 || nextAmount > 10_000_000) {
+      return fail(res, 'Receipt amount must be greater than zero and within valid range.', 422);
+    }
+
+    const nextMethod = (
+      ['Cash', 'UPI', 'Card', 'Bank Transfer', 'Other'].includes(String(b.paymentMethod))
+        ? b.paymentMethod
+        : payment.paymentMethod
+    ) as 'Cash' | 'UPI' | 'Card' | 'Bank Transfer' | 'Other';
+
+    const nextUpiRef =
+      nextMethod === 'UPI'
+        ? sanitizeText(String(b.upiReference ?? payment.upiReference ?? '')).slice(0, 80)
+        : undefined;
+    if (nextMethod === 'UPI' && (!nextUpiRef || nextUpiRef.trim().length < 4)) {
+      return fail(res, 'UPI Transaction Reference ID (min 4 chars) is required for UPI receipts.', 422);
+    }
+
+    const nextVerificationStatus = (
+      ['Confirmed', 'Pending Verification', 'Rejected'].includes(String(b.verificationStatus))
+        ? b.verificationStatus
+        : payment.verificationStatus
+    ) as 'Confirmed' | 'Pending Verification' | 'Rejected';
+
+    const nextCounterCode =
+      typeof b.counterCode === 'string' && b.counterCode.trim()
+        ? sanitizeText(b.counterCode.trim()).slice(0, 40)
+        : payment.counterCode;
+
+    let nextRecordedAt = payment.recordedAt;
+    if (typeof b.recordedAt === 'string' && b.recordedAt.trim()) {
+      const rawDate = b.recordedAt.trim();
+      const parsedMs = Date.parse(rawDate.length === 10 ? `${rawDate}T10:00:00.000Z` : rawDate);
+      if (!Number.isFinite(parsedMs)) {
+        return fail(res, 'Invalid receipt date provided.', 422);
+      }
+      nextRecordedAt = rawDate.length === 10 ? `${rawDate}T10:00:00.000Z` : new Date(parsedMs).toISOString();
+    }
+
+    const nextServiceName =
+      typeof b.serviceName === 'string' && b.serviceName.trim()
+        ? sanitizeText(b.serviceName.trim()).slice(0, 160)
+        : payment.serviceName;
+
+    const nextNotes =
+      b.notes !== undefined
+        ? sanitizeText(String(b.notes)).slice(0, 400)
+        : payment.notes;
+
+    const editReason = sanitizeText(String(b.editReason ?? 'Post-bill receipt correction')).slice(0, 200) || 'Post-bill receipt correction';
+
+    const application = erp.applications.find((a) => a.applicationNo === payment.applicationNo) || null;
+    const prevAppDiscountState = application
+      ? {
+          subtotalAmount: application.subtotalAmount,
+          discountType: application.discountType,
+          discountValue: application.discountValue,
+          discountAmount: application.discountAmount,
+          discountReason: application.discountReason,
+          profitSnapshot: application.serviceSnapshot.profitSnapshot,
+          updatedAt: application.updatedAt,
+        }
+      : null;
+
+    let targetNetPayable = application
+      ? round2(
+          Math.max(
+            0,
+            Number(application.grossBillAmount ?? application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot) -
+              Math.min(
+                Number(application.grossBillAmount ?? application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot),
+                Math.max(0, Number(application.discountAmount ?? 0))
+              )
+          )
+        )
+      : nextAmount;
+
+    if (application && (b.discountType !== undefined || b.discountValue !== undefined || b.discountAmount !== undefined)) {
+      const subtotalAmount = round2(
+        application.grossBillAmount ?? application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot
+      );
+      const maxDiscountPercent = p3.globalConfig?.maxDiscountPercent;
+      const requestedDiscountType: DiscountType =
+        String(b.discountType || application.discountType || '').toUpperCase() === 'PERCENT'
+          ? 'PERCENT'
+          : 'FLAT';
+      const requestedDiscountValue =
+        b.discountValue !== undefined
+          ? Number(b.discountValue)
+          : b.discountAmount !== undefined
+          ? Number(b.discountAmount)
+          : Number(application.discountValue ?? application.manualDiscountAmount ?? application.discountAmount ?? 0);
+      const billing = calculateDiscountedBilling({
+        subtotal: subtotalAmount,
+        discountType: requestedDiscountType,
+        discountValue: requestedDiscountValue,
+        flatDiscountAmount:
+          b.discountAmount !== undefined && b.discountValue === undefined
+            ? Number(b.discountAmount)
+            : undefined,
+        maxDiscountPercent,
+      });
+      if (billing.exceedsMaxCap) {
+        return fail(
+          res,
+          `Discount of ${billing.effectiveDiscountPercent}% exceeds maximum allowed discount cap (${maxDiscountPercent}%).`,
+          422
+        );
+      }
+      const rewardTotal = round2(
+        Math.max(
+          0,
+          Number(
+            application.totalRewardDiscountAmount ??
+              Number(application.scratchDiscountAmount ?? 0) + Number(application.referralDiscountAmount ?? 0)
+          )
+        )
+      );
+      const combinedDiscount = round2(Math.min(subtotalAmount, billing.discountAmount + rewardTotal));
+      targetNetPayable = round2(Math.max(0, subtotalAmount - combinedDiscount));
+      application.grossBillAmount = subtotalAmount;
+      application.subtotalAmount = subtotalAmount;
+      application.manualDiscountAmount = billing.discountAmount;
+      application.discountType = billing.discountType;
+      application.discountValue = billing.discountValue;
+      application.discountAmount = combinedDiscount;
+      if (typeof b.discountReason === 'string') {
+        application.discountReason = sanitizeText(b.discountReason).slice(0, 200) || undefined;
+      }
+      application.serviceSnapshot.profitSnapshot = round2(
+        targetNetPayable - application.serviceSnapshot.serviceCostSnapshot
+      );
+    }
+
+    if (application) {
+      const otherConfirmedPaid = round2(
+        erp.payments
+          .filter(
+            (p) =>
+              p.applicationNo === application.applicationNo &&
+              p.transactionId !== payment.transactionId &&
+              p.verificationStatus === 'Confirmed'
+          )
+          .reduce((s, p) => s + p.amount, 0)
+      );
+      const resultingConfirmedPaid = round2(
+        otherConfirmedPaid + (nextVerificationStatus === 'Confirmed' ? nextAmount : 0)
+      );
+      if (resultingConfirmedPaid > targetNetPayable) {
+        if (prevAppDiscountState) {
+          application.subtotalAmount = prevAppDiscountState.subtotalAmount;
+          application.discountType = prevAppDiscountState.discountType;
+          application.discountValue = prevAppDiscountState.discountValue;
+          application.discountAmount = prevAppDiscountState.discountAmount;
+          application.discountReason = prevAppDiscountState.discountReason;
+          application.serviceSnapshot.profitSnapshot = prevAppDiscountState.profitSnapshot;
+          application.updatedAt = prevAppDiscountState.updatedAt;
+        }
+        return fail(
+          res,
+          `Confirmed paid total ₹${resultingConfirmedPaid} would exceed net payable ₹${targetNetPayable}. Adjust amount or discount consistently.`,
+          422
+        );
+      }
+    }
+
+    const now = new Date().toISOString();
+    const prevSnapshot = structuredClone(payment);
+    const prevAppFull = application ? structuredClone(application) : null;
+    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
+    const prevScratchCards = structuredClone(erp.scratchCards);
+    const prevRewardLedger = structuredClone(erp.rewardLedger);
+    const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+
+    try {
+      const changes: Array<{ field: string; oldValue: string; newValue: string }> = [];
+      const recordDiff = (field: string, oldVal: unknown, newVal: unknown) => {
+        const o = String(oldVal ?? '');
+        const n = String(newVal ?? '');
+        if (o !== n) changes.push({ field, oldValue: o, newValue: n });
+      };
+
+      recordDiff('amount', payment.amount, nextAmount);
+      recordDiff('paymentMethod', payment.paymentMethod, nextMethod);
+      recordDiff('upiReference', payment.upiReference || '', nextUpiRef || '');
+      recordDiff('verificationStatus', payment.verificationStatus, nextVerificationStatus);
+      recordDiff('counterCode', payment.counterCode, nextCounterCode);
+      recordDiff('recordedAt', payment.recordedAt.slice(0, 10), nextRecordedAt.slice(0, 10));
+      recordDiff('serviceName', payment.serviceName, nextServiceName);
+      recordDiff('notes', payment.notes, nextNotes);
+      if (application && prevAppDiscountState && prevAppDiscountState.discountAmount !== application.discountAmount) {
+        recordDiff('discountAmount', prevAppDiscountState.discountAmount ?? 0, application.discountAmount ?? 0);
+      }
+
+      payment.amount = nextAmount;
+      payment.paymentMethod = nextMethod;
+      payment.upiReference = nextUpiRef;
+      payment.verificationStatus = nextVerificationStatus;
+      payment.counterCode = nextCounterCode;
+      payment.recordedAt = nextRecordedAt;
+      payment.serviceName = nextServiceName;
+      payment.notes = nextNotes;
+      if (nextVerificationStatus === 'Confirmed') {
+        payment.verifiedBy = payment.verifiedBy || actor.userId;
+        payment.verifiedAt = payment.verifiedAt || now;
+      } else if (nextVerificationStatus === 'Rejected') {
+        payment.verifiedBy = actor.userId;
+        payment.verifiedAt = now;
+      } else {
+        payment.verifiedBy = null;
+        payment.verifiedAt = null;
+      }
+
+      if (application) {
+        const confirmedAfter = round2(
+          erp.payments
+            .filter((p) => p.applicationNo === application.applicationNo && p.verificationStatus === 'Confirmed')
+            .reduce((s, p) => s + p.amount, 0)
+        );
+        payment.paymentType =
+          confirmedAfter >= targetNetPayable
+            ? 'Full'
+            : payment.paymentType === 'Advance'
+              ? 'Advance'
+              : 'Partial';
+        if (confirmedAfter >= targetNetPayable && !payment.invoiceNo) {
+          payment.invoiceNo = await p3.docSequence.allocateNext('INVOICE', p3.globalConfig.prefixes.INVOICE);
+        }
+        application.updatedAt = now;
+      }
+
+      payment.editedAt = now;
+      payment.editedBy = actor.userId;
+      payment.editHistory = [
+        {
+          editedAt: now,
+          editedBy: actor.userId,
+          editedByRole: actor.role,
+          reason: editReason,
+          changes,
+        },
+        ...(payment.editHistory ?? []),
+      ];
+
+      if (financeStore) {
+        try {
+          financeStore.resyncErpPaymentToGl(payment.transactionId, actor.userId);
+        } catch (err) {
+          throw new HttpValidationError(
+            err instanceof Error ? err.message : 'GL Period Lock blocked receipt edit.',
+            422
+          );
+        }
+      }
+
+      if (application) {
+        if (nextVerificationStatus === 'Confirmed') {
+          await resolveApplicationPaymentAndRewardsHooks({
+            erp,
+            application,
+            actorUserId: actor.userId,
+            paymentTxnId: payment.transactionId,
+            invoiceNo: payment.invoiceNo,
+          });
+        } else if (nextVerificationStatus === 'Rejected' && prevSnapshot.verificationStatus === 'Confirmed') {
+          await reverseRewardsForInvoice(erp, {
+            invoiceRef: application.applicationNo,
+            reason: `Payment ${payment.transactionId} edited to Rejected`,
+            actorUserId: actor.userId,
+          });
+        }
+      }
+
+      await commitRecordRevision({
+        req,
+        collection: 'payments',
+        docId: payment.transactionId,
+        record: payment as unknown as Record<string, unknown>,
+        actorUserId: actor.userId,
+      });
+      if (application) {
+        await commitRecordRevision({
+          req,
+          collection: 'applications',
+          docId: application.applicationNo,
+          record: application as unknown as Record<string, unknown>,
+          actorUserId: actor.userId,
+        });
+      }
+
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'EDIT_PAYMENT_RECEIPT',
+        applicationNo: payment.applicationNo,
+        previousValue: `${prevSnapshot.receiptNo} · ₹${prevSnapshot.amount} (${prevSnapshot.paymentMethod}, ${prevSnapshot.verificationStatus})`,
+        newValue: `${payment.receiptNo} · ₹${payment.amount} (${payment.paymentMethod}, ${payment.verificationStatus})`,
+        reason: editReason,
+        ipAddress: getIp(req),
+      });
+
+      securityStore.addAuditLog({
+        actorUserId: actor.userId,
+        action: 'EDIT_PAYMENT_RECEIPT',
+        targetType: 'payment_receipt',
+        targetId: payment.transactionId,
+        details: `Edited ${payment.receiptNo} (${changes.map((c) => `${c.field}: ${c.oldValue} -> ${c.newValue}`).join('; ') || 'metadata'}). Reason: ${editReason}`,
+        ipAddress: getIp(req),
+      });
+
+      return ok(
+        res,
+        {
+          payment,
+          application: application ? enrichApplication(application, true) : null,
+        },
+        `Receipt ${payment.receiptNo} updated and synced across ledger.`
+      );
+    } catch (err) {
+      Object.assign(payment, prevSnapshot);
+      if (application && prevAppFull) {
+        Object.assign(application, prevAppFull);
+      }
+      if (financeStore && prevFinSnap) {
+        financeStore.hydrateSnapshot(prevFinSnap);
+      }
+      erp.scratchCards = prevScratchCards;
+      erp.rewardLedger = prevRewardLedger;
+      p3.docSequence.restoreState(prevDocSeqState);
+      throw err;
+    }
+  }));
+
+  // Cancellation Refunds (MCRF-YYYY-YY-NNNNNN) with Double-Refund & Amount Guard
+  app.post('/api/erp/refunds', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const canRefund =
+      securityStore.hasPermission(actor, 'transactions', 'FINANCIAL') ||
+      securityStore.hasPermission(actor, 'approvals', 'APPROVE');
+    if (!canRefund) {
+      return fail(res, 'Forbidden: refund initiation requires transactions.FINANCIAL or approvals.APPROVE permission.', 403);
+    }
+
+    const { applicationNo, originalTransactionId, refundType, refundAmount, refundMethod, refundReason } =
+      req.body ?? {};
+    const application = erp.applications.find((a) => a.applicationNo === applicationNo);
+    const payment = erp.payments.find(
+      (p) => p.transactionId === originalTransactionId && p.applicationNo === applicationNo
+    );
+    if (!application || !payment) {
+      return fail(res, 'Valid application and original payment transaction are required.', 404);
+    }
+    if (payment.verificationStatus !== 'Confirmed') {
+      return fail(
+        res,
+        `Cannot initiate refund on ${payment.transactionId}: payment status is ${payment.verificationStatus} (only Confirmed payments can be refunded).`,
+        422
+      );
+    }
+    if (!refundReason || String(refundReason).trim().length < 3) {
+      return fail(res, 'Refund reason is mandatory.', 422);
+    }
+
+    const amt = round2(Number(refundAmount));
+    if (!Number.isFinite(amt) || amt < 0) {
+      return fail(res, 'Refund amount cannot be negative.', 422);
+    }
+
+    const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+    const prevPayment = structuredClone(payment);
+    const prevRefundsLen = erp.refunds.length;
+    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
+    const prevScratchCards = structuredClone(erp.scratchCards);
+    const prevRewardLedger = structuredClone(erp.rewardLedger);
+    let createdRefundId = '';
+
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: 'erp:refunds:create',
+        actorUserId: actor.userId,
+        lockKey: `erp:refunds:${payment.transactionId}`,
+        run: async () => {
+          const priorRefunded = round2(
+            erp.refunds
+              .filter(
+                (r) =>
+                  r.originalTransactionId === payment.transactionId &&
+                  (r.status === 'Approved' || r.status === 'Processed' || r.status === 'Pending')
+              )
+              .reduce((s, r) => s + r.refundAmount, 0)
+          );
+
+          const remainingRefundable = round2(Math.max(0, payment.amount - priorRefunded));
+          if (amt > remainingRefundable) {
+            throw new HttpValidationError(
+              `Refund amount ₹${amt} exceeds refundable balance ₹${remainingRefundable} on ${payment.transactionId}.`,
+              422
+            );
+          }
+
+          const refundId = await p3.docSequence.allocateNext('REFUND', 'MCRF');
+          createdRefundId = refundId;
+          const now = new Date().toISOString();
+          const isAdminDirect =
+            securityStore.isMasterAdminUser(actor) ||
+            securityStore.hasPermission(actor, 'transactions', 'FINANCIAL');
+
+          const refundRecord = {
+            id: erp.nextNumericId('refund'),
+            refundId,
+            applicationNo: application.applicationNo,
+            customerId: application.customerId,
+            originalTransactionId: payment.transactionId,
+            refundType: (['Full', 'Partial', 'No Refund'].includes(String(refundType))
+              ? refundType
+              : amt >= payment.amount
+                ? 'Full'
+                : 'Partial') as 'Full' | 'Partial' | 'No Refund',
+            refundAmount: amt,
+            refundMethod: (['Cash', 'UPI', 'Bank Transfer'].includes(String(refundMethod))
+              ? refundMethod
+              : 'Cash') as 'Cash' | 'UPI' | 'Bank Transfer',
+            refundReason: sanitizeText(String(refundReason)),
+            status: (isAdminDirect ? 'Processed' : 'Pending') as 'Pending' | 'Processed',
+            requestedBy: actor.userId,
+            approvedBy: isAdminDirect ? actor.userId : null,
+            processedBy: isAdminDirect ? actor.userId : null,
+            transactionRef: `RF-REF-${Date.now().toString().slice(-6)}`,
+            remarks: isAdminDirect ? 'Processed directly by Admin' : 'Awaiting Admin/Manager approval',
+            createdAt: now,
+            processedAt: isAdminDirect ? now : null,
+          };
+
+          erp.refunds.unshift(refundRecord);
+          if (financeStore && refundRecord.status === 'Processed') {
+            try {
+              financeStore.syncErpRefundToGl(refundRecord.refundId, actor.userId);
+            } catch (err) {
+              throw new HttpValidationError(
+                err instanceof Error ? err.message : 'GL Period Lock blocked refund posting.',
+                422
+              );
+            }
+          }
+          if (refundRecord.status === 'Processed') {
+            await reverseRewardsForInvoice(erp, {
+              invoiceRef: application.applicationNo,
+              reason: `Refund ${refundRecord.refundId}: ${refundRecord.refundReason}`,
+              actorUserId: actor.userId,
+            });
+          }
+
+          (payment as unknown as Record<string, unknown>).updatedAt = now;
+          await commitRecordRevision({
+            req,
+            collection: 'payments',
+            docId: payment.transactionId,
+            record: payment as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+          });
+          await commitRecordRevision({
+            req,
+            collection: 'refunds',
+            docId: refundRecord.refundId,
+            record: refundRecord as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: isAdminDirect ? 'PROCESS_REFUND' : 'REQUEST_REFUND',
+            applicationNo: application.applicationNo,
+            newValue: `${refundId} · ₹${amt}`,
+            reason: refundRecord.refundReason,
+            ipAddress: getIp(req),
+          });
+
+          return { refundRecord, refundId, isAdminDirect };
+        },
+      });
+
+      if (duplicate) {
+        return ok(res, result.refundRecord, `Refund ${result.refundId} already recorded (idempotent replay).`, 200);
+      }
+      return ok(
+        res,
+        result.refundRecord,
+        result.isAdminDirect
+          ? `Refund ${result.refundId} (₹${amt}) processed.`
+          : `Refund ${result.refundId} submitted for Admin approval.`,
+        201
+      );
+    } catch (err) {
+      if (erp.refunds.length > prevRefundsLen && createdRefundId) {
+        erp.refunds = erp.refunds.filter((r) => r.refundId !== createdRefundId);
+      }
+      Object.assign(payment, prevPayment);
+      if (financeStore && prevFinSnap) {
+        financeStore.hydrateSnapshot(prevFinSnap);
+      }
+      erp.scratchCards = prevScratchCards;
+      erp.rewardLedger = prevRewardLedger;
+      p3.docSequence.restoreState(prevDocSeqState);
+      throw err;
+    }
+  }));
+
+  app.post('/api/erp/refunds/:refundId/process', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'transactions', 'FINANCIAL')
+    ) {
+      return fail(res, 'Forbidden: Missing transactions.FINANCIAL permission to finalize/process pending refunds.', 403);
+    }
+    const refund = erp.refunds.find((r) => r.refundId === req.params.refundId);
+    if (!refund) return fail(res, 'Refund record not found.', 404);
+
+    const decision = req.body?.decision === 'Rejected' ? 'Rejected' : 'Processed';
+    const prevRefund = structuredClone(refund);
+    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
+    const prevScratchCards = structuredClone(erp.scratchCards);
+    const prevRewardLedger = structuredClone(erp.rewardLedger);
+
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `erp:refunds:process:${refund.refundId}`,
+        actorUserId: actor.userId,
+        lockKey: `erp:refunds:process:${refund.refundId}`,
+        run: async () => {
+          if (refund.status === 'Processed') {
+            throw new HttpValidationError('Refund has already been processed (duplicate prevented).', 409);
+          }
+          const now = new Date().toISOString();
+          refund.status = decision;
+          refund.approvedBy = actor.userId;
+          if (decision === 'Processed') refund.processedBy = actor.userId;
+          refund.processedAt = now;
+          if (req.body?.remarks) refund.remarks = sanitizeText(String(req.body.remarks));
+
+          if (financeStore && decision === 'Processed') {
+            try {
+              financeStore.syncErpRefundToGl(refund.refundId, actor.userId);
+            } catch (err) {
+              throw new HttpValidationError(
+                err instanceof Error ? err.message : 'GL Period Lock blocked refund posting.',
+                422
+              );
+            }
+          }
+
+          if (decision === 'Processed') {
+            await reverseRewardsForInvoice(erp, {
+              invoiceRef: refund.applicationNo,
+              reason: `Refund ${refund.refundId} processed`,
+              actorUserId: actor.userId,
+            });
+          }
+
+          await commitRecordRevision({
+            req,
+            collection: 'refunds',
+            docId: refund.refundId,
+            record: refund as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+          });
+
+          return refund;
+        },
+      });
+
+      if (duplicate) {
+        return ok(res, result, `Refund ${result.refundId} already processed (idempotent replay).`, 200);
+      }
+      return ok(res, result, `Refund ${result.refundId} ${decision}.`);
+    } catch (err) {
+      Object.assign(refund, prevRefund);
+      if (financeStore && prevFinSnap) {
+        financeStore.hydrateSnapshot(prevFinSnap);
+      }
+      erp.scratchCards = prevScratchCards;
+      erp.rewardLedger = prevRewardLedger;
+      throw err;
+    }
+  }));
+
+  app.post('/api/erp/expenses', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'expenses', 'ADD');
+    if (!actor) return;
+
+    const { category, description, counterCode, amount, expenseDate } = req.body ?? {};
+    const amt = round2(Number(amount));
+    if (!category || !description || !Number.isFinite(amt) || amt <= 0) {
+      return fail(res, 'Category, description, and positive amount are required.', 422);
+    }
+
+    const prevExpensesLen = erp.expenses.length;
+    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
+    let createdVoucherNo = '';
+
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: 'erp:expenses:create',
+        actorUserId: actor.userId,
+        lockKey: 'erp:expenses:create',
+        run: async () => {
+          const now = new Date().toISOString();
+          const expId = erp.nextNumericId('expense');
+          const exp = {
+            id: expId,
+            voucherNo: `EXP-${now.slice(0, 10).replace(/-/g, '')}-${String(expId).padStart(3, '0')}`,
+            category: sanitizeText(String(category)),
+            description: sanitizeText(String(description)),
+            counterCode: sanitizeText(String(counterCode || 'CTR-01')),
+            amount: amt,
+            expenseDate: sanitizeText(String(expenseDate || now.slice(0, 10))),
+            recordedBy: actor.userId,
+            status: (securityStore.hasPermission(actor, 'expenses', 'APPROVE') ? 'Approved' : 'Pending') as 'Approved' | 'Pending',
+            createdAt: now,
+          };
+          createdVoucherNo = exp.voucherNo;
+          erp.expenses.unshift(exp);
+          if (financeStore && exp.status === 'Approved') {
+            try {
+              financeStore.syncErpExpenseToGl(exp.voucherNo, actor.userId);
+            } catch (err) {
+              throw new HttpValidationError(
+                err instanceof Error ? err.message : 'GL Period Lock blocked expense posting.',
+                422
+              );
+            }
+          }
+          await commitRecordRevision({
+            req,
+            collection: 'expenses',
+            docId: exp.voucherNo,
+            record: exp as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          return exp;
+        },
+      });
+      if (duplicate) {
+        return ok(res, result, `Expense voucher ${result.voucherNo} already logged (idempotent replay).`, 200);
+      }
+      return ok(res, result, `Expense voucher ${result.voucherNo} logged.`, 201);
+    } catch (err) {
+      if (erp.expenses.length > prevExpensesLen && createdVoucherNo) {
+        erp.expenses = erp.expenses.filter((e) => e.voucherNo !== createdVoucherNo);
+      }
+      if (financeStore && prevFinSnap) {
+        financeStore.hydrateSnapshot(prevFinSnap);
+      }
+      throw err;
+    }
+  }));
+
+  app.get('/api/erp/income', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (actor.role === 'CUSTOMER' || actor.role === 'EMPLOYEE') {
+      return fail(res, 'Forbidden.', 403);
+    }
+    const canSeeFinance =
+      securityStore.hasPermission(actor, 'transactions', 'VIEW') ||
+      securityStore.hasPermission(actor, 'receipts', 'VIEW');
+    if (!canSeeFinance) return fail(res, 'Forbidden.', 403);
+    return ok(res, erp.incomeVouchers);
+  });
+
+  app.post('/api/erp/income', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'receipts', 'ADD');
+    if (!actor) return;
+
+    const { category, description, counterCode, paymentMethod, amount, incomeDate, customerId, applicationNo } =
+      req.body ?? {};
+    const amt = round2(Number(amount));
+    if (!category || !description || !Number.isFinite(amt) || amt <= 0) {
+      return fail(res, 'Category, description, and positive amount are required.', 422);
+    }
+
+    const prevIncomeLen = erp.incomeVouchers.length;
+    let createdIncomeNo = '';
+
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: 'erp:income:create',
+        actorUserId: actor.userId,
+        lockKey: 'erp:income:create',
+        run: async () => {
+          const now = new Date().toISOString();
+          const incId = erp.nextNumericId('income');
+          const incomeNo = `INC-${now.slice(0, 10).replace(/-/g, '')}-${String(incId).padStart(3, '0')}`;
+          createdIncomeNo = incomeNo;
+          const validMethods = ['Cash', 'UPI', 'Card', 'Bank Transfer', 'Other'];
+          const method = validMethods.includes(String(paymentMethod)) ? String(paymentMethod) : 'Cash';
+          const record = {
+            id: incId,
+            incomeNo,
+            category: sanitizeText(String(category)),
+            description: sanitizeText(String(description)),
+            ...(customerId ? { customerId: sanitizeText(String(customerId)) } : {}),
+            ...(applicationNo ? { applicationNo: sanitizeText(String(applicationNo)) } : {}),
+            counterCode: sanitizeText(String(counterCode || 'CTR-01')),
+            paymentMethod: method,
+            amount: amt,
+            incomeDate: sanitizeText(String(incomeDate || now.slice(0, 10))).slice(0, 10),
+            recordedBy: actor.userId,
+            status: 'Approved' as const,
+            createdAt: now,
+            updatedAt: now,
+          };
+          erp.incomeVouchers.unshift(record);
+          await commitRecordRevision({
+            req,
+            collection: 'income',
+            docId: incomeNo,
+            record: record as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: 'RECORD_DIRECT_INCOME',
+            newValue: `${incomeNo} · ₹${amt} (${method})`,
+            ipAddress: getIp(req),
+          });
+          return record;
+        },
+      });
+      if (duplicate) {
+        return ok(res, result, `Direct income voucher ${result.incomeNo} already saved (idempotent replay).`, 200);
+      }
+      return ok(res, result, `Direct income voucher ${result.incomeNo} saved.`, 201);
+    } catch (err) {
+      if (erp.incomeVouchers.length > prevIncomeLen && createdIncomeNo) {
+        erp.incomeVouchers = erp.incomeVouchers.filter((v) => v.incomeNo !== createdIncomeNo);
+      }
+      throw err;
+    }
+  }));
+
+  // Customer Feedback & Testimonials (Upgraded: private by default, 1-10 stars, duplicate guard, Admin filters & analytics)
+  app.get('/api/erp/feedback', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const minRatingRaw = req.query.minRating !== undefined ? Number(req.query.minRating) : undefined;
+    const maxRatingRaw = req.query.maxRating !== undefined ? Number(req.query.maxRating) : undefined;
+    const filtered = filterFeedbacksForActor(erp, actor, {
+      dateFrom: typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : undefined,
+      dateTo: typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : undefined,
+      serviceName: typeof req.query.serviceName === 'string' ? req.query.serviceName.trim() : undefined,
+      minRating: Number.isFinite(minRatingRaw) ? minRatingRaw : undefined,
+      maxRating: Number.isFinite(maxRatingRaw) ? maxRatingRaw : undefined,
+      status: typeof req.query.status === 'string' ? req.query.status.trim() : undefined,
+      q: typeof req.query.q === 'string' ? req.query.q.trim() : undefined,
+    });
+    return ok(res, filtered.feedbacks);
+  });
+
+  app.get('/api/erp/feedback/analytics', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const minRatingRaw = req.query.minRating !== undefined ? Number(req.query.minRating) : undefined;
+    const maxRatingRaw = req.query.maxRating !== undefined ? Number(req.query.maxRating) : undefined;
+    const filtered = filterFeedbacksForActor(erp, actor, {
+      dateFrom: typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : undefined,
+      dateTo: typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : undefined,
+      serviceName: typeof req.query.serviceName === 'string' ? req.query.serviceName.trim() : undefined,
+      minRating: Number.isFinite(minRatingRaw) ? minRatingRaw : undefined,
+      maxRating: Number.isFinite(maxRatingRaw) ? maxRatingRaw : undefined,
+      status: typeof req.query.status === 'string' ? req.query.status.trim() : undefined,
+      q: typeof req.query.q === 'string' ? req.query.q.trim() : undefined,
+    });
+    return ok(res, filtered);
+  });
+
+  app.post('/api/erp/feedback', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const b = req.body ?? {};
+    const linkedCustomer =
+      actor.role === 'CUSTOMER'
+        ? resolveLinkedErpCustomerForActor(erp, actor)
+        : b.customerId
+          ? erp.customers.find((c) => c.customerId === String(b.customerId).trim() && !c.deletedAt)
+          : erp.customers.find(
+              (c) => !c.deletedAt && normalizePhone(c.mobile) === normalizePhone(String(b.mobile || ''))
+            );
+
+    const customerName = sanitizeText(
+      String(b.customerName || linkedCustomer?.fullName || (actor.role === 'CUSTOMER' ? actor.fullName : ''))
+    );
+    const mobileRes = validateCustomerMobileValue(
+      b.mobile || linkedCustomer?.mobile || (actor.role === 'CUSTOMER' ? actor.mobile : '')
+    );
+    const comments = sanitizeText(String(b.comments || ''));
+    if (customerName.length < 2 || !mobileRes.valid) {
+      return fail(res, 'Customer name and valid 10-digit mobile are required.', 422);
+    }
+
+    const ratingRaw = Number(b.rating ?? 0);
+    if (!Number.isFinite(ratingRaw) || ratingRaw < 1 || ratingRaw > 10) {
+      return fail(res, 'Rating must be between 1 and 10 stars.', 422);
+    }
+    const ratingNum = Math.min(10, Math.max(1, Math.round(ratingRaw)));
+
+    const applicationNo = b.applicationNo ? sanitizeText(String(b.applicationNo)).trim() : undefined;
+    const invoiceNo = b.invoiceNo ? sanitizeText(String(b.invoiceNo)).trim() : undefined;
+    const cscOrderId = b.cscOrderId ? sanitizeText(String(b.cscOrderId)).trim() : undefined;
+
+    if (actor.role === 'CUSTOMER' && applicationNo) {
+      const appObj = erp.applications.find((a) => a.applicationNo === applicationNo);
+      if (appObj && linkedCustomer && appObj.customerId !== linkedCustomer.customerId) {
+        return fail(res, 'Forbidden: customers can only submit feedback for their own invoices.', 403);
+      }
+    }
+
+    // Prevent duplicate feedback for the same invoice/application unless Admin explicitly permits an update
+    const invoiceKey = invoiceNo || applicationNo || cscOrderId;
+    const now = new Date().toISOString();
+    if (invoiceKey) {
+      const existing = erp.feedbacks.find(
+        (f) =>
+          (invoiceNo && f.invoiceNo === invoiceNo) ||
+          (applicationNo && f.applicationNo === applicationNo) ||
+          (cscOrderId && f.cscOrderId === cscOrderId)
+      );
+      if (existing) {
+        if (
+          existing.allowAdminEdit ||
+          securityStore.isMasterAdminUser(actor) ||
+          securityStore.hasPermission(actor, 'customers', 'MANAGE')
+        ) {
+          existing.rating = ratingNum;
+          existing.comments = comments;
+          existing.serviceName = sanitizeText(String(b.serviceName || existing.serviceName || 'General Service'));
+          if (b.serviceId) existing.serviceId = sanitizeText(String(b.serviceId));
+          if (b.serviceCompletionDate) {
+            existing.serviceCompletionDate = sanitizeText(String(b.serviceCompletionDate)).slice(0, 24);
+          }
+          existing.allowAdminEdit = false;
+          existing.updatedAt = now;
+          return ok(res, existing, `Feedback ${existing.feedbackNo} updated.`);
+        }
+        return fail(
+          res,
+          `Feedback (${existing.feedbackNo}) has already been submitted for invoice/reference ${invoiceKey}. Ask Admin to permit an update if changes are needed.`,
+          409
+        );
+      }
+    }
+
+    const appRef = applicationNo
+      ? erp.applications.find((a) => a.applicationNo === applicationNo)
+      : undefined;
+    const serviceCompletionDate = b.serviceCompletionDate
+      ? sanitizeText(String(b.serviceCompletionDate)).slice(0, 24)
+      : appRef?.actualCompletionDate || appRef?.updatedAt || now.slice(0, 10);
+
+    const waDigits = String(b.whatsapp || '').replace(/\D/g, '').slice(-10);
+    const fbId = erp.nextNumericId('feedback');
+    const feedbackNo = `FB-${now.slice(0, 4)}-${String(fbId).padStart(5, '0')}`;
+    const record = {
+      id: feedbackNo,
+      feedbackNo,
+      customerId: linkedCustomer?.customerId || (b.customerId ? sanitizeText(String(b.customerId)) : undefined),
+      customerName,
+      mobile: mobileRes.normalized,
+      whatsapp: waDigits.length === 10 ? waDigits : mobileRes.normalized,
+      serviceId: b.serviceId ? sanitizeText(String(b.serviceId)) : appRef?.serviceId,
+      serviceName: sanitizeText(String(b.serviceName || appRef?.serviceSnapshot.name || 'General Service')),
+      applicationNo,
+      cscOrderId,
+      invoiceNo,
+      serviceCompletionDate,
+      rating: ratingNum,
+      comments,
+      testimonialConsent: Boolean(b.testimonialConsent === true),
+      isPrivate: b.testimonialConsent === true ? false : true,
+      allowAdminEdit: false,
+      status: 'Submitted' as const,
+      reviewed: false,
+      internalRemarks: b.internalRemarks ? sanitizeText(String(b.internalRemarks)) : undefined,
+      submittedBy: actor.userId,
+      createdAt: now,
+      updatedAt: now,
+    };
+    erp.feedbacks.unshift(record);
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'SUBMIT_CUSTOMER_FEEDBACK',
+      newValue: `${feedbackNo} · ${ratingNum}/10 (${customerName})`,
+      ipAddress: getIp(req),
+    });
+    return ok(res, record, `Feedback ${feedbackNo} saved.`, 201);
+  });
+
+  app.patch('/api/erp/feedback/:id', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const target = erp.feedbacks.find(
+      (f) => f.id === req.params.id || f.feedbackNo === req.params.id
+    );
+    if (!target) return fail(res, 'Feedback record not found.', 404);
+
+    const canModerateFeedback =
+      actor.role !== 'CUSTOMER' &&
+      (securityStore.hasPermission(actor, 'applications', 'APPROVE') ||
+        securityStore.hasPermission(actor, 'customers', 'EDIT'));
+    if (actor.role === 'CUSTOMER') {
+      const linked = resolveLinkedErpCustomerForActor(erp, actor);
+      const isOwner =
+        target.submittedBy === actor.userId ||
+        (linked && target.customerId === linked.customerId) ||
+        normalizePhone(target.mobile) === normalizePhone(actor.mobile);
+      if (!isOwner) return fail(res, 'Forbidden: cannot modify another customer feedback.', 403);
+      if (!target.allowAdminEdit) {
+        return fail(res, 'Feedback updates require Admin permission once submitted.', 403);
+      }
+    } else if (!canModerateFeedback) {
+      return fail(res, 'Forbidden: Missing permission to modify feedback records.', 403);
+    }
+
+    const b = req.body ?? {};
+    if (b.rating !== undefined) {
+      const r = Math.min(10, Math.max(1, Math.round(Number(b.rating))));
+      target.rating = r;
+    }
+    if (b.comments !== undefined) {
+      target.comments = sanitizeText(String(b.comments || ''));
+    }
+    if (canModerateFeedback) {
+      if (typeof b.allowAdminEdit === 'boolean') target.allowAdminEdit = b.allowAdminEdit;
+      if (typeof b.internalRemarks === 'string') {
+        target.internalRemarks = sanitizeText(b.internalRemarks);
+      }
+      if (typeof b.reviewed === 'boolean') {
+        target.reviewed = b.reviewed;
+        target.reviewedBy = actor.userId;
+        target.status = b.reviewed ? 'Reviewed' : 'Submitted';
+      }
+      if (['Submitted', 'Reviewed', 'Archived'].includes(String(b.status))) {
+        target.status = b.status as 'Submitted' | 'Reviewed' | 'Archived';
+        if (b.status === 'Reviewed') {
+          target.reviewed = true;
+          target.reviewedBy = actor.userId;
+        }
+      }
+    } else {
+      target.allowAdminEdit = false;
+    }
+    target.updatedAt = new Date().toISOString();
+    return ok(res, target, `Feedback ${target.feedbackNo} updated.`);
+  });
+
+  app.patch('/api/erp/feedback/:id/reviewed', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (
+      actor.role === 'CUSTOMER' ||
+      (!securityStore.hasPermission(actor, 'applications', 'APPROVE') &&
+        !securityStore.hasPermission(actor, 'customers', 'EDIT'))
+    ) {
+      return fail(res, 'Forbidden: Missing permission to update feedback review status.', 403);
+    }
+    const target = erp.feedbacks.find(
+      (f) => f.id === req.params.id || f.feedbackNo === req.params.id
+    );
+    if (!target) return fail(res, 'Feedback record not found.', 404);
+    const nextReviewed =
+      typeof req.body?.reviewed === 'boolean' ? req.body.reviewed : !target.reviewed;
+    target.reviewed = nextReviewed;
+    target.status = nextReviewed ? 'Reviewed' : 'Submitted';
+    target.reviewedBy = actor.userId;
+    if (typeof req.body?.allowAdminEdit === 'boolean') {
+      target.allowAdminEdit = req.body.allowAdminEdit;
+    }
+    if (typeof req.body?.internalRemarks === 'string') {
+      target.internalRemarks = sanitizeText(req.body.internalRemarks);
+    }
+    target.updatedAt = new Date().toISOString();
+    return ok(res, target, `Feedback ${target.feedbackNo} marked ${nextReviewed ? 'Reviewed' : 'Pending Review'}.`);
+  });
+
+  // ==========================================================================
+  // 6. NOTIFICATIONS, ACTIVITY AUDIT, 18+ MIS REPORTS & EXPORT AUDIT LOG
+  // ==========================================================================
+  app.get('/api/erp/notifications', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const hasView = securityStore.hasPermission(actor, 'notifications', 'VIEW');
+    if (!hasView && actor.role !== 'CUSTOMER' && actor.role !== 'EMPLOYEE') {
+      return fail(res, 'Forbidden: Missing notifications.VIEW permission.', 403);
+    }
+    if (actor.role === 'CUSTOMER' || actor.role === 'EMPLOYEE') {
+      const ownedCustomerIds = new Set(
+        erp.customers
+          .filter(
+            (c) =>
+              (actor.mobile && c.mobile === actor.mobile) ||
+              (actor.email && c.email && c.email.toLowerCase() === actor.email.toLowerCase()) ||
+              c.customerId === actor.userId
+          )
+          .map((c) => c.customerId)
+      );
+      return ok(
+        res,
+        erp.notifications.filter((n) => ownedCustomerIds.has(n.customerId))
+      );
+    }
+    return ok(res, erp.notifications);
+  });
+
+  app.post('/api/erp/notifications/send', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'notifications', 'ADD');
+    if (!actor) return;
+
+    const { customerId, applicationNo, channel, eventKey, consentCategory, messagePreview } = req.body ?? {};
+    const customer = erp.customers.find((c) => c.customerId === customerId);
+    if (!customer) return fail(res, 'Customer not found.', 404);
+    if (!messagePreview) return fail(res, 'Message preview is required.', 422);
+
+    const dispatch = erp.dispatchNotification({
+      customer,
+      applicationNo,
+      channel: ['DASHBOARD', 'SMS', 'EMAIL_SMTP', 'WHATSAPP'].includes(String(channel))
+        ? channel
+        : 'DASHBOARD',
+      eventKey: sanitizeText(String(eventKey || 'MANUAL_ALERT')),
+      consentCategory: (consentCategory || 'SERVICE_NOTIFICATION_CONSENT') as ConsentCategoryKey,
+      messagePreview: String(messagePreview),
+      actorUserId: actor.userId,
+    });
+
+    try {
+      await assertRequiredAdminFirestoreWrite('notifications/send', () =>
+        syncNotificationToFirebase({
+          ...dispatch,
+          createdByUid: actor.firebaseUid || actor.userId,
+          isRead: false,
+          readAt: null,
+        })
+      );
+    } catch (err) {
+      logSafeFirestoreSyncError('notifications/send', err);
+      return fail(res, 'Notification could not be persisted to Firestore.', 503);
+    }
+
+    return ok(res, dispatch, `Notification logged with status: ${dispatch.status}`, 201);
+  }));
+
+  app.patch('/api/erp/notifications/:id/read', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'notifications', 'VIEW');
+    if (!actor) return;
+    const rawId = sanitizeText(String(req.params.id || '')).trim();
+    const numericId = Number(rawId.replace(/^NOTIF-/i, ''));
+    const target = erp.notifications.find(
+      (n) => String(n.id) === rawId || `NOTIF-${n.id}` === rawId || (Number.isFinite(numericId) && n.id === numericId)
+    );
+    const readAt = new Date().toISOString();
+    if (target) {
+      (target as typeof target & { isRead?: boolean; readAt?: string | null }).isRead = true;
+      (target as typeof target & { isRead?: boolean; readAt?: string | null }).readAt = readAt;
+    }
+    const docId = target ? `NOTIF-${target.id}` : rawId;
+    try {
+      await assertRequiredAdminFirestoreWrite('notifications/mark-read', () =>
+        markNotificationReadInFirebase(docId, readAt)
+      );
+    } catch (err) {
+      logSafeFirestoreSyncError('notifications/mark-read', err);
+      return fail(res, 'Failed to update notification read status in Firestore.', 503);
+    }
+    return ok(res, { id: docId, isRead: true, readAt }, 'Notification marked as read.');
+  }));
+
+  app.post('/api/erp/notifications/mark-all-read', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'notifications', 'VIEW');
+    if (!actor) return;
+    const readAt = new Date().toISOString();
+    const ids: string[] = [];
+    for (const n of erp.notifications) {
+      (n as typeof n & { isRead?: boolean; readAt?: string | null }).isRead = true;
+      (n as typeof n & { isRead?: boolean; readAt?: string | null }).readAt = readAt;
+      ids.push(`NOTIF-${n.id}`);
+    }
+    try {
+      await assertRequiredAdminFirestoreWrite('notifications/mark-all-read', () =>
+        markAllNotificationsReadInFirebase(ids, readAt)
+      );
+    } catch (err) {
+      logSafeFirestoreSyncError('notifications/mark-all-read', err);
+      return fail(res, 'Failed to mark notifications as read in Firestore.', 503);
+    }
+    return ok(res, { updatedCount: ids.length, readAt }, 'All notifications marked as read.');
+  }));
+
+  app.get('/api/erp/reports/summary', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'reports', 'VIEW');
+    if (!actor) return;
+
+    const apps = erp.applications.filter((a) => !a.archivedAt);
+    const enriched = apps.map((a) => enrichApplication(a, false));
+
+    const staffMap = new Map<string, { staffId: string; total: number; completed: number; pending: number; overdue: number }>();
+    const svcMap = new Map<string, { serviceId: string; serviceName: string; count: number; revenue: number; profit: number }>();
+    const statusMap: Record<string, number> = {};
+
+    for (const item of enriched) {
+      statusMap[item.status] = (statusMap[item.status] || 0) + 1;
+
+      const sKey = item.assignedStaffId || 'Unassigned';
+      const sEntry = staffMap.get(sKey) ?? { staffId: sKey, total: 0, completed: 0, pending: 0, overdue: 0 };
+      sEntry.total += 1;
+      if (item.status === 'Completed') sEntry.completed += 1;
+      else if (!['Cancelled', 'Rejected'].includes(item.status)) sEntry.pending += 1;
+      if (item.slaStatus.label === 'Overdue') sEntry.overdue += 1;
+      staffMap.set(sKey, sEntry);
+
+      const vEntry = svcMap.get(item.serviceId) ?? {
+        serviceId: item.serviceId,
+        serviceName: item.serviceSnapshot.name,
+        count: 0,
+        revenue: 0,
+        profit: 0,
+      };
+      vEntry.count += 1;
+      if (item.status !== 'Cancelled') {
+        vEntry.revenue += item.financialSummary.netCollected;
+        vEntry.profit += item.serviceSnapshot.profitSnapshot;
+      }
+      svcMap.set(item.serviceId, vEntry);
+    }
+
+    return ok(res, {
+      totalApplications: enriched.length,
+      statusSummary: statusMap,
+      staffWorkload: Array.from(staffMap.values()),
+      serviceSummary: Array.from(svcMap.values()),
+      pendingDocumentsApps: enriched.filter(
+        (a) => a.checklistSummary.missingCount > 0 || a.checklistSummary.pendingVerification > 0
+      ),
+      overdueSlaApps: enriched.filter((a) => a.slaStatus.label === 'Overdue'),
+      followUps: erp.followUps,
+      deliveries: erp.deliveries,
+      cancellations: erp.cancellationRequests,
+      refunds: erp.refunds,
+      exportLogs: erp.exportLogs.slice(0, 40),
+      activities: erp.activities.slice(0, 60),
+    });
+  });
+
+  app.post('/api/erp/reports/export-log', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'reports', 'EXPORT');
+    if (!actor) return;
+
+    const { reportName, format, rowCount } = req.body ?? {};
+    const entry = {
+      id: erp.nextNumericId('exportLog'),
+      reportName: sanitizeText(String(reportName || 'MIS Report')),
+      format: (['PDF', 'Excel', 'CSV'].includes(String(format)) ? format : 'CSV') as 'PDF' | 'Excel' | 'CSV',
+      rowCount: Number(rowCount || 0),
+      exportedBy: actor.userId,
+      exportedRole: actor.role,
+      exportedAt: new Date().toISOString(),
+    };
+    erp.exportLogs.unshift(entry);
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'EXPORT_MIS_REPORT',
+      newValue: `${entry.reportName} (${entry.format}, ${entry.rowCount} rows)`,
+      ipAddress: getIp(req),
+    });
+    return ok(res, entry, 'Export audit entry recorded.', 201);
+  });
+
+  // ==========================================================================
+  // Authenticated Private Firebase Admin Storage APIs
+  // Architecture: Browser -> ERP Session -> Backend API -> Admin SDK -> GCS
+  // ==========================================================================
+  const authorizeStoragePathForActor = (
+    actor: ServerUser,
+    storagePath: string,
+    action: 'UPLOAD' | 'DOWNLOAD' | 'DELETE'
+  ): { ok: true; rootFolder: string; ownerSeg: string } | { ok: false; status: number; message: string } => {
+    if (!isSafeRelativeStoragePath(storagePath, ALLOWED_STORAGE_ROOTS)) {
+      return {
+        ok: false,
+        status: 403,
+        message: 'Invalid storage path: traversal or disallowed root folder detected.',
+      };
+    }
+    const segments = storagePath.split('/');
+    const rootFolder = segments[0] || '';
+    const ownerSeg = segments[1] || '';
+
+    if (actor.role === 'CUSTOMER') {
+      if (action === 'DELETE') {
+        return {
+          ok: false,
+          status: 403,
+          message: 'Forbidden: customers cannot delete stored objects directly.',
+        };
+      }
+      if (!new Set(['customers', 'documents', 'csc-documents', 'cscDocuments']).has(rootFolder)) {
+        return {
+          ok: false,
+          status: 403,
+          message: 'Forbidden: customers cannot access this storage folder.',
+        };
+      }
+      const ownCust = resolveCustomerRecordForActor(actor);
+      if (!ownCust || !ownerSeg || ownerSeg !== ownCust.customerId) {
+        return {
+          ok: false,
+          status: 403,
+          message: 'Forbidden: cross-customer storage access is strictly denied.',
+        };
+      }
+      return { ok: true, rootFolder, ownerSeg };
+    }
+
+    if (rootFolder === 'financeAttachments') {
+      const allowed =
+        action === 'DOWNLOAD'
+          ? securityStore.isMasterAdminUser(actor) ||
+            actor.role === 'AUDITOR' ||
+            securityStore.hasPermission(actor, 'finance_engine', 'VIEW') ||
+            securityStore.hasPermission(actor, 'finance_engine', 'ADD') ||
+            securityStore.hasPermission(actor, 'transactions', 'FINANCIAL')
+          : securityStore.isMasterAdminUser(actor) ||
+            securityStore.hasPermission(actor, 'finance_engine', 'ADD') ||
+            securityStore.hasPermission(actor, 'transactions', 'FINANCIAL');
+      if (!allowed) {
+        return {
+          ok: false,
+          status: 403,
+          message: 'Forbidden: financeAttachments requires Finance permission.',
+        };
+      }
+      return { ok: true, rootFolder, ownerSeg };
+    }
+
+    if (rootFolder === 'companyAssets') {
+      const allowed =
+        action === 'DOWNLOAD'
+          ? securityStore.isMasterAdminUser(actor) ||
+            securityStore.hasPermission(actor, 'settings', 'VIEW') ||
+            actor.role === 'MANAGER' ||
+            actor.role === 'STAFF'
+          : securityStore.isMasterAdminUser(actor) ||
+            securityStore.hasPermission(actor, 'settings', 'EDIT');
+      if (!allowed) {
+        return {
+          ok: false,
+          status: 403,
+          message: 'Forbidden: companyAssets requires Master Admin or settings permission.',
+        };
+      }
+      return { ok: true, rootFolder, ownerSeg };
+    }
+
+    if (rootFolder === 'employees') {
+      const allowed =
+        action === 'DOWNLOAD'
+          ? securityStore.isMasterAdminUser(actor) ||
+            securityStore.hasPermission(actor, 'employees', 'VIEW') ||
+            securityStore.hasPermission(actor, 'users', 'VIEW')
+          : securityStore.isMasterAdminUser(actor) ||
+            securityStore.hasPermission(actor, 'employees', 'ADD') ||
+            securityStore.hasPermission(actor, 'employees', 'EDIT') ||
+            securityStore.hasPermission(actor, 'users', 'EDIT');
+      if (!allowed) {
+        return {
+          ok: false,
+          status: 403,
+          message: 'Forbidden: employees storage requires employees/HR permission.',
+        };
+      }
+      return { ok: true, rootFolder, ownerSeg };
+    }
+
+    if (rootFolder === 'customers') {
+      const allowed =
+        action === 'DOWNLOAD'
+          ? securityStore.isMasterAdminUser(actor) ||
+            securityStore.hasPermission(actor, 'customers', 'VIEW') ||
+            securityStore.hasPermission(actor, 'documents', 'VIEW')
+          : action === 'DELETE'
+          ? securityStore.isMasterAdminUser(actor) ||
+            securityStore.hasPermission(actor, 'customers', 'EDIT') ||
+            securityStore.hasPermission(actor, 'documents', 'DELETE')
+          : securityStore.isMasterAdminUser(actor) ||
+            securityStore.hasPermission(actor, 'customers', 'ADD') ||
+            securityStore.hasPermission(actor, 'customers', 'EDIT') ||
+            securityStore.hasPermission(actor, 'documents', 'ADD');
+      if (!allowed) {
+        return {
+          ok: false,
+          status: 403,
+          message: 'Forbidden: missing customer storage permission.',
+        };
+      }
+      return { ok: true, rootFolder, ownerSeg };
+    }
+
+    if (rootFolder === 'applications' && ownerSeg) {
+      const linkedApp = erp.applications.find((a) => a.applicationNo === ownerSeg);
+      if (linkedApp && !canAccessApplication(actor, linkedApp)) {
+        return {
+          ok: false,
+          status: 403,
+          message: 'Forbidden: unauthorized application storage access.',
+        };
+      }
+    }
+
+    const allowedDocRole =
+      action === 'DOWNLOAD'
+        ? securityStore.isMasterAdminUser(actor) ||
+          securityStore.hasPermission(actor, 'documents', 'VIEW') ||
+          securityStore.hasPermission(actor, 'applications', 'VIEW') ||
+          securityStore.hasPermission(actor, 'customers', 'VIEW')
+        : action === 'DELETE'
+        ? securityStore.isMasterAdminUser(actor) ||
+          securityStore.hasPermission(actor, 'documents', 'DELETE') ||
+          securityStore.hasPermission(actor, 'documents', 'EDIT')
+        : securityStore.isMasterAdminUser(actor) ||
+          securityStore.hasPermission(actor, 'documents', 'ADD') ||
+          securityStore.hasPermission(actor, 'customers', 'ADD') ||
+          securityStore.hasPermission(actor, 'customers', 'EDIT') ||
+          securityStore.hasPermission(actor, 'applications', 'ADD') ||
+          securityStore.hasPermission(actor, 'applications', 'EDIT');
+    if (!allowedDocRole) {
+      return {
+        ok: false,
+        status: 403,
+        message: 'Forbidden: missing document permission for this storage folder.',
+      };
+    }
+    return { ok: true, rootFolder, ownerSeg };
+  };
+
+  app.post('/api/erp/storage/upload', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const rawFolderStr = String(req.body?.folder || '').trim();
+    // SL-15/SL-19: Explicitly reject path traversal, backslashes, null bytes & encoded traversal
+    if (
+      !rawFolderStr ||
+      rawFolderStr.includes('\0') ||
+      rawFolderStr.includes('\\') ||
+      /%2e|%2f|%5c/i.test(rawFolderStr) ||
+      rawFolderStr
+        .split('/')
+        .map((s) => s.trim())
+        .some((s) => s === '.' || s === '..' || s.includes('..'))
+    ) {
+      return fail(res, 'Invalid storage folder: path traversal or unsafe characters are prohibited.', 403);
+    }
+    const rawFolder = rawFolderStr
+      .split('/')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const rootFolder = rawFolder[0] || '';
+    if (!rootFolder || !ALLOWED_STORAGE_ROOTS.has(rootFolder)) {
+      return fail(res, 'Invalid or unpermitted storage folder.', 403);
+    }
+
+    const rawFileNameInput = String(req.body?.fileName || `file_${Date.now()}.png`).trim();
+    if (rawFileNameInput.includes('..') || rawFileNameInput.includes('/') || rawFileNameInput.includes('\\') || rawFileNameInput.includes('\0')) {
+      return fail(res, 'Invalid fileName: path separators and traversal sequences are prohibited.', 422);
+    }
+    const reqExt = rawFileNameInput.includes('.') ? rawFileNameInput.split('.').pop()!.toLowerCase() : '';
+    if (reqExt && BLOCKED_EXECUTABLE_EXTS.has(reqExt)) {
+      return fail(res, `Forbidden file extension (.${reqExt}).`, 422);
+    }
+
+    const folder = rawFolder.join('/');
+    const safeFileName = sanitizeText(rawFileNameInput)
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, 80);
+    const storagePath = `${folder}/${safeFileName || 'upload.bin'}`;
+
+    const authz = authorizeStoragePathForActor(actor, storagePath, 'UPLOAD');
+    if (!authz.ok) {
+      return fail(res, authz.message, authz.status);
+    }
+
+    const imageOnly = Boolean(req.body?.imageOnly) || rootFolder === 'customers';
+    const rawContentType = String(req.body?.contentType || req.body?.mimeType || '').trim().toLowerCase();
+    const normalizedDeclaredMime = rawContentType === 'image/jpg' ? 'image/jpeg' : rawContentType;
+    if (imageOnly) {
+      if (normalizedDeclaredMime && !ALLOWED_CUSTOMER_PHOTO_MIMES.has(normalizedDeclaredMime)) {
+        return fail(res, 'Invalid image MIME type. Only JPG, JPEG, PNG, and WEBP are allowed.', 422);
+      }
+      if (reqExt && !ALLOWED_CUSTOMER_PHOTO_EXTS.has(reqExt)) {
+        return fail(res, 'Invalid image file extension. Only JPG, JPEG, PNG, and WEBP are allowed.', 422);
+      }
+    } else if (
+      normalizedDeclaredMime &&
+      !ALLOWED_MIME_TYPES.has(normalizedDeclaredMime) &&
+      !new Set(['text/csv', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet']).has(
+        normalizedDeclaredMime
+      )
+    ) {
+      return fail(res, `Unsupported document MIME type (${normalizedDeclaredMime}).`, 422);
+    }
+
+    const rawBase64Input = String(req.body?.base64 ?? req.body?.contentBase64 ?? '')
+      .replace(/^data:[^;]+;base64,/, '')
+      .trim();
+    const maxBytes = imageOnly ? MAX_CUSTOMER_PHOTO_BYTES : MAX_UPLOAD_BYTES;
+    const buffer = rawBase64Input ? Buffer.from(rawBase64Input, 'base64') : Buffer.alloc(0);
+    if (buffer.length > maxBytes) {
+      return fail(
+        res,
+        imageOnly
+          ? 'Photograph exceeds maximum 5 MB upload limit.'
+          : 'Document exceeds maximum 10 MB upload limit.',
+        422
+      );
+    }
+
+    if (!isFirebaseStorageInitialized()) {
+      return res.status(503).json({
+        success: false,
+        message:
+          'Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Configure Firebase Admin credentials and bucket before uploading files.',
+        data: {
+          code: 'STORAGE_NOT_ENABLED',
+          storagePathRequested: storagePath,
+        },
+        meta: { timestamp: new Date().toISOString() },
+      });
+    }
+
+    if (buffer.length <= 0) {
+      return fail(res, 'File payload (base64) is required for storage upload.', 422);
+    }
+
+    const detectedMime = imageOnly
+      ? detectImageMimeFromBytes(buffer)
+      : detectDocumentOrImageMimeFromBytes(buffer);
+    if (imageOnly) {
+      if (!detectedMime || !ALLOWED_CUSTOMER_PHOTO_MIMES.has(detectedMime)) {
+        return fail(res, 'Uploaded image content signature failed validation (JPG, PNG, WEBP only).', 422);
+      }
+      if (normalizedDeclaredMime && detectedMime !== normalizedDeclaredMime) {
+        return fail(res, 'Declared image MIME type does not match actual image file signature.', 422);
+      }
+    } else if (
+      normalizedDeclaredMime &&
+      ALLOWED_MIME_TYPES.has(normalizedDeclaredMime) &&
+      detectedMime &&
+      detectedMime !== normalizedDeclaredMime
+    ) {
+      return fail(res, 'Declared file MIME type does not match file signature.', 422);
+    }
+
+    const effectiveMime = detectedMime || normalizedDeclaredMime || 'application/octet-stream';
+    const uploaded = await uploadBufferToFirebaseStorage({
+      storagePath,
+      buffer,
+      contentType: effectiveMime,
+      originalName: safeFileName || 'upload.bin',
+      uploadedByUserId: actor.userId,
+      customMetadata: {
+        ownerFolder: authz.rootFolder,
+        ownerSegment: authz.ownerSeg,
+      },
+    });
+
+    return ok(
+      res,
+      {
+        storagePath: uploaded.storagePath,
+        downloadUrl: uploaded.privateFileUrl,
+        photoStoragePath: uploaded.storagePath,
+        photoDownloadURL: uploaded.privateFileUrl,
+        fileSizeBytes: uploaded.fileSizeBytes,
+        mimeType: uploaded.contentType,
+        bucketName: uploaded.bucketName,
+      },
+      'File uploaded privately via Firebase Admin SDK.',
+      201
+    );
+  }));
+
+  app.get('/api/erp/storage/files/*', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const rawOrigPath = String(req.originalUrl || req.url || '').split('?')[0];
+    const prefix = '/api/erp/storage/files/';
+    const rawSuffix = rawOrigPath.startsWith(prefix)
+      ? rawOrigPath.slice(prefix.length)
+      : String((req.params as Record<string, string>)[0] || '');
+    if (!rawSuffix || /%2e|%5c|\\/i.test(rawSuffix) || rawSuffix.includes('\0') || rawSuffix.includes('..')) {
+      return fail(res, 'Invalid storage file path: traversal sequences are prohibited.', 403);
+    }
+    let decodedPath = '';
+    try {
+      decodedPath = decodeURIComponent(rawSuffix).replace(/^\/+/, '').trim();
+    } catch {
+      return fail(res, 'Malformed storage file path.', 400);
+    }
+
+    const authz = authorizeStoragePathForActor(actor, decodedPath, 'DOWNLOAD');
+    if (!authz.ok) {
+      return fail(res, authz.message, authz.status);
+    }
+
+    if (!isFirebaseStorageInitialized()) {
+      return res.status(503).json({
+        success: false,
+        message: 'Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',
+        data: { code: 'STORAGE_NOT_ENABLED' },
+        meta: { timestamp: new Date().toISOString() },
+      });
+    }
+
+    if (String(req.query.metadata || '') === '1') {
+      const meta = await getFirebaseStorageFileMetadata(decodedPath);
+      if (!meta) return fail(res, 'Stored file not found.', 404);
+      return ok(res, {
+        exists: true,
+        storagePath: decodedPath,
+        contentType: meta.contentType || 'application/octet-stream',
+        sizeBytes: Number(meta.size || 0),
+        updated: meta.updated || null,
+      });
+    }
+
+    const found = await downloadFileFromFirebaseStorage(decodedPath);
+    if (!found) {
+      return fail(res, 'Stored file not found.', 404);
+    }
+
+    const lowerMime = found.contentType.toLowerCase();
+    const safeMime =
+      ALLOWED_MIME_TYPES.has(lowerMime) || lowerMime === 'text/csv'
+        ? found.contentType
+        : 'application/octet-stream';
+    const fileName = sanitizeText(decodedPath.split('/').pop() || 'file').replace(/[^a-zA-Z0-9._-]/g, '_');
+
+    res.setHeader('Content-Type', safeMime);
+    res.setHeader('Content-Length', String(found.sizeBytes));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
+    return res.status(200).send(found.buffer);
+  }));
+
+  app.delete('/api/erp/storage/files/*', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const rawOrigPath = String(req.originalUrl || req.url || '').split('?')[0];
+    const prefix = '/api/erp/storage/files/';
+    const rawSuffix = rawOrigPath.startsWith(prefix)
+      ? rawOrigPath.slice(prefix.length)
+      : String((req.params as Record<string, string>)[0] || '');
+    if (!rawSuffix || /%2e|%5c|\\/i.test(rawSuffix) || rawSuffix.includes('\0') || rawSuffix.includes('..')) {
+      return fail(res, 'Invalid storage file path: traversal sequences are prohibited.', 403);
+    }
+    let decodedPath = '';
+    try {
+      decodedPath = decodeURIComponent(rawSuffix).replace(/^\/+/, '').trim();
+    } catch {
+      return fail(res, 'Malformed storage file path.', 400);
+    }
+
+    const authz = authorizeStoragePathForActor(actor, decodedPath, 'DELETE');
+    if (!authz.ok) {
+      return fail(res, authz.message, authz.status);
+    }
+
+    if (!isFirebaseStorageInitialized()) {
+      return res.status(503).json({
+        success: false,
+        message: 'Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',
+        data: { code: 'STORAGE_NOT_ENABLED' },
+        meta: { timestamp: new Date().toISOString() },
+      });
+    }
+
+    const deleted = await deleteFileFromFirebaseStorage(decodedPath);
+    return ok(res, { deleted, storagePath: decodedPath }, deleted ? 'File deleted.' : 'File not found in storage.');
+  }));
+
+  app.use('/api/erp/storage/files', requireAuth, (_req: AuthedRequest, res) => {
+    return fail(res, 'Invalid storage file path or unsupported method.', 404);
+  });
+
+  app.get('/api/erp/storage/proxy-image', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const rawUrl = String(req.query.url || '').trim();
+    if (!rawUrl) {
+      return fail(res, 'Missing required image url query parameter.', 400);
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return fail(res, 'Invalid image URL.', 400);
+    }
+    if (
+      parsed.protocol !== 'https:' ||
+      (parsed.hostname !== 'firebasestorage.googleapis.com' &&
+        parsed.hostname !== 'storage.googleapis.com')
+    ) {
+      return fail(res, 'Forbidden: proxy-image only permits verified Firebase Storage bucket objects.', 403);
+    }
+
+    let objectPath = '';
+    let bucketFromUrl = '';
+    if (parsed.hostname === 'firebasestorage.googleapis.com') {
+      const m = /^\/v0\/b\/([^/]+)\/o\/(.+)$/.exec(parsed.pathname);
+      if (!m) {
+        return fail(res, 'Forbidden: invalid Firebase Storage object path.', 403);
+      }
+      bucketFromUrl = decodeURIComponent(m[1]).trim();
+      objectPath = decodeURIComponent(m[2]).replace(/^\/+/, '').trim();
+    } else {
+      const segs = parsed.pathname.replace(/^\/+/, '').split('/');
+      bucketFromUrl = decodeURIComponent(segs.shift() || '').trim();
+      objectPath = decodeURIComponent(segs.join('/')).trim();
+    }
+
+    const allowedBuckets = new Set([
+      TARGET_FIREBASE_STORAGE_BUCKET,
+      `${TARGET_FIREBASE_STORAGE_BUCKET.replace('.firebasestorage.app', '')}.appspot.com`,
+    ]);
+    if (!bucketFromUrl || !allowedBuckets.has(bucketFromUrl)) {
+      return fail(res, 'Forbidden: target storage bucket is not permitted.', 403);
+    }
+
+    const authz = authorizeStoragePathForActor(actor, objectPath, 'DOWNLOAD');
+    if (!authz.ok) {
+      return fail(res, authz.message, authz.status);
+    }
+
+    if (!isFirebaseStorageInitialized()) {
+      return res.status(503).json({
+        success: false,
+        message: 'Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',
+        data: { code: 'STORAGE_NOT_ENABLED' },
+        meta: { timestamp: new Date().toISOString() },
+      });
+    }
+
+    const found = await downloadFileFromFirebaseStorage(objectPath);
+    if (!found) {
+      return fail(res, 'Stored image not found.', 404);
+    }
+    const lowerMime = found.contentType.toLowerCase();
+    const safeMime = ALLOWED_CUSTOMER_PHOTO_MIMES.has(lowerMime)
+      ? found.contentType
+      : 'application/octet-stream';
+
+    res.setHeader('Content-Type', safeMime);
+    res.setHeader('Content-Length', String(found.sizeBytes));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    return res.status(200).send(found.buffer);
+  }));
+}

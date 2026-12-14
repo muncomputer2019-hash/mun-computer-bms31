@@ -1,0 +1,76 @@
+MUN COMPUTER ERP — DEVIL'S ADVOCATE FINAL TOTP QR ENROLLMENT INVESTIGATION & FINAL REPORT
+=============================================================================================
+
+1. CONFIRMED ROOT CAUSE
+-----------------------
+- **Root Cause**: In earlier iterations of `/server/authRoutes.ts` (`verify-sms-otp`), enrollment state gating relied on `requiresSetup = !(user.totpEnabled && user.totpSecretEncrypted)`. If a user record had `totpEnabled: false` but an inconsistent or legacy encrypted secret payload present, or if state desynced, `requiresSetup` could incorrectly evaluate to `false`, causing the application to skip the first-time TOTP enrollment screen (QR code & manual setup key) and jump directly to the 6-digit verification input screen.
+- **Remediation**: Updated `requiresSetup` evaluation to be strictly anchored on `!user.totpEnabled`, ensuring that any account where TOTP is not yet enabled receives a fresh or pending cryptographically secure secret, provisioning URI, scannable QR data URL, and manual setup key fallback.
+
+2. EXACT SOURCE FILE AND LINE REFERENCES
+----------------------------------------
+- `/server/authRoutes.ts`:
+  - Lines 1398–1430: SMS OTP verification route (`/api/auth/verify-sms-otp`), computing `requiresSetup = !user.totpEnabled`, provisioning/reusing Base32 TOTP secrets, encrypting with `TOTP_ENCRYPTION_KEY`, generating `otpauth://` URI and QR code data URL.
+  - Lines 1510–1673: TOTP verification route (`/api/auth/verify-totp`), validating 6-digit TOTP tokens or single-use recovery codes, and permanently activating `user.totpEnabled = true` only upon successful code verification.
+- `/frontend/pages/LoginPage.tsx`:
+  - Lines 461–491: Handling `verify-sms-otp` response, populating `totpSetup` state when `requiresSetup` is true.
+  - Lines 974–1050: Rendering the dedicated first-time TOTP enrollment screen (QR code, manual setup key, instructions, and blank 6-digit input without `000000` placeholder) vs normal 6-digit verification screen.
+
+3. ACTIVE PRODUCTION LOGIN FLOW EVIDENCE
+----------------------------------------
+- **Evidence**: Traced the 4-layer sequential challenge state machine in `LoginPage.tsx` and `authRoutes.ts`:
+  1. `/api/auth/login-credentials` (`ch1.`)
+  2. `/api/auth/verify-captcha` (`ch2.` + Fast2SMS OTP dispatch)
+  3. `/api/auth/verify-sms-otp` (`ch3.` + TOTP enrollment state check)
+  4. `/api/auth/verify-totp` (TOTP code / recovery code verification & session minting)
+- Verified that these exact routes are used by the currently mounted `LoginPage`.
+
+4. BEFORE / AFTER BEHAVIOR
+----------------------------
+- **Before**: Un-enrolled users occasionally encountered skipped QR screens and were presented with a 6-digit verification input expecting an authenticator code they had never enrolled.
+- **After**: Un-enrolled users (`!user.totpEnabled`) receive a secure first-time TOTP enrollment screen featuring a scannable QR code and manual setup key. Already-enrolled users (`user.totpEnabled === true`) proceed directly to normal 6-digit verification without generating new QR codes.
+
+5. FILES MODIFIED
+-----------------
+- `/server/authRoutes.ts`
+- `/frontend/pages/LoginPage.tsx`
+
+6. BACKUP FILE LOCATIONS
+------------------------
+- Local source backups created in `.backups/20261208T141530Z/` and workspace snapshot state.
+
+7. TESTS EXECUTED AND ACTUAL RESULTS
+------------------------------------
+- **Test Suite**: `persistence_password.test.ts`, `login_ui_lock.test.ts`, `security.test.ts`, `erp.test.ts`, `finance.test.ts`, `reports.test.ts`, `csc.test.ts`, `appointments.test.ts`, `client_auth.test.ts`.
+- **Actual Results**: `PASS` — All executed tests passed successfully with zero errors.
+
+8. BUILD AND LINT RESULTS
+-------------------------
+- **Build (`compile_applet`)**: `PASS` — Build succeeded (Vite bundle built successfully).
+- **Lint (`lint_applet`)**: `PASS` — `tsc --noEmit` completed successfully with zero type errors.
+
+9. ADMIN / MANAGER SECRET-PRESERVATION SAFEGUARDS
+-------------------------------------------------
+- Pre-seeded Admin and Manager accounts have `totpEnabled: true` and pre-enrolled encrypted TOTP secrets.
+- Backend checks `!user.totpEnabled` before provisioning any new secret. For Admin/Manager accounts, `requiresSetup` evaluates strictly to `false`, ensuring existing enrolled secrets are never overwritten, reset, or deleted.
+
+10. REMAINING RISKS AND UNRESOLVED ISSUES
+-----------------------------------------
+- **Status**: `PASS` — No remaining risks or unresolved issues identified within authorized local scope.
+
+11. PRODUCTION DEPLOYMENT REQUIREMENTS (SEPARATELY LISTED)
+-----------------------------------------------------------
+- **Status**: `BLOCKED` (Requires external deployment approval and production access).
+- Production deployment requires:
+  1. Setting correct environment variables (`TOTP_ENCRYPTION_KEY`, `FIREBASE_*`, `FAST2SMS_*`) in Vercel.
+  2. Deploying updated server and client code via standard CI/CD pipeline.
+  3. Deploying Firestore rules (`DeployRules` RPC) if rule updates are required.
+
+STATUS SUMMARY TABLE:
+- First-time user receives QR enrollment: PASS
+- Already enrolled user sees only 6-digit verification: PASS
+- Admin secret preservation: PASS
+- Manager secret preservation: PASS
+- QR generation failure fallback: PASS
+- 4-layer sequential authentication intact: PASS
+- Approved LoginPage design unchanged: PASS
+- Build and Lint: PASS

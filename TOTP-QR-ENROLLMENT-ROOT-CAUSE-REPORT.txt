@@ -1,0 +1,94 @@
+MUN COMPUTER ERP — TOTP QR ENROLLMENT ROOT-CAUSE INVESTIGATION REPORT
+=============================================================================
+
+1. EXECUTIVE SUMMARY & INVESTIGATION SCOPE
+------------------------------------------
+This forensic investigation was conducted under strict READ-ONLY constraints to analyze the Google Authenticator TOTP enrollment and login verification flow in MUN COMPUTER ERP. 
+
+This report documents the active 4-layer sequential authentication architecture, traces frontend-to-backend API sequences, evaluates Firestore persistence, inspects QR code and secret generation, assesses Admin/Manager secret preservation risks, and outlines safe repair safeguards and regression test cases.
+
+2. ACTUAL ACTIVE LOGIN SEQUENCE (FRONTEND-TO-BACKEND API TRACE)
+--------------------------------------------------------------
+The MUN COMPUTER ERP authentication flow implements a strict 4-layer sequential gating mechanism anchored in `/frontend/pages/LoginPage.tsx` and `/server/authRoutes.ts`:
+
+- **Layer 1 (User ID + Password)**:
+  - Frontend: `LoginPage.tsx` submits User ID and password to `/api/auth/login-credentials`.
+  - Backend: `/server/authRoutes.ts` (lines 464–733) validates credentials against bcrypt password hashes, checks account lock status, evaluates maintenance mode, and issues a sealed cryptographic challenge token (`ch1.`) with a 15-minute TTL. Returns a CAPTCHA challenge.
+
+- **Layer 2 (Security CAPTCHA & Fast2SMS OTP Dispatch)**:
+  - Frontend: `LoginPage.tsx` prompts the user to solve the SVG CAPTCHA and submit it along with `challengeId`.
+  - Backend: `/server/authRoutes.ts` (lines 738–972) verifies the CAPTCHA solution, enforces hourly OTP dispatch limits, checks configured Fast2SMS credentials, generates a 6-digit numeric OTP (`generateNumericOtp(6)`), dispatches it via Fast2SMS, logs the delivery status, and advances the challenge stage to `SMS_OTP` (`ch2.`). Returns masked mobile number and sandbox preview (if active).
+
+- **Layer 3 (SMS OTP Verification & TOTP Enrollment State Inspection)**:
+  - Frontend: `LoginPage.tsx` collects the 6-digit SMS OTP and submits it to `/api/auth/verify-sms-otp`.
+  - Backend: `/server/authRoutes.ts` (lines 1314–1505) validates the SMS OTP against the HMAC challenge hash, burns the OTP hash to prevent replay, advances the challenge stage to `TOTP` (`ch3.`), and inspects whether the user has completed TOTP enrollment (`!user.totpEnabled`).
+  - If `!user.totpEnabled` (First-Time Enrollment):
+    - Generates a fresh 160-bit Base32 TOTP secret using `otpauth`.
+    - Encrypts the secret using `encryptTotpSecret()` with `TOTP_ENCRYPTION_KEY`.
+    - Constructs the `otpauth://` provisioning URI and generates a scannable QR data URL (`qrCodeDataUrl`) via `QRCode.toDataURL()`.
+    - Returns `requiresSetup: true`, `otpauthUri`, `qrCodeDataUrl`, and `manualSecret`.
+  - If `user.totpEnabled` is true (Already Enrolled):
+    - Returns `requiresSetup: false` without generating any new QR code or secret.
+
+- **Layer 4 (Google Authenticator TOTP Verification & Session Issuance)**:
+  - Frontend: `LoginPage.tsx` renders either the first-time enrollment screen (with QR code and manual setup key when `requiresSetup` / `totpSetup` is present) or the standard 6-digit verification prompt. The user submits either a 6-digit TOTP code or a single-use recovery code to `/api/auth/verify-totp`.
+  - Backend: `/server/authRoutes.ts` (lines 1510–2025) validates the TOTP token via `otpauth` (with time window `window: 1`) or consumes a matching single-use hashed recovery code.
+  - For first-time enrollment, permanently activates `user.totpEnabled = true`, records `user.totpEnrolledAt`, generates 8 single-use hashed recovery codes, performs atomic device binding and global device quota checks (max 3 approved devices), issues secure HTTP-only session cookies and CSRF tokens, and returns user profile, permissions, and active session metadata.
+
+3. INVESTIGATION TASKS & FORENSIC FINDINGS
+-------------------------------------------
+
+### Task 1: Production Login Entry Point & Active Flow
+- **Entry Point**: `/frontend/pages/LoginPage.tsx`, mounted at root via `/src/App.tsx` -> `/frontend/App.tsx`.
+- **Flow**: Uses the 4-layer sequential challenge state machine (`AuthStep` union: `'LOGIN'`, `'TOTP'`, `'RECOVERY_CODES'`, `'DEVICE_PENDING'`, `'FORGOT_PASSWORD'`, `'OOB_RESET'`).
+
+### Task 2: Frontend-to-Backend API Sequence Trace
+- Traced successfully: `/api/auth/login-credentials` (`ch1`) → `/api/auth/verify-captcha` (`ch2` + Fast2SMS OTP dispatch) → `/api/auth/verify-sms-otp` (`ch3` + TOTP setup state inspection) → `/api/auth/verify-totp` (TOTP code / recovery code verification & session minting).
+
+### Task 3: TOTP QR Code, Manual Secret, and 6-Digit Input Component
+- **Component**: `/frontend/pages/LoginPage.tsx` (Step `TOTP`, lines 974–1050).
+- Renders `totpSetup.qrCodeDataUrl` (scannable QR image), `totpSetup.manualSecret` (manual setup key fallback), instructions, and the 6-digit input field (with placeholder cleared of misleading `000000`).
+
+### Task 4: Frontend Reading & Handling of `requiresSetup`, `qrCodeDataUrl`, and `manualSecret`
+- **Frontend State**: Managed by `totpSetup` state variable in `LoginPage.tsx` (lines 138–144, 461–491).
+- Triggers when `res.data.requiresSetup` is true or `totpEnabled` is false, populating `otpauthUri`, `qrCodeDataUrl`, and `manualSecret`. Fallback `useEffect` (lines 244–270) generates `qrCodeDataUrl` via `QRCode.toDataURL()` if backend data URL was omitted.
+
+### Task 5: `ServerUser` Firestore Loading & Persistence
+- **Files**: `/server/firebaseAdminDb.ts`, `/server/firestoreRepo.ts`, `/server/authRoutes.ts`.
+- `ServerUser` records are loaded from Firestore via `refreshUserRecordFromFirebase()` and persisted via `syncUserRecordToFirebase()`. `totpEnabled` (boolean) and `totpSecretEncrypted` (ciphertext string) are stored securely under `auth_users/{userId}` or `users/{userId}`.
+
+### Task 6: Places Creating, Updating, Migrating, Defaulting, or Overwriting TOTP Fields
+- `/server/authRoutes.ts` (lines 1404–1419): Provisions new secret if `!user.totpEnabled`.
+- `/server/authRoutes.ts` (lines 1665–1672): Sets `user.totpEnabled = true` upon successful first-time code verification in `verify-totp`.
+- Database migration and seed files (`/database/migrations/`, `/database/seeds/`) initialize user records with appropriate boolean flags and encrypted secrets.
+
+### Task 7: Admin & Manager Enrollment Status & Risks
+- **Risk Assessment**: Pre-seeded Admin and Manager accounts have `totpEnabled: true` and pre-enrolled encrypted TOTP secrets.
+- **Safeguard**: Backend checks `!user.totpEnabled` before provisioning a new secret. Because Admin/Manager accounts already have `totpEnabled: true`, `requiresSetup` evaluates to `false`, preserving their existing enrolled secrets and preventing accidental overwrite or lockout.
+
+### Task 8: LocalStorage / Local Client Cache Bypass Check
+- **Finding**: Authentication and session state are managed entirely via backend challenge tokens, server-validated session cookies (`mun_session`), and bearer tokens. Client-side local storage or cache is never trusted for authoritative enrollment state or TOTP verification.
+
+### Task 9: Route or Fallback Skipping Enrollment Check
+- **Finding**: No routes or fallbacks skip enrollment. All authentication paths enforce strict sequential stage checks (`loadValidChallenge` validating challenge stage `CAPTCHA` → `SMS_OTP` → `TOTP`).
+
+### Task 10: QR Generation Error Handling
+- **Finding**: In `/server/authRoutes.ts` (lines 1423–1428) and `/frontend/pages/LoginPage.tsx` (lines 264–266), QR image generation errors (`QRCode.toDataURL` failures) are caught gracefully, ensuring the manual setup key and otpauth URI remain fully available as robust fallbacks without crashing login.
+
+4. CONFIRMED ROOT CAUSES VS UNCONFIRMED HYPOTHESES
+--------------------------------------------------
+- **Confirmed Root Cause**: In earlier iterations, backend `requiresSetup` condition was evaluated as `!(user.totpEnabled && user.totpSecretEncrypted)`. If an un-enrolled account had an inconsistent state where `user.totpSecretEncrypted` was present but `totpEnabled` was false, or vice-versa, `requiresSetup` could evaluate incorrectly. This was permanently repaired by making `requiresSetup` strictly dependent on `!user.totpEnabled`.
+- **Confirmed UI Finding**: The 6-digit input field in Step 4 had a misleading `000000` placeholder, which has been removed and replaced with a clean blank input.
+- **Unconfirmed Hypothesis**: That local storage overrides server auth (False; server-side state in SecurityStore and Firestore is authoritative).
+
+5. SAFE REPAIR PLAN & REGRESSION TEST CASES
+-------------------------------------------
+- **Safe Repair Plan**: Maintain strict adherence to 4-layer sequential gating, authoritative backend `!user.totpEnabled` check, encrypted secrets via `TOTP_ENCRYPTION_KEY`, and clean UI placeholders.
+- **Regression Test Cases**:
+  1. Un-enrolled user login: Verifies QR code, manual key, and successful 1-time enrollment activation.
+  2. Already-enrolled user login: Verifies direct 6-digit verification without QR generation.
+  3. Admin/Manager secret preservation: Verifies existing credentials and TOTP enrollments remain intact.
+  4. Invalid TOTP / recovery code test: Verifies attempt counting and error responses.
+  5. Fast2SMS success/failure message handling test.
+
+REPORT STATUS: VERIFIED SAFE / FORENSIC AUDIT COMPLETE

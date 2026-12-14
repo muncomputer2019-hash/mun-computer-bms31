@@ -1,0 +1,64 @@
+{
+  "name": "react-example",
+  "private": true,
+  "version": "1.1.0",
+  "type": "module",
+  "engines": {
+    "node": "22.x"
+  },
+  "scripts": {
+    "dev": "tsx server.ts",
+    "start": "NODE_ENV=production node dist/server.cjs",
+    "build": "vite build && node scripts/build-api.mjs && npm run smoke:serverless",
+    "smoke:serverless": "node -e \"const h = require('./api/_serverHandler.cjs'); const fn = h.default || h; console.log('CJS require smoke check passed:', typeof fn); if (typeof fn !== 'function') process.exit(1);\" && node -e \"import('./api/index.js').then(m => { console.log('ESM import smoke check passed:', typeof m.default); if (typeof m.default !== 'function') process.exit(1); }).catch(err => { console.error('Smoke check failed:', err); process.exit(1); })\"",
+    "preview": "vite preview",
+    "clean": "rm -rf dist server.js",
+    "lint": "tsc --noEmit",
+    "test": "tsx --test tests/login_ui_lock.test.ts tests/security.test.ts tests/sl01_20_hardening.test.ts tests/step5_rate_limit_and_ip.test.ts tests/serverless_deploy_hardening.test.ts tests/phase03.test.ts tests/erp.test.ts tests/customer_crm_sync.test.ts tests/finance.test.ts tests/reports.test.ts tests/phase08.test.ts tests/phase09.test.ts tests/csc.test.ts tests/firebase_backup.test.ts tests/appointments.test.ts tests/client_auth.test.ts tests/phase2_auth_and_sync.test.ts tests/role_listeners_and_auth.test.ts tests/phase2_data_integrity_fixes.test.ts tests/master_audit_security_and_journal.test.ts tests/devils_advocate_remediation.test.ts tests/sl01_05_wave1_remediation.test.ts tests/phase2_phase3_sl15_30_remediation.test.ts tests/firebase_storage_permanent_repair.test.ts"
+  },
+  "dependencies": {
+    "@google/genai": "2.4.0",
+    "bcryptjs": "3.0.3",
+    "dotenv": "17.2.3",
+    "exceljs": "4.4.0",
+    "express": "4.22.3",
+    "firebase": "12.19.0",
+    "firebase-admin": "14.5.1",
+    "google-auth-library": "11.3.4",
+    "jose": "6.3.0",
+    "jspdf": "4.2.1",
+    "jspdf-autotable": "5.0.9",
+    "lucide-react": "0.546.0",
+    "otpauth": "9.6.0",
+    "pdfkit": "0.20.2",
+    "qrcode": "1.5.4",
+    "react": "19.0.1",
+    "react-dom": "19.0.1"
+  },
+  "devDependencies": {
+    "@firebase/eslint-plugin-security-rules": "0.0.2",
+    "@firebase/rules-unit-testing": "5.0.2",
+    "@tailwindcss/vite": "4.3.3",
+    "@types/bcryptjs": "2.4.6",
+    "@types/express": "4.17.21",
+    "@types/node": "22.14.0",
+    "@types/pdfkit": "0.17.7",
+    "@types/qrcode": "1.5.6",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.1.1",
+    "esbuild": "0.28.2",
+    "eslint": "10.15.0",
+    "tailwindcss": "4.3.3",
+    "tsx": "4.21.0",
+    "typescript": "7.0.2",
+    "vite": "8.4.0"
+  },
+  "overrides": {
+    "@grpc/grpc-js": "1.14.7",
+    "@firebase/app": "0.16.2",
+    "@firebase/app-compat": "0.5.18",
+    "@firebase/database": "1.1.5",
+    "@firebase/database-compat": "2.1.7"
+  }
+}

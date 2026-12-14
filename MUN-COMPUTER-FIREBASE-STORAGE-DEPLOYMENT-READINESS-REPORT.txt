@@ -1,0 +1,292 @@
+================================================================================
+MUN COMPUTER ERP — FIREBASE STORAGE DEPLOYMENT READINESS AUDIT REPORT
+================================================================================
+Audit Mode         : STRICTLY READ-ONLY (Zero source/config/IAM/rules/data changes)
+Target Project     : appmuncomputerorg
+Target Bucket      : appmuncomputerorg.firebasestorage.app
+Workspace Audited  : /app/applet
+Report File        : MUN-COMPUTER-FIREBASE-STORAGE-DEPLOYMENT-READINESS-REPORT.txt
+
+EXECUTIVE SUMMARY
+--------------------------------------------------------------------------------
+1. Environment Configuration Support & Validation Logic : PASS (with config caveat)
+   Runtime Environment Secret Presence (Local Sandbox)   : FAIL (all secrets UNSET)
+2. Firebase Admin Initialization (Code & Safety Logic)   : PASS
+   Target Project/Bucket Default in Unconfigured Runtime : FAIL (falls back to firebase-applet-config.json)
+   Live Bucket Verification (appmuncomputerorg)          : NOT VERIFIED (no credentials)
+3. Storage API Security (Auth, Session, RBAC, Privacy)   : PASS
+4. Legacy Data (Readability & Update Preservation)       : PASS (code & automated tests)
+   Live Production Legacy Record Count / Presence        : NOT VERIFIED (no live DB access)
+5. Production Readiness (External Env, IAM, Live Rules)  : NOT VERIFIED / MISSING PREREQUISITES
+
+VERDICT: CODEBASE IS SECURITY-READY FOR PRIVATE ADMIN-SDK STORAGE, BUT PRODUCTION
+DEPLOYMENT IS BLOCKED UNTIL MISSING ENVIRONMENT VARIABLES, BUCKET PROVISIONING,
+AND `firebase-applet-config.json` / `FIREBASE_PROJECT_ID` ALIGNMENT ARE RESOLVED.
+
+================================================================================
+1. ENVIRONMENT CONFIGURATION
+================================================================================
+Status:
+- Code Support, Precedence & Validation Logic : PASS
+- Documentation Completeness (`.env.example`)  : FAIL (ENABLE_FIREBASE_STORAGE missing)
+- Current Runtime Env Secret Presence          : FAIL (all 6 variables UNSET)
+- Live Vercel/Production Env Var Inspection    : NOT VERIFIED (external platform)
+
+1.1 Observed Runtime Environment Status (Boolean Presence Only — No Secret Values)
+Read-only probe command executed:
+  `node -e 'const keys=[...]; console.log(keys.map(k => `${k}: ${SET|UNSET}`))'`
+Result:
+  FIREBASE_SERVICE_ACCOUNT_JSON  : UNSET
+  FIREBASE_CLIENT_EMAIL          : UNSET
+  FIREBASE_PRIVATE_KEY           : UNSET
+  FIREBASE_PROJECT_ID            : UNSET
+  FIREBASE_STORAGE_BUCKET        : UNSET
+  ENABLE_FIREBASE_STORAGE        : UNSET
+  FIREBASE_USE_ADC               : UNSET
+  GOOGLE_APPLICATION_CREDENTIALS : UNSET
+  GOOGLE_CLOUD_PROJECT           : UNSET
+  GCP_PROJECT                    : UNSET
+  VERCEL                         : UNSET
+  VERCEL_ENV                     : UNSET
+  NODE_ENV                       : SET
+Also verified `.env*` files on disk (`ls -la .env*`): only `.env.example` exists.
+
+1.2 Variable Support Matrix (Evidence: `server/firebaseAdminDb.ts`, `.env.example`)
+- FIREBASE_SERVICE_ACCOUNT_JSON : SUPPORTED (`server/firebaseAdminDb.ts:428-473`) | `.env.example:61`
+- FIREBASE_CLIENT_EMAIL         : SUPPORTED (`server/firebaseAdminDb.ts:476, 482`) | `.env.example:55`
+- FIREBASE_PRIVATE_KEY          : SUPPORTED (`server/firebaseAdminDb.ts:477, 483`) | `.env.example:59`
+- FIREBASE_PROJECT_ID           : SUPPORTED (`server/firebaseAdminDb.ts:256, 475, 577`) | `.env.example:60`
+- FIREBASE_STORAGE_BUCKET       : SUPPORTED (`server/firebaseAdminDb.ts:280`) | `.env.example:62`
+- ENABLE_FIREBASE_STORAGE       : SUPPORTED (`server/firebaseAdminDb.ts:38, 127-133, 553-665, 802-812`) | MISSING from `.env.example`
+
+1.3 Exact Precedence & Validation Logic (`server/firebaseAdminDb.ts`)
+A. Credential Precedence (`parseServiceAccountConfigFromEnv`, lines 419-502; `ensureFirebaseAdminInitialized`, lines 572-637):
+   1) `FIREBASE_SERVICE_ACCOUNT_JSON` (authMode: `service_account_json`):
+      - Unwraps outer quotes (`unwrapQuotedEnv`, lines 328-337), supports raw JSON, double-encoded JSON strings, base64-encoded JSON (lines 438-444), and repairs literal newlines inside JSON string values (`escapeLiteralNewlinesInsideJsonStrings`, lines 350-381).
+      - Normalizes `private_key` / `privateKey` escape sequences (`\\r\\n`, `\\n`, `\r\n`, `\n`) and single-line flattened PEM headers (`normalizePrivateKey`, lines 339-348).
+      - Validation: requires `project_id`/`projectId`, `client_email`/`clientEmail`, and `private_key`/`privateKey` (lines 449-459). If invalid JSON or missing required fields, returns `serviceAccount: null`, `authMode: 'unconfigured'`, and an explicit error — FAILING CLOSED (does NOT silently fall through to split keys or ADC).
+   2) Split Credential Env Vars (`FIREBASE_CLIENT_EMAIL` + `FIREBASE_PRIVATE_KEY`, authMode: `service_account_env`, lines 475-496):
+      - Used only when `FIREBASE_SERVICE_ACCOUNT_JSON` is empty/unset.
+      - Uses `FIREBASE_PROJECT_ID || resolveDefaultProjectId()`.
+      - Validation: if only one of `FIREBASE_CLIENT_EMAIL` or `FIREBASE_PRIVATE_KEY` is set, returns `authMode: 'unconfigured'` with `'Partial Firebase Admin env credentials configured...'` error (lines 489-496).
+   3) Application Default Credentials (ADC, authMode: `application_default`, lines 535-544, 574, 630-637):
+      - Used only when no explicit service account credentials exist AND (`GOOGLE_APPLICATION_CREDENTIALS` is set OR `FIREBASE_USE_ADC=true` OR `FIRESTORE_EMULATOR_HOST` is set). Under `NODE_ENV=test` (without emulator), requires explicit `FIREBASE_USE_ADC=true`.
+   4) Otherwise: `authMode: 'unconfigured'`, `enabled: false`, `storage: null`, `ENABLE_FIREBASE_STORAGE = false`.
+
+B. Project ID Precedence & Alignment Validation:
+   - `resolveDefaultProjectId()` (lines 253-263):
+     `FIREBASE_PROJECT_ID` > `VITE_FIREBASE_PROJECT_ID` > `firebase-applet-config.json#projectId` > `GOOGLE_CLOUD_PROJECT` > `GCP_PROJECT` > `'appmuncomputerorg'`.
+   - `expectedConfiguredProjectId` (lines 576-580):
+     `FIREBASE_PROJECT_ID` > `VITE_FIREBASE_PROJECT_ID` > `firebase-applet-config.json#projectId` > `''`.
+   - `validateAdminTargetProjectAlignment(saProjectId, expectedConfiguredProjectId)` (lines 520-533, 586-599):
+     If both IDs are present and unequal, Admin SDK refuses fallback connection and fails closed (`initialized: false`, `storageInstance: null`).
+
+C. Storage Bucket Precedence (`resolveDefaultStorageBucket`, lines 278-296):
+   1) `FIREBASE_STORAGE_BUCKET` (strips leading `gs://`)
+   2) `VITE_FIREBASE_STORAGE_BUCKET` (strips leading `gs://`)
+   3) `TARGET_FIREBASE_STORAGE_BUCKET` (`'appmuncomputerorg.firebasestorage.app'`) when resolved project ID is `'appmuncomputerorg'`
+   4) `firebase-applet-config.json#storageBucket` when resolved project ID matches `firebase-applet-config.json#projectId`
+   5) `${pid}.firebasestorage.app` fallback
+
+D. `ENABLE_FIREBASE_STORAGE` Policy vs. Runtime State:
+   - Policy helper `isBackendStoragePolicyEnabled()` (lines 127-133): returns `false` only if `ENABLE_FIREBASE_STORAGE` is `'false'`, `'0'`, or `'off'` (case-insensitive); unset or truthy allows storage activation.
+   - Runtime boolean `ENABLE_FIREBASE_STORAGE` (lines 38, 116, 553, 562, 655): `false` until BOTH `isBackendStoragePolicyEnabled()` is `true` AND (`storageInstance` OR `testStorageAdapter`) is initialized.
+
+CRITICAL CONFIGURATION FINDING:
+- `firebase-applet-config.json` in repo root currently specifies `"projectId": "gen-lang-client-0745135870"` and `"storageBucket": "gen-lang-client-0745135870.firebasestorage.app"`, and `vercel.json:7` bundles `firebase-applet-config.json` via `"includeFiles": "{api/_serverHandler.cjs,firebase-applet-config.json}"`.
+- Consequently, if `FIREBASE_SERVICE_ACCOUNT_JSON` for `appmuncomputerorg` is configured in production WITHOUT also setting `FIREBASE_PROJECT_ID=appmuncomputerorg`, `expectedConfiguredProjectId` will resolve to `gen-lang-client-0745135870`, causing `validateAdminTargetProjectAlignment()` to fail closed with project mismatch!
+- Also, `ENABLE_FIREBASE_STORAGE` is undocumented in `.env.example`.
+
+================================================================================
+2. FIREBASE ADMIN INITIALIZATION
+================================================================================
+2.1 Correct Firebase Project ID: CONDITIONAL PASS / LOCAL DEFAULT FAIL
+- `.firebaserc:3` targets `"default": "appmuncomputerorg"`.
+- `shared/photoPolicy.ts:1` defines `TARGET_FIREBASE_PROJECT_ID = 'appmuncomputerorg'`.
+- `frontend/services/firebase.ts:71` defines `TARGET_FIREBASE_PROJECT_ID = 'appmuncomputerorg'`.
+- However, read-only runtime probe with unset env vars returned:
+    `cfg.projectId = "gen-lang-client-0745135870"`
+    `cfg.firestoreDatabaseId = "ai-studio-businessmanageme-1949146d-a27f-4471-9f07-1c64a0fe4eb4"`
+  because `firebase-applet-config.json` takes precedence over `'appmuncomputerorg'` when `FIREBASE_PROJECT_ID` and `VITE_FIREBASE_PROJECT_ID` are unset (`server/firebaseAdminDb.ts:255-262`, `frontend/services/firebase.ts:107-109`).
+- Setting `FIREBASE_PROJECT_ID=appmuncomputerorg` and `VITE_FIREBASE_PROJECT_ID=appmuncomputerorg` cleanly overrides `firebase-applet-config.json`.
+
+2.2 Correct Storage Bucket: CONDITIONAL PASS / LIVE EXISTENCE NOT VERIFIED
+- `shared/photoPolicy.ts:2` defines `TARGET_FIREBASE_STORAGE_BUCKET = 'appmuncomputerorg.firebasestorage.app'`.
+- `server/firebaseAdminDb.ts:289-291` maps `pid === 'appmuncomputerorg'` to `appmuncomputerorg.firebasestorage.app` unless `FIREBASE_STORAGE_BUCKET` overrides it.
+- In the unconfigured runtime probe, `cfg.storageBucket` resolved to `"gen-lang-client-0745135870.firebasestorage.app"` (matching the applet fallback project).
+- `verifyFirebaseStorageBucket(true)` returned `verified: false`, error: `"Firebase Admin Storage SDK is not initialized on this runtime (missing credentials/ADC)."`. Live existence of `appmuncomputerorg.firebasestorage.app` is `NOT VERIFIED`.
+
+2.3 Server-Only Admin SDK Initialization: PASS
+- Grep across `frontend/` for `firebase-admin|FIREBASE_SERVICE_ACCOUNT|FIREBASE_PRIVATE_KEY|firebase/storage|getDownloadURL|uploadBytesResumable` returned 0 matches.
+- `frontend/services/firebase.ts:74,237,252-254` exports `ENABLE_FIREBASE_STORAGE = false`, `storage: null = null`, and `isFirebaseStorageConfigured(): boolean { return false; }`.
+- All `firebase-admin/*` imports and credential handling reside solely in `server/firebaseAdminDb.ts` (bundled into `api/_serverHandler.cjs`).
+
+2.4 No Duplicate Initialization Errors: PASS
+- `ensureFirebaseAdminInitialized()` (`server/firebaseAdminDb.ts:561-570, 620-624`) guards re-entry via `initAttempted` and reuses existing `fbApp.getApps().find((a) => a.name === '[DEFAULT]')` rather than calling `initializeApp()` twice.
+- `verifyFirebaseIdToken()` (`server/firebaseAdminDb.ts:814, 833-836`) uses `app ?? fbApp.getApps().find((a) => a.name === 'mun-firebase-idtoken-verifier') ?? initializeApp(..., TOKEN_VERIFIER_APP_NAME)`.
+- `firestoreInstance.settings({ preferRest: true })` (`lines 642-649`) is wrapped in `try/catch` to avoid frozen-settings errors on warm reuse.
+
+2.5 Missing Credentials Fail Safely: PASS
+- Verified via live read-only runtime probe:
+  - `policyEnabled: true`
+  - `ENABLE_FIREBASE_STORAGE: false`
+  - `storageInitialized: false`
+  - `adminEnabled: false`
+  - `hasStorageInstance: false`
+  - `cfg.authMode: "unconfigured"`
+  - `bucketProbe.verified: false`
+- No uncaught exceptions thrown; `requireAdminStorageBucket()` throws typed `FirestorePersistenceError(..., 503, 'STORAGE_NOT_ENABLED')` (`lines 1097-1103`).
+
+2.6 Storage Disabled State Does Not Break Customer Registration: PASS
+- Backend (`server/erpRoutes.ts:958-1279`): `POST /api/erp/customers` creates the customer record purely in ERP/Firestore without requiring Storage initialization (`photoStoragePath`/`photoDownloadURL` optional).
+- Frontend (`frontend/pages/erp/CustomersCrmPage.tsx:1064-1190`): Saves customer record in Step 2 via `erpApi.createCustomer()` first; uploads photo in Step 3 via `uploadCustomerPhotoToStorage()`. If Storage returns HTTP 503 (`STORAGE_NOT_ENABLED` / `STORAGE_UNAVAILABLE`), the customer record remains saved and UI enters `photoUploadPending: true` with `handleRetryRegisteredCustomerPhoto` (`lines 955-998`) reusing the saved `customerId` without duplicating records.
+- Verified passing by `npx tsx --test tests/firebase_storage_permanent_repair.test.ts` (1/1 passed).
+
+================================================================================
+3. STORAGE API SECURITY
+================================================================================
+Status: PASS
+
+3.1 Complete Storage & Document Endpoint Inventory + Auth/Session Verification
+Every storage/document/backup endpoint discovered in `server/` applies `requireAuth`:
+
+1) `POST /api/erp/storage/upload` (`server/erpRoutes.ts:8276-8419`)
+   - Middleware: `requireAuth`
+   - RBAC: `authorizeStoragePathForActor(actor, storagePath, 'UPLOAD')` (`lines 8113-8274`)
+   - Path/Traversal: rejects `\0`, `\`, `%2e`, `%2f`, `%5c`, `.`, `..`, disallowed roots outside `ALLOWED_STORAGE_ROOTS`, and path separators in `fileName` (`lines 8280-8304`)
+   - Validation: blocks executable extensions, validates MIME (`JPG/JPEG/PNG/WEBP` for `imageOnly`/`customers`, allowed document MIMEs otherwise), verifies magic bytes (`detectImageMimeFromBytes` / `detectDocumentOrImageMimeFromBytes`), enforces 5 MB (photo) / 10 MB (doc) caps.
+   - Output: returns private URL `/api/erp/storage/files/...` (`buildPrivateStorageFileUrl`), never `getDownloadURL()` or signed token URL (`lines 8408-8414`).
+
+2) `GET /api/erp/storage/files/*` (`server/erpRoutes.ts:8421-8482`)
+   - Middleware: `requireAuth`
+   - RBAC: `authorizeStoragePathForActor(actor, decodedPath, 'DOWNLOAD')`
+   - Traversal: rejects empty suffix, `%2e`, `%5c`, `\`, `\0`, `..` (`line 8428`)
+   - Headers: `X-Content-Type-Options: nosniff`, `Cache-Control: private, no-store, max-age=0`, `Content-Disposition: inline`.
+
+3) `DELETE /api/erp/storage/files/*` (`server/erpRoutes.ts:8484-8517`)
+   - Middleware: `requireAuth`
+   - RBAC: `authorizeStoragePathForActor(actor, decodedPath, 'DELETE')` (`CUSTOMER` unconditionally blocked with 403 at `lines 8130-8135`; staff requires `DELETE`/`EDIT` permissions per folder).
+   - Traversal: rejects empty suffix, `%2e`, `%5c`, `\`, `\0`, `..` (`line 8491`).
+
+4) `app.use('/api/erp/storage/files', requireAuth, ...)` (`server/erpRoutes.ts:8519-8521`)
+   - Middleware: `requireAuth`; returns 404 for malformed/unsupported subpaths.
+
+5) `GET /api/erp/storage/proxy-image` (`server/erpRoutes.ts:8523-8595`)
+   - Middleware: `requireAuth`
+   - SSRF & Bucket Allowlist: permits only `https:` hosts `firebasestorage.googleapis.com` and `storage.googleapis.com`, strictly targeting `appmuncomputerorg.firebasestorage.app` or `appmuncomputerorg.appspot.com` (`lines 8536-8565`).
+   - RBAC & Traversal: `authorizeStoragePathForActor(actor, objectPath, 'DOWNLOAD')` (`line 8567`); fetches bytes via Admin SDK (`downloadFileFromFirebaseStorage`), not open HTTP proxy.
+
+6) `POST /api/erp/applications/:appNo/documents` (`server/erpRoutes.ts:5779-5987`)
+   - Middleware: `requireAuth` + `checkPerm('documents', 'ADD')` + `canAccessApplication`
+   - Scoping/IDOR: enforces `isSafeRelativeStoragePath` + application/customer folder scoping (`lines 5876-5893`), prevents cross-app/cross-customer document replacement IDOR (`lines 5916-5929`), stores `privateFileUrl`.
+
+7) `GET /api/erp/documents/:fileUuid/download` (`server/erpRoutes.ts:5989-6038`)
+   - Middleware: `requireAuth` + `checkPerm('documents', 'VIEW')` + `canAccessApplication` (orphaned docs restricted to Master Admin at `lines 5997-6004`), validates `isSafeRelativeStoragePath`, streams via Admin SDK with `nosniff` and `private, no-store`.
+
+8) `GET /api/csc/documents` & `POST /api/csc/documents` & `PATCH /api/csc/documents/:docId/verify` (`server/cscRoutes.ts:1313-1456`)
+   - Middleware: `requireAuth`; enforces `CUSTOMER` self-ownership (`ownerSeg` & `orderId`/`grievanceId` binding) or operator `csc.docUpload` / `csc.reportView`, validates magic bytes, stores `buildPrivateStorageFileUrl`.
+
+9) `GET /api/documents`, `POST /api/documents/validate-upload`, `DELETE /api/documents/:uuid` (`server/phase03Routes.ts:1482-1562`)
+   - Middleware: `requireAuth` + permission checks / `requireAdmin`; rejects `..`/`/`/`\`/`\0` in file names.
+
+10) Backup download/storage endpoints (`server/phase03Routes.ts:788`, `server/phase08/phase08Routes.ts:1808, 1812, 1948`)
+    - Protected by `requireAuth` + `requireMasterAdmin` / `requireSecurityAdmin` / `requireSecurityViewer`.
+
+3.2 Active ERP Session, Expiry, Revocation & CSRF Validation (`server/app.ts:803-1185`)
+- `requireAuth` calls `resolveSessionFromRequest()` + `evaluateSessionToken()`:
+  - Checks `store.revokedTokenHashes.has(tokenHash)` (401 on revoked/logged-out tokens).
+  - Enforces `session.status === 'ACTIVE'`, `session.expiresAt > now`, `session.maxAllowedExpiresAt > now` (401 on expired).
+  - Enforces idle timeout (`store.sessionTtlMs`) on non-Remember-Me sessions (401 on idle expiry).
+  - Invalidates tokens issued before `user.passwordChangedAt` (`lines 945-964`).
+  - Checks registered device trust (`regDevice.verificationStatus === 'TRUSTED'`, `lines 967-979, 1150-1162`).
+  - When Firebase Admin is active, **forces live remote Firestore session revocation check on every `/api/erp/storage/` request** (`forceRemoteCheck` at `lines 1106-1125`).
+  - Enforces Origin allowlist + timing-safe CSRF token verification for cookie-authenticated mutations (`lines 1165-1184`).
+
+3.3 Cross-Customer & Role Isolation (`authorizeStoragePathForActor`, `server/erpRoutes.ts:8113-8274`)
+- `CUSTOMER` accounts cannot delete (`403`), cannot access `financeAttachments`, `companyAssets`, `employees`, or `applications`, and for `customers|documents|csc-documents|cscDocuments` must match `ownerSeg === ownCust.customerId` (`lines 8144-8151`).
+- `POST /api/erp/customers` (`lines 1011-1035`) and `PUT /api/erp/customers/:customerId` (`lines 1341-1346, 1425-1428`) block cross-customer `photoStoragePath` / `photoUrl` references with `403`.
+- Public endpoint `GET /api/public/customers/verify/:customerId` (`server/erpRoutes.ts:705-712`) maps `photoStoragePath` to `/api/erp/storage/files/...` (which still requires ERP `requireAuth` to fetch binary bytes) and omits raw PII/Base64 photos.
+- Client-side `frontend/` contains zero `getDownloadURL()` or `uploadBytesResumable()` calls, and `shared/photoPolicy.ts:145-152` explicitly detects token/signed public URLs (`isStorageUrlWithPublicToken`) tested negatively in `tests/firebase_storage_permanent_repair.test.ts`.
+
+3.4 Local `storage.rules` Alignment (`storage.rules:1-18`)
+- `storage.rules` enforces global deny (`allow read, write: if false;` on `/{allPaths=**}`).
+- Compatible with architecture: Firebase Admin SDK operates via IAM service credentials and bypasses Storage Rules, while all browser requests pass through `requireAuth` + `authorizeStoragePathForActor`.
+
+================================================================================
+4. LEGACY DATA
+================================================================================
+Status:
+- Code Support for Readability & Non-Destructive Updates : PASS
+- Live Production Legacy Record Count / Verification     : NOT VERIFIED
+
+4.1 Legacy Base64 Photos Remain Readable: PASS
+- `shared/photoPolicy.ts:88-98`: `isValidLegacyBase64ImageDataUrl()` accepts valid `data:image/(jpeg|jpg|png|webp|gif);base64,...` strings up to `MAX_LEGACY_BASE64_DATA_URL_LENGTH` (8 MB).
+- `shared/photoPolicy.ts:108-124`: `isSafeCustomerPhotoUrl(..., { allowLegacyBase64: true })` validates legacy Base64 data URLs.
+- Server read/serialization paths:
+  - `ErpStore.sanitizePublicCustomer()` (`server/erpStore.ts:631-646`) sets `{ allowLegacyBase64: true, allowLocalAssets: true }`.
+  - `buildAdminCustomerRecord()` (`server/firebaseAdminDb.ts:2626-2632`) sets `{ allowLegacyBase64: true, allowLocalAssets: true }`.
+  - `hydrateErpCustomersFromFirebase()` (`server/firebaseAdminDb.ts:2788-2790`) preserves `photoStoragePath`, `photoDownloadURL`, `photoUrl` as-is.
+- Client read/display paths:
+  - `frontend/utils/customerValidation.ts:223-258` (`isSafeRemotePhotoUrl` / `resolveCustomerPhotoCandidate`) sets `allowLegacyBase64: true`.
+  - `frontend/services/customerFirestore.ts:80`, `frontend/services/customerCrmHelpers.ts:155`, `frontend/components/CustomerAvatar.tsx:34-39` render legacy Base64 data URLs directly without calling storage proxy routes.
+
+4.2 Legacy Base64 Photos Not Overwritten During Normal Updates: PASS
+- `PUT /api/erp/customers/:customerId` (`server/erpRoutes.ts:1330-1472`):
+  - If `photoDownloadURL`/`photoUrl` is omitted in normal updates (`nextPhotoUrl === undefined`), existing `customer.photoDownloadURL` / `customer.photoUrl` fields remain untouched (`line 1442`).
+  - If the frontend submits the customer's existing Base64 image unchanged (`isPreservedLegacyBase64` at `lines 1336-1339`), backend explicitly permits it (`line 1347`) and preserves it; new arbitrary Base64 payloads on registration (`POST /api/erp/customers`, `line 1020`) are rejected while existing records remain intact.
+  - `customer.photoDownloadURL` is only cleared when `b.clearPhoto === true` is explicitly sent with empty `nextPhotoUrl` (`lines 1455-1458`).
+- `CustomersCrmPage.tsx` (`handleSaveEdit`, `lines 1353-1428`) builds `preservedExistingPhotoPatch` from `existingForPhoto` before merging edits, and preserves existing photos if uploading a replacement photo fails.
+- `POST /api/erp/customers/sync` (`server/erpRoutes.ts:2054, 2274-2278`) and customer merge (`lines 2620-2655`) permit `{ allowLegacyBase64: true }` and only fill missing photo fields.
+- Verified in `tests/firebase_storage_permanent_repair.test.ts` (legacy Base64 record survives profile edit intact).
+- Note: Zero migration scripts or production Firestore/Storage writes were executed during this audit.
+
+================================================================================
+5. PRODUCTION READINESS
+================================================================================
+Status: NOT VERIFIED / MISSING PREREQUISITES BEFORE GO-LIVE
+
+Read-only inspection of deployment configs (`vercel.json`, `.firebaserc`, `firebase.json`, `.github/workflows/ci-cd-qa.yml`, `api/index.js`, `api/_serverHandler.cjs`, `server/app.ts:1355-1450`):
+- `vercel.json` builds via `npm run build`, outputs `dist`, routes `/api/*` to `api/index.js` -> `api/_serverHandler.cjs`, and sets `Cache-Control: no-store` + `X-Content-Type-Options: nosniff` + `X-Frame-Options: SAMEORIGIN` on `/api/(.*)`.
+- `/api/health` (`server/app.ts:1355-1450`) surfaces `firebaseProjectId`, `firebaseStorageBucket`, `firebaseAdminAuthMode`, `firebaseAdminInitialized`, `firebaseStorageConnected`, `firebaseFrontendBackendAligned`, and `ready` without exposing any secret values.
+- Automated verification suite `tests/firebase_storage_permanent_repair.test.ts` passed 1/1 in this read-only run using an isolated in-memory storage adapter.
+
+EXACT MISSING PREREQUISITES FOR PRODUCTION DEPLOYMENT (`appmuncomputerorg`):
+1. [REQUIRED — PRODUCTION SECRETS NOT CONFIGURED IN RUNTIME / UNVERIFIED ON VERCEL]
+   Configure in production server runtime (Vercel Environment Variables) without committing to git:
+   - `FIREBASE_SERVICE_ACCOUNT_JSON` (for project `appmuncomputerorg`), OR `FIREBASE_CLIENT_EMAIL` + `FIREBASE_PRIVATE_KEY`
+   - `FIREBASE_PROJECT_ID=appmuncomputerorg`
+   - `FIREBASE_STORAGE_BUCKET=appmuncomputerorg.firebasestorage.app`
+   - `ENABLE_FIREBASE_STORAGE=true`
+   - `VITE_FIREBASE_PROJECT_ID=appmuncomputerorg`
+   - `VITE_FIREBASE_STORAGE_BUCKET=appmuncomputerorg.firebasestorage.app`
+   (plus matching client Firebase Web SDK env vars `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_APP_ID`, `VITE_FIREBASE_AUTH_DOMAIN`, etc. for `appmuncomputerorg` if client Firestore/AppCheck is used in production).
+
+2. [CRITICAL BLOCKER — `firebase-applet-config.json` ALIGNMENT OVERRIDE]
+   Because `vercel.json:7` bundles `firebase-applet-config.json` (`projectId: "gen-lang-client-0745135870"`) into the serverless function, `FIREBASE_PROJECT_ID=appmuncomputerorg` MUST be explicitly set alongside `FIREBASE_SERVICE_ACCOUNT_JSON`. Otherwise `validateAdminTargetProjectAlignment()` (`server/firebaseAdminDb.ts:520-533, 576-599`) will detect `saProjectId (appmuncomputerorg) !== expectedConfiguredProjectId (gen-lang-client-0745135870)` and refuse Admin initialization.
+
+3. [NOT VERIFIED — LIVE FIREBASE STORAGE BUCKET PROVISIONING]
+   Confirm in Firebase Console / Google Cloud Storage that bucket `appmuncomputerorg.firebasestorage.app` exists and is initialized in project `appmuncomputerorg`.
+
+4. [NOT VERIFIED — LIVE IAM PERMISSIONS]
+   Confirm the production service account in `FIREBASE_SERVICE_ACCOUNT_JSON` has IAM permissions on `appmuncomputerorg`:
+   - Cloud Storage access (e.g., `roles/storage.objectAdmin` or Firebase Admin SDK Service Agent) so `bucket.exists()`, upload, download, metadata, and delete succeed.
+   - Cloud Firestore access (`roles/datastore.user`) for ERP/session persistence.
+
+5. [NOT VERIFIED — LIVE DEPLOYED STORAGE RULES]
+   Confirm live deployed Storage Rules on `appmuncomputerorg.firebasestorage.app` match `storage.rules` (`allow read, write: if false;`) and are not left permissive.
+
+6. [DOCUMENTATION GAP — `.env.example`]
+   `ENABLE_FIREBASE_STORAGE` is missing from `.env.example` (should be documented alongside `FIREBASE_*` variables in a future authorized change).
+
+7. [NOT VERIFIED — LIVE POST-DEPLOY HEALTH & E2E SMOKE CHECK]
+   After configuring Vercel env vars and deploying, verify `GET /api/health` reports:
+   - `firebaseProjectId: "appmuncomputerorg"`
+   - `firebaseStorageBucket: "appmuncomputerorg.firebasestorage.app"`
+   - `firebaseAdminInitialized: true`
+   - `firebaseStorageConnected: true`
+   - `firebaseFrontendBackendAligned: true`
+   and run an authenticated test upload/download/delete + customer registration fallback smoke test in an isolated staging/test check.
+
+================================================================================
+END OF READ-ONLY DEPLOYMENT READINESS AUDIT REPORT
+================================================================================

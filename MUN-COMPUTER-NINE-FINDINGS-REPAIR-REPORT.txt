@@ -1,0 +1,81 @@
+================================================================================
+MUN COMPUTER ERP — NINE FINDINGS (SL-007 & MASTER AUDIT) REPAIR REPORT
+================================================================================
+Audit Target     : muncomputer786-1 (/app/applet)
+Verification     : Verified via tsc, Vite/API build, and automated test suites
+
+FINDING 1 (AUD-001 & SecurityLogs Hydration):
+- Issue  : Cold-start Firestore hydration skipped Phase 03 integrations/maintenanceSettings
+           and did not load securityLogs / auth_audit_logs collections.
+- Repair : Exported `hydratePhase03IntegrationsFromFirebase()` in server/firebaseAdminDb.ts
+           and updated `hydrateAllStoresFromFirestore()` in server/firestoreRepo.ts to load
+           `securityLogs` and `auth_audit_logs` (classifying AUD-*/PERM-*/REG-* and
+           securityLogs records without overwriting existing entries).
+- Status : PASS (verified by tests/final_master_repair_audit.test.ts).
+
+FINDING 2 (AUD-003 Session Verification Fail-Closed):
+- Issue  : `verifyActiveSessionInFirebase()` swallowed `registeredDevices` read errors
+           with `.catch(() => null)` and did not fail closed on missing session doc or
+           mismatched `userId`/`deviceId`.
+- Repair : Removed `.catch(() => null)` so Firestore outages propagate; added explicit
+           fail-closed validation for `!sessSnap.exists`, `sess.userId`, and `sess.deviceId`.
+- Status : PASS (verified by tests/final_master_repair_audit.test.ts &
+           tests/sl007_da_p0_02_session_fail_closed.test.ts).
+
+FINDING 3 (AUD-006 Destructive Purge Guards):
+- Issue  : Full non-demo purge (`demoOnly = false`) was reachable in ErpStore, FinanceStore,
+           purgeDemoDataFromFirebaseAdmin, and POST /api/v1/security/purge-demo-data without
+           confirmation text or step-up re-authentication.
+- Repair : Blocked `demoOnly = false` in ErpStore.purgeDemoRecords(), FinanceStore.purgeDemoData(),
+           and purgeDemoDataFromFirebaseAdmin(); enforced `mode === 'demo_only'`,
+           `confirmationText === 'CLEAR DEMO DATA'`, and step-up reauth on the API route,
+           and updated legitimate UI/test callers to send the required confirmation phrase.
+- Status : PASS (verified by tests/final_master_repair_audit.test.ts,
+           tests/india_purge_bills.test.ts, tests/runtime_persistence_sync.test.ts).
+
+FINDING 4 (AUD-010 Restore Execution Step-Up Re-Authentication):
+- Issue  : `POST /api/v1/security/restore/execute` (server/phase08/phase08Routes.ts) lacked
+           `reauthenticatedUntil` freshness check.
+- Repair : Enforced `STEP_UP_REAUTH_REQUIRED` (HTTP 403) when `req.authSession?.reauthenticatedUntil`
+           is missing or expired.
+- Status : PASS (verified by tests/final_master_repair_audit.test.ts & tests/phase08.test.ts).
+
+FINDING 5 (AUD-013 Cron Scheduler Authentication):
+- Issue  : `/api/system/cron/run-schedulers` endpoint missing or unauthenticated.
+- Repair : Added `POST /api/system/cron/run-schedulers` in server/app.ts validating
+           `CRON_SECRET` via SHA-256 `timingSafeEqual` (401 missing, 403 invalid, 503 unset,
+           200 `{ ok: true }` on valid Bearer / x-cron-secret).
+- Status : PASS (verified by tests/final_master_repair_audit.test.ts).
+
+FINDING 6 (SL007-01 Multiline Private Key & Credential Log Redaction):
+- Issue  : Error loggers across server modules could emit multiline/unterminated PEM keys,
+           Bearer tokens, CRON_SECRET, or BACKUP_* tokens on Firestore failures.
+- Repair : Hardened `redactSensitiveErrorText()` in server/captchaCrypto.ts and routed all
+           error paths in server/firebaseAdminDb.ts, server/authRoutes.ts, server/app.ts through it.
+- Status : PASS (verified by tests/sl007_audit_remediation.test.ts &
+           tests/sl007_da_p0_02_session_fail_closed.test.ts).
+
+FINDING 7 (SL007-02 Minimal Firestore Adapter Safety):
+- Issue  : `syncSecurityLogToFirebase()` threw if `docRef.set` was unavailable on minimal adapters
+           or preload hadn't run.
+- Repair : Awaited `preloadFirebaseAdminModules()`, checked `typeof docRef?.set === 'function'`,
+           and wrapped failure logging via `logSafeFirestoreSyncError()`.
+- Status : PASS (verified by tests/sl007_audit_remediation.test.ts).
+
+FINDING 8 (SL007-03 Print CSS XSS & Auth Phase08 Commit Durability):
+- Issue  : CSS injection risk if innerHTML is used on dynamic print styles, or dropped phase08
+           commits on pre-hydration auth routes.
+- Repair : Verified `ReportPrintModal.tsx` uses `styleEl.textContent` + `escapeCssString()`
+           and `server/app.ts` allows `dom === 'phase08'` commits even before full hydration.
+- Status : PASS (verified by tests/sl007_audit_remediation.test.ts).
+
+FINDING 9 (SL007-04 Active Rules Parity & Approved Login UI Lock):
+- Issue  : Need active `firestore.rules`/`storage.rules` parity with hardened `DRAFT_*` rules
+           and strict preservation of the approved Login UI copy, single-line desktop CAPTCHA,
+           and OTP step sequence.
+- Repair : Confirmed `diff -q` parity on rules (banning legacy bootstrap UID, `isVerifiedUser()`,
+           `passwordHash`, client-supplied `permissions`) and locked LoginPage.tsx + brand.ts +
+           login-lock.css + src/index.css.
+- Status : PASS locally (static + unit tests); [BLOCKED] Java Emulator & live Rules deploy require
+           Java runtime and explicit human approval respectively.
+================================================================================

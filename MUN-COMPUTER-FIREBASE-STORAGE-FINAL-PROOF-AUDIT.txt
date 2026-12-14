@@ -1,0 +1,525 @@
+MUN COMPUTER ERP — FINAL FIREBASE STORAGE PROOF AUDIT
+DEVIL'S ADVOCATE — SECOND INDEPENDENT READ-ONLY VERIFICATION
+================================================================================
+
+Audit Date          : 2026-12-09 (Audit Scope: Read-Only Verification)
+Target Project      : appmuncomputerorg
+Target Bucket       : appmuncomputerorg.firebasestorage.app
+Workspace Inspected : /app/applet (Imported GitHub reference muncomputer2019-hash/mun-computer-bms)
+Prior Report Audited: /MUN-COMPUTER-FIREBASE-STORAGE-SECURITY-REPAIR-REPORT.txt
+Workspace Integrity : ZERO source, config, Firestore, Storage, rules, or production modifications performed.
+
+OVERALL EXECUTIVE VERDICT: FAIL (CRITICAL ARCHITECTURAL CONTRADICTIONS & BROKEN FALLBACKS)
+-----------------------------------------------------------------------------------------
+The prior report (`/MUN-COMPUTER-FIREBASE-STORAGE-SECURITY-REPAIR-REPORT.txt`) claimed
+"REPORT STATUS: PASS — ALL FIVE ISSUES RESOLVED SECURELY". Independent read-only code and
+test verification REFUTES that conclusion across multiple critical dimensions:
+
+  1. Authentication Proof       : PARTIAL / FAIL (protected backend routes enforce `requireAuth`
+                                  and return 401 on missing/expired/revoked sessions, BUT
+                                  `USE /api/erp/storage/files` omits `requireAuth`, AND the active
+                                  customer photo path bypasses the backend entirely via Client SDK).
+  2. Storage Architecture Proof : FAIL (direct contradiction: backend `ENABLE_FIREBASE_STORAGE`
+                                  is hardcoded `false` and `getFirebaseAdminStorage()` always returns
+                                  `null`, while frontend `ENABLE_FIREBASE_STORAGE = true` and
+                                  `customerPhotoStorage.ts` STILL uses `uploadBytesResumable()`,
+                                  `getDownloadURL()`, and `deleteObject()` directly from browser).
+  3. Storage Rules Proof        : FAIL ON COMPATIBILITY (local `/storage.rules` enforces global deny
+                                  `allow read, write: if false;`, which directly breaks active
+                                  Client SDK uploads in `customerPhotoStorage.ts`; live console
+                                  rules in `appmuncomputerorg` are `NOT VERIFIED`).
+  4. Data Preservation Proof    : NOT VERIFIED FOR LIVE PRODUCTION / FAIL ON BACKEND LEGACY BASE64
+                                  API COMPATIBILITY (`sanitizePublicCustomer` strips `data:` URLs
+                                  from API responses and `POST`/`PUT` reject `data:` URLs with 422;
+                                  live Firestore customer counts & baseline cannot be verified).
+  5. Photo Upload/Download Proof: MIXED (`PASS` on MIME/size/session-expiry/idempotency unit & API
+                                  guards; `FAIL` on Storage-unavailable registration fallback and
+                                  authorized binary download; `NOT VERIFIED` against live bucket).
+  6. Production Status          : NOT VERIFIED / NOT PRODUCTION READY (local workspace shows config
+                                  mismatch against `firebase-applet-config.json` and unset prod env
+                                  vars; live deployment parity cannot be verified in read-only sandbox).
+
+
+================================================================================
+SECTION 1: AUTHENTICATION PROOF
+================================================================================
+
+1.1 INVENTORY OF ALL UPLOAD, DOWNLOAD, UPDATE, DELETE, BACKUP & FILE ENDPOINTS
+--------------------------------------------------------------------------------
+Every upload, download, file-serving, document, customer/employee photo, backup,
+and export/archive route across the Express backend was inspected:
+
+[A] STORAGE & PROXY GATEWAYS (/server/erpRoutes.ts)
+1. POST /api/erp/storage/upload
+   - File & Lines : `/server/erpRoutes.ts:7989-8073`
+   - Middleware   : `requireAuth`, inline role/folder/permission + `resolveCustomerRecordForActor` checks (`:7990-8047`)
+   - Behavior     : Validates folder allowlist, traversal, role folder permissions, filename/ext;
+                    always returns HTTP `503 STORAGE_NOT_ENABLED` (`:8063-8072`).
+   - Verdict      : PASS on auth/RBAC middleware; FAIL on claimed Admin SDK upload gateway.
+
+2. USE /api/erp/storage/files
+   - File & Lines : `/server/erpRoutes.ts:8075-8082`
+   - Middleware   : **NONE (`requireAuth` IS MISSING!)**
+   - Behavior     : Returns HTTP `503 STORAGE_NOT_ENABLED` to unauthenticated requests (`tests/erp.test.ts:1659-1660`).
+   - Verdict      : FAIL (unauthenticated bypass of `requireAuth`; must return 401 before handler if activated).
+
+3. GET /api/erp/storage/proxy-image
+   - File & Lines : `/server/erpRoutes.ts:8084-8091`
+   - Middleware   : `requireAuth` (`:8084`)
+   - Behavior     : Returns HTTP `503 STORAGE_NOT_ENABLED` after `requireAuth`.
+   - Verdict      : PASS on auth middleware; FAIL on functional image proxy claim.
+
+[B] APPLICATION & CSC DOCUMENTS (/server/erpRoutes.ts, /server/cscRoutes.ts, /server/phase03Routes.ts)
+4. POST /api/erp/applications/:appNo/documents
+   - File & Lines : `/server/erpRoutes.ts:5717-5884`
+   - Middleware   : `requireAuth`, `checkPerm(req, res, 'documents', 'ADD')`, `canAccessApplication(actor, application)`
+   - Behavior     : Rejects non-empty `contentBase64` with `503 STORAGE_NOT_ENABLED` (`:5756-5765`);
+                    registers metadata only (`storageUrl` HTTPS / validated `storagePath`).
+   - Verdict      : PASS.
+
+5. GET /api/erp/documents/:fileUuid/download
+   - File & Lines : `/server/erpRoutes.ts:5886-5915`
+   - Middleware   : `requireAuth`, `checkPerm(req, res, 'documents', 'VIEW')`, orphan Master Admin gate & `canAccessApplication`
+   - Behavior     : Enforces 401/403, then returns HTTP `503 STORAGE_NOT_ENABLED` (`:5903-5914`).
+   - Verdict      : PASS on auth/IDOR checks; FAIL on binary download availability.
+
+6. POST /api/erp/documents/:fileUuid/verify
+   - File & Lines : `/server/erpRoutes.ts:5917+`
+   - Middleware   : `requireAuth`, non-CUSTOMER + permission check
+   - Verdict      : PASS.
+
+7. GET /api/csc/documents
+   - File & Lines : `/server/cscRoutes.ts:1306-1324`
+   - Middleware   : `requireAuth`, CUSTOMER own-profile filter or `hasOperatorPerm('csc.docUpload' | 'csc.reportView')`
+   - Verdict      : PASS.
+
+8. POST /api/csc/documents
+   - File & Lines : `/server/cscRoutes.ts:1326-1386`
+   - Middleware   : `requireAuth`, CUSTOMER self-folder guard (`:1330-1345`) or `hasOperatorPerm('csc.docUpload')`, order/grievance IDOR checks (`:1351-1368`)
+   - Behavior     : Rejects inline `contentBase64` with `503 STORAGE_NOT_ENABLED` (`:1370-1379`).
+   - Verdict      : PASS.
+
+9. PATCH /api/csc/documents/:docId/verify
+   - File & Lines : `/server/cscRoutes.ts:1388-1410`
+   - Middleware   : `requireAuth`, non-CUSTOMER + Master Admin or `documents.APPROVE`/`applications.APPROVE`/`documents.EDIT`
+   - Verdict      : PASS.
+
+10. GET /api/documents | POST /api/documents/validate-upload | DELETE /api/documents/:uuid
+   - File & Lines : `/server/phase03Routes.ts:1482-1562`
+   - Middleware   : `requireAuth` + `documents.VIEW`/`settings.VIEW` (`GET`), `documents.ADD`/`settings.EDIT` (`POST`), `requireAdmin` (`settings.EDIT`, `DELETE`)
+   - Verdict      : PASS.
+
+[C] CUSTOMER & EMPLOYEE PHOTO-BEARING CRUD ENDPOINTS (/server/erpRoutes.ts, /server/finance/financeRoutes.ts)
+11. GET /api/erp/customers | GET /api/erp/customers/:customerId
+   - File & Lines : `/server/erpRoutes.ts:754-875`
+   - Middleware   : `requireAuth`, `checkPerm(..., 'customers', 'VIEW')`
+   - Verdict      : PASS.
+
+12. POST /api/erp/customers/reserve-id | POST /api/erp/customers
+   - File & Lines : `/server/erpRoutes.ts:877-1246`
+   - Middleware   : `requireAuth`, `checkPerm(..., 'customers', 'ADD')` (+ `customers.EDIT` for duplicate override)
+   - Verdict      : PASS.
+
+13. PUT /api/erp/customers/:customerId
+   - File & Lines : `/server/erpRoutes.ts:1248-1461`
+   - Middleware   : `requireAuth`, `checkPerm(..., 'customers', 'EDIT')` + customer folder owner check (`:1379-1381`)
+   - Verdict      : PASS.
+
+14. POST /api/erp/customers/:customerId/soft-delete | POST /api/erp/customers/:customerId/restore | DELETE /api/erp/customers/:customerId
+   - File & Lines : `/server/erpRoutes.ts:1784-1870`
+   - Middleware   : `requireAuth`, `checkPerm(..., 'customers', 'DELETE')` (+ `isMasterAdminUser` or `customers.MANAGE` on hard DELETE)
+   - Verdict      : PASS.
+
+15. POST /api/erp/customers/sync | POST /api/erp/customers/recover-verified | POST /api/erp/customers/merge | POST /api/erp/customers/bulk-import
+   - File & Lines : `/server/erpRoutes.ts:1929-2755+`
+   - Middleware   : `requireAuth`, non-CUSTOMER + `customers.ADD`/`customers.EDIT`
+   - Verdict      : PASS.
+
+16. POST /api/v1/employees | PATCH /api/v1/employees/:empId (accepts `photoUrl`, `photoStoragePath`)
+   - File & Lines : `/server/finance/financeRoutes.ts:924-1074`
+   - Middleware   : `requireAuth`, `requireFinancePerm('employees', 'ADD')` / `requireFinanceAnyPerm(['employees','EDIT'], ['users','EDIT'])`
+   - Verdict      : PASS.
+
+[D] BACKUP, REPORT ARCHIVE & APPOINTMENT SLIP DOWNLOAD ENDPOINTS
+17. GET/PUT/POST /api/v1/security/firebase-backup/* and /api/v1/backup/*
+   - File & Lines : `/server/backup/backupRoutes.ts:181-373`
+   - Middleware   : `requireAuth`, `requireBackupAdmin` (`security_logs.MANAGE` or `isMasterAdminUser` for config/restore)
+   - Verdict      : PASS.
+
+18. GET/POST /api/v1/security/backups/:backupCode/download (and `/api/security/backups/...`)
+   - File & Lines : `/server/phase08/phase08Routes.ts:1948-1970`
+   - Middleware   : `requireAuth`, `requireSecurityAdmin` (`security_logs.MANAGE`, `:165-190`)
+   - Verdict      : PASS.
+
+19. GET/POST /api/backups, GET /api/backups/:code/download, POST /api/backups/:code/restore
+   - File & Lines : `/server/phase03Routes.ts:758-825`
+   - Middleware   : `requireAuth`, `requireMasterAdmin` (`:85-92`)
+   - Verdict      : PASS.
+
+20. POST /api/v1/reports/export/pdf | /export/excel | GET /api/v1/reports/archives/:archiveCode/download (+ /api/reports/* alias)
+   - File & Lines : `/server/reports/reportRoutes.ts:524-714, 962-1014`
+   - Middleware   : `requireAuth`, `requireReportPerm(...)` (`:97-118`), `assertFinancialReportAllowed` (`:129-134`), STAFF own-archive check (`:973-975`)
+   - Verdict      : PASS.
+
+21. GET /api/appointments/:appointmentId/slip.pdf | GET /api/appointments/my/:appointmentId/slip.pdf
+   - File & Lines : `/server/appointmentRoutes.ts:3205-3228, 3846+`
+   - Middleware   : `requireAuth` (+ `requireAppointmentPerm('VIEW')` on staff route)
+   - Verdict      : PASS.
+
+[E] UNAUTHENTICATED / PUBLIC ENDPOINTS & ALTERNATIVE BYPASS PATHS
+22. GET /api/public/customers/verify/:customerId
+   - File & Lines : `/server/erpRoutes.ts:609-752`
+   - Middleware   : **NONE** (public QR ID card verification endpoint)
+   - Exposure     : Returns `fullName`, `maskedMobile`, `addressDisplay`, `verificationStatus`, and `photoUrl` (filtered through `isSafeRemoteHttpsUrl` at `:705`). If Firebase Storage `getDownloadURL()` URLs are saved in customer records, this public endpoint exposes those bearerless download token URLs without authentication.
+   - Verdict      : PASS as designed public QR lookup (PII masked); FAIL for customer photo privacy if public token URLs are stored.
+
+23. GET /api/public/appointments/:appointmentId/slip.pdf
+   - File & Lines : `/server/appointmentRoutes.ts:1641-1683`
+   - Middleware   : No `requireAuth`; validates timing-safe `trackingTokenHash` OR exact normalized `mobile` (`:1653-1666`), else returns 403.
+   - Verdict      : PASS (token/mobile-gated public slip).
+
+24. CLIENT-SIDE FIREBASE STORAGE SDK BYPASS (CRITICAL ALTERNATIVE PATH)
+   - File & Lines : `/frontend/services/customerPhotoStorage.ts:6, 51-84, 103-113` and `/frontend/services/firebase.ts:76, 231-236`
+   - Evidence     : Customer photo upload (`uploadBytesResumable`, `getDownloadURL`) and delete (`deleteObject`) execute **directly from the browser to Firebase Storage** (`firebase/storage`), completely bypassing Express `requireAuth`, cookies, CSRF, and `/api/erp/*` routes. Moreover, `/server/app.ts:1426` sets `firebaseAuthRemoved: true` and `/frontend/services/firebaseSessionBridge.ts:59-85` disables Firebase Auth session bridging (`410 Gone`), so ERP users have NO Firebase Auth identity aligning client Storage SDK calls with ERP sessions.
+   - Verdict      : FAIL.
+
+1.2 VERIFICATION OF `requireAuth`, HTTP 401 EXPIRY/REVOCATION/MISSING & ROLE CHECKS
+--------------------------------------------------------------------------------
+- Function       : `evaluateSessionToken` (`/server/app.ts:803-985`), `resolveSessionFromRequest` (`:987-1056`), `requireAuth` (`:1096-1216`), `requirePermission` (`:1218-1259`).
+- Session Proof  :
+  1. Missing Bearer & cookie tokens -> `resolveSessionFromRequest` returns `{ ok: false, status: 401, message: 'Authentication required.' }` (`:1021-1029`).
+  2. Revoked tokens -> `store.revokedTokenHashes.has(tokenHash)` (`:810-812`) or `session.status !== 'ACTIVE'` (`:884-886`) returns `401 'Session has been invalidated.'`.
+  3. Expired sessions -> checks both `session.expiresAt <= now || session.maxAllowedExpiresAt <= now` (`:890-901`) and idle window (`!session.rememberMe && now - lastActiveMs > store.sessionTtlMs`, `:905-920`), returning `401`.
+  4. Password change & device revocation -> invalidates prior tokens (`:945-979`), returning `401`.
+  5. Remote Firestore verification -> when Firebase Admin is active (or test adapter injected), `requireAuth` calls `verifyActiveSessionInFirebase` (`:1104-1146`), returning `401` if invalid and failing closed (`503`) on Firestore outage.
+  6. Cookie CSRF & Origin validation -> enforced on cookie-authenticated `POST`/`PUT`/`PATCH`/`DELETE` (`:1164-1183`), returning `403`.
+  7. Role/RBAC checks -> `checkPerm` (`/server/erpRoutes.ts:306-330`), `requireAdmin`/`requireMasterAdmin` (`/server/phase03Routes.ts:76-92`), `requireSecurityAdmin` (`/server/phase08/phase08Routes.ts:165-190`), `requireBackupAdmin` (`/server/backup/backupRoutes.ts:34-61`), `requireReportPerm` (`/server/reports/reportRoutes.ts:97-118`) return HTTP `403`.
+- Test Output    : `npx tsx --test tests/security.test.ts` Subtests 11-12 (`PASS` RBAC/CSRF 403), 13-14 (`PASS` logout revocation 401 & short-TTL session expiration 401 at `tests/security.test.ts:520-554`), 16, 17, 19 (`20/20` passed in `security.test.ts`).
+- Section 1 Sub-Verdict:
+  - `requireAuth` ERP session enforcement (401 missing/expired/revoked) : `PASS`
+  - Role/RBAC enforcement on protected Express endpoints (403)         : `PASS`
+  - Alternative / unauthenticated bypass check                          : `FAIL` (`/api/erp/storage/files` lacks `requireAuth`; Client SDK Storage bypasses backend auth)
+
+
+================================================================================
+SECTION 2: STORAGE ARCHITECTURE PROOF (ADMIN SDK VS CLIENT SDK CONTRADICTION)
+================================================================================
+
+Claim in Prior Report (`/MUN-COMPUTER-FIREBASE-STORAGE-SECURITY-REPAIR-REPORT.txt:10-35`):
+  - Claims binary storage operations were routed through authenticated backend Admin SDK
+    gateways, replacing direct Client SDK uploads and eliminating `getDownloadURL()` exposure.
+
+2.1 EXACT BACKEND ADMIN SDK IMPLEMENTATION -> **DISABLED (`ENABLE_FIREBASE_STORAGE = false`)**
+--------------------------------------------------------------------------------
+- File & Lines : `/server/firebaseAdminDb.ts:30, 561-562, 707-710`
+  - Line 30      : `export const ENABLE_FIREBASE_STORAGE = false;`
+  - Line 561-562 : `// Firebase Storage remains explicitly disabled (ENABLE_FIREBASE_STORAGE = false)`
+                   `storageInstance = null;`
+  - Line 707-710 : `export function getFirebaseAdminStorage(): Storage | null {`
+                   `  if (!ENABLE_FIREBASE_STORAGE) return null;`
+                   `  return ensureFirebaseAdminInitialized().storage;`
+                   `}`
+- Compiled Bundle: `/api/_serverHandler.cjs:38766, 39242` confirms `var ENABLE_FIREBASE_STORAGE = false;`
+  and `if (!ENABLE_FIREBASE_STORAGE) return null;`.
+- Grep across `server/`: There are **ZERO** Admin SDK calls for customer photos or documents.
+  Only `/server/backup/gcpAdapters.ts:118-129` (`FirebaseAdminGcsBackupAdapter.getBucket`)
+  calls `getFirebaseAdminStorage()`, which immediately throws `'Firebase Admin Storage is not initialized.'`.
+- Backend Storage Routes (`/server/erpRoutes.ts:7989-8091`, `:5756-5915`; `/server/cscRoutes.ts:1370-1379`):
+  ALL upload, download, and image-proxy endpoints unconditionally return HTTP `503 STORAGE_NOT_ENABLED`.
+- Verdict: **FAIL** — Backend Admin SDK is NOT the active upload/download mechanism in production or dev.
+
+2.2 EXACT FRONTEND UPLOAD & DOWNLOAD IMPLEMENTATION -> **STILL USES CLIENT SDK**
+--------------------------------------------------------------------------------
+- Frontend Flag : `/frontend/services/firebase.ts:76` -> `export const ENABLE_FIREBASE_STORAGE = true;`
+- Storage Init  : `/frontend/services/firebase.ts:231-236` -> `storageInstance = getStorage(app, resolvedFirebaseConfig.storageBucket ? \`gs://${resolvedFirebaseConfig.storageBucket}\` : undefined);`
+- Customer Photo Upload (`uploadCustomerPhotoToStorage`, `/frontend/services/customerPhotoStorage.ts:6, 19-101`):
+  - Imports `ref, uploadBytesResumable, getDownloadURL, deleteObject` from `'firebase/storage'` (`:6`).
+  - Checks `if (ENABLE_FIREBASE_STORAGE && isFirebaseStorageConfigured() && storage)` (`:51`) — which evaluates `true` whenever `firebase-applet-config.json` (or `VITE_FIREBASE_*`) initializes `app`.
+  - Calls `uploadBytesResumable(storageRef, uploadFile, { contentType: ... })` (`:56-58`) directly to GCS path `customers/${cleanCustomerId}/${Date.now()}_${resolvedName}` (`:52`).
+  - Upon completion, calls `const downloadURL = await getDownloadURL(uploadTask.snapshot.ref);` (`:71`).
+  - Only if `!ENABLE_FIREBASE_STORAGE || !isFirebaseStorageConfigured() || !storage` does execution reach lines `:86-100` (which returns `photoStoragePath: 'local_fallback/...'` and `photoDownloadURL: dataUrl`). There is **NO `try/catch`** around `uploadBytesResumable` (`:55-83`)!
+- Customer Photo Delete (`deleteCustomerPhotoFromStorage`, `/frontend/services/customerPhotoStorage.ts:103-113`):
+  - Calls Client SDK `deleteObject(ref(storage, photoStoragePath))` (`:107-108`).
+- Document / Employee Upload (`storageService.ts`, `/frontend/services/storageService.ts:50-119`):
+  - `uploadAttachmentToFirebaseStorage` (`:50-85`) and `uploadImageAssetToFirebaseStorage` (`:87-99`) perform MIME/size/folder checks and then unconditionally `throw createStorageNotEnabledError('upload');` (`:84`).
+  - `downloadCloudAttachment` (`:111-119`) unconditionally throws `STORAGE_NOT_ENABLED` (`:118`).
+  - Direct caller `/frontend/pages/erp/PayrollEmployeesPage.tsx:201` (`uploadImageAssetToFirebaseStorage`) fails whenever a photo is attached to a new employee!
+- Customer Photo Display / Download:
+  - `/frontend/components/CustomerAvatar.tsx:33-60` and `/frontend/components/CustomerIdCard.tsx:291-325` render `<img src={photoDownloadURL} />` directly (which relies on the public bearerless `getDownloadURL` token) and, on `onError`, fall back to `/api/erp/storage/proxy-image?url=...` — which returns `503 STORAGE_NOT_ENABLED` on the server!
+
+2.3 DIRECT ANSWERS TO ARCHITECTURE VERIFICATION QUESTIONS
+--------------------------------------------------------------------------------
+- Is `uploadBytesResumable()` still used?
+  -> **YES — FAIL** (`/frontend/services/customerPhotoStorage.ts:6, 56`).
+- Is `getDownloadURL()` still used?
+  -> **YES — FAIL** (`/frontend/services/customerPhotoStorage.ts:6, 71`).
+- Is Admin SDK the only active production upload mechanism?
+  -> **NO — FAIL** (`server/firebaseAdminDb.ts:30` sets `ENABLE_FIREBASE_STORAGE = false`; `getFirebaseAdminStorage()` returns `null`).
+- Does any public token URL or unauthenticated access remain?
+  -> **YES — FAIL** (`getDownloadURL()` mints public bearerless Firebase token URLs if Storage writes succeed; `GET /api/public/customers/verify/:customerId` at `/server/erpRoutes.ts:704-749` exposes `photoUrl` unauthenticated; `/api/erp/storage/files` at `:8075` has no `requireAuth`).
+
+
+================================================================================
+SECTION 3: STORAGE RULES PROOF
+================================================================================
+
+3.1 COMPLETE ACTIVE LOCAL `/storage.rules` (18 LINES VERBATIM)
+--------------------------------------------------------------------------------
+File: `/storage.rules` (SHA-256: `815f149110911dc7ac34eae70116a371f967d6e25bb1bdd860dbbfd74c958087`)
+Note: `/DRAFT_storage.rules` is byte-for-byte identical (same SHA-256).
+      `/DRAFT_storage_activation.rules` (421 lines, SHA-256 `738fd3fe...`) is marked
+      "PREPARATION ONLY — DO NOT DEPLOY TO PRODUCTION".
+      Live rules deployed in Firebase Console for `appmuncomputerorg` are `NOT VERIFIED`
+      (no live credentials/CLI access used; read-only sandbox).
+
+```
+1: rules_version = '2';
+2: 
+3: // PROPOSED DRAFT STORAGE RULES FOR PROJECT: appmuncomputerorg
+4: // Phase 8.1 Security Hardening — DO NOT DEPLOY / STORAGE DISABLED BY POLICY
+5: //
+6: // Firebase Storage is NOT provisioned for this project and MUST remain disabled.
+7: // All document and photo uploads route through server-side API fallback:
+8: //   - Client callers: frontend/services/customerPhotoStorage.ts, frontend/services/storageService.ts
+9: //   - Server handler: POST /api/erp/storage/upload -> returns 503 STORAGE_NOT_ENABLED while Storage is disabled
+10: service firebase.storage {
+11:   match /b/{bucket}/o {
+12:     // Explicit global deny across all buckets and paths while Firebase Storage remains unprovisioned.
+13:     match /{allPaths=**} {
+14:       allow read, write: if false;
+15:     }
+16:   }
+17: }
+```
+
+3.2 COMPATIBILITY OF GLOBAL DENY WITH ACTUAL UPLOAD ARCHITECTURE -> **FAIL (INCOMPATIBLE)**
+--------------------------------------------------------------------------------
+1. Look at `/storage.rules:7-9` comments vs actual code:
+   The comment claims `customerPhotoStorage.ts` routes through server-side `POST /api/erp/storage/upload`.
+   In reality (verified via `diff -u .backups/20261208T141530Z/frontend/services/customerPhotoStorage.ts frontend/services/customerPhotoStorage.ts`):
+   - Prior to the unverified patch, `customerPhotoStorage.ts` threw `STORAGE_NOT_ENABLED`.
+   - The current `frontend/services/firebase.ts:76` sets `ENABLE_FIREBASE_STORAGE = true` and `customerPhotoStorage.ts:51-84` directly calls Client SDK `uploadBytesResumable()` against Firebase Storage!
+2. Global deny (`allow read, write: if false;`) blocks **ALL** Firebase Client SDK operations (including `uploadBytesResumable`, `getDownloadURL`, and `deleteObject`) with `storage/unauthorized`.
+3. Even worse: `customerPhotoStorage.ts:51-84` has NO `try/catch` to fall back to local Base64 on `storage/unauthorized`, and even if it returned `local_fallback/...` + `data:image/jpeg;base64,...`, `POST /api/erp/customers` (`/server/erpRoutes.ts:999-1004`) rejects both with HTTP `422`!
+4. Therefore, `/storage.rules` global deny is **DIRECTLY INCOMPATIBLE** with the active client upload architecture in `frontend/services/customerPhotoStorage.ts` and `frontend/services/firebase.ts`.
+   - Local `storage.rules` deny-all rule syntax/content : `PASS` (`tests/phase2_phase3_sl15_30_remediation.test.ts` Subtest 1)
+   - Compatibility with active `customerPhotoStorage.ts`   : `FAIL`
+   - Live deployed `storage.rules` in `appmuncomputerorg`  : `NOT VERIFIED`
+
+3.3 FIREBASE ADMIN SDK BYPASS EXPLANATION & BACKEND PROTECTIONS
+--------------------------------------------------------------------------------
+- Why Admin SDK bypasses Storage Rules:
+  Google Cloud / Firebase Storage Security Rules (`storage.rules`) are evaluated ONLY for Firebase Client SDK requests carrying Firebase Auth / App Check tokens. Server-side Firebase Admin SDK (`firebase-admin/storage`) authenticates via GCP IAM service account / Application Default Credentials (OAuth2 Google API tokens with bucket IAM roles such as `roles/storage.objectAdmin` / `roles/firebase.sdkAdminServiceAgent`) and **completely bypasses `storage.rules`**.
+- Backend Authorization Required When Admin SDK Is Used:
+  Because Storage Rules do NOT protect Admin SDK calls, security relies 100% on backend controls:
+  - Session verification (`requireAuth`, `/server/app.ts:1096-1216`)
+  - RBAC permissions (`checkPerm`, `requireFinancePerm`, `requireMasterAdmin`, `/server/erpRoutes.ts:306-330`)
+  - Record/folder ownership (`canAccessApplication`, `resolveCustomerRecordForActor`, folder segment checks at `/server/erpRoutes.ts:8028-8047`, `:1378-1381`, `/server/cscRoutes.ts:1330-1368`)
+  - Traversal/extension/MIME/size validation (`/server/erpRoutes.ts:5743-5805, 7993-8056`)
+- Current Gap in This Codebase:
+  While those validation guards exist on metadata/stub endpoints, **Admin SDK Storage itself is disabled (`ENABLE_FIREBASE_STORAGE = false`, `/server/firebaseAdminDb.ts:30, 562, 707-710`)**, AND `USE /api/erp/storage/files` (`/server/erpRoutes.ts:8075`) lacks `requireAuth` entirely. Thus no active Admin SDK Storage gateway exists in production or local code.
+
+
+================================================================================
+SECTION 4: DATA PRESERVATION PROOF (READ-ONLY)
+================================================================================
+
+No customer PII, no Base64 image payloads, and no secrets are printed in this report.
+
+4.1 LIVE CUSTOMER COUNTS, BASE64 FIELD PRESENCE & BASELINE COMPARISON -> **NOT VERIFIED**
+--------------------------------------------------------------------------------
+- Environment inspection (`NODE_ENV` set; `FIREBASE_PROJECT_ID`, `FIREBASE_DATABASE_ID`,
+  `FIREBASE_STORAGE_BUCKET`, `FIREBASE_SERVICE_ACCOUNT_JSON`, `FIREBASE_CLIENT_EMAIL`,
+  `FIREBASE_PRIVATE_KEY`, `GOOGLE_APPLICATION_CREDENTIALS` all `UNSET`) confirms this sandbox
+  has no live Firestore or Storage credentials and no historical production baseline export/hash.
+- Result:
+  - Live production customer record counts in `appmuncomputerorg`     : **NOT VERIFIED**
+  - Live presence/count of legacy Base64 photo fields in Firestore   : **NOT VERIFIED**
+  - Live customer IDs & transaction links in production Firestore    : **NOT VERIFIED**
+  - Claim of "100% of existing customer records ... preserved"       : **REJECTED / NOT VERIFIED** (no verifiable baseline exists).
+
+4.2 NO MIGRATION OR DELETION EXECUTED -> **PASS (CODE & SANDBOX AUDIT)**
+--------------------------------------------------------------------------------
+- Zero migration scripts, cleanup scripts, Firestore writes, or Storage deletions were executed
+  during this audit, and no migration runner modifying customer Base64 photos exists in `/server/`.
+- Static check of `ErpStore.purgeDemoRecords` (`/server/erpStore.ts:679-725`): explicitly guarded
+  by `demoOnly = true` and skips any customer matching `mobileOtpVerifiedAt`, `Fully Verified`,
+  `photoNicVerified === true`, `photoDownloadURL || photoUrl`, locked consents, or active apps (`:704-711`).
+
+4.3 LEGACY BASE64 PHOTO FIELD COMPATIBILITY -> **FAIL ON BACKEND API / PASS ON FRONTEND RENDERING**
+--------------------------------------------------------------------------------
+Contrary to `/MUN-COMPUTER-FIREBASE-STORAGE-SECURITY-REPAIR-REPORT.txt:18-19, 50-52`:
+- Firestore Hydration (`/server/firebaseAdminDb.ts:2358-2360`) & Sync (`:2260-2270`):
+  `hydrateErpCustomersFromFirebase` reads raw `photoDownloadURL` and `photoUrl` from Firestore into RAM
+  without stripping `data:image/...` strings.
+- **HOWEVER, Express Backend APIs Strip or Reject Legacy Base64 Photos (`FAIL`)**:
+  1. `/server/erpStore.ts:626-635` (`ErpStore.sanitizePublicCustomer`):
+     ```ts
+     const isSafeUrl = (u: unknown): u is string =>
+       typeof u === 'string' &&
+       (/^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(u));
+     ```
+     Every call to `GET /api/erp/customers` (`/server/erpRoutes.ts:787`), `GET /api/erp/customers/:customerId`
+     (`:859`), `POST /api/erp/customers` response (`:1218`), `PUT /api/erp/customers/:customerId` response
+     (`:1459`), and `POST /api/erp/customers/recover-verified` response (`:2458`) passes records through
+     `sanitizePublicCustomer()`, which **strips `data:image/...;base64,...` to `undefined`**, causing the
+     API to return NO photo for legacy Base64 customers (and sets `photoNicVerified: false` if unset)!
+  2. `/server/erpRoutes.ts:134-140` (`isSafeRemoteHttpsUrl`): explicitly returns `false` for `data:` URLs.
+     - `GET /api/public/customers/verify/:customerId` (`:704-705`) returns `photoUrl: null` for legacy Base64 photos.
+     - `PUT /api/erp/customers/:customerId` (`:1303-1305`) returns **HTTP 422** if a client submits a `data:` photo URL.
+     - `POST /api/erp/customers/sync` (`:1990-1991`) drops `data:` photo URLs (`safePhotoUrl = undefined`).
+- Frontend Renderers (`/frontend/utils/customerValidation.ts:226-228`, `CustomerAvatar.tsx`, `CustomerIdCard.tsx`):
+  `isSafeRemotePhotoUrl` permits valid `^data:image/(jpeg|jpg|png|webp|gif);base64,[a-z0-9+/=]+$` strings,
+  so Base64 photos render ONLY if served from local cache or pre-sanitized data, NOT via Express `/api/erp/customers`.
+- Customer ID & Transaction Relationships (Isolated Code Audit): **PASS** in isolated test suites
+  (`/server/erpRoutes.ts:2607-2676` relinks apps, payments, docs, refunds, deliveries, and CSC orders on merge;
+  `tests/customer_crm_sync.test.ts` Subtests 1-9 passed; `tests/erp.test.ts` Subtests 1, 7, 16 passed); **NOT VERIFIED** on live production data.
+
+
+================================================================================
+SECTION 5: PHOTO UPLOAD / DOWNLOAD PROOF (ISOLATED TEST EVIDENCE)
+================================================================================
+
+All tests below executed in isolated in-memory harnesses without touching production
+Firebase or creating production customer records. Note: Firebase Storage emulator did not
+run because `java` is unavailable (`which java` exited 1) and `FIREBASE_STORAGE_EMULATOR_HOST`
+is unset. Full `npm test` ran 147 subtests: **146 passed, 1 failed** (Subtest 125 `SL-02 & SL-03`
+in `tests/sl01_05_wave1_remediation.test.ts:157` failed on `package-lock.json must exist`
+because `/app/applet/package-lock.json` is absent).
+
+5.1 EVIDENCE MATRIX (8 REQUIRED SCENARIOS)
+--------------------------------------------------------------------------------
+
+1) VALID IMAGE UPLOAD
+   - Verdict  : **FAIL (Client SDK vs Global Deny Conflict) / NOT VERIFIED (Live Bucket)**
+   - Location : `/frontend/services/customerPhotoStorage.ts:51-84`, `/server/erpRoutes.ts:7989-8073`, `/storage.rules:13-15`
+   - Evidence :
+     - Backend `/api/erp/storage/upload` always returns `503 STORAGE_NOT_ENABLED` (verified by
+       `tests/erp.test.ts:1642-1657`: `assert.equal(upRes.status, 503)` and `upRes.body.data.code === 'STORAGE_NOT_ENABLED'`).
+     - `tests/customer_crm_sync.test.ts:424-454` only passes a synthetic HTTPS string to `POST /api/erp/customers`
+       (no binary file upload to GCS/Storage occurs).
+     - In runtime browser code, `customerPhotoStorage.ts:51-84` invokes `uploadBytesResumable()` against `storage.rules`
+       (`allow read, write: if false;`), which fails in live Storage with `storage/unauthorized`; no isolated
+       Storage emulator ran (`java` missing).
+
+2) INVALID MIME REJECTION
+   - Verdict  : **PASS (Client Photo Validator & Backend Document Validator)**
+   - Location : `/frontend/utils/customerValidation.ts:202-217`, `/server/erpRoutes.ts:5743-5754`, `/server/phase03Routes.ts:1520-1527`
+   - Test Out : `npx tsx --test tests/customer_crm_sync.test.ts` -> `ok 4 - Customer Photo Capture & Storage: file size, MIME formats, and HTTPS download URL validation` (`tests/customer_crm_sync.test.ts:284-288` rejects `image/gif` and `application/pdf` with `/Unsupported image format/`).
+     - Note: Backend `POST /api/erp/customers` (`server/erpRoutes.ts:996-1005`) validates URL scheme (`https://`) and `photoStoragePath` prefix (`customers/`), not file MIME bytes directly (because no binary upload reaches it).
+
+3) OVERSIZED FILE REJECTION
+   - Verdict  : **PASS (5 MB Photo Cap & 10 MB Document / 3.5 MB Archive Caps)**
+   - Location : `/frontend/utils/customerValidation.ts:194-200`, `/server/erpRoutes.ts:5802-5804`, `/server/phase03Routes.ts:1528-1530`
+   - Test Out : `tests/customer_crm_sync.test.ts:278-283` rejects 5.5 MB (`exceeds the 5 MB maximum limit`) and 0 B (`empty or unreadable`) -> `ok 4`; `tests/phase12_document_storage.test.ts:304-341` rejects `>3.5 MB` archives & `>900 KB` batch docs (`ok 11`, `ok 12`).
+
+4) UNAUTHORIZED DOWNLOAD REJECTION
+   - Verdict  : **PARTIAL / FAIL**
+   - Location : `/server/erpRoutes.ts:5886-5915` (`PASS`), `/server/erpRoutes.ts:8075-8082` (**FAIL — missing `requireAuth`**), `/frontend/services/customerPhotoStorage.ts:71` (**FAIL — `getDownloadURL()`**)
+   - Test Out : `npx tsx --test tests/phase2_phase3_sl15_30_remediation.test.ts` -> `ok 3` (`tests/phase2_phase3_sl15_30_remediation.test.ts:729-769`) confirms `GET /api/erp/documents/:fileUuid/download` rejects cross-customer access (`403`) and Staff access to orphaned documents (`403`).
+     **HOWEVER**, `/api/erp/storage/files` (`server/erpRoutes.ts:8075`) has NO `requireAuth` (`tests/erp.test.ts:1659-1660` sends an unauthenticated `fetch` and asserts `503` instead of `401`), and `customerPhotoStorage.ts:71` uses `getDownloadURL()`, which creates bearerless token URLs if Storage writes are permitted.
+
+5) AUTHORIZED DOWNLOAD SUCCESS
+   - Verdict  : **FAIL (Storage Binary Downloads Disabled by Code) / NOT VERIFIED (Live Bucket)**
+   - Location : `/server/erpRoutes.ts:5903-5914, 8075-8091`, `/frontend/services/storageService.ts:101-119`
+   - Evidence : Every backend Storage/proxy/document download endpoint returns `503 STORAGE_NOT_ENABLED`, and `storageService.ts:118` throws `STORAGE_NOT_ENABLED`. (Non-Storage generated PDFs/encrypted backups such as `/api/appointments/:id/slip.pdf` and `/api/v1/reports/archives/:code/download` succeed in memory: `tests/phase12_document_storage.test.ts` `ok 14`.)
+
+6) SESSION EXPIRY REJECTION
+   - Verdict  : **PASS**
+   - Location : `/server/app.ts:803-985` (`evaluateSessionToken`), `/server/app.ts:1096-1216` (`requireAuth`)
+   - Test Out : `npx tsx --test tests/security.test.ts` -> `ok 12 - 13-14. Session expiration and Logout invalidation` (`tests/security.test.ts:520-554`: active `/api/auth/me` -> `200`; post-logout `/api/auth/me` -> `401`; short-TTL expired session -> `401`). Also `tests/phase2_phase3_sl15_30_remediation.test.ts` `ok 13` (Wave 4/SL-29 genuine `401` expiry dispatch) & `ok 16` (`16/16` passed).
+
+7) STORAGE UNAVAILABLE FALLBACK
+   - Verdict  : **FAIL**
+   - Location : `/frontend/services/firebase.ts:76`, `/frontend/services/customerPhotoStorage.ts:51-101`, `/frontend/pages/erp/CustomersCrmPage.tsx:951, 1075-1088`, `/server/erpRoutes.ts:999-1004, 1303-1305, 1375`
+   - Evidence :
+     - While `tests/erp.test.ts:1639-1681` (`ok 9`) tests that backend `/api/erp/storage/upload` returns `503 STORAGE_NOT_ENABLED` without disk writes and `POST /api/erp/customers` accepts HTTPS URLs, the actual frontend registration flow in `CustomersCrmPage.tsx:951` calls `uploadCustomerPhotoToStorage()`.
+     - Because `ENABLE_FIREBASE_STORAGE = true` (`firebase.ts:76`) and `storage` is initialized (`firebase.ts:231`), `customerPhotoStorage.ts:51` enters the Client SDK branch (`uploadBytesResumable`) with **no `try/catch`**, so `storage/unauthorized` throws directly to `CustomersCrmPage.tsx:1075`, aborting registration!
+     - Furthermore, even if the local Base64 fallback (`customerPhotoStorage.ts:86-100`) executed, it emits `photoStoragePath: 'local_fallback/...'` and `photoDownloadURL: 'data:image/jpeg;base64,...'`, BOTH of which are rejected with **HTTP 422** by `POST /api/erp/customers` (`server/erpRoutes.ts:999-1004`) and `PUT /api/erp/customers/:customerId` (`:1303-1305, 1375`).
+     - Similarly, `PayrollEmployeesPage.tsx:201` calls `uploadImageAssetToFirebaseStorage()`, which unconditionally throws `STORAGE_NOT_ENABLED` (`storageService.ts:84`) and fails employee creation with a photo.
+
+8) RETRY WITHOUT DUPLICATE CUSTOMER RECORDS
+   - Verdict  : **PASS (Backend Serialization, Idempotency & Duplicate Check)**
+   - Location : `/server/erpRoutes.ts:1023-1062, 1232-1244`, `/frontend/services/securityApi.ts:247, 273`, `/frontend/pages/erp/CustomersCrmPage.tsx:1076-1081`
+   - Evidence : `POST /api/erp/customers` executes inside `executeIdempotentMutation` (`erpRoutes.ts:1023-1029`, fed by `Idempotency-Key` in `securityApi.ts:273`) and checks duplicate mobile and encrypted Aadhaar inside the lock (`409` on duplicate at `:1045-1050`; `200` on idempotent replay at `:1232-1234`), rolling back `erp.customers` and `docSequence` on error (`:1236-1245`). Verified by `tests/customer_crm_sync.test.ts` `ok 5`, `ok 9` and `tests/erp.test.ts` `ok 1`, `ok 16`.
+
+
+================================================================================
+SECTION 6: PRODUCTION STATUS
+================================================================================
+
+Verdict: **CHANGES ARE LOCAL ONLY / LIVE PRODUCTION DEPLOYMENT IS NOT VERIFIED / NOT PRODUCTION READY**
+
+1. Local Forensic Artifacts vs Backup Snapshot:
+   - No `.git` directory exists (`git status` returned `fatal: not a git repository`).
+   - Workspace backups at `.backups/20261208T141530Z/frontend/services/` show local edits made after that snapshot:
+     - `frontend/services/customerPhotoStorage.ts` was changed from throwing `STORAGE_NOT_ENABLED` to importing and calling `uploadBytesResumable`, `getDownloadURL`, and `deleteObject` from `firebase/storage`, plus adding the incompatible `local_fallback/` Base64 branch.
+     - `frontend/services/firebase.ts` currently has `ENABLE_FIREBASE_STORAGE = true` and `getStorage(...)` initialized.
+     - Compiled serverless handler `/api/_serverHandler.cjs:38766, 39242` still contains `var ENABLE_FIREBASE_STORAGE = false; if (!ENABLE_FIREBASE_STORAGE) return null;`.
+
+2. Critical Project Configuration Mismatch in Workspace:
+   - `/.firebaserc:3`                        : `"default": "appmuncomputerorg"`
+   - `/frontend/services/firebase.ts:73`     : `export const TARGET_FIREBASE_PROJECT_ID = 'appmuncomputerorg';`
+   - `/firebase-applet-config.json:2,6,7`    : `"projectId": "gen-lang-client-0745135870"`,
+                                               `"storageBucket": "gen-lang-client-0745135870.firebasestorage.app"`,
+                                               `"firestoreDatabaseId": "ai-studio-businessmanageme-1949146d-a27f-4471-9f07-1c64a0fe4eb4"`
+   - `/vercel.json:7`                        : bundles `{api/_serverHandler.cjs,firebase-applet-config.json}`.
+   - Because `VITE_FIREBASE_*` env vars are unset locally, `frontend/services/firebase.ts:109-146` resolves client SDK config (and Storage bucket) to `gen-lang-client-0745135870.firebasestorage.app` instead of `appmuncomputerorg.firebasestorage.app`! (`/server/app.ts:1407-1410` explicitly warns on frontend/backend project mismatch when unaligned.)
+
+3. Live Production State (`appmuncomputerorg` / Vercel):
+   - **NOT VERIFIED** — All production env vars (`FIREBASE_SERVICE_ACCOUNT_JSON`, `FIREBASE_PROJECT_ID`, `FIREBASE_STORAGE_BUCKET`, `VERCEL_*`, `BACKUP_GCS_BUCKET`) are `UNSET`, and no production network/console inspection was performed (strictly read-only).
+   - Build & TypeScript lint pass locally (`npm run lint` / `tsc --noEmit` -> 0 errors; `npm run build` -> succeeded; `npx eslint firestore.rules` -> 0 errors), **which does NOT prove Production Readiness** because:
+     (a) `npm test` fails 1 of 147 subtests (`package-lock.json` missing at `tests/sl01_05_wave1_remediation.test.ts:157`),
+     (b) backend and frontend have contradictory `ENABLE_FIREBASE_STORAGE` states (`false` vs `true`),
+     (c) `storage.rules` global deny breaks active Client SDK uploads and the fallback causes HTTP 422,
+     (d) `/api/erp/storage/files` omits `requireAuth`,
+     (e) `sanitizePublicCustomer` strips legacy Base64 photos from backend API responses.
+
+
+================================================================================
+SECTION 7: COMPLETE EVIDENCE SUMMARY TABLE
+================================================================================
+
+| # | Audit Area / Check | Verdict | Exact File Path & Function / Route | Line Numbers | Observed Evidence / Test Result |
+|---|-------------------|---------|-----------------------------------|--------------|--------------------------------|
+| 1 | Session Auth (`requireAuth`) 401/Expiry/Revocation | PASS | `/server/app.ts` (`evaluateSessionToken`, `resolveSessionFromRequest`, `requireAuth`) | 803-985, 987-1056, 1096-1216 | `tests/security.test.ts` `ok 12` (401 after logout & TTL expiry); `tests/phase2_phase3_sl15_30_remediation.test.ts` `ok 13, 16` |
+| 2 | Role Authorization (RBAC 403) on Storage/Doc/Backup Routes | PASS | `/server/erpRoutes.ts` (`checkPerm`), `/server/phase03Routes.ts`, `/server/phase08/phase08Routes.ts`, `/server/backup/backupRoutes.ts`, `/server/reports/reportRoutes.ts` | `erpRoutes.ts:306-330, 5717-5915, 7989-8047`; `phase08Routes.ts:165-190`; `backupRoutes.ts:34-61`; `reportRoutes.ts:97-118` | `tests/phase2_phase3_sl15_30_remediation.test.ts` `ok 3, 4` (403 on cross-app/orphan/unassigned); `tests/phase12_document_storage.test.ts` `ok 14` |
+| 3 | Unauthenticated Route Check (`USE /api/erp/storage/files`) | FAIL | `/server/erpRoutes.ts` (`app.use('/api/erp/storage/files', ...)`) | 8075-8082 | Missing `requireAuth`; `tests/erp.test.ts:1659-1660` sends unauth `fetch` & gets `503`, not `401` |
+| 4 | Alternative Bypass (Client SDK vs Backend Session) | FAIL | `/frontend/services/customerPhotoStorage.ts`, `/frontend/services/firebase.ts`, `/frontend/services/firebaseSessionBridge.ts` | `customerPhotoStorage.ts:6, 51-84, 103-113`; `firebase.ts:76, 231`; `firebaseSessionBridge.ts:59-85` | Browser calls `uploadBytesResumable()`/`getDownloadURL()`/`deleteObject()` directly; Firebase session bridge disabled (`410`) |
+| 5 | Backend Admin SDK Active Upload Claim | FAIL | `/server/firebaseAdminDb.ts` (`ENABLE_FIREBASE_STORAGE`, `getFirebaseAdminStorage`), `/api/_serverHandler.cjs` | `firebaseAdminDb.ts:30, 561-562, 707-710`; `_serverHandler.cjs:38766, 39242` | `ENABLE_FIREBASE_STORAGE = false`; `storageInstance = null`; all server storage routes return `503 STORAGE_NOT_ENABLED` |
+| 6 | Client SDK `uploadBytesResumable()` & `getDownloadURL()` Removal Claim | FAIL | `/frontend/services/customerPhotoStorage.ts` (`uploadCustomerPhotoToStorage`, `deleteCustomerPhotoFromStorage`) | 6, 56, 71, 108 | Still imports & invokes `uploadBytesResumable`, `getDownloadURL`, and `deleteObject`; mints public token URLs if Storage allows writes |
+| 7 | `/storage.rules` Global Deny Compatibility | FAIL | `/storage.rules`, `/DRAFT_storage.rules`, `/frontend/services/firebase.ts`, `/frontend/services/customerPhotoStorage.ts` | `storage.rules:13-15`; `firebase.ts:76`; `customerPhotoStorage.ts:51-84` | `allow read, write: if false;` (SHA-256 `815f149...`) conflicts with Client SDK upload (`ENABLE_FIREBASE_STORAGE = true`) |
+| 8 | Live Console `storage.rules` in `appmuncomputerorg` | NOT VERIFIED | N/A (Firebase Console / live bucket) | N/A | Read-only sandbox has no live GCP/Firebase credentials (`FIREBASE_SERVICE_ACCOUNT_JSON` unset) |
+| 9 | Legacy Base64 Photo Compatibility | FAIL (Backend) / PASS (Frontend) | `/server/erpStore.ts` (`sanitizePublicCustomer`), `/server/erpRoutes.ts` (`isSafeRemoteHttpsUrl`), `/server/firebaseAdminDb.ts`, `/frontend/utils/customerValidation.ts` | `erpStore.ts:626-635`; `erpRoutes.ts:134-140, 704-705, 1002, 1303, 1990-1991`; `firebaseAdminDb.ts:2358-2360`; `customerValidation.ts:226-228` | Hydration keeps Base64 in RAM, BUT `sanitizePublicCustomer` strips `data:` URLs to `undefined` on GET and `PUT` rejects `data:` with `422` |
+| 10 | Live Customer Counts & 100% Data Preservation | NOT VERIFIED | N/A (Live Firestore `appmuncomputerorg`) | N/A | No historical baseline snapshot/checksum and no live Firestore access in read-only sandbox |
+| 11 | MIME Type & Size Validation | PASS | `/frontend/utils/customerValidation.ts` (`validateCustomerPhotoFile`), `/server/erpRoutes.ts`, `/server/phase03Routes.ts` | `customerValidation.ts:194-219`; `erpRoutes.ts:5743-5804`; `phase03Routes.ts:1520-1530` | `tests/customer_crm_sync.test.ts` `ok 4` (5.5 MB, 0 B, GIF, PDF rejected); `tests/phase12_document_storage.test.ts` `ok 11, 12` |
+| 12 | Storage Unavailable Fallback During Registration | FAIL | `/frontend/services/customerPhotoStorage.ts`, `/frontend/pages/erp/CustomersCrmPage.tsx`, `/frontend/services/storageService.ts`, `/server/erpRoutes.ts` | `customerPhotoStorage.ts:51-100`; `CustomersCrmPage.tsx:951, 1075-1088`; `storageService.ts:84`; `erpRoutes.ts:999-1004, 1303, 1375` | No `try/catch` around `uploadBytesResumable`; fallback `local_fallback/...` & `data:` rejected `422` by backend; `storageService.ts` throws `503` |
+| 13 | Retry Without Duplicate Customer Records | PASS | `/server/erpRoutes.ts` (`POST /api/erp/customers`), `/frontend/services/securityApi.ts` | `erpRoutes.ts:1023-1062, 1232-1244`; `securityApi.ts:247, 273` | Serialized lock + `executeIdempotentMutation` + dup mobile/Aadhaar `409`; `tests/customer_crm_sync.test.ts` `ok 5, 9`; `tests/erp.test.ts` `ok 1` |
+| 14 | Local Config Alignment & Production Status | FAIL / NOT VERIFIED | `/.firebaserc`, `/firebase-applet-config.json`, `/frontend/services/firebase.ts`, `/vercel.json` | `.firebaserc:3`; `firebase-applet-config.json:2,6,7`; `firebase.ts:73, 109-146`; `vercel.json:7` | Config targets `gen-lang-client-0745135870` instead of `appmuncomputerorg`; `npm test` 146/147 (`package-lock.json` missing); live prod `NOT VERIFIED` |
+
+================================================================================
+RAW READ-ONLY COMMAND VERIFICATION LOG
+================================================================================
+- `compile_applet` (Vite + serverless build + CJS/ESM smoke) : EXITED 0 (PASS)
+- `lint_applet` (`tsc --noEmit`)                             : EXITED 0 (PASS)
+- `npx eslint firestore.rules`                               : EXITED 0 (PASS)
+- `npm test`                                                 : EXITED 1 (146/147 PASS, 1 FAIL:
+  `SL-02 & SL-03` at `tests/sl01_05_wave1_remediation.test.ts:157` -> `'package-lock.json must exist'`)
+- `npx tsx --test tests/customer_crm_sync.test.ts tests/phase12_document_storage.test.ts tests/phase8_1_security_hardening.test.ts` : 18/18 PASS
+- `npx tsx --test tests/phase2_phase3_sl15_30_remediation.test.ts` : 16/16 PASS
+- `npx tsx --test tests/erp.test.ts`                         : 16/16 PASS
+- `npx tsx --test tests/security.test.ts tests/pvc_card_and_service_persistence.test.ts` : 25/25 PASS
+- `which firebase java`                                      : `/usr/local/bin/firebase` present; `java` missing (Storage emulator unusable)
+- `git status`                                               : `fatal: not a git repository`
+
+FINAL CONCLUSION:
+DO NOT ACCEPT `/MUN-COMPUTER-FIREBASE-STORAGE-SECURITY-REPAIR-REPORT.txt` AS PASS.
+The system exhibits an unresolved split-brain between a disabled backend Storage layer
+(`ENABLE_FIREBASE_STORAGE = false`, returning `503 STORAGE_NOT_ENABLED`) and an active
+frontend Client SDK photo uploader (`ENABLE_FIREBASE_STORAGE = true`, calling
+`uploadBytesResumable()` + `getDownloadURL()`), blocked by global-deny `storage.rules`,
+with an unauthenticated stub route (`USE /api/erp/storage/files`), a broken local fallback
+rejected `422` by the backend, backend stripping of legacy Base64 customer photos in API
+responses, and a workspace `firebase-applet-config.json` mismatch against `appmuncomputerorg`.
+
+END OF AUDIT REPORT

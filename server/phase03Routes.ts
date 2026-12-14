@@ -1,0 +1,1958 @@
+import { Express, Request, Response } from 'express';
+import crypto from 'node:crypto';
+import { SecurityStore } from './securityStore.js';
+import { Phase03Store } from './phase03Store.js';
+import type { ErpStore } from './erpStore.js';
+import { ServerUser } from './types.js';
+import { DocumentType, LanguageCode, NotificationTemplateItem } from './phase03Types.js';
+import { decryptSensitiveField, generateNumericOtp, sanitizeText, sha256 } from './crypto.js';
+import { sanitizePaymentQrImageUrl } from '../shared/paymentQr.js';
+import {
+  cleanFast2SmsApiKey,
+  sendFast2SmsOtp,
+  verifyFast2SmsApiKey,
+} from './fast2smsService.js';
+import {
+  cleanFast2SmsTemplateId,
+  FAST2SMS_TEMPLATE_PURPOSES,
+  Fast2SmsTemplatePurpose,
+  getDefaultFast2SmsGatewayConfig,
+  resolveFast2SmsEnvDefaultTemplateId,
+} from './smsDefaults.js';
+import {
+  FirestorePersistenceError,
+  hydratePhase03IntegrationsFromFirebase,
+  logSafeFirestoreSyncError,
+  markPhase03IntegrationsFresh,
+} from './firebaseAdminDb.js';
+import {
+  commitRecordRevision,
+  executeIdempotentMutation,
+  hasContextDurableOrUncertainWrites,
+  operationContextStorage,
+} from './firestoreRepo.js';
+
+interface AuthedRequest extends Request {
+  authUser?: ServerUser;
+}
+
+function apiOk(res: Response, data: unknown, message = 'OK', status = 200) {
+  return res.status(status).json({
+    success: true,
+    message,
+    data,
+    meta: { timestamp: new Date().toISOString() },
+  });
+}
+
+function apiFail(
+  res: Response,
+  message: string,
+  status = 400,
+  errors?: Record<string, string[]>
+) {
+  return res.status(status).json({
+    success: false,
+    message,
+    data: null,
+    meta: { timestamp: new Date().toISOString() },
+    ...(errors ? { errors } : {}),
+  });
+}
+
+export function registerPhase03Routes(
+  app: Express,
+  securityStore: SecurityStore,
+  p3: Phase03Store,
+  requireAuth: (req: AuthedRequest, res: Response, next: () => void) => void,
+  persistSecurityState?: () => void,
+  erpStore?: ErpStore
+) {
+  const logUnauthorized = (user: ServerUser, req: Request) => {
+    securityStore.addSecurityLog({
+      actorUserId: user.userId,
+      eventType: 'UNAUTHORIZED_ACCESS',
+      result: 'BLOCKED',
+      ipAddress: req.socket?.remoteAddress || '127.0.0.1',
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary: `Blocked unauthorized (${user.role}) Master Settings action: ${req.method} ${req.path}`,
+    });
+  };
+
+  const requireAdmin = (req: AuthedRequest, res: Response, next: () => void) => {
+    const user = req.authUser;
+    if (!user || !securityStore.hasPermission(user, 'settings', 'EDIT')) {
+      if (user) logUnauthorized(user, req);
+      return apiFail(res, 'Forbidden: Missing settings.EDIT permission.', 403);
+    }
+    return next();
+  };
+
+  const requireMasterAdmin = (req: AuthedRequest, res: Response, next: () => void) => {
+    const user = req.authUser;
+    if (!user || !securityStore.isMasterAdminUser(user)) {
+      if (user) logUnauthorized(user, req);
+      return apiFail(res, 'Forbidden: Only Master Admin is authorized for this configuration.', 403);
+    }
+    return next();
+  };
+
+  const requireProposalApprove = (req: AuthedRequest, res: Response, next: () => void) => {
+    const user = req.authUser;
+    if (!user || !securityStore.hasPermission(user, 'settings_proposal', 'APPROVE')) {
+      if (user) logUnauthorized(user, req);
+      return apiFail(res, 'Forbidden: Missing settings_proposal.APPROVE permission.', 403);
+    }
+    return next();
+  };
+
+  const requireDailyCashApprove = (req: AuthedRequest, res: Response, next: () => void) => {
+    const user = req.authUser;
+    if (!user || !securityStore.hasPermission(user, 'daily_cash', 'APPROVE')) {
+      if (user) logUnauthorized(user, req);
+      return apiFail(res, 'Forbidden: Missing daily_cash.APPROVE permission.', 403);
+    }
+    return next();
+  };
+
+  // ==========================================================================
+  // 1. MASTER SETTINGS OVERVIEW & USER LANGUAGE PREFERENCE
+  // ==========================================================================
+  app.get('/api/master-settings/overview', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    if (!['ADMIN', 'MANAGER', 'STAFF'].includes(user.role)) {
+      return apiFail(res, 'Forbidden: Master settings access requires an authorized ERP role.', 403);
+    }
+    const userLang = p3.userLanguagePrefs.get(user.userId) ?? p3.globalConfig.defaultLanguage;
+    const hasSettingsView = securityStore.hasPermission(user, 'settings', 'VIEW');
+
+    return apiOk(res, {
+      companyProfile: p3.companyProfile,
+      globalConfig: p3.globalConfig,
+      userLanguage: userLang,
+      appearanceTheme: p3.appearanceTheme,
+      securityPolicy: p3.securityPolicy,
+      printSettings: p3.printSettings,
+      documentTemplates: p3.documentTemplates,
+      paymentQrSettings: p3.paymentQrSettings,
+      notificationTemplates: p3.notificationTemplates,
+      branches: p3.branches,
+      counters: user.status === 'ACTIVE'
+        ? (hasSettingsView ? p3.counters : p3.counters.filter((c) => c.assignedUserId === user.userId))
+        : [],
+      customerPrivacy: p3.customerPrivacy,
+      dashboardPreferences: Object.prototype.hasOwnProperty.call(p3.dashboardPreferences, user.role)
+        ? p3.dashboardPreferences[user.role as 'ADMIN' | 'MANAGER' | 'STAFF']
+        : p3.dashboardPreferences.STAFF,
+      reportSettings: p3.reportSettings,
+      maintenanceSettings: p3.maintenanceSettings,
+      documentCounters: p3.docSequence.getCountersSnapshot(p3.globalConfig.prefixes),
+      pendingProposalsCount: p3.settingsProposals.filter((p) => p.approvalStatus === 'Pending').length,
+    });
+  });
+
+  app.put('/api/master-settings/user-language', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const lang = String(req.body?.language ?? 'en') as LanguageCode;
+    if (!['en', 'bn', 'hi'].includes(lang)) {
+      return apiFail(res, 'Unsupported language code.', 422);
+    }
+    p3.userLanguagePrefs.set(user.userId, lang);
+    return apiOk(res, { language: lang }, 'Language preference saved.');
+  });
+
+  // ==========================================================================
+  // 2. COMPANY PROFILE (MASTER ADMIN ONLY)
+  // ==========================================================================
+  app.put(
+    '/api/master-settings/company-profile',
+    requireAuth,
+    requireMasterAdmin,
+    (req: AuthedRequest, res) => {
+      const actor = req.authUser!;
+      const body = req.body ?? {};
+      if (!body.companyName || !body.addressLine || !body.pinCode || !body.mobile) {
+        return apiFail(res, 'Company name, address, PIN, and mobile are required.', 422);
+      }
+
+      const isSafeCompanyAssetUrl = (val: unknown): val is string => {
+        if (typeof val !== 'string') return false;
+        const trimmed = val.trim();
+        if (!trimmed) return true;
+        if (trimmed.length > 500000 || /[\0\r\n<>]/.test(trimmed)) return false;
+        if (
+          trimmed.startsWith('/assets/') &&
+          !trimmed.includes('..') &&
+          !trimmed.includes('\\') &&
+          !/%2e|%2f|%5c/i.test(trimmed)
+        ) {
+          return true;
+        }
+        if (/^https:\/\/[^\s"'<>]+$/i.test(trimmed)) return true;
+        if (/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) return true;
+        return false;
+      };
+      for (const [field, val] of [
+        ['logoUrl', body.logoUrl],
+        ['signatureUrl', body.signatureUrl],
+        ['stampUrl', body.stampUrl],
+      ] as const) {
+        if (val !== undefined && !isSafeCompanyAssetUrl(val)) {
+          return apiFail(
+            res,
+            `Invalid ${field}: only /assets/... paths (without traversal), https:// URLs, or PNG/JPEG/WEBP image data URIs are permitted.`,
+            422
+          );
+        }
+      }
+
+      const prevName = p3.companyProfile.companyName;
+      p3.companyProfile = {
+        ...p3.companyProfile,
+        companyName: sanitizeText(String(body.companyName)),
+        addressLine: sanitizeText(String(body.addressLine)),
+        postOffice: sanitizeText(String(body.postOffice || p3.companyProfile.postOffice)),
+        policeStation: sanitizeText(String(body.policeStation || p3.companyProfile.policeStation)),
+        district: sanitizeText(String(body.district || p3.companyProfile.district)),
+        stateName: sanitizeText(String(body.stateName || p3.companyProfile.stateName)),
+        countryName: sanitizeText(String(body.countryName || p3.companyProfile.countryName)),
+        pinCode: sanitizeText(String(body.pinCode)),
+        mobile: sanitizeText(String(body.mobile)),
+        whatsapp: sanitizeText(String(body.whatsapp || body.mobile)),
+        email: sanitizeText(String(body.email || p3.companyProfile.email)),
+        website: sanitizeText(String(body.website ?? '')),
+        gstNumber: sanitizeText(String(body.gstNumber ?? '')),
+        panNumber: sanitizeText(String(body.panNumber ?? '')),
+        upiId: sanitizeText(String(body.upiId ?? '')),
+        bankDetails: sanitizeText(String(body.bankDetails ?? '')),
+        logoUrl:
+          typeof body.logoUrl === 'string' && body.logoUrl.trim()
+            ? body.logoUrl.trim()
+            : p3.companyProfile.logoUrl,
+        signatureUrl:
+          typeof body.signatureUrl === 'string'
+            ? body.signatureUrl.trim()
+            : p3.companyProfile.signatureUrl,
+        stampUrl:
+          typeof body.stampUrl === 'string' ? body.stampUrl.trim() : p3.companyProfile.stampUrl,
+        updatedAt: new Date().toISOString(),
+      };
+
+      p3.addHistory({
+        settingModule: 'Company Profile',
+        settingName: 'Company Profile Details',
+        oldValue: prevName,
+        newValue: `${p3.companyProfile.companyName} (${p3.companyProfile.pinCode})`,
+        changeReason: sanitizeText(String(body.changeReason || 'Admin profile update')),
+        changedBy: actor.userId,
+        approvedBy: actor.userId,
+      });
+
+      return apiOk(res, p3.companyProfile, 'Company Profile saved.');
+    }
+  );
+
+  // ==========================================================================
+  // 3. SERVICE RATE MANAGEMENT (PROFIT FORMULA, VERSIONING, SNAPSHOTS)
+  // ==========================================================================
+  app.get('/api/service-rates', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    if (!['ADMIN', 'MANAGER', 'STAFF'].includes(user.role)) {
+      return apiFail(res, 'Forbidden: Service rate access requires an authorized ERP role.', 403);
+    }
+    return apiOk(res, {
+      rates: p3.serviceRates,
+      completedSnapshots: p3.completedRateSnapshots,
+    });
+  });
+
+  app.post(
+    '/api/service-rates',
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      const actor = req.authUser!;
+      const { serviceCode, serviceName, category, customerCharge, serviceCost, effectiveDate, changeReason } =
+        req.body ?? {};
+      const charge = Number(customerCharge);
+      const cost = Number(serviceCost);
+
+      if (!serviceCode || !serviceName || Number.isNaN(charge) || Number.isNaN(cost) || charge < 0 || cost < 0) {
+        return apiFail(res, 'Valid service code, name, charge, and cost are required.', 422);
+      }
+
+      const profit = charge - cost;
+      const now = new Date().toISOString();
+      const existing = p3.serviceRates.find(
+        (r) => r.serviceCode.toUpperCase() === String(serviceCode).trim().toUpperCase()
+      );
+
+      if (existing) {
+        const nextVer = existing.currentVersion + 1;
+        const oldCharge = existing.customerCharge;
+        existing.customerCharge = charge;
+        existing.serviceCost = cost;
+        existing.profitAmount = profit;
+        existing.currentVersion = nextVer;
+        existing.effectiveDate = String(effectiveDate || now.slice(0, 10));
+        existing.versions.unshift({
+          versionNo: nextVer,
+          customerCharge: charge,
+          serviceCost: cost,
+          profitAmount: profit,
+          effectiveDate: existing.effectiveDate,
+          changeReason: sanitizeText(String(changeReason || 'Admin rate revision')),
+          approvalStatus: 'Approved',
+          proposedBy: actor.userId,
+          approvedBy: actor.userId,
+          createdAt: now,
+        });
+
+        p3.addHistory({
+          settingModule: 'Service Rate Management',
+          settingName: `${existing.serviceCode} Rate v${nextVer}`,
+          oldValue: `₹${oldCharge}`,
+          newValue: `Charge ₹${charge} - Cost ₹${cost} = Profit ₹${profit}`,
+          changeReason: sanitizeText(String(changeReason || 'Rate updated')),
+          changedBy: actor.userId,
+          approvedBy: actor.userId,
+        });
+        return apiOk(res, existing, `Updated ${existing.serviceCode} to v${nextVer}.`);
+      }
+
+      const newRate = {
+        id: p3.nextRateNumericId(),
+        serviceCode: sanitizeText(String(serviceCode).toUpperCase()),
+        serviceName: sanitizeText(String(serviceName)),
+        category: sanitizeText(String(category || 'General Service')),
+        customerCharge: charge,
+        serviceCost: cost,
+        profitAmount: profit,
+        currentVersion: 1,
+        effectiveDate: String(effectiveDate || now.slice(0, 10)),
+        status: 'active' as const,
+        versions: [
+          {
+            versionNo: 1,
+            customerCharge: charge,
+            serviceCost: cost,
+            profitAmount: profit,
+            effectiveDate: String(effectiveDate || now.slice(0, 10)),
+            changeReason: sanitizeText(String(changeReason || 'Initial rate creation')),
+            approvalStatus: 'Approved' as const,
+            proposedBy: actor.userId,
+            approvedBy: actor.userId,
+            createdAt: now,
+          },
+        ],
+      };
+      p3.serviceRates.unshift(newRate);
+      return apiOk(res, newRate, `Created service rate ${newRate.serviceCode}.`, 201);
+    }
+  );
+
+  // ==========================================================================
+  // 4. GLOBAL CONFIGURATION & FINANCIAL-YEAR DOCUMENT SEQUENCES
+  // ==========================================================================
+  app.put(
+    '/api/master-settings/global-config',
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      const actor = req.authUser!;
+      const body = req.body ?? {};
+      const oldSummary = `${p3.globalConfig.defaultLanguage} / ${p3.globalConfig.prefixes.RECEIPT}`;
+      const rawMaxDiscount = body.maxDiscountPercent;
+      const nextMaxDiscountPercent =
+        rawMaxDiscount !== undefined && Number.isFinite(Number(rawMaxDiscount))
+          ? Math.max(0, Math.min(100, Math.round(Number(rawMaxDiscount) * 100) / 100))
+          : p3.globalConfig.maxDiscountPercent ?? 100;
+      p3.globalConfig = {
+        ...p3.globalConfig,
+        defaultLanguage: (['en', 'bn', 'hi'].includes(body.defaultLanguage)
+          ? body.defaultLanguage
+          : p3.globalConfig.defaultLanguage) as LanguageCode,
+        maxDiscountPercent: nextMaxDiscountPercent,
+        prefixes: {
+          RECEIPT: sanitizeText(String(body.prefixes?.RECEIPT || 'MCR')).toUpperCase(),
+          INVOICE: sanitizeText(String(body.prefixes?.INVOICE || 'MCI')).toUpperCase(),
+          APPLICATION: sanitizeText(String(body.prefixes?.APPLICATION || 'MCA')).toUpperCase(),
+          APPOINTMENT: sanitizeText(
+            String(body.prefixes?.APPOINTMENT || p3.globalConfig.prefixes.APPOINTMENT || 'MAP')
+          ).toUpperCase(),
+        },
+      };
+      p3.addHistory({
+        settingModule: 'Global Configuration',
+        settingName: 'FY Prefixes & Localization',
+        oldValue: oldSummary,
+        newValue: `${p3.globalConfig.defaultLanguage} / ${p3.globalConfig.prefixes.RECEIPT} / ${p3.globalConfig.prefixes.APPOINTMENT || 'MAP'} / MaxDiscount ${nextMaxDiscountPercent}%`,
+        changeReason: sanitizeText(String(body.changeReason || 'Global config updated')),
+        changedBy: actor.userId,
+        approvedBy: actor.userId,
+      });
+      return apiOk(res, p3.globalConfig, 'Global configuration updated.');
+    }
+  );
+
+  app.post('/api/document-sequences/next', requireAuth, async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const canAllocateSequence =
+      actor.status === 'ACTIVE' &&
+      actor.role !== 'CUSTOMER' &&
+      (securityStore.isMasterAdminUser(actor) ||
+        securityStore.hasPermission(actor, 'applications', 'ADD') ||
+        securityStore.hasPermission(actor, 'receipts', 'ADD') ||
+        securityStore.hasPermission(actor, 'invoices', 'ADD') ||
+        securityStore.hasPermission(actor, 'appointments', 'ADD') ||
+        securityStore.hasPermission(actor, 'settings', 'EDIT'));
+    if (!canAllocateSequence) {
+      logUnauthorized(actor, req);
+      return apiFail(res, 'Forbidden: missing document creation or settings permission to allocate sequences.', 403);
+    }
+    const docType = String(req.body?.docType ?? 'RECEIPT').toUpperCase() as DocumentType;
+    if (!['RECEIPT', 'INVOICE', 'APPLICATION', 'APPOINTMENT'].includes(docType)) {
+      return apiFail(res, 'Invalid document type.', 422);
+    }
+    const prefix =
+      p3.globalConfig.prefixes[docType as 'RECEIPT' | 'INVOICE' | 'APPLICATION' | 'APPOINTMENT'] ||
+      (docType === 'APPOINTMENT' ? 'MAP' : 'DOC');
+    const generatedNumber = await p3.docSequence.allocateNext(docType, prefix);
+    return apiOk(res, {
+      docType,
+      generatedNumber,
+      counters: p3.docSequence.getCountersSnapshot(p3.globalConfig.prefixes),
+    });
+  });
+
+  // ==========================================================================
+  // 5. NOTIFICATIONS, PRINT, DOCUMENT TEMPLATES, PAYMENT & QR
+  // ==========================================================================
+  app.put(
+    '/api/master-settings/notifications',
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      const actor = req.authUser!;
+      if (!Array.isArray(req.body?.templates)) {
+        return apiFail(res, 'Notification templates array is required.', 422);
+      }
+      const allowedEventKeys = new Set<NotificationTemplateItem['eventKey']>([
+        'PAYMENT_RECEIVED',
+        'PAYMENT_PENDING',
+        'APPLICATION_STATUS_UPDATE',
+        'SERVICE_COMPLETED',
+        'SECURE_LOGIN_OTP',
+        'PASSWORD_RESET_OTP',
+        'SERVICE_THANK_YOU',
+        'APPOINTMENT_CONFIRMED',
+        'APPOINTMENT_RESCHEDULED',
+        'APPOINTMENT_CANCELLED',
+      ]);
+      const stripHtml = (val: unknown, maxLen: number) =>
+        sanitizeText(String(val ?? '').replace(/<[^>]*>/g, '')).slice(0, maxLen);
+
+      const sanitizedTemplates: NotificationTemplateItem[] = [];
+      for (const rawTpl of req.body.templates) {
+        if (!rawTpl || typeof rawTpl !== 'object') {
+          return apiFail(res, 'Invalid notification template item.', 422);
+        }
+        const tplObj = rawTpl as Record<string, unknown>;
+        const eventKey = String(tplObj.eventKey ?? '') as NotificationTemplateItem['eventKey'];
+        if (!allowedEventKeys.has(eventKey)) {
+          return apiFail(res, `Unsupported notification eventKey: ${eventKey || '(empty)'}`, 422);
+        }
+        const existing = p3.notificationTemplates.find((x) => x.eventKey === eventKey);
+        sanitizedTemplates.push({
+          eventKey,
+          eventLabel: stripHtml(tplObj.eventLabel ?? existing?.eventLabel ?? eventKey, 120) || eventKey,
+          smsEnabled: Boolean(tplObj.smsEnabled),
+          emailEnabled: Boolean(tplObj.emailEnabled),
+          whatsappEnabled: Boolean(tplObj.whatsappEnabled),
+          dashboardEnabled:
+            typeof tplObj.dashboardEnabled === 'boolean'
+              ? tplObj.dashboardEnabled
+              : (existing?.dashboardEnabled ?? true),
+          subject: stripHtml(tplObj.subject ?? existing?.subject ?? '', 200),
+          body: stripHtml(tplObj.body ?? existing?.body ?? '', 1000),
+        });
+      }
+      p3.notificationTemplates = sanitizedTemplates;
+      p3.addHistory({
+        settingModule: 'Notification Settings',
+        settingName: 'Channels & Templates',
+        oldValue: 'Previous templates',
+        newValue: `${p3.notificationTemplates.length} event templates updated`,
+        changeReason: 'Admin notification template update',
+        changedBy: actor.userId,
+        approvedBy: actor.userId,
+      });
+      persistSecurityState?.();
+      return apiOk(res, p3.notificationTemplates, 'Notification templates saved.');
+    }
+  );
+
+  app.put(
+    '/api/master-settings/print-settings',
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      const actor = req.authUser!;
+      const body = req.body ?? {};
+      p3.printSettings = {
+        paperSize: 'A4',
+        printMode: 'Print Preview then Print',
+        includeLogo: Boolean(body.includeLogo),
+        includeDigitalSignature: Boolean(body.includeDigitalSignature),
+        includeCompanyStamp: Boolean(body.includeCompanyStamp),
+        defaultCopies: Math.max(1, Math.min(10, Number(body.defaultCopies || 1))),
+      };
+      p3.addHistory({
+        settingModule: 'Print Settings',
+        settingName: 'A4 Print Layout',
+        oldValue: 'Updated',
+        newValue: `Copies=${p3.printSettings.defaultCopies}, Logo=${p3.printSettings.includeLogo}`,
+        changeReason: 'Admin print settings update',
+        changedBy: actor.userId,
+        approvedBy: actor.userId,
+      });
+      return apiOk(res, p3.printSettings, 'Print settings updated.');
+    }
+  );
+
+  app.put(
+    '/api/master-settings/document-templates',
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      const actor = req.authUser!;
+      const { docType, designVariant, termsAndConditions, disclaimer, showQr } = req.body ?? {};
+      const target = p3.documentTemplates.find((d) => d.docType === docType);
+      if (!target) return apiFail(res, 'Template not found.', 404);
+
+      const now = new Date().toISOString();
+      target.designVariant = designVariant === 'Detailed Professional' ? 'Detailed Professional' : 'Simple Professional';
+      target.termsAndConditions = sanitizeText(String(termsAndConditions ?? target.termsAndConditions));
+      target.disclaimer = sanitizeText(String(disclaimer ?? target.disclaimer));
+      target.showQr = Boolean(showQr);
+      target.versionNo += 1;
+      target.updatedAt = now;
+      target.snapshots.unshift({
+        versionNo: target.versionNo,
+        designVariant: target.designVariant,
+        termsAndConditions: target.termsAndConditions,
+        disclaimer: target.disclaimer,
+        savedAt: now,
+      });
+
+      p3.addHistory({
+        settingModule: 'Document Templates',
+        settingName: `${docType} Template v${target.versionNo}`,
+        oldValue: `v${target.versionNo - 1}`,
+        newValue: `${target.designVariant} (v${target.versionNo})`,
+        changeReason: 'Template version snapshot saved',
+        changedBy: actor.userId,
+        approvedBy: actor.userId,
+      });
+      return apiOk(res, p3.documentTemplates, `${docType} template v${target.versionNo} saved.`);
+    }
+  );
+
+  app.put(
+    '/api/master-settings/payment-qr',
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      const actor = req.authUser!;
+      const b = req.body ?? {};
+      let nextStaticQrUrl = p3.paymentQrSettings.staticQrPreviewUrl;
+      if (b.staticQrPreviewUrl !== undefined) {
+        if (typeof b.staticQrPreviewUrl !== 'string') {
+          return apiFail(res, 'Invalid staticQrPreviewUrl.', 422);
+        }
+        const trimmedQr = b.staticQrPreviewUrl.trim();
+        if (trimmedQr) {
+          const sanitizedQr = sanitizePaymentQrImageUrl(trimmedQr);
+          if (!sanitizedQr) {
+            return apiFail(
+              res,
+              'Invalid or unsafe staticQrPreviewUrl. Only /assets/... paths, https:// URLs, or PNG/JPEG/WEBP/GIF data URIs are permitted.',
+              422
+            );
+          }
+          nextStaticQrUrl = sanitizedQr;
+        } else {
+          nextStaticQrUrl = '';
+        }
+      }
+      const validSource =
+        b.qrAmountSource === 'TOTAL_FEE' || b.qrAmountSource === 'OPEN_AMOUNT'
+          ? b.qrAmountSource
+          : 'BALANCE_DUE';
+      p3.paymentQrSettings = {
+        ...p3.paymentQrSettings,
+        cashEnabled: Boolean(b.cashEnabled),
+        upiEnabled: Boolean(b.upiEnabled),
+        otherEnabled: Boolean(b.otherEnabled),
+        qrType: b.qrType === 'Dynamic QR' ? 'Dynamic QR' : 'Static QR',
+        qrOnReceipt: Boolean(b.qrOnReceipt),
+        qrOnInvoice: Boolean(b.qrOnInvoice),
+        qrOnAcknowledgement: Boolean(b.qrOnAcknowledgement),
+        manualVerificationRequired: Boolean(b.manualVerificationRequired),
+        upiId: sanitizeText(String(b.upiId ?? '')).slice(0, 120),
+        payeeName: sanitizeText(String(b.payeeName ?? 'MUN COMPUTER')).slice(0, 120) || 'MUN COMPUTER',
+        staticQrPreviewUrl: nextStaticQrUrl,
+        qrAmountSource: validSource,
+        hideQrWhenZeroDue: Boolean(b.hideQrWhenZeroDue),
+      };
+      p3.addHistory({
+        settingModule: 'Payment & QR Settings',
+        settingName: 'Payment Methods & QR',
+        oldValue: 'Updated',
+        newValue: `UPI=${p3.paymentQrSettings.upiEnabled}, AckQR=${p3.paymentQrSettings.qrOnAcknowledgement}, Source=${p3.paymentQrSettings.qrAmountSource}`,
+        changeReason: 'Admin payment settings update',
+        changedBy: actor.userId,
+        approvedBy: actor.userId,
+      });
+      persistSecurityState?.();
+      return apiOk(res, p3.paymentQrSettings, 'Payment & QR settings saved.');
+    }
+  );
+
+  // ==========================================================================
+  // 6. MASTER SETTINGS APPROVAL WORKFLOW (MANAGER -> PROPOSES -> ADMIN REVIEWS)
+  // ==========================================================================
+  app.get('/api/settings-proposals', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    if (
+      !securityStore.hasPermission(user, 'settings_proposal', 'VIEW') &&
+      !securityStore.hasPermission(user, 'settings', 'VIEW')
+    ) {
+      return apiFail(res, 'Forbidden: Missing settings_proposal.VIEW permission.', 403);
+    }
+    const canSeeAll =
+      securityStore.hasPermission(user, 'settings_proposal', 'APPROVE') ||
+      securityStore.hasPermission(user, 'settings', 'EDIT');
+    const list = canSeeAll
+      ? p3.settingsProposals
+      : p3.settingsProposals.filter((p) => p.proposedBy === user.userId);
+    return apiOk(res, list);
+  });
+
+  app.post('/api/settings-proposals', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (!securityStore.hasPermission(actor, 'settings_proposal', 'ADD')) {
+      return apiFail(res, 'Forbidden: Missing settings_proposal.ADD permission.', 403);
+    }
+
+    const { settingModule, settingName, oldValue, proposedValue, changeReason } = req.body ?? {};
+    if (!settingModule || !settingName || !proposedValue || !changeReason) {
+      return apiFail(res, 'Module, setting name, proposed value, and change reason are required.', 422);
+    }
+
+    // Operators without direct settings.EDIT may propose ONLY permitted modules
+    const managerPermitted = [
+      'Service Rate Management',
+      'Notification Settings',
+      'Print Settings',
+      'Customer Settings',
+    ];
+    if (
+      !securityStore.hasPermission(actor, 'settings', 'EDIT') &&
+      !managerPermitted.includes(String(settingModule))
+    ) {
+      return apiFail(
+        res,
+        `Cannot propose changes to restricted module without settings.EDIT permission: ${settingModule}.`,
+        403
+      );
+    }
+
+    const proposal = {
+      id: p3.settingsProposals.length + 1,
+      proposalId: p3.nextProposalCode(),
+      proposedBy: actor.userId,
+      proposedDate: new Date().toISOString(),
+      settingModule: sanitizeText(String(settingModule)),
+      settingName: sanitizeText(String(settingName)),
+      oldValue: oldValue ?? null,
+      proposedValue,
+      changeReason: sanitizeText(String(changeReason)),
+      approvalStatus: 'Pending' as const,
+      reviewedBy: null,
+      approvalDate: null,
+      rejectionReason: null,
+    };
+    p3.settingsProposals.unshift(proposal);
+
+    securityStore.addAuditLog({
+      actorUserId: actor.userId,
+      action: 'PROPOSE_SETTING_CHANGE',
+      targetType: 'settings_proposal',
+      targetId: proposal.proposalId,
+      details: `Proposed change to ${proposal.settingModule} -> ${proposal.settingName}. Live settings remain untouched until Admin approval.`,
+      ipAddress: req.socket?.remoteAddress || '127.0.0.1',
+    });
+
+    return apiOk(
+      res,
+      proposal,
+      `Proposal ${proposal.proposalId} submitted for Admin approval. Live settings remain unchanged.`,
+      201
+    );
+  });
+
+  app.post(
+    '/api/settings-proposals/:id/approve',
+    requireAuth,
+    requireProposalApprove,
+    (req: AuthedRequest, res) => {
+      const actor = req.authUser!;
+      const proposal = p3.settingsProposals.find(
+        (p) => p.proposalId === req.params.id || String(p.id) === req.params.id
+      );
+      if (!proposal) return apiFail(res, 'Proposal not found.', 404);
+      if (proposal.approvalStatus !== 'Pending') {
+        return apiFail(res, `Proposal is already ${proposal.approvalStatus}.`, 400);
+      }
+      if (proposal.proposedBy === actor.userId) {
+        return apiFail(res, 'Proposer cannot approve their own proposal.', 403);
+      }
+
+      const now = new Date().toISOString();
+      const pvObj =
+        proposal.proposedValue && typeof proposal.proposedValue === 'object'
+          ? (proposal.proposedValue as Record<string, unknown>)
+          : null;
+
+      if (proposal.settingModule === 'Service Rate Management') {
+        if (!pvObj) {
+          return apiFail(res, 'Proposed value object is required for Service Rate Management.', 422);
+        }
+        const rate = p3.serviceRates.find((r) => r.serviceCode === pvObj.serviceCode);
+        if (!rate) {
+          return apiFail(res, 'Target service code not found for rate update.', 422);
+        }
+        const charge = Number(pvObj.customerCharge);
+        const cost =
+          pvObj.serviceCost !== undefined ? Number(pvObj.serviceCost) : rate.serviceCost;
+        if (!Number.isFinite(charge) || charge < 0 || !Number.isFinite(cost) || cost < 0) {
+          return apiFail(
+            res,
+            'Customer charge and service cost must be valid non-negative numbers.',
+            422
+          );
+        }
+        rate.customerCharge = charge;
+        rate.serviceCost = cost;
+        rate.profitAmount = charge - cost;
+        rate.currentVersion += 1;
+        rate.effectiveDate = String(pvObj.effectiveDate || now.slice(0, 10));
+        rate.versions.unshift({
+          versionNo: rate.currentVersion,
+          customerCharge: charge,
+          serviceCost: cost,
+          profitAmount: rate.profitAmount,
+          effectiveDate: rate.effectiveDate,
+          changeReason: proposal.changeReason,
+          approvalStatus: 'Approved',
+          proposedBy: proposal.proposedBy,
+          approvedBy: actor.userId,
+          createdAt: now,
+        });
+      } else if (proposal.settingModule === 'Notification Settings') {
+        if (!pvObj) {
+          return apiFail(res, 'Proposed value object is required for Notification Settings.', 422);
+        }
+        const stripHtml = (val: unknown, maxLen: number) =>
+          sanitizeText(String(val ?? '').replace(/<[^>]*>/g, '')).slice(0, maxLen);
+        const targetTpl = p3.notificationTemplates.find((t) => t.eventKey === pvObj.eventKey);
+        if (!targetTpl) {
+          return apiFail(res, 'Unknown notification template eventKey in proposal.', 422);
+        }
+        if (typeof pvObj.smsEnabled === 'boolean') targetTpl.smsEnabled = pvObj.smsEnabled;
+        if (typeof pvObj.emailEnabled === 'boolean') targetTpl.emailEnabled = pvObj.emailEnabled;
+        if (typeof pvObj.whatsappEnabled === 'boolean') targetTpl.whatsappEnabled = pvObj.whatsappEnabled;
+        if (typeof pvObj.dashboardEnabled === 'boolean') targetTpl.dashboardEnabled = pvObj.dashboardEnabled;
+        if (typeof pvObj.subject === 'string') targetTpl.subject = stripHtml(pvObj.subject, 200);
+        if (typeof pvObj.body === 'string') targetTpl.body = stripHtml(pvObj.body, 1000);
+        if (typeof pvObj.eventLabel === 'string' && pvObj.eventLabel.trim()) {
+          targetTpl.eventLabel = stripHtml(pvObj.eventLabel, 120);
+        }
+      } else if (proposal.settingModule === 'Print Settings') {
+        if (!pvObj) {
+          return apiFail(res, 'Proposed value object is required for Print Settings.', 422);
+        }
+        if (pvObj.defaultCopies !== undefined) {
+          const copies = Number(pvObj.defaultCopies);
+          if (!Number.isFinite(copies) || copies < 1 || copies > 10) {
+            return apiFail(res, 'defaultCopies must be between 1 and 10.', 422);
+          }
+          p3.printSettings.defaultCopies = Math.round(copies);
+        }
+        if (typeof pvObj.includeLogo === 'boolean') {
+          p3.printSettings.includeLogo = pvObj.includeLogo;
+        }
+        if (typeof pvObj.includeDigitalSignature === 'boolean') {
+          p3.printSettings.includeDigitalSignature = pvObj.includeDigitalSignature;
+        }
+        if (typeof pvObj.includeCompanyStamp === 'boolean') {
+          p3.printSettings.includeCompanyStamp = pvObj.includeCompanyStamp;
+        }
+      } else if (proposal.settingModule === 'Customer Settings') {
+        if (!pvObj) {
+          return apiFail(res, 'Proposed value object is required for Customer Settings.', 422);
+        }
+        const cur = p3.customerPrivacy;
+        const allowedDeclModes = Array.isArray(pvObj.declarationModes)
+          ? pvObj.declarationModes.filter(
+              (m): m is 'Digital' | 'Printed' => m === 'Digital' || m === 'Printed'
+            )
+          : cur.declarationModes;
+        p3.customerPrivacy = {
+          duplicateCheckMobile:
+            typeof pvObj.duplicateCheckMobile === 'boolean'
+              ? pvObj.duplicateCheckMobile
+              : cur.duplicateCheckMobile,
+          duplicateCheckAadhaar:
+            typeof pvObj.duplicateCheckAadhaar === 'boolean'
+              ? pvObj.duplicateCheckAadhaar
+              : cur.duplicateCheckAadhaar,
+          consentMandatory:
+            typeof pvObj.consentMandatory === 'boolean'
+              ? pvObj.consentMandatory
+              : cur.consentMandatory,
+          maskAadhaarByDefault:
+            typeof pvObj.maskAadhaarByDefault === 'boolean'
+              ? pvObj.maskAadhaarByDefault
+              : cur.maskAadhaarByDefault,
+          dataExportAdminOnly:
+            typeof pvObj.dataExportAdminOnly === 'boolean'
+              ? pvObj.dataExportAdminOnly
+              : cur.dataExportAdminOnly,
+          retentionPolicy:
+            typeof pvObj.retentionPolicy === 'string' && pvObj.retentionPolicy.trim()
+              ? sanitizeText(pvObj.retentionPolicy)
+              : cur.retentionPolicy,
+          declarationModes:
+            allowedDeclModes.length > 0 ? allowedDeclModes : cur.declarationModes,
+          termsEditableByAdmin:
+            typeof pvObj.termsEditableByAdmin === 'string'
+              ? sanitizeText(pvObj.termsEditableByAdmin)
+              : cur.termsEditableByAdmin,
+        };
+      }
+
+      proposal.approvalStatus = 'Approved';
+      proposal.reviewedBy = actor.userId;
+      proposal.approvalDate = now;
+
+      p3.addHistory({
+        settingModule: proposal.settingModule,
+        settingName: proposal.settingName,
+        oldValue: JSON.stringify(proposal.oldValue),
+        newValue: JSON.stringify(proposal.proposedValue),
+        changeReason: proposal.changeReason,
+        changedBy: proposal.proposedBy,
+        approvedBy: actor.userId,
+      });
+
+      securityStore.addAuditLog({
+        actorUserId: actor.userId,
+        action: 'APPROVE_SETTING_PROPOSAL',
+        targetType: 'settings_proposal',
+        targetId: proposal.proposalId,
+        details: `Admin approved ${proposal.proposalId} (${proposal.settingName}) proposed by ${proposal.proposedBy}.`,
+        ipAddress: req.socket?.remoteAddress || '127.0.0.1',
+      });
+      persistSecurityState?.();
+
+      return apiOk(res, proposal, `Proposal ${proposal.proposalId} approved and applied.`);
+    }
+  );
+
+  app.post(
+    '/api/settings-proposals/:id/reject',
+    requireAuth,
+    requireProposalApprove,
+    (req: AuthedRequest, res) => {
+      const actor = req.authUser!;
+      const proposal = p3.settingsProposals.find(
+        (p) => p.proposalId === req.params.id || String(p.id) === req.params.id
+      );
+      if (!proposal) return apiFail(res, 'Proposal not found.', 404);
+      if (proposal.approvalStatus !== 'Pending') {
+        return apiFail(res, `Proposal is already ${proposal.approvalStatus}.`, 400);
+      }
+
+      const reason = sanitizeText(String(req.body?.rejectionReason || ''));
+      if (!reason) {
+        return apiFail(res, 'Rejection reason is required.', 422);
+      }
+
+      proposal.approvalStatus = 'Rejected';
+      proposal.reviewedBy = actor.userId;
+      proposal.approvalDate = new Date().toISOString();
+      proposal.rejectionReason = reason;
+
+      securityStore.addAuditLog({
+        actorUserId: actor.userId,
+        action: 'REJECT_SETTING_PROPOSAL',
+        targetType: 'settings_proposal',
+        targetId: proposal.proposalId,
+        details: `Admin rejected ${proposal.proposalId}: ${reason}`,
+        ipAddress: req.socket?.remoteAddress || '127.0.0.1',
+      });
+
+      return apiOk(res, proposal, `Proposal ${proposal.proposalId} rejected.`);
+    }
+  );
+
+  // ==========================================================================
+  // 7. SETTINGS HISTORY, BACKUP & RESTORE
+  // ==========================================================================
+  app.get('/api/master-settings/history', requireAuth, (req: AuthedRequest, res) => {
+    if (!securityStore.hasPermission(req.authUser!, 'settings', 'VIEW')) {
+      return apiFail(res, 'Forbidden: Missing settings.VIEW permission.', 403);
+    }
+    return apiOk(res, p3.settingsHistory);
+  });
+
+  app.get('/api/backups', requireAuth, requireMasterAdmin, (_req, res) => {
+    const safeBackups = p3.backupLogs.map(({ encryptedPayload: _omit, ...rest }) => rest);
+    return apiOk(res, {
+      backups: safeBackups,
+      lastSuccessfulBackup: p3.lastSuccessfulBackupAt,
+      nextScheduledBackup: p3.nextScheduledBackupNote,
+    });
+  });
+
+  app.post('/api/backups', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const target =
+      req.body?.storageTarget === 'Computer Download'
+        ? 'Computer Download'
+        : 'Hosting Server';
+    const record = p3.createEncryptedBackup(target, actor.userId);
+
+    securityStore.addAuditLog({
+      actorUserId: actor.userId,
+      action: 'CREATE_ENCRYPTED_BACKUP',
+      targetType: 'backup',
+      targetId: record.backupCode,
+      details: `Generated AES-256-GCM encrypted backup (${record.storageTarget}) SHA-256 ${record.checksumSha256.slice(0, 12)}...`,
+      ipAddress: req.socket?.remoteAddress || '127.0.0.1',
+    });
+    persistSecurityState?.();
+
+    const { encryptedPayload: _omit, ...safeRecord } = record;
+    return apiOk(res, safeRecord, `Encrypted backup ${record.backupCode} created.`, 201);
+  });
+
+  app.get('/api/backups/:code/download', requireAuth, requireMasterAdmin, (req, res) => {
+    const record = p3.backupLogs.find((b) => b.backupCode === req.params.code);
+    if (!record || !record.encryptedPayload) {
+      return apiFail(res, 'Backup artifact not found.', 404);
+    }
+    const bundle = JSON.stringify(
+      {
+        backupCode: record.backupCode,
+        encryptionAlgo: record.encryptionAlgo,
+        checksumSha256: record.checksumSha256,
+        createdAt: record.createdAt,
+        payload: record.encryptedPayload,
+      },
+      null,
+      2
+    );
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${record.backupCode}.munbak.json"`
+    );
+    return res.send(bundle);
+  });
+
+  app.post(
+    '/api/backups/:code/restore',
+    requireAuth,
+    requireMasterAdmin,
+    (req: AuthedRequest, res) => {
+      const actor = req.authUser!;
+      const record = p3.backupLogs.find((b) => b.backupCode === req.params.code);
+      if (!record || !record.encryptedPayload) {
+        return apiFail(res, 'Backup artifact not found.', 404);
+      }
+
+      // Integrity verification via SHA-256 checksum before decryption
+      if (sha256(record.encryptedPayload) !== record.checksumSha256) {
+        return apiFail(res, 'Backup integrity verification failed.', 400);
+      }
+
+      const preRestoreSnap = structuredClone(p3.exportSnapshot());
+      try {
+        const decrypted = JSON.parse(decryptSensitiveField(record.encryptedPayload));
+        if (!decrypted || typeof decrypted !== 'object') {
+          throw new Error('Decrypted backup payload is not a valid configuration object.');
+        }
+        if (decrypted.companyProfile) p3.companyProfile = decrypted.companyProfile;
+        if (decrypted.globalConfig) p3.globalConfig = decrypted.globalConfig;
+        if (Array.isArray(decrypted.serviceRates)) p3.serviceRates = decrypted.serviceRates;
+        if (Array.isArray(decrypted.notificationTemplates)) {
+          p3.notificationTemplates = decrypted.notificationTemplates;
+        }
+        if (decrypted.printSettings) p3.printSettings = decrypted.printSettings;
+        if (Array.isArray(decrypted.documentTemplates)) {
+          p3.documentTemplates = decrypted.documentTemplates;
+        }
+        if (decrypted.paymentQrSettings) p3.paymentQrSettings = decrypted.paymentQrSettings;
+        if (decrypted.securityPolicy) p3.securityPolicy = decrypted.securityPolicy;
+        if (Array.isArray(decrypted.branches)) p3.branches = decrypted.branches;
+        if (Array.isArray(decrypted.counters)) p3.counters = decrypted.counters;
+        if (decrypted.customerPrivacy) p3.customerPrivacy = decrypted.customerPrivacy;
+        record.status = 'Restored';
+
+        securityStore.addAuditLog({
+          actorUserId: actor.userId,
+          action: 'RESTORE_ENCRYPTED_BACKUP',
+          targetType: 'backup',
+          targetId: record.backupCode,
+          details: `Verified checksum and restored configuration snapshot ${record.backupCode}.`,
+          ipAddress: req.socket?.remoteAddress || '127.0.0.1',
+        });
+        persistSecurityState?.();
+
+        return apiOk(res, { restored: true, backupCode: record.backupCode }, 'Backup verified and restored.');
+      } catch (err) {
+        p3.hydrateSnapshot(preRestoreSnap);
+        return apiFail(
+          res,
+          err instanceof Error ? `Backup restore rolled back safely: ${err.message}` : 'Backup restore failed and rolled back.',
+          400
+        );
+      }
+    }
+  );
+
+  // ==========================================================================
+  // 8. BRANCHES, COUNTERS & DAILY CASH CLOSING
+  // ==========================================================================
+  app.get('/api/branches', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (actor.status !== 'ACTIVE' || actor.role === 'CUSTOMER') {
+      logUnauthorized(actor, req);
+      return apiFail(res, 'Forbidden: branch configuration is restricted to internal staff.', 403);
+    }
+    return apiOk(res, p3.branches);
+  });
+
+  app.post('/api/branches', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const rawCode = sanitizeText(String(req.body?.branchCode || '')).toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    const name = sanitizeText(String(req.body?.name || '')).slice(0, 120);
+    const address = sanitizeText(String(req.body?.address || '')).slice(0, 240);
+    const pinCode = sanitizeText(String(req.body?.pinCode || '')).slice(0, 12);
+    const status = req.body?.status === 'inactive' ? 'inactive' : 'active';
+    if (!rawCode || !name) {
+      return apiFail(res, 'Branch code and branch name are required.', 422);
+    }
+    if (p3.branches.some((b) => b.branchCode === rawCode)) {
+      return apiFail(res, `Branch code ${rawCode} already exists.`, 409);
+    }
+    const created = {
+      id: p3.branches.reduce((max, b) => Math.max(max, Number(b.id) || 0), 0) + 1,
+      branchCode: rawCode,
+      name,
+      address,
+      pinCode,
+      isDefault: Boolean(req.body?.isDefault),
+      status: status as 'active' | 'inactive',
+    };
+    p3.branches.push(created);
+    try {
+      await commitRecordRevision({
+        req,
+        collection: 'branches',
+        docId: created.branchCode,
+        record: {
+          ...(created as unknown as Record<string, unknown>),
+          recordId: created.branchCode,
+          businessId: created.branchCode,
+          createdByUid: actor.firebaseUid || actor.userId,
+        },
+        actorUserId: actor.userId,
+        requireExpectedIfExisting: false,
+      });
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        p3.branches = p3.branches.filter((b) => b.branchCode !== created.branchCode);
+      }
+      logSafeFirestoreSyncError(`POST /api/branches/${created.branchCode}`, err);
+      if (err instanceof FirestorePersistenceError) {
+        return apiFail(res, err.message, err.statusCode);
+      }
+      return apiFail(res, 'Failed to persist branch to Firestore.', 503);
+    }
+    p3.addHistory({
+      settingModule: 'Branches & Counters',
+      settingName: `Branch ${created.branchCode}`,
+      oldValue: 'None',
+      newValue: `${created.name} (${created.status})`,
+      changeReason: 'Branch created',
+      changedBy: actor.userId,
+      approvedBy: actor.userId,
+    });
+    persistSecurityState?.();
+    return apiOk(res, created, `Branch ${created.branchCode} created.`, 201);
+  });
+
+  app.put('/api/branches/:branchCode', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const branchCode = sanitizeText(String(req.params.branchCode || '')).toUpperCase();
+    const target = p3.branches.find((b) => b.branchCode === branchCode);
+    if (!target) {
+      return apiFail(res, 'Branch not found.', 404);
+    }
+    const prevSnapshot = { ...target };
+    if (req.body?.name !== undefined) {
+      const cleanedName = sanitizeText(String(req.body.name || '')).slice(0, 120);
+      if (!cleanedName) return apiFail(res, 'Branch name cannot be empty.', 422);
+      target.name = cleanedName;
+    }
+    if (req.body?.address !== undefined) {
+      target.address = sanitizeText(String(req.body.address || '')).slice(0, 240);
+    }
+    if (req.body?.pinCode !== undefined) {
+      target.pinCode = sanitizeText(String(req.body.pinCode || '')).slice(0, 12);
+    }
+    if (req.body?.status === 'active' || req.body?.status === 'inactive') {
+      target.status = req.body.status;
+    }
+    try {
+      await commitRecordRevision({
+        req,
+        collection: 'branches',
+        docId: target.branchCode,
+        record: {
+          ...(target as unknown as Record<string, unknown>),
+          recordId: target.branchCode,
+          businessId: target.branchCode,
+          createdByUid: actor.firebaseUid || actor.userId,
+        },
+        actorUserId: actor.userId,
+      });
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        Object.assign(target, prevSnapshot);
+      }
+      logSafeFirestoreSyncError(`PUT /api/branches/${target.branchCode}`, err);
+      if (err instanceof FirestorePersistenceError) {
+        return apiFail(res, err.message, err.statusCode);
+      }
+      return apiFail(res, 'Failed to update branch in Firestore.', 503);
+    }
+    p3.addHistory({
+      settingModule: 'Branches & Counters',
+      settingName: `Branch ${target.branchCode}`,
+      oldValue: `${prevSnapshot.name} (${prevSnapshot.status})`,
+      newValue: `${target.name} (${target.status})`,
+      changeReason: 'Branch updated',
+      changedBy: actor.userId,
+      approvedBy: actor.userId,
+    });
+    persistSecurityState?.();
+    return apiOk(res, target, `Branch ${target.branchCode} updated.`);
+  });
+
+  app.post('/api/counters', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const { counterCode, name, assignedUserId } = req.body ?? {};
+    if (!counterCode || !name) {
+      return apiFail(res, 'Counter code and name are required.', 422);
+    }
+    const created = {
+      id: p3.counters.length + 1,
+      branchId: 1,
+      counterCode: sanitizeText(String(counterCode).toUpperCase()),
+      name: sanitizeText(String(name)),
+      assignedUserId: sanitizeText(String(assignedUserId || '')),
+      status: 'active' as const,
+    };
+    p3.counters.push(created);
+    return apiOk(res, created, `Counter ${created.counterCode} added.`, 201);
+  });
+
+  app.get('/api/counters', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    if (user.role === 'CUSTOMER') return apiFail(res, 'Forbidden.', 403);
+    const list = securityStore.hasPermission(user, 'settings', 'VIEW')
+      ? p3.counters
+      : p3.counters.filter((c) => c.assignedUserId === user.userId);
+    return apiOk(res, list);
+  });
+
+  app.put('/api/counters/:counterCode', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const code = sanitizeText(String(req.params.counterCode || '')).toUpperCase();
+    const target = p3.counters.find((c) => c.counterCode === code);
+    if (!target) return apiFail(res, 'Counter not found.', 404);
+    if (typeof req.body?.name === 'string' && req.body.name.trim()) {
+      target.name = sanitizeText(req.body.name);
+    }
+    if (req.body?.assignedUserId !== undefined) {
+      target.assignedUserId = sanitizeText(String(req.body.assignedUserId || ''));
+    }
+    if (req.body?.status === 'active' || req.body?.status === 'inactive') {
+      target.status = req.body.status;
+    }
+    persistSecurityState?.();
+    return apiOk(res, target, `Counter ${target.counterCode} updated.`);
+  });
+
+  app.get('/api/daily-cash', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    if (!securityStore.hasPermission(user, 'daily_cash', 'VIEW')) {
+      return apiFail(res, 'Forbidden: Missing daily_cash.VIEW permission.', 403);
+    }
+    const canViewAll =
+      securityStore.hasPermission(user, 'daily_cash', 'APPROVE') ||
+      securityStore.hasPermission(user, 'daily_cash', 'EXPORT') ||
+      securityStore.hasPermission(user, 'approvals', 'VIEW');
+    if (canViewAll) return apiOk(res, p3.dailyCashClosings);
+    const assignedCounters = p3.counters
+      .filter((c) => c.assignedUserId === user.userId)
+      .map((c) => c.counterCode);
+    const filtered = p3.dailyCashClosings.filter(
+      (c) => assignedCounters.includes(c.counterCode) || c.submittedBy === user.userId
+    );
+    return apiOk(res, filtered);
+  });
+
+  app.post('/api/daily-cash', requireAuth, async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (!securityStore.hasPermission(actor, 'daily_cash', 'ADD')) {
+      return apiFail(res, 'Forbidden: Missing daily_cash.ADD permission.', 403);
+    }
+    const { counterCode, closingDate, openingCash, cashReceived, cashExpenses, actualCashCount, differenceReason } =
+      req.body ?? {};
+
+    const open = Number(openingCash);
+    const received = Number(cashReceived);
+    const expenses = Number(cashExpenses);
+    const actual = Number(actualCashCount);
+
+    if ([open, received, expenses, actual].some((n) => Number.isNaN(n) || n < 0)) {
+      return apiFail(res, 'All cash fields must be valid non-negative numbers.', 422);
+    }
+
+    const expected = open + received - expenses;
+    const diff = actual - expected;
+
+    if (diff !== 0 && !String(differenceReason || '').trim()) {
+      return apiFail(
+        res,
+        'Reason is mandatory whenever Actual Cash differs from Expected Cash.',
+        422,
+        { differenceReason: ['Provide an explanation for the cash difference.'] }
+      );
+    }
+
+    const requiresAdminApproval =
+      diff !== 0 && !securityStore.hasPermission(actor, 'daily_cash', 'APPROVE');
+    const prevClosingsSnap = structuredClone(p3.dailyCashClosings);
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: 'phase03:daily-cash:create',
+        actorUserId: actor.userId,
+        run: async () => {
+          const now = new Date().toISOString();
+          const record = {
+            id: p3.dailyCashClosings.length + 1,
+            closingCode: p3.nextClosingCode(),
+            branchId: 1,
+            counterCode: sanitizeText(String(counterCode || 'CTR-01')),
+            closingDate: sanitizeText(String(closingDate || '16/11/2026')),
+            openingCash: open,
+            cashReceived: received,
+            cashExpenses: expenses,
+            expectedCash: expected,
+            actualCashCount: actual,
+            cashDifference: diff,
+            differenceReason: sanitizeText(String(differenceReason || 'Balanced')),
+            submittedBy: actor.userId,
+            approvedBy: requiresAdminApproval ? null : actor.userId,
+            approvalStatus: (requiresAdminApproval ? 'Pending Admin Approval' : 'Approved') as
+              | 'Approved'
+              | 'Pending Admin Approval',
+            createdAt: now,
+            correctionAudit: [
+              {
+                action: diff === 0 ? 'SUBMITTED_BALANCED' : 'SUBMITTED_WITH_DIFFERENCE',
+                actor: actor.userId,
+                note:
+                  diff === 0
+                    ? `Expected ₹${expected}, Counted ₹${actual}`
+                    : `Difference ₹${diff}: ${sanitizeText(String(differenceReason))}`,
+                at: now,
+              },
+            ],
+          };
+
+          p3.dailyCashClosings.unshift(record);
+          await commitRecordRevision({
+            req,
+            collection: 'dailyCashClosings',
+            docId: record.closingCode,
+            record: record as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          return record;
+        },
+      });
+      if (duplicate) {
+        return apiOk(res, result, `Daily cash closing ${result.closingCode} already recorded (idempotent replay).`, 200);
+      }
+      return apiOk(
+        res,
+        result,
+        requiresAdminApproval
+          ? 'Daily cash closing recorded; cash difference requires approval.'
+          : 'Daily cash closing recorded and approved.',
+        201
+      );
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        p3.dailyCashClosings = prevClosingsSnap;
+      }
+      if (err instanceof FirestorePersistenceError) {
+        return apiFail(res, err.message, err.statusCode);
+      }
+      return apiFail(res, err instanceof Error ? err.message : 'Failed to record daily cash closing.', 503);
+    }
+  });
+
+  app.post(
+    '/api/daily-cash/:code/approve',
+    requireAuth,
+    requireDailyCashApprove,
+    async (req: AuthedRequest, res) => {
+      const actor = req.authUser!;
+      const record = p3.dailyCashClosings.find((c) => c.closingCode === req.params.code);
+      if (!record) return apiFail(res, 'Closing record not found.', 404);
+      const prevSnap = structuredClone(record);
+      try {
+        record.approvalStatus = 'Approved';
+        record.approvedBy = actor.userId;
+        record.correctionAudit.push({
+          action: 'ADMIN_APPROVED_VARIANCE',
+          actor: actor.userId,
+          note: sanitizeText(String(req.body?.note || 'Variance approved by Admin')),
+          at: new Date().toISOString(),
+        });
+        await commitRecordRevision({
+          req,
+          collection: 'dailyCashClosings',
+          docId: record.closingCode,
+          record: record as unknown as Record<string, unknown>,
+          actorUserId: actor.userId,
+        });
+        return apiOk(res, record, `Closing ${record.closingCode} approved.`);
+      } catch (err) {
+        if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+          Object.assign(record, prevSnap);
+        }
+        if (err instanceof FirestorePersistenceError) {
+          return apiFail(res, err.message, err.statusCode);
+        }
+        return apiFail(res, err instanceof Error ? err.message : 'Failed to approve daily cash closing.', 503);
+      }
+    }
+  );
+
+  // ==========================================================================
+  // 9. API INTEGRATIONS, DOCUMENT UPLOADS, PRIVACY, DASHBOARD, APPEARANCE, MAINTENANCE
+  // ==========================================================================
+  app.get('/api/integrations', requireAuth, requireMasterAdmin, async (_req, res) => {
+    await hydratePhase03IntegrationsFromFirebase(p3);
+    p3.syncSmsIntegrationMetadataFromRuntime();
+    return apiOk(res, p3.apiIntegrations);
+  });
+
+  app.put('/api/integrations/:channel', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const item = p3.apiIntegrations.find((i) => i.channel === req.params.channel);
+    if (!item) return apiFail(res, 'Integration channel not found.', 404);
+
+    const {
+      providerName,
+      endpointOrHost,
+      senderOrFrom,
+      apiSecret,
+      smsRoute,
+      dltTemplateId,
+      dltTemplates,
+    } = req.body ?? {};
+    if (providerName) item.providerName = sanitizeText(String(providerName));
+    if (typeof endpointOrHost === 'string') {
+      const cleanedEndpoint = sanitizeText(endpointOrHost);
+      item.endpointOrHost =
+        item.channel === 'SMS' && !cleanedEndpoint
+          ? 'https://www.fast2sms.com/dev/bulkV2'
+          : cleanedEndpoint;
+    }
+    if (typeof senderOrFrom === 'string') item.senderOrFrom = sanitizeText(senderOrFrom);
+    if (item.channel === 'SMS') {
+      if (typeof smsRoute === 'string') {
+        const cleanRoute = smsRoute.trim().toLowerCase();
+        if (
+          cleanRoute === 'dlt' ||
+          cleanRoute === 'dlt_manual' ||
+          cleanRoute === 'otp' ||
+          cleanRoute === 'q'
+        ) {
+          item.smsRoute = cleanRoute;
+        }
+      }
+      if (dltTemplates && typeof dltTemplates === 'object') {
+        const cleanedMap: Partial<Record<Fast2SmsTemplatePurpose, string>> = {};
+        for (const { key } of FAST2SMS_TEMPLATE_PURPOSES) {
+          const rawVal = (dltTemplates as Record<string, unknown>)[key];
+          if (typeof rawVal === 'string' && rawVal.trim()) {
+            cleanedMap[key] = cleanFast2SmsTemplateId(sanitizeText(rawVal));
+          }
+        }
+        item.dltTemplates = p3.buildMergedDltTemplates(cleanedMap);
+      } else {
+        item.dltTemplates = p3.buildMergedDltTemplates(item.dltTemplates);
+      }
+      if (typeof dltTemplateId === 'string') {
+        item.dltTemplateId = cleanFast2SmsTemplateId(sanitizeText(dltTemplateId));
+      }
+      if (!item.dltTemplateId) {
+        item.dltTemplateId =
+          item.dltTemplates?.LOGIN_OTP || resolveFast2SmsEnvDefaultTemplateId();
+      }
+      if (!item.endpointOrHost) {
+        item.endpointOrHost = 'https://www.fast2sms.com/dev/bulkV2';
+      }
+    }
+    if (typeof apiSecret === 'string') {
+      const cleanedSecret =
+        item.channel === 'SMS' ? cleanFast2SmsApiKey(apiSecret) : apiSecret.trim();
+      if (cleanedSecret) {
+        p3.saveIntegrationCredential(item.channel, cleanedSecret);
+        item.hasSecret = true;
+      }
+    }
+    if (item.channel === 'SMS') {
+      item.hasSecret = Boolean(
+        p3.getIntegrationCredential('SMS') ||
+          cleanFast2SmsApiKey(process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY)
+      );
+    }
+    item.isConfigured = Boolean(item.endpointOrHost && item.hasSecret);
+    markPhase03IntegrationsFresh(p3);
+    persistSecurityState?.();
+
+    // Never log or echo apiSecret!
+    securityStore.addAuditLog({
+      actorUserId: actor.userId,
+      action: 'UPDATE_API_INTEGRATION',
+      targetType: 'api_integration',
+      targetId: item.channel,
+      details: `Updated ${item.channel} integration configuration (credentials encrypted; secret omitted).`,
+      ipAddress: req.socket?.remoteAddress || '127.0.0.1',
+    });
+
+    return apiOk(res, item, `${item.channel} integration configuration updated.`);
+  });
+
+  app.post('/api/integrations/:channel/test', requireAuth, requireMasterAdmin, async (req, res) => {
+    const item = p3.apiIntegrations.find((i) => i.channel === req.params.channel);
+    if (!item) return apiFail(res, 'Channel not found.', 404);
+    item.lastTestedAt = new Date().toISOString();
+
+    if (item.channel === 'SMS') {
+      const savedCfg = p3.getSmsGatewayConfig();
+      const body = (req.body ?? {}) as {
+        endpointOrHost?: string;
+        senderOrFrom?: string;
+        smsRoute?: string;
+        dltTemplateId?: string;
+        dltTemplates?: Partial<Record<Fast2SmsTemplatePurpose, string>>;
+        apiSecret?: string;
+        testMobile?: string;
+      };
+      const effectiveApiKey = cleanFast2SmsApiKey(
+        typeof body.apiSecret === 'string' && body.apiSecret.trim()
+          ? body.apiSecret
+          : savedCfg.apiKey
+      );
+      const effectiveEndpoint = (
+        typeof body.endpointOrHost === 'string' && body.endpointOrHost.trim()
+          ? sanitizeText(body.endpointOrHost)
+          : savedCfg.endpoint || 'https://www.fast2sms.com/dev/bulkV2'
+      ).trim();
+      const effectiveSenderId = (
+        typeof body.senderOrFrom === 'string' && body.senderOrFrom.trim()
+          ? sanitizeText(body.senderOrFrom)
+          : savedCfg.senderId || 'MUNCMP'
+      ).trim();
+      const rawRoute =
+        typeof body.smsRoute === 'string' && body.smsRoute.trim()
+          ? body.smsRoute.trim().toLowerCase()
+          : savedCfg.route;
+      const effectiveRoute = ['dlt', 'dlt_manual', 'otp', 'q'].includes(rawRoute)
+        ? rawRoute
+        : 'dlt';
+      const sanitizedTemplatesInput: Partial<Record<Fast2SmsTemplatePurpose, string>> = {};
+      if (body.dltTemplates && typeof body.dltTemplates === 'object') {
+        for (const { key } of FAST2SMS_TEMPLATE_PURPOSES) {
+          const rawVal = (body.dltTemplates as Record<string, unknown>)[key];
+          if (typeof rawVal === 'string' && rawVal.trim()) {
+            sanitizedTemplatesInput[key] = cleanFast2SmsTemplateId(sanitizeText(rawVal));
+          }
+        }
+      }
+      const effectiveDltTemplates =
+        Object.keys(sanitizedTemplatesInput).length > 0
+          ? p3.buildMergedDltTemplates({
+              ...(savedCfg.dltTemplates || {}),
+              ...sanitizedTemplatesInput,
+            })
+          : savedCfg.dltTemplates;
+      const effectiveTemplateId = (
+        typeof body.dltTemplateId === 'string' && body.dltTemplateId.trim()
+          ? cleanFast2SmsTemplateId(sanitizeText(body.dltTemplateId))
+          : savedCfg.dltTemplateId ||
+            effectiveDltTemplates?.LOGIN_OTP ||
+            resolveFast2SmsEnvDefaultTemplateId()
+      ).trim();
+
+      if (!effectiveApiKey) {
+        item.lastTestStatus = 'Failed';
+        persistSecurityState?.();
+        return apiFail(
+          res,
+          'Fast2SMS API key is not configured. Enter your Fast2SMS API key before testing.',
+          400
+        );
+      }
+
+      if (effectiveEndpoint.includes('fast2sms.com')) {
+        const walletCheck = await verifyFast2SmsApiKey(effectiveApiKey);
+        if (!walletCheck.ok) {
+          item.lastTestStatus = 'Failed';
+          persistSecurityState?.();
+          return apiFail(res, walletCheck.detail, 400);
+        }
+
+        if ((effectiveRoute === 'dlt' || effectiveRoute === 'dlt_manual') && !effectiveTemplateId) {
+          item.lastTestStatus = 'Failed';
+          persistSecurityState?.();
+          return apiFail(
+            res,
+            `${walletCheck.detail} However, DLT route (${effectiveSenderId}) requires your Fast2SMS DLT Template Message ID — or switch Fast2SMS Route to Quick SMS (q).`,
+            400
+          );
+        }
+
+        if (effectiveRoute === 'dlt' && (!effectiveSenderId || effectiveSenderId.length < 3)) {
+          item.lastTestStatus = 'Failed';
+          persistSecurityState?.();
+          return apiFail(
+            res,
+            'Fast2SMS DLT route requires an approved Sender ID (e.g. MUNCMP).',
+            400
+          );
+        }
+
+        if (walletCheck.walletBalance !== null && walletCheck.walletBalance <= 0) {
+          item.lastTestStatus = 'Failed';
+          persistSecurityState?.();
+          return apiFail(
+            res,
+            'Fast2SMS API Key verified, but your wallet balance is ₹0. Recharge your Fast2SMS wallet to send SMS.',
+            400
+          );
+        }
+
+        const persistValidatedSmsSettings = () => {
+          item.endpointOrHost = effectiveEndpoint || 'https://www.fast2sms.com/dev/bulkV2';
+          item.senderOrFrom = effectiveSenderId || 'MUNCMP';
+          item.smsRoute = effectiveRoute as 'dlt' | 'dlt_manual' | 'otp' | 'q';
+          item.dltTemplateId = effectiveTemplateId;
+          item.dltTemplates = effectiveDltTemplates;
+          if (typeof body.apiSecret === 'string' && cleanFast2SmsApiKey(body.apiSecret)) {
+            p3.saveIntegrationCredential('SMS', effectiveApiKey);
+            item.hasSecret = true;
+          } else {
+            item.hasSecret = Boolean(
+              p3.getIntegrationCredential('SMS') ||
+                cleanFast2SmsApiKey(
+                  process.env.FAST2SMS_API_KEY ||
+                    process.env.SMS_API_KEY
+                )
+            );
+          }
+          item.isConfigured = Boolean(item.endpointOrHost && item.hasSecret);
+          item.lastTestStatus = 'Connected';
+          markPhase03IntegrationsFresh(p3);
+          persistSecurityState?.();
+        };
+
+        const rawTestMobile = typeof body.testMobile === 'string' ? body.testMobile.trim() : '';
+        if (rawTestMobile) {
+          const smsRes = await sendFast2SmsOtp({
+            mobile: rawTestMobile,
+            otp: generateNumericOtp(6),
+            purpose: effectiveTemplateId ? undefined : 'LOGIN_OTP',
+            runtimeConfig: {
+              apiKey: effectiveApiKey,
+              senderId: effectiveSenderId,
+              route: effectiveRoute,
+              dltTemplateId: effectiveTemplateId,
+              dltTemplates: effectiveDltTemplates,
+              endpoint: effectiveEndpoint,
+            },
+          });
+          if (!smsRes.sent) {
+            item.lastTestStatus = 'Failed';
+            persistSecurityState?.();
+            return apiFail(res, smsRes.detail, 400);
+          }
+          persistValidatedSmsSettings();
+          return apiOk(
+            res,
+            item,
+            `${walletCheck.detail} ${smsRes.detail} Credentials saved for live OTP.`
+          );
+        }
+
+        persistValidatedSmsSettings();
+        return apiOk(
+          res,
+          item,
+          `${walletCheck.detail} Route: ${effectiveRoute.toUpperCase()} ready & saved for live OTP.`
+        );
+      }
+
+      if ((effectiveRoute === 'dlt' || effectiveRoute === 'dlt_manual') && !effectiveTemplateId) {
+        item.lastTestStatus = 'Failed';
+        persistSecurityState?.();
+        return apiFail(
+          res,
+          `Fast2SMS DLT route (${effectiveSenderId}) requires a DLT Template Message ID (FAST2SMS_TEMPLATE_ID). Enter it in DLT Template ID before testing.`,
+          400
+        );
+      }
+      if (effectiveRoute === 'dlt' && (!effectiveSenderId || effectiveSenderId.length < 3)) {
+        item.lastTestStatus = 'Failed';
+        persistSecurityState?.();
+        return apiFail(
+          res,
+          'Fast2SMS DLT route requires an approved Sender ID (e.g. MUNCMP).',
+          400
+        );
+      }
+
+      item.lastTestStatus = 'Connected';
+      persistSecurityState?.();
+      return apiOk(res, item, `${item.channel} configuration validated.`);
+    }
+
+    if (!item.isConfigured) {
+      item.lastTestStatus = 'Failed';
+      persistSecurityState?.();
+      return apiFail(
+        res,
+        `${item.channel} credentials are not configured. Enter provider endpoint and API secret before testing.`,
+        400
+      );
+    }
+
+    item.lastTestStatus = 'Connected';
+    persistSecurityState?.();
+    return apiOk(res, item, `${item.channel} configuration validated.`);
+  });
+
+  app.get('/api/documents', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    if (
+      user.status !== 'ACTIVE' ||
+      user.role === 'CUSTOMER' ||
+      (!securityStore.hasPermission(user, 'documents', 'VIEW') &&
+        !securityStore.hasPermission(user, 'settings', 'VIEW'))
+    ) {
+      logUnauthorized(user, req);
+      return apiFail(res, 'Forbidden: Missing documents.VIEW permission.', 403);
+    }
+    return apiOk(res, p3.uploadedDocuments.filter((d) => d.status === 'active'));
+  });
+
+  app.post('/api/documents/validate-upload', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (
+      actor.status !== 'ACTIVE' ||
+      actor.role === 'CUSTOMER' ||
+      (!securityStore.hasPermission(actor, 'documents', 'ADD') &&
+        !securityStore.hasPermission(actor, 'settings', 'EDIT'))
+    ) {
+      logUnauthorized(actor, req);
+      return apiFail(res, 'Forbidden: Missing documents.ADD permission.', 403);
+    }
+    const { originalName, mimeType, fileSizeBytes, category } = req.body ?? {};
+    const allowedMimes = ['application/pdf', 'image/jpeg', 'image/png'];
+    const allowedExtMap: Record<string, string[]> = {
+      'application/pdf': ['pdf'],
+      'image/jpeg': ['jpg', 'jpeg'],
+      'image/png': ['png'],
+    };
+    const maxBytes = 10 * 1024 * 1024; // 10 MB
+    const rawName = String(originalName || 'document.pdf').trim();
+    if (rawName.includes('..') || rawName.includes('/') || rawName.includes('\\') || rawName.includes('\0')) {
+      return apiFail(res, 'Invalid file name: path separators and traversal sequences are prohibited.', 422);
+    }
+
+    const mimeStr = String(mimeType || '').trim().toLowerCase();
+    if (!allowedMimes.includes(mimeStr)) {
+      return apiFail(res, 'Only PDF, JPEG, and PNG files are allowed.', 422);
+    }
+    const ext = rawName.includes('.') ? rawName.split('.').pop()!.toLowerCase() : '';
+    if (!ext || !(allowedExtMap[mimeStr] ?? []).includes(ext)) {
+      return apiFail(res, 'File extension does not match declared MIME type.', 422);
+    }
+    if (!fileSizeBytes || !Number.isFinite(Number(fileSizeBytes)) || Number(fileSizeBytes) > maxBytes || Number(fileSizeBytes) <= 0) {
+      return apiFail(res, 'File size must be between 1 byte and 10 MB.', 422);
+    }
+
+    const linkedApplicationNo =
+      typeof req.body?.applicationNo === 'string' ? req.body.applicationNo.trim() : '';
+    if (linkedApplicationNo) {
+      const storeErp = erpStore || (req.app?.locals?.storeBundle?.erpStore as ErpStore | undefined);
+      if (storeErp) {
+        const linkedApp = storeErp.applications.find(
+          (a) =>
+            a.applicationNo === linkedApplicationNo &&
+            !a.archivedAt &&
+            !(a as { deletedAt?: string | null }).deletedAt &&
+            !storeErp.deletedApplicationNos.has(a.applicationNo)
+        );
+        if (!linkedApp) {
+          return apiFail(res, 'Linked application not found or has been deleted.', 404);
+        }
+      }
+    }
+
+    const item = {
+      id: p3.uploadedDocuments.length + 1,
+      fileUuid: `doc-${crypto.randomUUID()}`,
+      originalName: sanitizeText(rawName),
+      mimeType: mimeStr as 'application/pdf' | 'image/jpeg' | 'image/png',
+      fileSizeBytes: Number(fileSizeBytes),
+      category: sanitizeText(String(category || 'Customer Document')),
+      uploadedBy: actor.userId,
+      createdAt: new Date().toISOString(),
+      status: 'active' as const,
+    };
+    p3.uploadedDocuments.unshift(item);
+    persistSecurityState?.();
+    return apiOk(res, item, 'Document metadata validated and registered in private storage.', 201);
+  });
+
+  app.delete('/api/documents/:uuid', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const doc = p3.uploadedDocuments.find((d) => d.fileUuid === req.params.uuid && d.status !== 'deleted');
+    if (!doc) return apiFail(res, 'Document not found.', 404);
+    doc.status = 'deleted';
+    securityStore.addAuditLog({
+      actorUserId: req.authUser!.userId,
+      action: 'DELETE_PRIVATE_DOCUMENT',
+      targetType: 'document',
+      targetId: doc.fileUuid,
+      details: `Admin deleted document ${doc.originalName}.`,
+      ipAddress: req.socket?.remoteAddress || '127.0.0.1',
+    });
+    persistSecurityState?.();
+    return apiOk(res, { deleted: true }, 'Document deleted.');
+  });
+
+  app.put(
+    '/api/master-settings/customer-privacy',
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const cur = p3.customerPrivacy;
+      const allowedDeclModes = Array.isArray(body.declarationModes)
+        ? body.declarationModes.filter(
+            (m): m is 'Digital' | 'Printed' => m === 'Digital' || m === 'Printed'
+          )
+        : cur.declarationModes;
+      p3.customerPrivacy = {
+        duplicateCheckMobile:
+          typeof body.duplicateCheckMobile === 'boolean'
+            ? body.duplicateCheckMobile
+            : cur.duplicateCheckMobile,
+        duplicateCheckAadhaar:
+          typeof body.duplicateCheckAadhaar === 'boolean'
+            ? body.duplicateCheckAadhaar
+            : cur.duplicateCheckAadhaar,
+        consentMandatory:
+          typeof body.consentMandatory === 'boolean'
+            ? body.consentMandatory
+            : cur.consentMandatory,
+        maskAadhaarByDefault:
+          typeof body.maskAadhaarByDefault === 'boolean'
+            ? body.maskAadhaarByDefault
+            : cur.maskAadhaarByDefault,
+        dataExportAdminOnly:
+          typeof body.dataExportAdminOnly === 'boolean'
+            ? body.dataExportAdminOnly
+            : cur.dataExportAdminOnly,
+        retentionPolicy:
+          typeof body.retentionPolicy === 'string' && body.retentionPolicy.trim()
+            ? sanitizeText(body.retentionPolicy)
+            : cur.retentionPolicy,
+        declarationModes:
+          allowedDeclModes.length > 0 ? allowedDeclModes : cur.declarationModes,
+        termsEditableByAdmin:
+          typeof body.termsEditableByAdmin === 'string'
+            ? sanitizeText(body.termsEditableByAdmin)
+            : cur.termsEditableByAdmin,
+      };
+      p3.addHistory({
+        settingModule: 'Customer & Privacy Settings',
+        settingName: 'Privacy & Duplicate Checks',
+        oldValue: 'Updated',
+        newValue: `Consent=${p3.customerPrivacy.consentMandatory}, Mask=${p3.customerPrivacy.maskAadhaarByDefault}`,
+        changeReason: 'Admin privacy policy update',
+        changedBy: req.authUser!.userId,
+        approvedBy: req.authUser!.userId,
+      });
+      persistSecurityState?.();
+      return apiOk(res, p3.customerPrivacy, 'Customer & Privacy settings saved.');
+    }
+  );
+
+  app.put(
+    '/api/master-settings/dashboard-preferences',
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      const role = String(req.body?.role ?? 'ADMIN');
+      if (!Object.prototype.hasOwnProperty.call(p3.dashboardPreferences, role)) {
+        return apiFail(res, 'Invalid role.', 422);
+      }
+      const validRole = role as 'ADMIN' | 'MANAGER' | 'STAFF';
+      const defaultPeriod =
+        req.body?.defaultPeriod === 'This Week' || req.body?.defaultPeriod === 'This Month'
+          ? req.body.defaultPeriod
+          : 'Today';
+      p3.dashboardPreferences[validRole] = {
+        role: validRole,
+        defaultPeriod,
+        enabledWidgets: Array.isArray(req.body?.enabledWidgets)
+          ? req.body.enabledWidgets.map((w: unknown) => sanitizeText(String(w)).slice(0, 80)).filter(Boolean)
+          : p3.dashboardPreferences[validRole].enabledWidgets,
+      };
+      persistSecurityState?.();
+      return apiOk(res, p3.dashboardPreferences[validRole], `Dashboard widgets updated for ${validRole}.`);
+    }
+  );
+
+  app.put(
+    '/api/master-settings/reports',
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const cur = p3.reportSettings;
+      const nextFormat =
+        body.defaultExportFormat === 'PDF' ||
+        body.defaultExportFormat === 'Excel' ||
+        body.defaultExportFormat === 'CSV'
+          ? body.defaultExportFormat
+          : cur.defaultExportFormat;
+      const nextTime =
+        typeof body.autoReportTime === 'string' && /^\d{2}:\d{2}$/.test(body.autoReportTime.trim())
+          ? body.autoReportTime.trim()
+          : cur.autoReportTime;
+      p3.reportSettings = {
+        defaultExportFormat: nextFormat,
+        autoDailyReportEnabled:
+          typeof body.autoDailyReportEnabled === 'boolean'
+            ? body.autoDailyReportEnabled
+            : cur.autoDailyReportEnabled,
+        autoReportTime: nextTime,
+      };
+      persistSecurityState?.();
+      return apiOk(res, p3.reportSettings, 'Report & Export settings saved.');
+    }
+  );
+
+  app.put('/api/master-settings/appearance', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const theme = req.body?.theme === 'dark' ? 'dark' : 'light';
+    p3.appearanceTheme = theme;
+    persistSecurityState?.();
+    return apiOk(res, { theme }, 'Appearance theme updated.');
+  });
+
+  app.put(
+    '/api/master-settings/maintenance',
+    requireAuth,
+    requireMasterAdmin,
+    (req: AuthedRequest, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const cur = p3.maintenanceSettings;
+      p3.maintenanceSettings = {
+        maintenanceMode:
+          typeof body.maintenanceMode === 'boolean' ? body.maintenanceMode : cur.maintenanceMode,
+        maintenanceMessage:
+          typeof body.maintenanceMessage === 'string' && body.maintenanceMessage.trim()
+            ? sanitizeText(body.maintenanceMessage)
+            : cur.maintenanceMessage,
+        debugMode: typeof body.debugMode === 'boolean' ? body.debugMode : cur.debugMode,
+        errorAlertAdmin:
+          typeof body.errorAlertAdmin === 'boolean' ? body.errorAlertAdmin : cur.errorAlertAdmin,
+        errorAlertManager:
+          typeof body.errorAlertManager === 'boolean'
+            ? body.errorAlertManager
+            : cur.errorAlertManager,
+        lastHealthCheckAt: new Date().toISOString(),
+      };
+      persistSecurityState?.();
+      return apiOk(res, p3.maintenanceSettings, 'Maintenance settings saved.');
+    }
+  );
+
+  app.get('/api/master-settings/ui-prefs', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const prefs = p3.userUiPrefs.get(user.userId) ?? {
+      lang: p3.userLanguagePrefs.get(user.userId) ?? p3.globalConfig.defaultLanguage,
+      theme: p3.appearanceTheme,
+    };
+    return apiOk(res, prefs);
+  });
+
+  app.put('/api/master-settings/ui-prefs', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const existing = p3.userUiPrefs.get(user.userId) ?? {
+      lang: p3.userLanguagePrefs.get(user.userId) ?? p3.globalConfig.defaultLanguage,
+      theme: p3.appearanceTheme,
+    };
+    const nextLang = ['en', 'bn', 'hi'].includes(String(req.body?.lang))
+      ? String(req.body.lang)
+      : existing.lang;
+    const nextTheme =
+      req.body?.theme === 'dark' || req.body?.theme === 'light'
+        ? req.body.theme
+        : existing.theme;
+    const updated = { lang: nextLang, theme: nextTheme };
+    p3.userUiPrefs.set(user.userId, updated);
+    if (nextLang && ['en', 'bn', 'hi'].includes(nextLang)) {
+      p3.userLanguagePrefs.set(user.userId, nextLang as LanguageCode);
+    }
+    return apiOk(res, updated, 'UI preferences saved.');
+  });
+}

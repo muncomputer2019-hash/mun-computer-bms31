@@ -1,0 +1,508 @@
+/* ============================================================================
+ * MUN COMPUTER ERP — PERMANENT LOGIN DESIGN LOCK
+ * Canonical Login Stylesheet: frontend/css/login-lock.css
+ * Scoped design tokens prevent global dark mode, Tailwind utility updates,
+ * and unrelated ERP modules from overriding the approved Login Page design.
+ * ============================================================================ */
+
+.mun-login-shell {
+  --mun-login-bg: #f3f4f6;
+  --mun-login-card-bg: #ffffff;
+  --mun-login-card-width: 29.375rem; /* ~470px */
+  --mun-login-logo-width: 16.25rem; /* ~260px */
+  --mun-login-logo-height: 7.1875rem; /* ~115px */
+  --mun-login-input-bg: #eff6ff;
+  --mun-login-input-border: #bfdbfe;
+  --mun-login-text: #1f2937;
+  --mun-login-heading: #0a0a0a;
+  --mun-login-primary: #0a0a0a;
+  --mun-login-radius: 1rem;
+  --mun-login-shadow: 0 14px 36px -10px rgba(15, 23, 42, 0.1), 0 2px 10px rgba(15, 23, 42, 0.05);
+  --mun-login-spacing: 1.75rem;
+  --mun-login-footer: #6b7280;
+
+  color-scheme: light;
+  min-height: 100vh;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  padding: 2rem 1rem 1.5rem;
+  background-color: var(--mun-login-bg);
+  color: var(--mun-login-text);
+  box-sizing: border-box;
+}
+
+.mun-login-stage {
+  width: 100%;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1.25rem;
+}
+
+.mun-login-header {
+  width: 100%;
+  max-width: var(--mun-login-card-width);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 0.75rem;
+}
+
+.mun-login-logo-frame {
+  width: min(100%, var(--mun-login-logo-width));
+  height: var(--mun-login-logo-height);
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.875rem;
+  border: 1px solid #e5e7eb;
+  background-color: #ffffff;
+  box-shadow: 0 6px 18px -6px rgba(15, 23, 42, 0.12), 0 1px 4px rgba(15, 23, 42, 0.05);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.mun-login-logo-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.mun-login-brand-titles {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.mun-login-heading {
+  margin: 0;
+  font-size: 1.875rem;
+  line-height: 1.15;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--mun-login-heading);
+  text-align: center;
+}
+
+.mun-login-subtitle {
+  margin: 0;
+  font-size: 0.875rem;
+  line-height: 1.35;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: #374151;
+  text-align: center;
+}
+
+.mun-login-restricted {
+  margin: 0;
+  font-size: 0.75rem;
+  line-height: 1.35;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: #6b7280;
+  text-align: center;
+}
+
+.mun-login-card {
+  width: 100%;
+  max-width: var(--mun-login-card-width);
+  background-color: var(--mun-login-card-bg);
+  color: var(--mun-login-text);
+  border: 1px solid #e5e7eb;
+  border-radius: var(--mun-login-radius);
+  box-shadow: var(--mun-login-shadow);
+  padding: var(--mun-login-spacing);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 1.125rem;
+}
+
+.mun-login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.mun-login-field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+}
+
+.mun-login-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.mun-login-label {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: #111827;
+}
+
+.mun-login-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.mun-login-input-icon {
+  position: absolute;
+  left: 0.875rem;
+  color: #4b5563;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mun-login-input {
+  width: 100%;
+  height: 2.75rem;
+  padding: 0 0.875rem;
+  border-radius: 0.625rem;
+  border: 1px solid var(--mun-login-input-border);
+  background-color: var(--mun-login-input-bg);
+  color: #0f172a;
+  font-size: 0.875rem;
+  font-weight: 500;
+  line-height: 1.25rem;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+  box-sizing: border-box;
+}
+
+.mun-login-input::placeholder {
+  color: #64748b;
+}
+
+.mun-login-input:focus {
+  outline: none;
+  border-color: #2563eb;
+  background-color: #f8fbff;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+}
+
+.mun-login-input-with-icon {
+  padding-left: 2.5rem;
+}
+
+.mun-login-input-with-toggle {
+  padding-right: 2.625rem;
+}
+
+.mun-login-input-mono {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  letter-spacing: 0.12em;
+}
+
+.mun-login-visibility-btn {
+  position: absolute;
+  right: 0.625rem;
+  padding: 0.375rem;
+  border: none;
+  background: transparent;
+  color: #4b5563;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 0.375rem;
+}
+
+.mun-login-visibility-btn:hover {
+  color: #0a0a0a;
+  background-color: rgba(15, 23, 42, 0.05);
+}
+
+.mun-login-captcha-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  align-items: stretch;
+}
+
+.mun-login-captcha-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-height: 2.75rem;
+  padding: 0.25rem 0.5rem;
+  border-radius: 0.625rem;
+  border: 1px solid var(--mun-login-input-border);
+  background-color: #f8fafc;
+  box-sizing: border-box;
+}
+
+.mun-login-captcha-img {
+  height: 2.25rem;
+  width: auto;
+  max-width: 9.25rem;
+  user-select: none;
+  display: block;
+}
+
+.mun-login-captcha-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.375rem 0.5rem;
+  border-radius: 0.45rem;
+  border: 1px solid #d1d5db;
+  background-color: #ffffff;
+  color: #1f2937;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.mun-login-captcha-refresh-btn:hover {
+  background-color: #f3f4f6;
+  border-color: #9ca3af;
+}
+
+.mun-login-captcha-input-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.mun-login-otp-row {
+  display: flex;
+  flex-direction: row;
+  gap: 0.625rem;
+  align-items: center;
+  flex-wrap: nowrap;
+}
+
+.mun-login-otp-input-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.mun-login-send-otp-btn {
+  flex: 0 0 auto;
+  height: 2.75rem;
+  padding: 0 1rem;
+  border-radius: 0.625rem;
+  border: 1px solid #0a0a0a;
+  background-color: #ffffff;
+  color: #0a0a0a;
+  font-size: 0.8125rem;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+
+.mun-login-send-otp-btn:hover:not(:disabled) {
+  background-color: #f3f4f6;
+}
+
+.mun-login-send-otp-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.mun-login-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.8125rem;
+}
+
+.mun-login-checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: #374151;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+}
+
+.mun-login-checkbox {
+  width: 1rem;
+  height: 1rem;
+  accent-color: var(--mun-login-primary);
+  border-radius: 0.25rem;
+  cursor: pointer;
+}
+
+.mun-login-link-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: #1d4ed8;
+  cursor: pointer;
+}
+
+.mun-login-link-btn:hover {
+  text-decoration: underline;
+  color: #1e40af;
+}
+
+.mun-login-submit-btn {
+  width: 100%;
+  height: 2.875rem;
+  padding: 0 1rem;
+  border: none;
+  border-radius: 0.625rem;
+  background-color: var(--mun-login-primary);
+  color: #ffffff;
+  font-size: 0.9375rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  transition: background-color 0.15s ease, opacity 0.15s ease, transform 0.1s ease;
+}
+
+.mun-login-submit-btn:hover:not(:disabled) {
+  background-color: #1f2937;
+}
+
+.mun-login-submit-btn:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+.mun-login-submit-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.mun-login-secondary-btn {
+  width: 100%;
+  height: 2.5rem;
+  padding: 0 0.875rem;
+  border-radius: 0.625rem;
+  border: 1px solid #d1d5db;
+  background-color: #ffffff;
+  color: #374151;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+}
+
+.mun-login-secondary-btn:hover {
+  background-color: #f9fafb;
+}
+
+.mun-login-banner-error {
+  border-radius: 0.625rem;
+  border: 1px solid #fecaca;
+  background-color: #fef2f2;
+  color: #b91c1c;
+  padding: 0.625rem 0.875rem;
+  font-size: 0.8125rem;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+
+.mun-login-banner-success {
+  border-radius: 0.625rem;
+  border: 1px solid #a7f3d0;
+  background-color: #ecfdf5;
+  color: #065f46;
+  padding: 0.625rem 0.875rem;
+  font-size: 0.8125rem;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+
+.mun-login-banner-sandbox {
+  border-radius: 0.625rem;
+  border: 1px solid #fde68a;
+  background-color: #fffbeb;
+  color: #92400e;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.75rem;
+}
+
+.mun-login-footer {
+  margin-top: 1.5rem;
+  text-align: center;
+  color: var(--mun-login-footer);
+  font-size: 0.75rem;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.125rem;
+}
+
+.mun-login-footer-version {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-weight: 600;
+  color: #4b5563;
+}
+
+@media (min-width: 640px) {
+  .mun-login-shell {
+    padding: 2.5rem 1.5rem 1.75rem;
+  }
+
+  .mun-login-captcha-row {
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: nowrap;
+  }
+
+  .mun-login-captcha-box {
+    flex: 0 0 auto;
+  }
+
+  .mun-login-otp-row {
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: nowrap;
+  }
+
+  .mun-login-otp-input-wrap {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+}
+
+@media (max-width: 479px) {
+  .mun-login-shell {
+    --mun-login-spacing: 1.25rem;
+    --mun-login-logo-width: 13.75rem;
+    --mun-login-logo-height: 6rem;
+    padding: 1.25rem 0.875rem 1.25rem;
+  }
+
+  .mun-login-heading {
+    font-size: 1.5rem;
+  }
+}

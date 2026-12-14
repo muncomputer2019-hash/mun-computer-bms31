@@ -1,0 +1,420 @@
+rules_version = '2';
+
+// =============================================================================
+// PHASE 2 (SL-15..SL-20) — STAGING-ONLY ACTIVATION CANDIDATE STORAGE RULES
+// Target Firebase Project : appmuncomputerorg
+// Status                  : PREPARATION ONLY — DO NOT DEPLOY TO PRODUCTION
+//
+// IMPORTANT POLICY NOTE:
+//   Active `storage.rules` and `DRAFT_storage.rules` REMAIN global deny-all
+//   (`allow read, write: if false;`) while Firebase Storage is disabled by policy
+//   (`ENABLE_FIREBASE_STORAGE = false`). Promote this candidate ONLY after:
+//     1. Owner activates Firebase Storage bucket & billing,
+//     2. All 20 tests in `tests/storage.rules.emulator.test.ts` pass on a real
+//        Java 21 Firebase Emulator Suite (`firestore` + `storage`),
+//     3. Authoritative customer `portalUid` / `customerUid` records exist in
+//        Firestore `/customers/{customerId}` and `/applications/{applicationNo}`,
+//     4. Isolated staging verification passes and owner signs off promotion.
+//
+// Security Guarantees (SL-15 through SL-19):
+//   - Global default-deny fallback (`match /{allPaths=**}`).
+//   - Unauthenticated access denied everywhere.
+//   - Directory listing (`allow list`) denied everywhere to stop enumeration.
+//   - Non-Master-Admin client `delete` denied everywhere (use audited soft-delete
+//     via authenticated backend `/api/*` endpoints).
+//   - Cross-service Firestore verification of active user role/status & record
+//     ownership (`portalUid` / `customerUid`) — zero client-claim trust.
+//   - Pinned Master Admin UID + verified email; pinned Manager excluded from admin.
+//   - Strict path-segment validation (`isValidSegment` / `isValidFileName`) — blocks
+//     path traversal (`..`), hidden dotfiles, and oversized segments.
+//   - Strict custom metadata binding (`uploadedByUid == request.auth.uid`,
+//     immutable on overwrite, `customerId` must match path wildcard).
+//   - Strict MIME type & file-size caps (5 MiB images, 10 MiB documents, > 0 B).
+//   - Finance attachments restricted strictly to Master Admin, verified secondary
+//     Admin, or active Manager/Auditor (read-only for Auditor; zero Staff/Customer).
+// =============================================================================
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Global default-deny safety net
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Hardened Identity, Path & File Validation Helpers
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null &&
+        (!('firebase' in request.auth.token) ||
+         !('sign_in_provider' in request.auth.token.firebase) ||
+         request.auth.token.firebase.sign_in_provider != 'anonymous');
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() &&
+        'email_verified' in request.auth.token &&
+        request.auth.token.email_verified == true;
+    }
+
+    function authEmailLower() {
+      return ('email' in request.auth.token && request.auth.token.email is string)
+        ? request.auth.token.email.lower()
+        : '';
+    }
+
+    function isPinnedManagerIdentity() {
+      return request.auth != null && (
+        request.auth.uid == 'fVhllWK74PaSS8Hr6ZzSltsx0Az2' ||
+        authEmailLower() == 'mamunreja482@gmail.com'
+      );
+    }
+
+    function hasUserDoc() {
+      return isSignedIn() &&
+        firestore.exists(/databases/(default)/documents/users/$(request.auth.uid));
+    }
+
+    function userDoc() {
+      return firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return hasUserDoc() && userDoc().status == 'ACTIVE';
+    }
+
+    function isMasterAdmin() {
+      return isEmailVerified() &&
+        request.auth.uid == 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+        authEmailLower() == 'sarminakhatun482@gmail.com' &&
+        !isPinnedManagerIdentity() &&
+        (!hasUserDoc() || (
+          userDoc().status == 'ACTIVE' &&
+          userDoc().role == 'ADMIN' &&
+          userDoc().userId == 'MC2627110001'
+        ));
+    }
+
+    function isVerifiedSecondaryAdmin() {
+      return isEmailVerified() &&
+        !isPinnedManagerIdentity() &&
+        isActiveUser() &&
+        userDoc().role == 'ADMIN' &&
+        userDoc().userId != 'MC2627110002' &&
+        firestore.exists(/databases/(default)/documents/admins/$(request.auth.uid));
+    }
+
+    function isAdmin() {
+      return isMasterAdmin() || isVerifiedSecondaryAdmin();
+    }
+
+    function isManager() {
+      return isActiveUser() && userDoc().role == 'MANAGER';
+    }
+
+    function isAuditor() {
+      return isActiveUser() && userDoc().role == 'AUDITOR';
+    }
+
+    function isStaffOperator() {
+      return isActiveUser() && userDoc().role in ['STAFF', 'EMPLOYEE'];
+    }
+
+    function isCustomerRole() {
+      return isActiveUser() && userDoc().role == 'CUSTOMER';
+    }
+
+    // Strict ID & filename validators (no '..', no leading dot, no slashes/backslashes)
+    function isValidId(seg) {
+      return seg is string &&
+        seg.size() >= 1 &&
+        seg.size() <= 100 &&
+        seg != '.' &&
+        seg != '..' &&
+        seg.matches('^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$');
+    }
+
+    function isValidFileName(name) {
+      return name is string &&
+        name.size() >= 3 &&
+        name.size() <= 140 &&
+        name != '.' &&
+        name != '..' &&
+        !name.matches('.*\\.\\..*') &&
+        name.matches('^[A-Za-z0-9][A-Za-z0-9._-]{1,138}\\.(pdf|jpg|jpeg|png|webp|csv|xlsx)$');
+    }
+
+    function isValidImageFileName(name) {
+      return name is string &&
+        name.size() >= 3 &&
+        name.size() <= 140 &&
+        !name.matches('.*\\.\\..*') &&
+        name.matches('^[A-Za-z0-9][A-Za-z0-9._-]{1,138}\\.(jpg|jpeg|png|webp)$');
+    }
+
+    // MIME & volumetric restrictions
+    function isValidImageUpload() {
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 5 * 1024 * 1024 &&
+        request.resource.contentType in ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+    }
+
+    function isValidDocumentUpload() {
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 10 * 1024 * 1024 &&
+        request.resource.contentType in [
+          'application/pdf',
+          'image/jpeg',
+          'image/jpg',
+          'image/png',
+          'image/webp'
+        ];
+    }
+
+    function isValidFinanceAttachmentUpload() {
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 10 * 1024 * 1024 &&
+        request.resource.contentType in [
+          'application/pdf',
+          'image/jpeg',
+          'image/jpg',
+          'image/png',
+          'image/webp',
+          'text/csv',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        ];
+    }
+
+    // Cross-service authoritative ownership checks (SL-15, SL-16, SL-19)
+    function customerRecordExists(customerId) {
+      return firestore.exists(/databases/(default)/documents/customers/$(customerId));
+    }
+
+    function customerRecord(customerId) {
+      return firestore.get(/databases/(default)/documents/customers/$(customerId)).data;
+    }
+
+    function isVerifiedCustomerOwner(customerId) {
+      return isCustomerRole() &&
+        customerRecordExists(customerId) && (
+          ('customerUid' in customerRecord(customerId) && customerRecord(customerId).customerUid == request.auth.uid) ||
+          ('portalUid' in customerRecord(customerId) && customerRecord(customerId).portalUid == request.auth.uid)
+        );
+    }
+
+    function applicationRecordExists(applicationNo) {
+      return firestore.exists(/databases/(default)/documents/applications/$(applicationNo));
+    }
+
+    function applicationRecord(applicationNo) {
+      return firestore.get(/databases/(default)/documents/applications/$(applicationNo)).data;
+    }
+
+    function isApplicationAssignedToStaff(applicationNo) {
+      return isStaffOperator() &&
+        applicationRecordExists(applicationNo) && (
+          ('assignedStaffUid' in applicationRecord(applicationNo) && applicationRecord(applicationNo).assignedStaffUid == request.auth.uid) ||
+          ('createdByUid' in applicationRecord(applicationNo) && applicationRecord(applicationNo).createdByUid == request.auth.uid) ||
+          ('assignedStaffId' in applicationRecord(applicationNo) && applicationRecord(applicationNo).assignedStaffId == userDoc().userId) ||
+          ('createdBy' in applicationRecord(applicationNo) && applicationRecord(applicationNo).createdBy == userDoc().userId)
+        );
+    }
+
+    function hasValidOwnerMetadata(expectedCustomerId) {
+      return request.resource.metadata != null &&
+        'uploadedByUid' in request.resource.metadata &&
+        request.resource.metadata.uploadedByUid == request.auth.uid &&
+        'customerId' in request.resource.metadata &&
+        request.resource.metadata.customerId == expectedCustomerId &&
+        !('role' in request.resource.metadata) &&
+        !('isMasterAdmin' in request.resource.metadata) &&
+        !('approvedBy' in request.resource.metadata);
+    }
+
+    function hasValidStaffMetadata() {
+      return request.resource.metadata != null &&
+        'uploadedByUid' in request.resource.metadata &&
+        request.resource.metadata.uploadedByUid == request.auth.uid &&
+        !('role' in request.resource.metadata) &&
+        !('isMasterAdmin' in request.resource.metadata);
+    }
+
+    // =========================================================================
+    // SL-15 & SL-19: Customer Profile Photos & Private Customer Documents
+    // Path: /customers/{customerId}/{fileName}
+    // =========================================================================
+    match /customers/{customerId}/{fileName} {
+      allow list: if false;
+      allow get: if isValidId(customerId) &&
+        isValidFileName(fileName) && (
+          isAdmin() ||
+          isManager() ||
+          isVerifiedCustomerOwner(customerId) ||
+          (isStaffOperator() && customerRecordExists(customerId) &&
+            ('createdByUid' in customerRecord(customerId) && customerRecord(customerId).createdByUid == request.auth.uid))
+        );
+      allow create: if (resource == null || isAdmin() || isManager()) &&
+        isValidId(customerId) &&
+        isValidImageFileName(fileName) &&
+        isValidImageUpload() &&
+        hasValidOwnerMetadata(customerId) &&
+        customerRecordExists(customerId) && (
+          isAdmin() ||
+          isManager() ||
+          isStaffOperator() ||
+          isVerifiedCustomerOwner(customerId)
+        );
+      // Prevent overwrite/clobbering by customers or unprivileged staff
+      allow update: if isValidId(customerId) &&
+        isValidImageFileName(fileName) &&
+        isValidImageUpload() &&
+        hasValidOwnerMetadata(customerId) &&
+        resource.metadata.customerId == customerId &&
+        (isAdmin() || isManager());
+      // SL-18: Only Master Admin may hard-delete objects directly
+      allow delete: if isValidId(customerId) && isMasterAdmin();
+    }
+
+    // =========================================================================
+    // SL-15 & SL-19: CSC Customer Portal Documents
+    // Path: /csc-documents/{customerId}/{orderId}/{fileName}
+    // =========================================================================
+    match /csc-documents/{customerId}/{orderId}/{fileName} {
+      allow list: if false;
+      allow get: if isValidId(customerId) &&
+        isValidId(orderId) &&
+        isValidFileName(fileName) && (
+          isAdmin() ||
+          isManager() ||
+          isVerifiedCustomerOwner(customerId) ||
+          (isStaffOperator() && customerRecordExists(customerId))
+        );
+      allow create: if resource == null &&
+        isValidId(customerId) &&
+        isValidId(orderId) &&
+        isValidFileName(fileName) &&
+        isValidDocumentUpload() &&
+        hasValidOwnerMetadata(customerId) &&
+        customerRecordExists(customerId) && (
+          isAdmin() ||
+          isManager() ||
+          isStaffOperator() ||
+          isVerifiedCustomerOwner(customerId)
+        );
+      // No overwrite allowed on submitted customer documents (use new versioned filename)
+      allow update: if false;
+      allow delete: if isValidId(customerId) && isValidId(orderId) && isMasterAdmin();
+    }
+
+    // =========================================================================
+    // SL-16: Application Documents
+    // Path: /applications/{customerId}/{applicationNo}/{fileName}
+    // =========================================================================
+    match /applications/{customerId}/{applicationNo}/{fileName} {
+      allow list: if false;
+      allow get: if isValidId(customerId) &&
+        isValidId(applicationNo) &&
+        isValidFileName(fileName) &&
+        applicationRecordExists(applicationNo) &&
+        applicationRecord(applicationNo).customerId == customerId && (
+          isAdmin() ||
+          isManager() ||
+          isAuditor() ||
+          isApplicationAssignedToStaff(applicationNo) ||
+          isVerifiedCustomerOwner(customerId)
+        );
+      allow create: if (resource == null || isAdmin() || isManager()) &&
+        isValidId(customerId) &&
+        isValidId(applicationNo) &&
+        isValidFileName(fileName) &&
+        isValidDocumentUpload() &&
+        hasValidOwnerMetadata(customerId) &&
+        applicationRecordExists(applicationNo) &&
+        applicationRecord(applicationNo).customerId == customerId && (
+          isAdmin() ||
+          isManager() ||
+          isApplicationAssignedToStaff(applicationNo) ||
+          isVerifiedCustomerOwner(customerId)
+        );
+      // Prevent unauthorized overwrite; only Admin/Manager may replace in place
+      allow update: if isValidId(customerId) &&
+        isValidId(applicationNo) &&
+        isValidFileName(fileName) &&
+        isValidDocumentUpload() &&
+        hasValidOwnerMetadata(customerId) &&
+        applicationRecordExists(applicationNo) &&
+        applicationRecord(applicationNo).customerId == customerId &&
+        (isAdmin() || isManager());
+      // SL-18: Only Master Admin may hard-delete application documents
+      allow delete: if isValidId(customerId) && isValidId(applicationNo) && isMasterAdmin();
+    }
+
+    // =========================================================================
+    // SL-17: Restricted Finance Attachments (Financial Privacy)
+    // Path: /financeAttachments/{recordId}/{fileName}
+    // Ordinary Staff & Customers are strictly DENIED read, write, list, delete.
+    // =========================================================================
+    match /financeAttachments/{recordId}/{fileName} {
+      allow list: if false;
+      allow get: if isValidId(recordId) &&
+        isValidFileName(fileName) &&
+        (isAdmin() || isManager() || isAuditor());
+      allow create: if resource == null &&
+        isValidId(recordId) &&
+        isValidFileName(fileName) &&
+        isValidFinanceAttachmentUpload() &&
+        hasValidStaffMetadata() &&
+        (isAdmin() || isManager());
+      // Immutable financial records — never allow silent overwrite
+      allow update: if false;
+      allow delete: if isValidId(recordId) && isMasterAdmin();
+    }
+
+    // =========================================================================
+    // Employee Photos — Admin & Manager only (Staff self-read only via API)
+    // Path: /employees/{empId}/{fileName}
+    // =========================================================================
+    match /employees/{empId}/{fileName} {
+      allow list: if false;
+      allow get: if isValidId(empId) && isValidImageFileName(fileName) && (isAdmin() || isManager());
+      allow create, update: if isValidId(empId) &&
+        isValidImageFileName(fileName) &&
+        isValidImageUpload() &&
+        hasValidStaffMetadata() &&
+        (isAdmin() || isManager());
+      allow delete: if isValidId(empId) && isMasterAdmin();
+    }
+
+    // =========================================================================
+    // Company Assets — Master Admin write only; authenticated team read
+    // Path: /companyAssets/{fileName}
+    // =========================================================================
+    match /companyAssets/{fileName} {
+      allow list: if false;
+      allow get: if isValidImageFileName(fileName) && isActiveUser();
+      allow create, update, delete: if isValidImageFileName(fileName) && isMasterAdmin() &&
+        (request.method == 'delete' || isValidImageUpload());
+    }
+
+    // =========================================================================
+    // Governance & General Documents — Admin & Manager scoped
+    // Path: /documents/{category}/{fileName}
+    // =========================================================================
+    match /documents/{category}/{fileName} {
+      allow list: if false;
+      allow get: if isValidId(category) &&
+        isValidFileName(fileName) &&
+        (isAdmin() || isManager() || isAuditor());
+      allow create: if resource == null &&
+        isValidId(category) &&
+        isValidFileName(fileName) &&
+        isValidDocumentUpload() &&
+        hasValidStaffMetadata() &&
+        (isAdmin() || isManager());
+      allow update: if false;
+      allow delete: if isValidId(category) && isMasterAdmin();
+    }
+  }
+}
