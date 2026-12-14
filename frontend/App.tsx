@@ -382,10 +382,15 @@ export function MunComputerApp() {
 
   const [initialBootstrap] = useState(() => {
     const cachedPrefs = getCachedUiPrefs();
+    let cachedUser: UserProfile | null = null;
+    try {
+      const raw = typeof window !== 'undefined' ? localStorage.getItem('mun_cached_user_profile') : null;
+      if (raw) cachedUser = JSON.parse(raw);
+    } catch {}
     return {
-      initialUser: null as UserProfile | null,
-      readyForData: false,
-      authChecking: true,
+      initialUser: cachedUser,
+      readyForData: Boolean(cachedUser),
+      authChecking: !cachedUser,
       initialPage: 'dashboard' as PageKey,
       theme: (cachedPrefs.theme ?? 'light') as ThemeMode,
       language: (cachedPrefs.language ?? 'en') as LanguageCode,
@@ -540,7 +545,7 @@ export function MunComputerApp() {
           rememberMe?: boolean;
         } | null;
       }>('/api/auth/session-status', {
-        timeoutMs: 12000,
+        timeoutMs: 4000,
         suppressNetworkErrorLog: true,
       })
         .then(async (res) => {
@@ -568,6 +573,9 @@ export function MunComputerApp() {
             setAuthReadyForData(false);
             setSessionExpiresAt(null);
             setSessionRememberMe(false);
+            try {
+              localStorage.removeItem('mun_cached_user_profile');
+            } catch {}
             return;
           }
           setCsrfToken(res.data.csrfToken ?? null);
@@ -582,6 +590,9 @@ export function MunComputerApp() {
             avatarInitials: initials || 'MC',
             permissions: res.data.permissions || {},
           };
+          try {
+            localStorage.setItem('mun_cached_user_profile', JSON.stringify(loadedUser));
+          } catch {}
           setActiveServerApiSession({
             authenticated: true,
             userId: loadedUser.userId,
@@ -625,6 +636,9 @@ export function MunComputerApp() {
           setAuthToken(null);
           setCurrentUser(null);
           setAuthReadyForData(false);
+          try {
+            localStorage.removeItem('mun_cached_user_profile');
+          } catch {}
         })
         .finally(() => {
           if (active) setAuthChecking(false);
@@ -707,6 +721,9 @@ export function MunComputerApp() {
       setSessionExpiresAt(null);
       setSessionRememberMe(false);
       setLogoutConfirmOpen(false);
+      try {
+        localStorage.removeItem('mun_cached_user_profile');
+      } catch {}
     };
 
     const handleStorageSync = (evt: StorageEvent) => {
