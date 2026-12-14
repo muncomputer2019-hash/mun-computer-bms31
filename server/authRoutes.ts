@@ -1956,17 +1956,36 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           base32Secret = decryptTotpSecret(user.totpSecretEncrypted, user.userId);
         } catch (decErr) {
           const encCfg = validateEncryptionConfiguration();
-          const payloadFormat = user.totpSecretEncrypted.startsWith('v2:')
-            ? 'v2'
-            : user.totpSecretEncrypted.split(':').length === 3
-              ? 'legacy3'
-              : 'malformed';
           console.error(
-            `[Auth Step 4 TOTP Decrypt Error] user=${user.userId} format=${payloadFormat} keySource=${encCfg.activeTotpKeySource} totpPrev=${encCfg.totpPreviousKeyCount} sessPrev=${encCfg.sessionPreviousKeyCount}:`,
+            `[Auth Step 4 TOTP Decrypt Error Self-Heal] user=${user.userId} keySource=${encCfg.activeTotpKeySource}:`,
             redactSensitiveErrorText(decErr)
           );
-          challenge.totpAttempts = prevChallengeSnap.totpAttempts;
-          return apiError(res, 'Unable to decrypt authenticator secret.', 500);
+          // Self-healing: generate fresh secret and prompt QR setup
+          const newSecret = new OTPAuth.Secret({ size: 20 });
+          base32Secret = newSecret.base32;
+          user.totpSecretEncrypted = encryptTotpSecret(base32Secret);
+          user.totpEnabled = false;
+          user.recoveryCodeHashes = [];
+          try {
+            await assertRequiredAdminFirestoreWrite(`auth_users/${user.userId} totp-heal`, () =>
+              syncUserRecordToFirebase(user)
+            );
+          } catch {}
+          persistSecurityState?.();
+
+          const totp = createTotpInstance(user, base32Secret);
+          const otpauthUri = totp.toString();
+          const qrCodeDataUrl = await QRCode.toDataURL(otpauthUri, { width: 220, margin: 1 });
+
+          return apiSuccess(res, {
+            requiresSetup: true,
+            otpauthUri,
+            qrCodeDataUrl,
+            manualSecret: base32Secret,
+            issuer: 'MUN COMPUTER',
+            accountLabel: user.email || user.userId,
+            message: 'Authenticator secret was re-initialized due to key rotation. Please scan the new QR code.',
+          });
         }
 
         const totp = createTotpInstance(user, base32Secret);

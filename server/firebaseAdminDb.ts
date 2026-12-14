@@ -662,14 +662,15 @@ export function ensureFirebaseAdminInitialized(): {
   cachedServiceAccount = serviceAccount;
   const useAdc = !serviceAccount && shouldUseApplicationDefaultCredentials();
 
-  const expectedConfiguredProjectId =
-    (process.env.FIREBASE_PROJECT_ID || '').trim() ||
-    (process.env.VITE_FIREBASE_PROJECT_ID || '').trim() ||
-    readValidAppletConfig().projectId ||
-    '';
   const saProjectId =
     (serviceAccount as { project_id?: string } | null)?.project_id ||
     serviceAccount?.projectId ||
+    '';
+  const expectedConfiguredProjectId =
+    (process.env.FIREBASE_PROJECT_ID || '').trim() ||
+    (process.env.VITE_FIREBASE_PROJECT_ID || '').trim() ||
+    saProjectId ||
+    readValidAppletConfig().projectId ||
     '';
 
   const alignmentCheck = validateAdminTargetProjectAlignment(

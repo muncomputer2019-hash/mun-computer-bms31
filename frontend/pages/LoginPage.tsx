@@ -546,6 +546,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         csrfToken?: string;
         accessToken?: string;
         recoveryCodes?: string[];
+        requiresSetup?: boolean;
+        manualSecret?: string;
+        otpauthUri?: string;
+        qrCodeDataUrl?: string;
+        issuer?: string;
+        accountLabel?: string;
         session?: {
           expiresAt?: string;
           rememberMe?: boolean;
@@ -554,6 +560,33 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         method: 'POST',
         body: JSON.stringify(bodyPayload),
       });
+
+      if (res.data.requiresSetup && res.data.manualSecret) {
+        const accountLabel = res.data.accountLabel || userId.trim();
+        const issuer = res.data.issuer || 'MUN COMPUTER';
+        const otpauthUri =
+          res.data.otpauthUri ||
+          `otpauth://totp/${encodeURIComponent(issuer)}:${encodeURIComponent(accountLabel)}?secret=${encodeURIComponent(res.data.manualSecret)}&issuer=${encodeURIComponent(issuer)}`;
+        let qrCodeDataUrl = res.data.qrCodeDataUrl;
+        if (!qrCodeDataUrl) {
+          try {
+            qrCodeDataUrl = await QRCode.toDataURL(otpauthUri, { width: 200, margin: 1 });
+          } catch {
+            qrCodeDataUrl = undefined;
+          }
+        }
+        setTotpSetup({
+          otpauthUri,
+          qrCodeDataUrl,
+          manualSecret: res.data.manualSecret,
+          accountLabel,
+          issuer,
+        });
+        setTotpCode('');
+        setErrorMsg('Authenticator secret was re-initialized. Please scan the new QR code below.');
+        setSubmitting(false);
+        return;
+      }
 
       if (res.data.csrfToken) setCsrfToken(res.data.csrfToken);
       if (res.data.accessToken) setAuthToken(res.data.accessToken);
