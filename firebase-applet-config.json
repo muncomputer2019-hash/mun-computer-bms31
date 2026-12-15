@@ -3,7 +3,7 @@
   "appId": "1:898744999688:web:af277b2898137ed6ab96bd",
   "apiKey": "AIzaSyAyv2fUGemD_UCmUIStagDW_QmdN65rbro",
   "authDomain": "appmuncomputerorg.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-muncomputerbms32-8789eedc-a084-4ff1-bc28-33b89e119251",
+  "firestoreDatabaseId": "(default)",
   "storageBucket": "appmuncomputerorg.firebasestorage.app",
   "messagingSenderId": "898744999688",
   "measurementId": "",
