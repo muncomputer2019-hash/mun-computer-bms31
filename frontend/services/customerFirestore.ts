@@ -166,6 +166,8 @@ export async function ensureFirestoreUniqueCustomerAllocation(params: {
   mobile: string;
   aadhaarNumber?: string;
   overrideDuplicateReason?: string;
+  idempotencyKey?: string;
+  correlationId?: string;
 }): Promise<{ customerId: string; referenceNo: string; maxExistingSequence: number }> {
   const cleanId = String(params.candidateId || '').trim();
   if (cleanId) {
@@ -178,11 +180,18 @@ export async function ensureFirestoreUniqueCustomerAllocation(params: {
   if (!hasActiveApiSession()) {
     return { customerId: '', referenceNo: params.referenceNo || '', maxExistingSequence: 0 };
   }
-  const res = await erpApi.reserveCustomerId({
-    mobile: params.mobile,
-    aadhaarNumber: params.aadhaarNumber,
-    overrideDuplicateReason: params.overrideDuplicateReason,
-  });
+  const res = await erpApi.reserveCustomerId(
+    {
+      mobile: params.mobile,
+      aadhaarNumber: params.aadhaarNumber,
+      overrideDuplicateReason: params.overrideDuplicateReason,
+      ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}),
+    },
+    {
+      idempotencyKey: params.idempotencyKey,
+      correlationId: params.correlationId,
+    }
+  );
   return {
     customerId: res.data.customerId,
     referenceNo: res.data.referenceNo,

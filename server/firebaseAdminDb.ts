@@ -845,7 +845,8 @@ const MAX_WRITE_RETRIES = 2;
 
 export async function assertRequiredAdminFirestoreWrite(
   context: string,
-  writeFn: () => Promise<unknown>
+  writeFn: () => Promise<unknown>,
+  opts?: { timeoutMs?: number; maxRetries?: number }
 ): Promise<void> {
   if (!isFirebaseAdminActive()) {
     if (isAuthoritativeFirestoreRequired()) {
@@ -853,8 +854,16 @@ export async function assertRequiredAdminFirestoreWrite(
     }
     return;
   }
+  const effectiveTimeoutMs =
+    typeof opts?.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS;
+  const effectiveMaxRetries =
+    typeof opts?.maxRetries === 'number' && Number.isFinite(opts.maxRetries) && opts.maxRetries >= 0
+      ? Math.floor(opts.maxRetries)
+      : MAX_WRITE_RETRIES;
   let lastErr: unknown = null;
-  for (let attempt = 0; attempt <= MAX_WRITE_RETRIES; attempt++) {
+  for (let attempt = 0; attempt <= effectiveMaxRetries; attempt++) {
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
@@ -863,12 +872,12 @@ export async function assertRequiredAdminFirestoreWrite(
           timeoutId = setTimeout(() => {
             reject(
               new FirestorePersistenceError(
-                `Cloud Firestore ${context} timed out after ${FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS}ms.`,
+                `Cloud Firestore ${context} timed out after ${effectiveTimeoutMs}ms.`,
                 504,
                 'FIRESTORE_TIMEOUT'
               )
             );
-          }, FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS);
+          }, effectiveTimeoutMs);
         }),
       ]);
       return;
@@ -877,7 +886,7 @@ export async function assertRequiredAdminFirestoreWrite(
       const isTimeout =
         (err instanceof FirestorePersistenceError && err.code === 'FIRESTORE_TIMEOUT') ||
         /\btimed out\b|\bDEADLINE_EXCEEDED\b/i.test(err instanceof Error ? err.message : String(err));
-      if (isTimeout && attempt < MAX_WRITE_RETRIES) {
+      if (isTimeout && attempt < effectiveMaxRetries) {
         if (timeoutId) {
           clearTimeout(timeoutId);
         }
@@ -886,6 +895,16 @@ export async function assertRequiredAdminFirestoreWrite(
         );
         await new Promise((res) => setTimeout(res, (attempt + 1) * 1500));
         continue;
+      }
+      if (
+        err &&
+        typeof err === 'object' &&
+        !(err instanceof FirestorePersistenceError) &&
+        typeof (err as { statusCode?: unknown }).statusCode === 'number' &&
+        Number((err as { statusCode: number }).statusCode) >= 400 &&
+        Number((err as { statusCode: number }).statusCode) < 500
+      ) {
+        throw err;
       }
       logSafeFirestoreSyncError(context, err);
       if (err instanceof FirestorePersistenceError) throw err;
@@ -897,6 +916,15 @@ export async function assertRequiredAdminFirestoreWrite(
     }
   }
   if (lastErr instanceof FirestorePersistenceError) throw lastErr;
+  if (
+    lastErr &&
+    typeof lastErr === 'object' &&
+    typeof (lastErr as { statusCode?: unknown }).statusCode === 'number' &&
+    Number((lastErr as { statusCode: number }).statusCode) >= 400 &&
+    Number((lastErr as { statusCode: number }).statusCode) < 500
+  ) {
+    throw lastErr;
+  }
   throw formatAdminFirestoreError(context, lastErr);
 }
 

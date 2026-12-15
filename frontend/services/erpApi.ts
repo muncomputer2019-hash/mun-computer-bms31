@@ -89,15 +89,59 @@ export const erpApi = {
       };
     }>(`/api/erp/customers/${encodeURIComponent(customerId)}`),
 
-  reserveCustomerId: (payload?: Record<string, unknown>) =>
-    securityRequest<{ customerId: string; referenceNo: string }>('/api/erp/customers/reserve-id', {
+  reserveCustomerId: (
+    payload?: Record<string, unknown>,
+    options?: { idempotencyKey?: string; correlationId?: string; timeoutMs?: number }
+  ) =>
+    securityRequest<{
+      customerId: string;
+      referenceNo: string;
+      status?: 'RESERVED' | 'COMMITTED';
+      replayed?: boolean;
+      correlationId?: string;
+    }>('/api/erp/customers/reserve-id', {
       method: 'POST',
+      timeoutMs: options?.timeoutMs ?? 35_000,
+      headers: {
+        ...(options?.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : {}),
+        ...(options?.correlationId ? { 'X-Correlation-Id': options.correlationId } : {}),
+      },
       body: JSON.stringify(payload ?? {}),
     }),
 
-  createCustomer: (payload: Record<string, unknown>) =>
+  verifyCustomerReservation: (
+    payload: { idempotencyKey: string },
+    options?: { correlationId?: string; timeoutMs?: number }
+  ) =>
+    securityRequest<{
+      found: boolean;
+      recovered: boolean;
+      status: 'RESERVED' | 'COMMITTED';
+      customerId: string;
+      referenceNo: string;
+      committedCustomer?: ErpCustomerItem | null;
+      correlationId?: string;
+    }>('/api/erp/customers/verify-reservation', {
+      method: 'POST',
+      timeoutMs: options?.timeoutMs ?? 15_000,
+      headers: {
+        'Idempotency-Key': payload.idempotencyKey,
+        ...(options?.correlationId ? { 'X-Correlation-Id': options.correlationId } : {}),
+      },
+      body: JSON.stringify(payload),
+    }),
+
+  createCustomer: (
+    payload: Record<string, unknown>,
+    options?: { idempotencyKey?: string; correlationId?: string; timeoutMs?: number }
+  ) =>
     securityRequest<ErpCustomerItem>('/api/erp/customers', {
       method: 'POST',
+      timeoutMs: options?.timeoutMs ?? 35_000,
+      headers: {
+        ...(options?.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : {}),
+        ...(options?.correlationId ? { 'X-Correlation-Id': options.correlationId } : {}),
+      },
       body: JSON.stringify(payload),
     }),
 

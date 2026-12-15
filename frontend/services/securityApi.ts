@@ -598,9 +598,18 @@ export async function securityRequest<T>(
 
     if (!response.ok || !payload.success) {
       const nestedErrObj = (payload as unknown as { error?: { message?: string; code?: string } })?.error;
+      const dataErrCode =
+        payload.data &&
+        typeof payload.data === 'object' &&
+        !Array.isArray(payload.data) &&
+        typeof (payload.data as { code?: unknown }).code === 'string'
+          ? String((payload.data as { code?: string }).code).trim()
+          : '';
       const errCode = nestedErrObj?.code
         ? String(nestedErrObj.code)
-        : `HTTP_${response.status}`;
+        : dataErrCode
+          ? dataErrCode
+          : `HTTP_${response.status}`;
       const rawErrMessage =
         payload.message || nestedErrObj?.message || `Request failed (HTTP ${response.status})`;
       const errMessage =

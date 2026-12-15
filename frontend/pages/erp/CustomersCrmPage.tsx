@@ -82,6 +82,10 @@ import {
   uploadCustomerPhotoToStorage,
 } from '../../services/customerPhotoStorage';
 import {
+  classifyCustomerRegistrationError,
+  recoverCustomerReservationAfterUncertainError,
+} from '../../services/customerReservationRecovery';
+import {
   isSafeRemotePhotoUrl,
   resolveCustomerPhotoCandidate,
   sanitizeAadhaarInput,
@@ -176,8 +180,17 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
   const [reservedRegIds, setReservedRegIds] = useState<{ customerId: string; referenceNo: string } | null>(null);
 
   const [retryingPhotoUpload, setRetryingPhotoUpload] = useState(false);
+  const [verifyingReservation, setVerifyingReservation] = useState(false);
+  const [reservationRecovery, setReservationRecovery] = useState<{
+    status: 'RECOVERED_RESERVED' | 'SAFE_RETRY' | 'VERIFY_FAILED';
+    customerId?: string;
+    referenceNo?: string;
+    message: string;
+  } | null>(null);
   const createdCustomerIdRef = useRef<string | null>(null);
   const idempotencyKeyRef = useRef<string>(crypto.randomUUID());
+  const createAttemptSeqRef = useRef<number>(0);
+  const correlationIdRef = useRef<string>(crypto.randomUUID());
   const [registrationSuccess, setRegistrationSuccess] = useState<{
     customer: ErpCustomerItem;
     customerId: string;
@@ -846,7 +859,11 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     setCreateError(null);
     setDupOverridePrompt(null);
     setReservedRegIds(null);
+    setReservationRecovery(null);
     createdCustomerIdRef.current = null;
+    idempotencyKeyRef.current = crypto.randomUUID();
+    createAttemptSeqRef.current = 0;
+    correlationIdRef.current = crypto.randomUUID();
     setNewConsents(createDefaultConsentsState());
   }, []);
 
@@ -997,10 +1014,171 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     }
   };
 
+  const finalizeRegisteredCustomer = async (
+    baseCustomer: ErpCustomerItem,
+    pendingPhoto: SelectedCustomerPhoto | null,
+    fallbackRefNo?: string,
+    recoveredNotice?: boolean
+  ) => {
+    const savedCustomer = upsertCachedCustomer(
+      normalizeCustomerRecord(await saveNewCustomerToFirestore(baseCustomer)),
+      { allowUntombstone: true }
+    );
+    hasAnyLoadedRef.current = true;
+    setLoading(false);
+    setCachedCustomers(loadCachedCustomers());
+
+    setOptimisticCustomers((prev) => [
+      savedCustomer,
+      ...prev.filter((c) => c.customerId !== savedCustomer.customerId),
+    ]);
+    setApiCustomers((prev) => [
+      savedCustomer,
+      ...prev.filter((c) => c.customerId !== savedCustomer.customerId),
+    ]);
+    setFirestoreCustomers((prev) => [
+      savedCustomer,
+      ...prev.filter((c) => c.customerId !== savedCustomer.customerId),
+    ]);
+    setQuery('');
+    setStatusFilter('All');
+    setSegmentFilter('All');
+    setShowArchived(false);
+    setPage(1);
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('mun:customer-created', { detail: savedCustomer }));
+    }
+
+    const finalRefNo =
+      savedCustomer.referenceNo ||
+      fallbackRefNo ||
+      `MCR-${savedCustomer.customerId.replace(/^MCC-/, '')}`;
+
+    if (pendingPhoto) {
+      try {
+        const withPhoto = await bindUploadedPhotoToCustomer(savedCustomer, pendingPhoto);
+        onShowToastRef.current(
+          'success',
+          recoveredNotice
+            ? 'Customer Registration Recovered & Saved'
+            : activeFirebaseUid
+            ? 'Customer Registered & Saved to Firestore'
+            : 'Customer Registered & Saved',
+          `${withPhoto.customerId} · Ref: ${finalRefNo}`
+        );
+        resetRegistrationForm();
+        setRegistrationSuccess({
+          customer: withPhoto,
+          customerId: withPhoto.customerId,
+          referenceNo: finalRefNo,
+          photoDownloadURL: resolveCustomerPhotoCandidate(withPhoto) || undefined,
+          photoUploadPending: false,
+          photoUploadError: null,
+          pendingRetryPhoto: null,
+        });
+      } catch (photoErr) {
+        const photoErrMsg = extractFriendlyErrorMessage(
+          photoErr,
+          'Photograph upload failed or storage is currently unavailable. Retry photo upload below without duplicating the customer.'
+        );
+        onShowToastRef.current(
+          'error',
+          'Customer Saved — Photograph Upload Pending',
+          `${savedCustomer.customerId}: ${photoErrMsg}`
+        );
+        resetRegistrationForm();
+        setRegistrationSuccess({
+          customer: savedCustomer,
+          customerId: savedCustomer.customerId,
+          referenceNo: finalRefNo,
+          photoDownloadURL: undefined,
+          photoUploadPending: true,
+          photoUploadError: photoErrMsg,
+          pendingRetryPhoto: pendingPhoto,
+        });
+      }
+      return;
+    }
+
+    onShowToastRef.current(
+      'success',
+      recoveredNotice
+        ? 'Customer Registration Recovered & Saved'
+        : activeFirebaseUid
+        ? 'Customer Registered & Saved to Firestore'
+        : 'Customer Registered & Saved',
+      `${savedCustomer.customerId} · Ref: ${finalRefNo}`
+    );
+    resetRegistrationForm();
+    setRegistrationSuccess({
+      customer: savedCustomer,
+      customerId: savedCustomer.customerId,
+      referenceNo: finalRefNo,
+      photoDownloadURL: resolveCustomerPhotoCandidate(savedCustomer) || undefined,
+      photoUploadPending: false,
+      photoUploadError: null,
+      pendingRetryPhoto: null,
+    });
+  };
+
+  const handleVerifyPendingReservation = async () => {
+    if (verifyingReservation || savingCustomer) return;
+    if (!idempotencyKeyRef.current) idempotencyKeyRef.current = crypto.randomUUID();
+    setVerifyingReservation(true);
+    setCreateError(null);
+    try {
+      const recovery = await recoverCustomerReservationAfterUncertainError({
+        idempotencyKey: idempotencyKeyRef.current,
+        verifyFn: (key) =>
+          erpApi.verifyCustomerReservation(
+            { idempotencyKey: key },
+            { correlationId: correlationIdRef.current }
+          ),
+      });
+      if (recovery.outcome === 'COMMITTED_RECOVERED') {
+        const recoveredCustomer: ErpCustomerItem = {
+          ...(recovery.customer ?? {}),
+          customerId: recovery.customer?.customerId || recovery.customerId,
+          referenceNo: recovery.customer?.referenceNo || recovery.referenceNo,
+          fullName: recovery.customer?.fullName || form.fullName.trim() || recovery.customerId,
+          name: recovery.customer?.fullName || form.fullName.trim() || recovery.customerId,
+          mobile: recovery.customer?.mobile || form.mobile.trim(),
+          village: recovery.customer?.village || form.village.trim(),
+          segment: recovery.customer?.segment || form.segment || 'Regular',
+          status: recovery.customer?.status || 'Active',
+          createdAt: recovery.customer?.createdAt || new Date().toISOString(),
+        } as ErpCustomerItem;
+        await finalizeRegisteredCustomer(recoveredCustomer, selectedPhoto, recovery.referenceNo, true);
+        return;
+      }
+      if (recovery.outcome === 'RESERVED_RECOVERED') {
+        setReservedRegIds({ customerId: recovery.customerId, referenceNo: recovery.referenceNo });
+        setReservationRecovery({
+          status: 'RECOVERED_RESERVED',
+          customerId: recovery.customerId,
+          referenceNo: recovery.referenceNo,
+          message: recovery.message,
+        });
+        onShowToastRef.current('info', 'Reservation Verified', `${recovery.customerId} recovered from server.`);
+      } else if (recovery.outcome === 'NOT_FOUND_SAFE_TO_RETRY') {
+        setReservationRecovery({ status: 'SAFE_RETRY', message: recovery.message });
+        onShowToastRef.current('info', 'Safe to Retry', recovery.message);
+      } else {
+        setReservationRecovery({ status: 'VERIFY_FAILED', message: recovery.message });
+        setCreateError(recovery.message);
+      }
+    } finally {
+      setVerifyingReservation(false);
+    }
+  };
+
   const handleCreateCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingCustomer) return;
     setCreateError(null);
+    setDupOverridePrompt(null);
+    setReservationRecovery(null);
     const nextErrors = validateRegistrationForm();
     if (Object.keys(nextErrors).length > 0) {
       setFieldErrors(nextErrors);
@@ -1008,6 +1186,12 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
       return;
     }
     setFieldErrors({});
+
+    if (!idempotencyKeyRef.current) idempotencyKeyRef.current = crypto.randomUUID();
+    if (!correlationIdRef.current) correlationIdRef.current = crypto.randomUUID();
+    const attemptKey = idempotencyKeyRef.current;
+    const attemptCorrelationId = correlationIdRef.current;
+    const createIdemKey = `${attemptKey}:c${createAttemptSeqRef.current}`;
 
     const cleanName = form.fullName.trim();
     const cleanMobile = form.mobile.trim();
@@ -1022,31 +1206,42 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     setPhotoUploadProgress(null);
     setPhotoUploadStatus(null);
 
+    let activeReserved = reservedRegIds;
+
     try {
       await waitForFirebaseAuthReady();
 
-      let savedCustomer: ErpCustomerItem | null = createdCustomerIdRef.current
+      const existingCreated: ErpCustomerItem | null = createdCustomerIdRef.current
         ? mergedCustomers.find((c) => c.customerId === createdCustomerIdRef.current) ||
           customers.find((c) => c.customerId === createdCustomerIdRef.current) ||
           null
         : null;
 
-      if (!savedCustomer) {
-        // Step 1: Reserve sequential Customer ID & Reference Number on authoritative server
-        const backendAlloc = reservedRegIds
-          ? reservedRegIds
-          : (
-              await erpApi.reserveCustomerId({
-                fullName: cleanName,
-                mobile: cleanMobile,
-                village: cleanVillage,
-                aadhaarNumber: cleanAadhaar,
-                pinCode: cleanPin,
-                panNumber: cleanPan,
-                overrideDuplicateReason: form.overrideDuplicateReason.trim() || undefined,
-                idempotencyKey: idempotencyKeyRef.current,
-              })
-            ).data;
+      if (existingCreated) {
+        await finalizeRegisteredCustomer(existingCreated, pendingPhoto, reservedRegIds?.referenceNo);
+        return;
+      }
+
+      // Step 1: Reserve sequential Customer ID & Reference Number on authoritative server
+      if (!activeReserved) {
+        const backendAlloc = (
+          await erpApi.reserveCustomerId(
+            {
+              fullName: cleanName,
+              mobile: cleanMobile,
+              village: cleanVillage,
+              aadhaarNumber: cleanAadhaar,
+              pinCode: cleanPin,
+              panNumber: cleanPan,
+              overrideDuplicateReason: form.overrideDuplicateReason.trim() || undefined,
+              idempotencyKey: attemptKey,
+            },
+            {
+              idempotencyKey: attemptKey,
+              correlationId: attemptCorrelationId,
+            }
+          )
+        ).data;
 
         const allocated = await ensureFirestoreUniqueCustomerAllocation({
           candidateId: backendAlloc.customerId,
@@ -1054,160 +1249,142 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
           mobile: cleanMobile,
           aadhaarNumber: cleanAadhaar,
           overrideDuplicateReason: form.overrideDuplicateReason.trim() || undefined,
+          idempotencyKey: attemptKey,
+          correlationId: attemptCorrelationId,
         });
-        setReservedRegIds({ customerId: allocated.customerId, referenceNo: allocated.referenceNo });
-
-        // Step 2: Save Customer record FIRST so storage unavailability never blocks or duplicates customer creation
-        setPhotoUploadStatus('Saving customer registration record...');
-        const payload = {
-          ...form,
-          reservedCustomerId: allocated.customerId,
-          referenceNo: allocated.referenceNo,
-          fullName: cleanName,
-          mobile: cleanMobile,
-          whatsapp: cleanWhatsapp,
-          village: cleanVillage,
-          district: form.district.trim() || 'Murshidabad',
-          country: form.country.trim() || 'India',
-          pinCode: cleanPin,
-          aadhaarNumber: cleanAadhaar,
-          panNumber: cleanPan,
-          photoStoragePath: '',
-          photoDownloadURL: '',
-          photoUrl: '',
-          photoNicVerified: false,
-          photoNicVerifiedAt: null,
-          photoNicVerifiedBy: null,
-          segment: form.segment || 'Regular',
-          consents: CONSENT_LABELS.map((c) => ({
-            category: c.key,
-            granted: Boolean(newConsents[c.key]),
-            verificationMethod: 'Digital Signature',
-          })),
-        };
-        const res = await erpApi.createCustomer(payload);
-        createdCustomerIdRef.current = res.data.customerId || allocated.customerId;
-
-        const baseCustomer: ErpCustomerItem = {
-          ...res.data,
-          customerId: res.data.customerId || allocated.customerId,
-          referenceNo: res.data.referenceNo || allocated.referenceNo,
-          fullName: res.data.fullName || cleanName,
-          name: res.data.fullName || cleanName,
-          country: res.data.country || form.country.trim() || 'India',
-          panNumber: res.data.panNumber || cleanPan || undefined,
-          pan: res.data.panNumber || cleanPan || undefined,
-          aadhaar: res.data.aadhaarMasked || undefined,
-          totalBusiness: 0,
-          isArchived: false,
-          deletedAt: res.data.deletedAt ?? null,
-          status: res.data.status || 'Active',
-          segment: res.data.segment || form.segment || 'Regular',
-          createdAt: res.data.createdAt || new Date().toISOString(),
-        };
-
-        savedCustomer = upsertCachedCustomer(
-          normalizeCustomerRecord(await saveNewCustomerToFirestore(baseCustomer)),
-          { allowUntombstone: true }
-        );
-        hasAnyLoadedRef.current = true;
-        setLoading(false);
-        setCachedCustomers(loadCachedCustomers());
-
-        setOptimisticCustomers((prev) => [
-          savedCustomer!,
-          ...prev.filter((c) => c.customerId !== savedCustomer!.customerId),
-        ]);
-        setApiCustomers((prev) => [
-          savedCustomer!,
-          ...prev.filter((c) => c.customerId !== savedCustomer!.customerId),
-        ]);
-        setFirestoreCustomers((prev) => [
-          savedCustomer!,
-          ...prev.filter((c) => c.customerId !== savedCustomer!.customerId),
-        ]);
-        setQuery('');
-        setStatusFilter('All');
-        setSegmentFilter('All');
-        setShowArchived(false);
-        setPage(1);
-
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('mun:customer-created', { detail: savedCustomer }));
-        }
+        activeReserved = { customerId: allocated.customerId, referenceNo: allocated.referenceNo };
+        setReservedRegIds(activeReserved);
       }
 
-      const finalRefNo =
-        savedCustomer.referenceNo ||
-        reservedRegIds?.referenceNo ||
-        `MCR-${savedCustomer.customerId.replace(/^MCC-/, '')}`;
-
-      // Step 3: Upload photograph through authenticated backend API & bind on confirmation
-      if (pendingPhoto) {
-        try {
-          const withPhoto = await bindUploadedPhotoToCustomer(savedCustomer, pendingPhoto);
-          onShowToastRef.current(
-            'success',
-            activeFirebaseUid ? 'Customer Registered & Saved to Firestore' : 'Customer Registered & Saved',
-            `${withPhoto.customerId} · Ref: ${finalRefNo}`
-          );
-          resetRegistrationForm();
-          setRegistrationSuccess({
-            customer: withPhoto,
-            customerId: withPhoto.customerId,
-            referenceNo: finalRefNo,
-            photoDownloadURL: resolveCustomerPhotoCandidate(withPhoto) || undefined,
-            photoUploadPending: false,
-            photoUploadError: null,
-            pendingRetryPhoto: null,
-          });
-        } catch (photoErr) {
-          const photoErrMsg = extractFriendlyErrorMessage(
-            photoErr,
-            'Photograph upload failed or storage is currently unavailable. Retry photo upload below without duplicating the customer.'
-          );
-          onShowToastRef.current(
-            'error',
-            'Customer Saved — Photograph Upload Pending',
-            `${savedCustomer.customerId}: ${photoErrMsg}`
-          );
-          resetRegistrationForm();
-          setRegistrationSuccess({
-            customer: savedCustomer,
-            customerId: savedCustomer.customerId,
-            referenceNo: finalRefNo,
-            photoDownloadURL: undefined,
-            photoUploadPending: true,
-            photoUploadError: photoErrMsg,
-            pendingRetryPhoto: pendingPhoto,
-          });
-        }
-        return;
-      }
-
-      onShowToastRef.current(
-        'success',
-        activeFirebaseUid ? 'Customer Registered & Saved to Firestore' : 'Customer Registered & Saved',
-        `${savedCustomer.customerId} · Ref: ${finalRefNo}`
-      );
-      resetRegistrationForm();
-      setRegistrationSuccess({
-        customer: savedCustomer,
-        customerId: savedCustomer.customerId,
-        referenceNo: finalRefNo,
-        photoDownloadURL: resolveCustomerPhotoCandidate(savedCustomer) || undefined,
-        photoUploadPending: false,
-        photoUploadError: null,
-        pendingRetryPhoto: null,
+      // Step 2: Save Customer record FIRST so storage unavailability never blocks or duplicates customer creation
+      setPhotoUploadStatus('Saving customer registration record...');
+      const payload = {
+        ...form,
+        reservedCustomerId: activeReserved.customerId,
+        referenceNo: activeReserved.referenceNo,
+        reservationIdempotencyKey: attemptKey,
+        fullName: cleanName,
+        mobile: cleanMobile,
+        whatsapp: cleanWhatsapp,
+        village: cleanVillage,
+        district: form.district.trim() || 'Murshidabad',
+        country: form.country.trim() || 'India',
+        pinCode: cleanPin,
+        aadhaarNumber: cleanAadhaar,
+        panNumber: cleanPan,
+        photoStoragePath: '',
+        photoDownloadURL: '',
+        photoUrl: '',
+        photoNicVerified: false,
+        photoNicVerifiedAt: null,
+        photoNicVerifiedBy: null,
+        segment: form.segment || 'Regular',
+        consents: CONSENT_LABELS.map((c) => ({
+          category: c.key,
+          granted: Boolean(newConsents[c.key]),
+          verificationMethod: 'Digital Signature',
+        })),
+      };
+      const res = await erpApi.createCustomer(payload, {
+        idempotencyKey: createIdemKey,
+        correlationId: attemptCorrelationId,
       });
+      createdCustomerIdRef.current = res.data.customerId || activeReserved.customerId;
+
+      const baseCustomer: ErpCustomerItem = {
+        ...res.data,
+        customerId: res.data.customerId || activeReserved.customerId,
+        referenceNo: res.data.referenceNo || activeReserved.referenceNo,
+        fullName: res.data.fullName || cleanName,
+        name: res.data.fullName || cleanName,
+        country: res.data.country || form.country.trim() || 'India',
+        panNumber: res.data.panNumber || cleanPan || undefined,
+        pan: res.data.panNumber || cleanPan || undefined,
+        aadhaar: res.data.aadhaarMasked || undefined,
+        totalBusiness: 0,
+        isArchived: false,
+        deletedAt: res.data.deletedAt ?? null,
+        status: res.data.status || 'Active',
+        segment: res.data.segment || form.segment || 'Regular',
+        createdAt: res.data.createdAt || new Date().toISOString(),
+      };
+
+      await finalizeRegisteredCustomer(baseCustomer, pendingPhoto, activeReserved.referenceNo);
     } catch (err) {
-      const msg = extractFriendlyErrorMessage(err, 'Unable to save customer to Cloud Firestore.');
-      if (msg.toLowerCase().includes('duplicate')) {
-        setDupOverridePrompt(msg);
+      const classified = classifyCustomerRegistrationError(
+        err,
+        'Unable to save customer to Cloud Firestore.'
+      );
+
+      if (classified.kind === 'DUPLICATE_CONFLICT') {
+        setDupOverridePrompt(classified.message);
+        if (activeReserved) {
+          createAttemptSeqRef.current += 1;
+        }
+        onShowToastRef.current('error', 'Duplicate Customer Detected', classified.message);
+      } else if (classified.kind === 'UNCERTAIN_NEEDS_VERIFY') {
+        // Automatic reservation verification on timeout / network interruption (never show duplicate override)
+        setPhotoUploadStatus('Connection interrupted — verifying reservation status with server...');
+        const recovery = await recoverCustomerReservationAfterUncertainError({
+          idempotencyKey: attemptKey,
+          verifyFn: (key) =>
+            erpApi.verifyCustomerReservation(
+              { idempotencyKey: key },
+              { correlationId: attemptCorrelationId }
+            ),
+        });
+
+        if (recovery.outcome === 'COMMITTED_RECOVERED') {
+          const recoveredCustomer: ErpCustomerItem = {
+            ...(recovery.customer ?? {}),
+            customerId: recovery.customer?.customerId || recovery.customerId,
+            referenceNo: recovery.customer?.referenceNo || recovery.referenceNo,
+            fullName: recovery.customer?.fullName || cleanName || recovery.customerId,
+            name: recovery.customer?.fullName || cleanName || recovery.customerId,
+            mobile: recovery.customer?.mobile || cleanMobile,
+            village: recovery.customer?.village || cleanVillage,
+            segment: recovery.customer?.segment || form.segment || 'Regular',
+            status: recovery.customer?.status || 'Active',
+            createdAt: recovery.customer?.createdAt || new Date().toISOString(),
+          } as ErpCustomerItem;
+          try {
+            await finalizeRegisteredCustomer(recoveredCustomer, pendingPhoto, recovery.referenceNo, true);
+            return;
+          } catch {
+            // Fall through cleanly if post-recovery UI binding errored
+          }
+        } else if (recovery.outcome === 'RESERVED_RECOVERED') {
+          setReservedRegIds({ customerId: recovery.customerId, referenceNo: recovery.referenceNo });
+          setReservationRecovery({
+            status: 'RECOVERED_RESERVED',
+            customerId: recovery.customerId,
+            referenceNo: recovery.referenceNo,
+            message: recovery.message,
+          });
+          setCreateError(null);
+          onShowToastRef.current('info', 'Reservation Verified', `${recovery.customerId} recovered safely.`);
+        } else if (recovery.outcome === 'NOT_FOUND_SAFE_TO_RETRY') {
+          setReservationRecovery({
+            status: 'SAFE_RETRY',
+            message: recovery.message,
+          });
+          setCreateError(null);
+          onShowToastRef.current('info', 'Safe to Retry Registration', recovery.message);
+        } else {
+          setReservationRecovery({
+            status: 'VERIFY_FAILED',
+            message: recovery.message,
+          });
+          setCreateError(classified.message);
+          onShowToastRef.current('error', 'Connection Interrupted', recovery.message);
+        }
       } else {
-        setCreateError(msg);
+        setCreateError(classified.message);
+        if (classified.kind === 'VALIDATION_ERROR' && activeReserved) {
+          createAttemptSeqRef.current += 1;
+        }
+        onShowToastRef.current('error', 'Customer Registration Failed', classified.message);
       }
-      onShowToastRef.current('error', 'Customer Registration Failed', msg);
     } finally {
       setSavingCustomer(false);
       setPhotoUploadProgress(null);
@@ -2322,7 +2499,11 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
               setFieldErrors({});
               setFieldNotices({});
               setDupOverridePrompt(null);
-              setReservedRegIds(null);
+              if (!reservedRegIds && !reservationRecovery) {
+                idempotencyKeyRef.current = crypto.randomUUID();
+                createAttemptSeqRef.current = 0;
+                correlationIdRef.current = crypto.randomUUID();
+              }
               setNewConsents(createDefaultConsentsState());
               setCreateOpen(true);
             }}
@@ -2712,13 +2893,70 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                 {photoUploadStatus}
               </div>
             )}
+            {reservationRecovery && (
+              <div
+                role="status"
+                className="p-3 border border-blue-300 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/30 rounded text-xs space-y-2"
+              >
+                <div className="font-semibold text-blue-900 dark:text-blue-200">
+                  {reservationRecovery.status === 'RECOVERED_RESERVED'
+                    ? `Reservation Verified: ${reservationRecovery.customerId}`
+                    : reservationRecovery.status === 'SAFE_RETRY'
+                    ? 'Ready to Retry Registration Safely'
+                    : 'Verification Required Before Retrying'}
+                </div>
+                <p className="text-blue-800 dark:text-blue-300">{reservationRecovery.message}</p>
+                <div className="flex flex-wrap gap-2">
+                  {reservationRecovery.status === 'RECOVERED_RESERVED' ? (
+                    <Button
+                      type="submit"
+                      size="sm"
+                      variant="primary"
+                      disabled={savingCustomer || verifyingReservation}
+                    >
+                      Complete Registration ({reservationRecovery.customerId})
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      loading={verifyingReservation}
+                      disabled={savingCustomer}
+                      onClick={() => void handleVerifyPendingReservation()}
+                    >
+                      Verify Reservation
+                    </Button>
+                  )}
+                  {reservationRecovery.status === 'SAFE_RETRY' && (
+                    <Button
+                      type="submit"
+                      size="sm"
+                      variant="primary"
+                      disabled={savingCustomer || verifyingReservation}
+                    >
+                      Retry Registration
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={savingCustomer || verifyingReservation}
+                    onClick={() => resetRegistrationForm()}
+                  >
+                    Start Fresh Attempt
+                  </Button>
+                </div>
+              </div>
+            )}
             {createError && (
               <div
                 role="alert"
                 className="px-3 py-2 text-xs rounded border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 flex flex-wrap items-center justify-between gap-2"
               >
                 <span>{createError}</span>
-                {reservedRegIds && (
+                {reservedRegIds && !reservationRecovery && (
                   <Button
                     type="submit"
                     size="sm"
@@ -2733,7 +2971,7 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
             {dupOverridePrompt && (
               <div className="p-3 border border-amber-400 bg-amber-50 dark:bg-amber-950/30 rounded text-xs space-y-2">
                 <div className="font-semibold text-amber-800 dark:text-amber-300">{dupOverridePrompt}</div>
-                {(currentUser.role === 'ADMIN' || currentUser.role === 'MANAGER') && (
+                {currentUser.role === 'ADMIN' || currentUser.role === 'MANAGER' ? (
                   <div>
                     <label className="block font-medium mb-1">Authorized Override Reason (Manager/Admin Only)</label>
                     <input
@@ -2743,6 +2981,10 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                       placeholder="e.g., Family member sharing phone with valid consent"
                       className="w-full h-9 px-3 border border-amber-300 rounded bg-white dark:bg-neutral-950 text-xs"
                     />
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-amber-900 dark:text-amber-200">
+                    Only a Manager or Admin can authorize creation of a duplicate customer record.
                   </div>
                 )}
               </div>

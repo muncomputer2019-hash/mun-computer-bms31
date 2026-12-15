@@ -45,10 +45,14 @@ import {
   getFirebaseAdminFirestore,
   getFirebaseStorageFileMetadata,
   inspectOtpChallengeInFirebase,
+  isAuthoritativeFirestoreRequired,
+  isFirebaseAdminActive,
   isFirebaseStorageInitialized,
+  isTestRuntimeWithoutEmulator,
   logSafeFirestoreSyncError,
   markAllNotificationsReadInFirebase,
   markNotificationReadInFirebase,
+  requireAdminFirestore,
   syncDeletedServiceToFirebase,
   syncNotificationToFirebase,
   uploadBufferToFirebaseStorage,
@@ -129,12 +133,14 @@ function fail(
   res: Response,
   message: string,
   status = 400,
-  errors?: Record<string, string[]>
+  errors?: Record<string, string[]>,
+  code?: string
 ) {
   return res.status(status).json({
     success: false,
     message,
-    data: null,
+    data: code ? { code } : null,
+    ...(code ? { error: { code, message } } : {}),
     meta: { timestamp: new Date().toISOString() },
     ...(errors ? { errors } : {}),
   });
@@ -181,9 +187,11 @@ function round2(n: number): number {
 
 class HttpValidationError extends Error {
   public readonly statusCode: number;
-  constructor(message: string, statusCode = 422) {
+  public readonly code?: string;
+  constructor(message: string, statusCode = 422, code?: string) {
     super(message);
     this.statusCode = statusCode;
+    this.code = code;
   }
 }
 
@@ -199,11 +207,12 @@ function safeAsyncHandler<Req extends Request = AuthedRequest>(
             success: false,
             message: err.message,
             data: { code: err.code },
+            error: { code: err.code, message: err.message },
             meta: { timestamp: new Date().toISOString() },
           });
         }
         if (err instanceof HttpValidationError) {
-          return fail(res, err.message, err.statusCode);
+          return fail(res, err.message, err.statusCode, undefined, err.code);
         }
         const msg =
           err instanceof Error && err.message
@@ -223,6 +232,7 @@ function resolveErpMutationTopics(method: string, path: string): string[] {
   const cleanPath = path.split('?')[0];
   if (
     cleanPath === '/customers/reserve-id' ||
+    cleanPath === '/customers/verify-reservation' ||
     cleanPath === '/applications/check-duplicate' ||
     cleanPath.startsWith('/storage/')
   ) {
@@ -263,8 +273,108 @@ export function registerErpRoutes(
   financeStore?: FinanceStore,
   cscStore?: CscStore
 ) {
+  const CUSTOMER_RESERVATIONS_COLLECTION = 'customerReservations';
+  const CUSTOMER_RESERVATION_IDEMP_COLLECTION = 'customerReservationIdempotency';
+
   const reservedCustomerIds = new Set<string>();
-  const customerReservationIdempotencyMap = new Map<string, { customerId: string; referenceNo: string; createdAt: number }>();
+  const customerReservationIdempotencyMap = new Map<
+    string,
+    {
+      customerId: string;
+      referenceNo: string;
+      payloadHash: string;
+      actorUserId: string;
+      status: 'RESERVED' | 'COMMITTED';
+      committedCustomerId: string | null;
+      correlationId: string;
+      createdAt: number;
+    }
+  >();
+
+  const buildReservationIdempDocId = (idemKey: string): string =>
+    `resv_${crypto.createHash('sha256').update(idemKey, 'utf8').digest('hex').slice(0, 40)}`;
+
+  const extractReservationIdempotencyKey = (req: Request): string => {
+    const b = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const bodyIdem = typeof b.idempotencyKey === 'string' ? b.idempotencyKey.trim() : '';
+    if (bodyIdem) return bodyIdem;
+    const hIdem =
+      (typeof req.headers['idempotency-key'] === 'string' && req.headers['idempotency-key'].trim()) ||
+      (typeof req.headers['x-idempotency-key'] === 'string' && req.headers['x-idempotency-key'].trim()) ||
+      '';
+    return hIdem;
+  };
+
+  const extractReservationCorrelationId = (req: Request): string => {
+    const b = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const rawHeader = typeof req.headers['x-correlation-id'] === 'string' ? req.headers['x-correlation-id'].trim() : '';
+    const rawBody = typeof b.correlationId === 'string' ? b.correlationId.trim() : '';
+    const candidate = (rawHeader || rawBody).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);
+    return candidate || `res_${crypto.randomUUID().slice(0, 12)}`;
+  };
+
+  const computeReservationPayloadHash = (params: {
+    fullName: string;
+    mobileNormalized: string;
+    village: string;
+    aadhaarRaw: string;
+    pinCode: string;
+    panRaw: string;
+    minSequence: number | null;
+  }): string => {
+    const canonical = JSON.stringify({
+      v: 1,
+      fullName: params.fullName.replace(/\s+/g, ' ').trim().toLowerCase(),
+      mobile: params.mobileNormalized ? normalizePhone(params.mobileNormalized) : '',
+      village: params.village.replace(/\s+/g, ' ').trim().toLowerCase(),
+      aadhaarHash: params.aadhaarRaw
+        ? crypto.createHash('sha256').update(params.aadhaarRaw, 'utf8').digest('hex')
+        : '',
+      pinCode: params.pinCode.trim(),
+      panHash: params.panRaw
+        ? crypto.createHash('sha256').update(params.panRaw.trim().toUpperCase(), 'utf8').digest('hex')
+        : '',
+      minSequence: params.minSequence,
+    });
+    return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+  };
+
+  const logReservationEvent = (
+    event: string,
+    fields: {
+      correlationId: string;
+      actorUserId?: string;
+      idempotencyKey?: string;
+      customerId?: string;
+      status?: string;
+      outcome: string;
+      errorCode?: string;
+      replayed?: boolean;
+      durationMs?: number;
+    }
+  ) => {
+    const keyTag = fields.idempotencyKey
+      ? `k_${crypto.createHash('sha256').update(fields.idempotencyKey, 'utf8').digest('hex').slice(0, 10)}`
+      : 'none';
+    console.info(
+      JSON.stringify({
+        scope: 'CustomerReservation',
+        event,
+        correlationId: fields.correlationId,
+        actorUserId: fields.actorUserId || 'SYSTEM',
+        keyTag,
+        ...(fields.customerId ? { customerId: fields.customerId } : {}),
+        ...(fields.status ? { status: fields.status } : {}),
+        outcome: fields.outcome,
+        ...(fields.replayed !== undefined ? { replayed: fields.replayed } : {}),
+        ...(fields.errorCode ? { errorCode: fields.errorCode } : {}),
+        ...(fields.durationMs !== undefined ? { durationMs: fields.durationMs } : {}),
+      })
+    );
+  };
+
+  const isFirestoreReservationActive = (): boolean =>
+    (isFirebaseAdminActive() || isAuthoritativeFirestoreRequired()) && !isTestRuntimeWithoutEmulator();
 
   app.use('/api/erp', (req: Request, res: Response, next: () => void) => {
     const topics = resolveErpMutationTopics(req.method, req.path || '');
@@ -1113,10 +1223,13 @@ export function registerErpRoutes(
   });
 
   app.post('/api/erp/customers/reserve-id', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const startedAt = Date.now();
+    const correlationId = extractReservationCorrelationId(req);
     const actor = checkPerm(req, res, 'customers', 'ADD');
     if (!actor) return;
 
     const b = req.body ?? {};
+    const idemKey = extractReservationIdempotencyKey(req);
     const errors: Record<string, string[]> = {};
     const fullName = sanitizeText(String(b.fullName ?? ''));
     const rawMobile = String(b.mobile ?? '').trim();
@@ -1130,7 +1243,7 @@ export function registerErpRoutes(
     if (rawAadhaar && !/^\d{12}$/.test(rawAadhaar)) {
       errors.aadhaarNumber = ['Aadhaar must be exactly 12 digits.'];
     }
-    const rawPin = b.pinCode !== undefined ? String(b.pinCode).trim() : '';
+    const rawPin = b.pinCode !== undefined && b.pinCode !== null ? String(b.pinCode).trim() : '';
     if (rawPin && !/^\d{6}$/.test(rawPin)) {
       errors.pinCode = ['PIN Code must be exactly 6 digits.'];
     }
@@ -1139,7 +1252,24 @@ export function registerErpRoutes(
       errors.panNumber = ['PAN must follow standard format AAAAA9999A.'];
     }
     if (Object.keys(errors).length > 0) {
-      return fail(res, 'Customer validation failed.', 422, errors);
+      logReservationEvent('RESERVE_VALIDATION_FAILED', {
+        correlationId,
+        actorUserId: actor.userId,
+        idempotencyKey: idemKey,
+        outcome: 'REJECTED_422',
+        errorCode: 'VALIDATION_FAILED',
+        durationMs: Date.now() - startedAt,
+      });
+      return fail(res, 'Customer validation failed.', 422, errors, 'VALIDATION_FAILED');
+    }
+
+    let minSeqNormalized: number | null = null;
+    if (b.minSequence !== undefined && b.minSequence !== null && b.minSequence !== '') {
+      const rawMinSeq = Number(b.minSequence);
+      if (!Number.isFinite(rawMinSeq) || !Number.isInteger(rawMinSeq) || rawMinSeq < 0 || rawMinSeq > 999999) {
+        return fail(res, 'Invalid minSequence: must be an integer between 0 and 999999.', 422, undefined, 'INVALID_MIN_SEQUENCE');
+      }
+      minSeqNormalized = rawMinSeq;
     }
 
     if (rawMobile) {
@@ -1159,10 +1289,20 @@ export function registerErpRoutes(
         : undefined;
 
       if ((dupMob || dupAadhaar) && !b.overrideDuplicateReason) {
+        logReservationEvent('RESERVE_DUPLICATE_CONFLICT', {
+          correlationId,
+          actorUserId: actor.userId,
+          idempotencyKey: idemKey,
+          outcome: 'DUPLICATE_409',
+          errorCode: 'DUPLICATE_CUSTOMER_CONFLICT',
+          durationMs: Date.now() - startedAt,
+        });
         return fail(
           res,
           `Potential duplicate customer detected (${dupMob ? dupMob.customerId + ' matches mobile' : dupAadhaar!.customerId + ' matches Aadhaar'}). Provide authorized override reason to create anyway.`,
-          409
+          409,
+          undefined,
+          'DUPLICATE_CUSTOMER_CONFLICT'
         );
       }
       if (
@@ -1171,22 +1311,38 @@ export function registerErpRoutes(
         !securityStore.hasPermission(actor, 'customers', 'EDIT') &&
         !securityStore.isMasterAdminUser(actor)
       ) {
-        return fail(res, 'Forbidden: Missing customers.EDIT permission to authorize duplicate Customer override.', 403);
+        logReservationEvent('RESERVE_OVERRIDE_FORBIDDEN', {
+          correlationId,
+          actorUserId: actor.userId,
+          idempotencyKey: idemKey,
+          outcome: 'FORBIDDEN_403',
+          errorCode: 'FORBIDDEN_DUPLICATE_OVERRIDE',
+          durationMs: Date.now() - startedAt,
+        });
+        return fail(
+          res,
+          'Forbidden: Missing customers.EDIT permission to authorize duplicate Customer override.',
+          403,
+          undefined,
+          'FORBIDDEN_DUPLICATE_OVERRIDE'
+        );
       }
     }
 
-    const idemKey = (typeof b.idempotencyKey === 'string' && b.idempotencyKey.trim()) || (typeof req.headers['x-idempotency-key'] === 'string' && req.headers['x-idempotency-key'].trim()) || '';
-    if (idemKey) {
-      const existing = customerReservationIdempotencyMap.get(idemKey);
-      if (existing) {
-        return ok(res, { customerId: existing.customerId, referenceNo: existing.referenceNo, replayed: true }, `Replayed reserved Customer ID ${existing.customerId}.`);
-      }
-    }
+    const payloadHash = computeReservationPayloadHash({
+      fullName,
+      mobileNormalized: rawMobile ? mobileCheck.normalized : '',
+      village,
+      aadhaarRaw: rawAadhaar,
+      pinCode: rawPin,
+      panRaw: rawPan,
+      minSequence: minSeqNormalized,
+    });
 
     const currentFy = p3.docSequence.getCurrentFinancialYear();
+    const prefixRe = new RegExp(`^MCC-${currentFy}-(\\d+)$`);
     const calcServerCustomerFloor = () => {
       let maxSeq = 0;
-      const prefixRe = new RegExp(`^MCC-${currentFy}-(\\d+)$`);
       for (const c of erp.customers) {
         const m = prefixRe.exec(c.customerId || '');
         if (m) maxSeq = Math.max(maxSeq, Number(m[1]));
@@ -1195,51 +1351,550 @@ export function registerErpRoutes(
         const m = prefixRe.exec(rid);
         if (m) maxSeq = Math.max(maxSeq, Number(m[1]));
       }
+      const docSeqCounter = Number(p3.docSequence.exportState().counters?.[`CUSTOMER:${currentFy}`] || 0);
+      if (Number.isFinite(docSeqCounter) && docSeqCounter > maxSeq) {
+        maxSeq = docSeqCounter;
+      }
       return maxSeq;
     };
+
     const serverFloor = calcServerCustomerFloor();
     if (serverFloor > 0) {
       p3.docSequence.seed('CUSTOMER', 'MCC', currentFy, serverFloor);
     }
 
-    if (b.minSequence !== undefined && b.minSequence !== null && b.minSequence !== '') {
-      const rawMinSeq = Number(b.minSequence);
-      if (!Number.isFinite(rawMinSeq) || !Number.isInteger(rawMinSeq) || rawMinSeq < 0 || rawMinSeq > 999999) {
-        return fail(res, 'Invalid minSequence: must be an integer between 0 and 999999.', 422);
+    if (minSeqNormalized !== null && minSeqNormalized > serverFloor) {
+      if (actor.role !== 'ADMIN' && !securityStore.isMasterAdminUser(actor)) {
+        return fail(res, 'Forbidden: only Admin can override customer sequence floor.', 403, undefined, 'FORBIDDEN_MIN_SEQUENCE');
       }
-      if (rawMinSeq > serverFloor) {
-        if (actor.role !== 'ADMIN' && !securityStore.isMasterAdminUser(actor)) {
-          return fail(res, 'Forbidden: only Admin can override customer sequence floor.', 403);
+    }
+
+    const useFirestore = isFirestoreReservationActive();
+    if (useFirestore) {
+      const firestore = await requireAdminFirestore('customers/reserve-id');
+      const idempDocId = idemKey ? buildReservationIdempDocId(idemKey) : '';
+      const idempRef = idempDocId
+        ? firestore.collection(CUSTOMER_RESERVATION_IDEMP_COLLECTION).doc(idempDocId)
+        : null;
+      const seqRef = firestore.collection('sequences').doc('docSequence');
+
+      // Seed historical Firestore customer max if local floor and docSequence lack FY counter
+      let historicalFsFloor = 0;
+      if (serverFloor === 0) {
+        try {
+          const seqSnapPre = await seqRef.get();
+          const seqDataPre = seqSnapPre.exists ? (seqSnapPre.data() as { counters?: Record<string, number> } | undefined) : undefined;
+          const existingFyCounter = Number(seqDataPre?.counters?.[`CUSTOMER:${currentFy}`] || 0);
+          if (existingFyCounter > 0) {
+            historicalFsFloor = existingFyCounter;
+          } else {
+            const custCols = await firestore.collection('erp_customers').get();
+            custCols.forEach((docSnap) => {
+              const cid = String(docSnap.data()?.customerId || docSnap.id || '');
+              const m = prefixRe.exec(cid);
+              if (m) historicalFsFloor = Math.max(historicalFsFloor, Number(m[1]));
+            });
+          }
+        } catch {
+          // Best-effort floor check; tx.get probe below still protects against collisions
         }
-        p3.docSequence.seed('CUSTOMER', 'MCC', currentFy, rawMinSeq);
       }
+
+      let txOutcome: {
+        customerId: string;
+        referenceNo: string;
+        seqNum: number;
+        status: 'RESERVED' | 'COMMITTED';
+        replayed: boolean;
+      } | null = null;
+
+      await assertRequiredAdminFirestoreWrite(
+        'customers/reserve-id',
+        async () => {
+          txOutcome = await firestore.runTransaction(async (tx) => {
+            const [idempSnap, seqSnap] = await Promise.all([
+              idempRef ? tx.get(idempRef) : Promise.resolve(null),
+              tx.get(seqRef),
+            ]);
+
+            if (idempSnap?.exists) {
+              const existing = idempSnap.data() as {
+                customerId?: string;
+                referenceNo?: string;
+                payloadHash?: string;
+                actorUserId?: string;
+                status?: 'RESERVED' | 'COMMITTED';
+                committedCustomerId?: string | null;
+              };
+              if (existing.actorUserId && existing.actorUserId !== actor.userId) {
+                throw new HttpValidationError(
+                  'Idempotency key cannot be reused by a different operator.',
+                  409,
+                  'IDEMPOTENCY_KEY_ACTOR_MISMATCH'
+                );
+              }
+              if (existing.payloadHash && existing.payloadHash !== payloadHash) {
+                throw new HttpValidationError(
+                  'Idempotency key was already used with different customer registration details.',
+                  409,
+                  'IDEMPOTENCY_KEY_PAYLOAD_MISMATCH'
+                );
+              }
+              const existingCid = String(existing.customerId || '');
+              const existingRefNo =
+                String(existing.referenceNo || '') || `MCR-${existingCid.replace(/^MCC-/, '')}`;
+              const [custCheckSnap, resCheckSnap] = await Promise.all([
+                tx.get(firestore.collection('erp_customers').doc(existingCid)),
+                tx.get(firestore.collection(CUSTOMER_RESERVATIONS_COLLECTION).doc(existingCid)),
+              ]);
+              const resData = resCheckSnap.exists
+                ? (resCheckSnap.data() as { status?: string } | undefined)
+                : undefined;
+              const isCommitted =
+                custCheckSnap.exists ||
+                existing.status === 'COMMITTED' ||
+                resData?.status === 'COMMITTED' ||
+                Boolean(existing.committedCustomerId);
+              const seqMatch = prefixRe.exec(existingCid);
+              return {
+                customerId: existingCid,
+                referenceNo: existingRefNo,
+                seqNum: seqMatch ? Number(seqMatch[1]) : 0,
+                status: (isCommitted ? 'COMMITTED' : 'RESERVED') as 'RESERVED' | 'COMMITTED',
+                replayed: true,
+              };
+            }
+
+            const seqData = seqSnap.exists
+              ? (seqSnap.data() as { counters?: Record<string, number>; issued?: string[] } | undefined)
+              : undefined;
+            const prevCounters = { ...(seqData?.counters ?? {}) };
+            const fsCounter = Number(prevCounters[`CUSTOMER:${currentFy}`] || 0);
+            const existingIssued = Array.isArray(seqData?.issued)
+              ? seqData!.issued.filter((x): x is string => typeof x === 'string' && x.length > 0)
+              : [];
+            let issuedMax = 0;
+            for (const code of existingIssued) {
+              const m = prefixRe.exec(code);
+              if (m) issuedMax = Math.max(issuedMax, Number(m[1]));
+            }
+
+            const effectiveFloor = Math.max(
+              serverFloor,
+              historicalFsFloor,
+              fsCounter,
+              issuedMax,
+              minSeqNormalized !== null && minSeqNormalized > Math.max(serverFloor, fsCounter, historicalFsFloor)
+                ? minSeqNormalized
+                : 0
+            );
+
+            // Note: Non-admin raising above authoritative Firestore floor must also be blocked
+            const authoritativeFloor = Math.max(serverFloor, historicalFsFloor, fsCounter, issuedMax);
+            if (
+              minSeqNormalized !== null &&
+              minSeqNormalized > authoritativeFloor &&
+              actor.role !== 'ADMIN' &&
+              !securityStore.isMasterAdminUser(actor)
+            ) {
+              throw new HttpValidationError(
+                'Forbidden: only Admin can override customer sequence floor.',
+                403,
+                'FORBIDDEN_MIN_SEQUENCE'
+              );
+            }
+
+            let candidateSeq = effectiveFloor + 1;
+            let candidateId = '';
+            const issuedSet = new Set(existingIssued);
+            for (let probe = 0; probe < 500; probe += 1) {
+              const tryId = `MCC-${currentFy}-${String(candidateSeq).padStart(6, '0')}`;
+              if (issuedSet.has(tryId)) {
+                candidateSeq += 1;
+                continue;
+              }
+              const [existingCustSnap, existingResSnap] = await Promise.all([
+                tx.get(firestore.collection('erp_customers').doc(tryId)),
+                tx.get(firestore.collection(CUSTOMER_RESERVATIONS_COLLECTION).doc(tryId)),
+              ]);
+              if (existingCustSnap.exists || existingResSnap.exists) {
+                candidateSeq += 1;
+                continue;
+              }
+              candidateId = tryId;
+              break;
+            }
+            if (!candidateId) {
+              throw new HttpValidationError(
+                'Unable to allocate sequential Customer ID after probe window.',
+                503,
+                'RESERVATION_ALLOCATION_EXHAUSTED'
+              );
+            }
+
+            const referenceNo = `MCR-${candidateId.replace(/^MCC-/, '')}`;
+            const nowIso = new Date().toISOString();
+            const nextCounters = {
+              ...prevCounters,
+              [`CUSTOMER:${currentFy}`]: candidateSeq,
+            };
+            const mergedIssued = [...existingIssued.filter((x) => x !== candidateId), candidateId].slice(-1000);
+
+            tx.set(
+              seqRef,
+              {
+                counters: nextCounters,
+                issued: mergedIssued,
+                kind: 'docSequence',
+                updatedAt: nowIso,
+              },
+              { merge: true }
+            );
+            tx.set(firestore.collection(CUSTOMER_RESERVATIONS_COLLECTION).doc(candidateId), {
+              customerId: candidateId,
+              referenceNo,
+              idempotencyDocId: idempDocId || null,
+              payloadHash,
+              actorUserId: actor.userId,
+              status: 'RESERVED',
+              committedCustomerId: null,
+              correlationId,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            });
+            if (idempRef) {
+              tx.set(idempRef, {
+                idempotencyDocId: idempDocId,
+                customerId: candidateId,
+                referenceNo,
+                payloadHash,
+                actorUserId: actor.userId,
+                status: 'RESERVED',
+                committedCustomerId: null,
+                correlationId,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              });
+            }
+
+            return {
+              customerId: candidateId,
+              referenceNo,
+              seqNum: candidateSeq,
+              status: 'RESERVED' as const,
+              replayed: false,
+            };
+          });
+        },
+        { timeoutMs: 25000, maxRetries: 1 }
+      );
+
+      if (!txOutcome) {
+        throw new HttpValidationError('Customer ID reservation transaction produced no outcome.', 503, 'RESERVATION_FAILED');
+      }
+      const resolved = txOutcome as {
+        customerId: string;
+        referenceNo: string;
+        seqNum: number;
+        status: 'RESERVED' | 'COMMITTED';
+        replayed: boolean;
+      };
+      if (resolved.seqNum > 0) {
+        p3.docSequence.seed('CUSTOMER', 'MCC', currentFy, resolved.seqNum);
+      }
+      if (resolved.status === 'RESERVED') {
+        reservedCustomerIds.add(resolved.customerId);
+      } else {
+        reservedCustomerIds.delete(resolved.customerId);
+      }
+      if (idemKey) {
+        customerReservationIdempotencyMap.set(idemKey, {
+          customerId: resolved.customerId,
+          referenceNo: resolved.referenceNo,
+          payloadHash,
+          actorUserId: actor.userId,
+          status: resolved.status,
+          committedCustomerId: resolved.status === 'COMMITTED' ? resolved.customerId : null,
+          correlationId,
+          createdAt: Date.now(),
+        });
+      }
+      logReservationEvent(resolved.replayed ? 'RESERVE_IDEMPOTENT_REPLAY' : 'RESERVE_ALLOCATED', {
+        correlationId,
+        actorUserId: actor.userId,
+        idempotencyKey: idemKey,
+        customerId: resolved.customerId,
+        status: resolved.status,
+        outcome: 'OK_200',
+        replayed: resolved.replayed,
+        durationMs: Date.now() - startedAt,
+      });
+      return ok(
+        res,
+        {
+          customerId: resolved.customerId,
+          referenceNo: resolved.referenceNo,
+          status: resolved.status,
+          correlationId,
+          ...(resolved.replayed ? { replayed: true } : {}),
+        },
+        resolved.replayed
+          ? `Replayed reserved Customer ID ${resolved.customerId}.`
+          : `Reserved Customer ID ${resolved.customerId}.`
+      );
+    }
+
+    // In-memory / emulator-less fallback (e.g. unit tests without Firestore adapter)
+    if (idemKey) {
+      const existing = customerReservationIdempotencyMap.get(idemKey);
+      if (existing) {
+        if (existing.actorUserId && existing.actorUserId !== actor.userId) {
+          return fail(
+            res,
+            'Idempotency key cannot be reused by a different operator.',
+            409,
+            undefined,
+            'IDEMPOTENCY_KEY_ACTOR_MISMATCH'
+          );
+        }
+        if (existing.payloadHash && existing.payloadHash !== payloadHash) {
+          return fail(
+            res,
+            'Idempotency key was already used with different customer registration details.',
+            409,
+            undefined,
+            'IDEMPOTENCY_KEY_PAYLOAD_MISMATCH'
+          );
+        }
+        const alreadyCommitted =
+          existing.status === 'COMMITTED' || erp.customers.some((c) => c.customerId === existing.customerId);
+        return ok(
+          res,
+          {
+            customerId: existing.customerId,
+            referenceNo: existing.referenceNo,
+            status: alreadyCommitted ? 'COMMITTED' : 'RESERVED',
+            correlationId,
+            replayed: true,
+          },
+          `Replayed reserved Customer ID ${existing.customerId}.`
+        );
+      }
+    }
+
+    if (minSeqNormalized !== null && minSeqNormalized > serverFloor) {
+      p3.docSequence.seed('CUSTOMER', 'MCC', currentFy, minSeqNormalized);
     }
 
     const customerId = await p3.docSequence.allocateNext('CUSTOMER', 'MCC');
     reservedCustomerIds.add(customerId);
     const referenceNo = `MCR-${customerId.replace(/^MCC-/, '')}`;
     if (idemKey) {
-      customerReservationIdempotencyMap.set(idemKey, { customerId, referenceNo, createdAt: Date.now() });
+      customerReservationIdempotencyMap.set(idemKey, {
+        customerId,
+        referenceNo,
+        payloadHash,
+        actorUserId: actor.userId,
+        status: 'RESERVED',
+        committedCustomerId: null,
+        correlationId,
+        createdAt: Date.now(),
+      });
     }
-    return ok(res, { customerId, referenceNo }, `Reserved Customer ID ${customerId}.`);
+    logReservationEvent('RESERVE_ALLOCATED_MEM', {
+      correlationId,
+      actorUserId: actor.userId,
+      idempotencyKey: idemKey,
+      customerId,
+      status: 'RESERVED',
+      outcome: 'OK_200',
+      replayed: false,
+      durationMs: Date.now() - startedAt,
+    });
+    return ok(res, { customerId, referenceNo, status: 'RESERVED', correlationId }, `Reserved Customer ID ${customerId}.`);
   }));
 
   app.post('/api/erp/customers/verify-reservation', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const startedAt = Date.now();
+    const correlationId = extractReservationCorrelationId(req);
     const actor = checkPerm(req, res, 'customers', 'ADD');
     if (!actor) return;
-    const b = req.body ?? {};
-    const idemKey = (typeof b.idempotencyKey === 'string' && b.idempotencyKey.trim()) || (typeof req.headers['x-idempotency-key'] === 'string' && req.headers['x-idempotency-key'].trim()) || '';
+
+    const idemKey = extractReservationIdempotencyKey(req);
     if (!idemKey) {
-      return fail(res, 'idempotencyKey is required for verification.', 422);
+      return fail(res, 'idempotencyKey is required for verification.', 422, undefined, 'MISSING_IDEMPOTENCY_KEY');
     }
+
+    const useFirestore = isFirestoreReservationActive();
+    if (useFirestore) {
+      const firestore = await requireAdminFirestore('customers/verify-reservation');
+      const idempDocId = buildReservationIdempDocId(idemKey);
+      const idempSnap = await firestore
+        .collection(CUSTOMER_RESERVATION_IDEMP_COLLECTION)
+        .doc(idempDocId)
+        .get();
+
+      if (idempSnap.exists) {
+        const doc = idempSnap.data() as {
+          customerId?: string;
+          referenceNo?: string;
+          actorUserId?: string;
+          status?: 'RESERVED' | 'COMMITTED';
+          committedCustomerId?: string | null;
+        };
+        if (
+          doc.actorUserId &&
+          doc.actorUserId !== actor.userId &&
+          actor.role !== 'ADMIN' &&
+          actor.role !== 'MANAGER' &&
+          !securityStore.isMasterAdminUser(actor)
+        ) {
+          logReservationEvent('VERIFY_FORBIDDEN_ACTOR', {
+            correlationId,
+            actorUserId: actor.userId,
+            idempotencyKey: idemKey,
+            outcome: 'FORBIDDEN_403',
+            errorCode: 'RESERVATION_ACTOR_MISMATCH',
+            durationMs: Date.now() - startedAt,
+          });
+          return fail(
+            res,
+            'Forbidden: Reservation belongs to another operator.',
+            403,
+            undefined,
+            'RESERVATION_ACTOR_MISMATCH'
+          );
+        }
+
+        const customerId = String(doc.customerId || '').trim();
+        const referenceNo =
+          String(doc.referenceNo || '').trim() || `MCR-${customerId.replace(/^MCC-/, '')}`;
+        const [custSnap, resSnap] = await Promise.all([
+          firestore.collection('erp_customers').doc(customerId).get(),
+          firestore.collection(CUSTOMER_RESERVATIONS_COLLECTION).doc(customerId).get(),
+        ]);
+        const resData = resSnap.exists ? (resSnap.data() as { status?: string } | undefined) : undefined;
+        const ramCustomer = erp.customers.find((c) => c.customerId === customerId);
+        const committedRaw = custSnap.exists ? (custSnap.data() as Record<string, unknown>) : undefined;
+        const isCommitted =
+          Boolean(ramCustomer) ||
+          custSnap.exists ||
+          doc.status === 'COMMITTED' ||
+          resData?.status === 'COMMITTED' ||
+          Boolean(doc.committedCustomerId);
+
+        let sanitizedCustomer: Record<string, unknown> | null = null;
+        if (ramCustomer) {
+          const s = erp.sanitizePublicCustomer(ramCustomer);
+          sanitizedCustomer = {
+            ...s,
+            name: s.fullName,
+            pan: s.panNumber ?? '',
+            aadhaar: s.aadhaarMasked ?? '',
+          };
+        } else if (committedRaw) {
+          const { aadhaarEncrypted: _omitEnc, ...safeFields } = committedRaw;
+          sanitizedCustomer = {
+            ...safeFields,
+            customerId,
+            referenceNo: String(committedRaw.referenceNo || referenceNo),
+            fullName: String(committedRaw.fullName || committedRaw.name || ''),
+            name: String(committedRaw.fullName || committedRaw.name || ''),
+            aadhaarMasked:
+              committedRaw.aadhaarMasked ||
+              (committedRaw.aadhaarLast4 ? `XXXX-XXXX-${String(committedRaw.aadhaarLast4)}` : undefined),
+          };
+        }
+
+        const finalStatus: 'RESERVED' | 'COMMITTED' = isCommitted ? 'COMMITTED' : 'RESERVED';
+        if (finalStatus === 'RESERVED') {
+          reservedCustomerIds.add(customerId);
+        } else {
+          reservedCustomerIds.delete(customerId);
+        }
+
+        logReservationEvent('VERIFY_RECOVERED', {
+          correlationId,
+          actorUserId: actor.userId,
+          idempotencyKey: idemKey,
+          customerId,
+          status: finalStatus,
+          outcome: 'RECOVERED_200',
+          durationMs: Date.now() - startedAt,
+        });
+        return ok(
+          res,
+          {
+            found: true,
+            recovered: true,
+            status: finalStatus,
+            customerId,
+            referenceNo,
+            ...(sanitizedCustomer ? { committedCustomer: sanitizedCustomer } : {}),
+            correlationId,
+          },
+          `Recovered existing reservation ${customerId} (${finalStatus}).`
+        );
+      }
+
+      logReservationEvent('VERIFY_NOT_FOUND', {
+        correlationId,
+        actorUserId: actor.userId,
+        idempotencyKey: idemKey,
+        outcome: 'NOT_FOUND_404',
+        errorCode: 'RESERVATION_NOT_FOUND',
+        durationMs: Date.now() - startedAt,
+      });
+      return fail(res, 'No active reservation found for given idempotencyKey.', 404, undefined, 'RESERVATION_NOT_FOUND');
+    }
+
     const existing = customerReservationIdempotencyMap.get(idemKey);
     if (existing) {
-      return ok(res, { customerId: existing.customerId, referenceNo: existing.referenceNo, recovered: true }, `Recovered existing reservation ${existing.customerId}.`);
+      if (
+        existing.actorUserId &&
+        existing.actorUserId !== actor.userId &&
+        actor.role !== 'ADMIN' &&
+        actor.role !== 'MANAGER' &&
+        !securityStore.isMasterAdminUser(actor)
+      ) {
+        return fail(
+          res,
+          'Forbidden: Reservation belongs to another operator.',
+          403,
+          undefined,
+          'RESERVATION_ACTOR_MISMATCH'
+        );
+      }
+      const ramCustomer = erp.customers.find((c) => c.customerId === existing.customerId);
+      const finalStatus: 'RESERVED' | 'COMMITTED' =
+        existing.status === 'COMMITTED' || Boolean(ramCustomer) ? 'COMMITTED' : 'RESERVED';
+      const sanitizedCustomer = ramCustomer
+        ? (() => {
+            const s = erp.sanitizePublicCustomer(ramCustomer);
+            return { ...s, name: s.fullName, pan: s.panNumber ?? '', aadhaar: s.aadhaarMasked ?? '' };
+          })()
+        : undefined;
+      return ok(
+        res,
+        {
+          found: true,
+          recovered: true,
+          status: finalStatus,
+          customerId: existing.customerId,
+          referenceNo: existing.referenceNo,
+          ...(sanitizedCustomer ? { committedCustomer: sanitizedCustomer } : {}),
+          correlationId,
+        },
+        `Recovered existing reservation ${existing.customerId} (${finalStatus}).`
+      );
     }
-    return fail(res, 'No active reservation found for given idempotencyKey.', 404);
+
+    return fail(res, 'No active reservation found for given idempotencyKey.', 404, undefined, 'RESERVATION_NOT_FOUND');
   }));
 
   app.post('/api/erp/customers', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const startedAt = Date.now();
+    const correlationId = extractReservationCorrelationId(req);
     const actor = checkPerm(req, res, 'customers', 'ADD');
     if (!actor) return;
 
@@ -1286,6 +1941,8 @@ export function registerErpRoutes(
 
     const requestedReservedId =
       typeof b.reservedCustomerId === 'string' ? b.reservedCustomerId.trim() : '';
+    const reservationIdemKey =
+      typeof b.reservationIdempotencyKey === 'string' ? b.reservationIdempotencyKey.trim() : '';
     const rawPhotoUrlInput = String(b.photoDownloadURL ?? b.photoUrl ?? '').trim();
     const rawPhotoStoragePathInput = String(b.photoStoragePath ?? '').trim();
     const rawPhotoStoragePath = rawPhotoStoragePathInput ? sanitizeText(rawPhotoStoragePathInput).slice(0, 300) : '';
@@ -1323,7 +1980,7 @@ export function registerErpRoutes(
       (rawPhotoStoragePath && !errors.photoStoragePath ? buildPrivateStorageFileUrl(rawPhotoStoragePath) : '');
 
     if (Object.keys(errors).length > 0) {
-      return fail(res, 'Customer validation failed.', 422, errors);
+      return fail(res, 'Customer validation failed.', 422, errors, 'VALIDATION_FAILED');
     }
 
     const normMob = normalizePhone(mobile);
@@ -1362,7 +2019,8 @@ export function registerErpRoutes(
           if ((dupMob || dupAadhaar) && !b.overrideDuplicateReason) {
             throw new HttpValidationError(
               `Potential duplicate customer detected (${dupMob ? dupMob.customerId + ' matches mobile' : dupAadhaar!.customerId + ' matches Aadhaar'}). Provide authorized override reason to create anyway.`,
-              409
+              409,
+              'DUPLICATE_CUSTOMER_CONFLICT'
             );
           }
 
@@ -1374,7 +2032,8 @@ export function registerErpRoutes(
           ) {
             throw new HttpValidationError(
               'Forbidden: Missing customers.EDIT permission to authorize duplicate Customer override.',
-              403
+              403,
+              'FORBIDDEN_DUPLICATE_OVERRIDE'
             );
           }
 
@@ -1387,7 +2046,7 @@ export function registerErpRoutes(
             candidateCustomerId: requestedReservedId || undefined,
           });
           if (!referralCheck.valid) {
-            throw new HttpValidationError(referralCheck.error || 'Invalid referral code.', 422);
+            throw new HttpValidationError(referralCheck.error || 'Invalid referral code.', 422, 'INVALID_REFERRAL_CODE');
           }
 
           const currentFy = p3.docSequence.getCurrentFinancialYear();
@@ -1399,26 +2058,79 @@ export function registerErpRoutes(
           }
           for (const rid of reservedCustomerIds) {
             const m = fyRe.exec(rid);
-            if (m) serverFloor = Math.max(serverFloor, Number(m[1]));
+            if (m) serverFloor = Math.max(maxNum(serverFloor, Number(m[1])));
+          }
+          function maxNum(a: number, bNum: number): number {
+            return Math.max(a, bNum);
           }
           if (serverFloor > 0) {
             p3.docSequence.seed('CUSTOMER', 'MCC', currentFy, serverFloor);
           }
 
+          const useFirestore = isFirestoreReservationActive();
+          let durableResIdempDocId = reservationIdemKey ? buildReservationIdempDocId(reservationIdemKey) : '';
           let customerId: string;
           if (requestedReservedId) {
             const seqMatch = /^MCC-(\d{4}-\d{2})-(\d{6})$/.exec(requestedReservedId);
             if (!seqMatch) {
-              throw new HttpValidationError('Invalid reservedCustomerId format.', 422);
+              throw new HttpValidationError('Invalid reservedCustomerId format.', 422, 'INVALID_RESERVED_ID');
             }
             if (erp.customers.some((c) => c.customerId === requestedReservedId)) {
-              throw new HttpValidationError(`Customer ID ${requestedReservedId} is already assigned.`, 409);
+              throw new HttpValidationError(`Customer ID ${requestedReservedId} is already assigned.`, 409, 'RESERVED_ID_ALREADY_ASSIGNED');
             }
-            const isReserved = reservedCustomerIds.has(requestedReservedId);
+
+            let isReserved = reservedCustomerIds.has(requestedReservedId);
+            if (useFirestore) {
+              const firestore = await requireAdminFirestore('customers/create-verify-reservation');
+              const [custSnap, resSnap] = await Promise.all([
+                firestore.collection('erp_customers').doc(requestedReservedId).get(),
+                firestore.collection(CUSTOMER_RESERVATIONS_COLLECTION).doc(requestedReservedId).get(),
+              ]);
+              if (custSnap.exists) {
+                throw new HttpValidationError(
+                  `Customer ID ${requestedReservedId} is already assigned.`,
+                  409,
+                  'RESERVED_ID_ALREADY_ASSIGNED'
+                );
+              }
+              if (resSnap.exists) {
+                const resDoc = resSnap.data() as {
+                  status?: string;
+                  actorUserId?: string;
+                  idempotencyDocId?: string | null;
+                };
+                if (resDoc.status === 'COMMITTED') {
+                  throw new HttpValidationError(
+                    `Customer ID ${requestedReservedId} is already committed.`,
+                    409,
+                    'RESERVED_ID_ALREADY_ASSIGNED'
+                  );
+                }
+                if (
+                  resDoc.actorUserId &&
+                  resDoc.actorUserId !== actor.userId &&
+                  actor.role !== 'ADMIN' &&
+                  actor.role !== 'MANAGER' &&
+                  !securityStore.isMasterAdminUser(actor)
+                ) {
+                  throw new HttpValidationError(
+                    'Forbidden: Reserved Customer ID belongs to another operator.',
+                    403,
+                    'RESERVATION_ACTOR_MISMATCH'
+                  );
+                }
+                isReserved = true;
+                if (resDoc.idempotencyDocId) {
+                  durableResIdempDocId = String(resDoc.idempotencyDocId);
+                }
+              }
+            }
+
             if (!isReserved && actor.role !== 'ADMIN' && !securityStore.isMasterAdminUser(actor)) {
               throw new HttpValidationError(
                 'Forbidden: Customer ID must be reserved through /api/erp/customers/reserve-id first.',
-                403
+                403,
+                'RESERVATION_REQUIRED'
               );
             }
             if (isReserved) {
@@ -1543,6 +2255,65 @@ export function registerErpRoutes(
             requireExpectedIfExisting: false,
           });
 
+          // Mark durable reservation committed AFTER customer record is persisted
+          for (const [k, entry] of customerReservationIdempotencyMap.entries()) {
+            if (entry.customerId === newCustomer.customerId) {
+              entry.status = 'COMMITTED';
+              entry.committedCustomerId = newCustomer.customerId;
+              customerReservationIdempotencyMap.set(k, entry);
+            }
+          }
+          if (useFirestore) {
+            try {
+              const firestore = await requireAdminFirestore('customers/commit-reservation');
+              const batch = firestore.batch();
+              batch.set(
+                firestore.collection(CUSTOMER_RESERVATIONS_COLLECTION).doc(newCustomer.customerId),
+                {
+                  customerId: newCustomer.customerId,
+                  referenceNo: newCustomer.referenceNo,
+                  status: 'COMMITTED',
+                  committedCustomerId: newCustomer.customerId,
+                  updatedAt: now,
+                },
+                { merge: true }
+              );
+              if (durableResIdempDocId) {
+                batch.set(
+                  firestore.collection(CUSTOMER_RESERVATION_IDEMP_COLLECTION).doc(durableResIdempDocId),
+                  {
+                    status: 'COMMITTED',
+                    committedCustomerId: newCustomer.customerId,
+                    updatedAt: now,
+                  },
+                  { merge: true }
+                );
+              }
+              const seqParts = /^MCC-(\d{4}-\d{2})-(\d{6})$/.exec(newCustomer.customerId);
+              if (seqParts) {
+                const seqRef = firestore.collection('sequences').doc('docSequence');
+                const seqSnap = await seqRef.get();
+                const seqData = seqSnap.exists ? (seqSnap.data() as { counters?: Record<string, number> } | undefined) : undefined;
+                const prevVal = Number(seqData?.counters?.[`CUSTOMER:${seqParts[1]}`] || 0);
+                const newVal = Number(seqParts[2]);
+                if (newVal > prevVal) {
+                  batch.set(
+                    seqRef,
+                    {
+                      counters: { ...(seqData?.counters ?? {}), [`CUSTOMER:${seqParts[1]}`]: newVal },
+                      kind: 'docSequence',
+                      updatedAt: now,
+                    },
+                    { merge: true }
+                  );
+                }
+              }
+              await batch.commit();
+            } catch (resCommitErr) {
+              logSafeFirestoreSyncError('customers/commit-reservation', resCommitErr);
+            }
+          }
+
           erp.addActivity({
             actorUserId: actor.userId,
             actorRole: actor.role,
@@ -1565,6 +2336,16 @@ export function registerErpRoutes(
             },
           };
         },
+      });
+      logReservationEvent(duplicate ? 'CREATE_CUSTOMER_REPLAY' : 'CREATE_CUSTOMER_COMMITTED', {
+        correlationId,
+        actorUserId: actor.userId,
+        idempotencyKey: reservationIdemKey || undefined,
+        customerId: result.customerId,
+        status: 'COMMITTED',
+        outcome: duplicate ? 'REPLAY_200' : 'CREATED_201',
+        replayed: duplicate,
+        durationMs: Date.now() - startedAt,
       });
       if (duplicate) {
         return ok(res, result.payload, `Customer ${result.customerId} already registered (idempotent replay).`, 200);

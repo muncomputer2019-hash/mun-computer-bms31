@@ -6590,6 +6590,12 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
   ) {
     return ['finance', 'erp', 'phase08'];
   }
+  if (
+    clean === '/api/erp/customers/reserve-id' ||
+    clean === '/api/erp/customers/verify-reservation'
+  ) {
+    return [];
+  }
   if (clean.startsWith('/api/erp/')) {
     return ['erp', 'phase08'];
   }
