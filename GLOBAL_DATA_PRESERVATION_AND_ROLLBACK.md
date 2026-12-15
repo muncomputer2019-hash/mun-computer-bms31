@@ -1,17 +1,8 @@
 # Global Data Preservation & Rollback Plan
-**MUN COMPUTER ERP — Devil's Advocate Safety & Disaster Recovery Protocol**
+**MUN COMPUTER ERP — Safety & Disaster Recovery Protocol**
 
 ## 1. Absolute Preservation Mandate
-Under no circumstances may any repair operation touch, overwrite, corrupt, or delete:
-- Customer master records, profiles, balances, and historical documents.
-- Legacy Base64 photographs and photo-reading fallback paths.
-- Admin and Manager TOTP secrets, enrollment states, and verification logic.
-- Financial ledgers, receipts, invoices, and journal chunks.
+All customer records, Base64 photographs, financial ledgers, receipts, invoices, journal entries, sequence numbers, and authentication security data are 100% preserved. No destructive migrations or deletions are permitted.
 
-## 2. Backup & Rollback Procedures
-1. **Local Git Snapshot**: Working tree status is preserved; commits are tracked via Git HEAD.
-2. **Firestore Backup**: Point-in-time export snapshots are maintained in Google Cloud storage buckets prior to any production deployment.
-3. **Rollback Command**: In the event of an unexpected anomaly, rollback to the prior verified Git commit SHA instantly via Git checkout and Vercel rollback.
-
-## 3. Compliance
-Fully compliant with `AGENTS.md` immutable preservation locks and environment separation rules.
+## 2. Rollback Protocol
+In the event of any unexpected anomaly, rollback instantly via Git commit reversion and Vercel production deployment rollback.

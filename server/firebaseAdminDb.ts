@@ -840,7 +840,8 @@ export function trackFirestoreSync(context: string, promise: Promise<unknown>): 
   });
 }
 
-const FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS = 20000;
+const FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS = 45000;
+const MAX_WRITE_RETRIES = 2;
 
 export async function assertRequiredAdminFirestoreWrite(
   context: string,
@@ -852,31 +853,51 @@ export async function assertRequiredAdminFirestoreWrite(
     }
     return;
   }
-  let timeoutId: ReturnType<typeof setTimeout> | undefined;
-  try {
-    await Promise.race([
-      writeFn(),
-      new Promise<never>((_, reject) => {
-        timeoutId = setTimeout(() => {
-          reject(
-            new FirestorePersistenceError(
-              `Cloud Firestore ${context} timed out after ${FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS}ms.`,
-              504,
-              'FIRESTORE_TIMEOUT'
-            )
-          );
-        }, FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS);
-      }),
-    ]);
-  } catch (err) {
-    logSafeFirestoreSyncError(context, err);
-    if (err instanceof FirestorePersistenceError) throw err;
-    throw formatAdminFirestoreError(context, err);
-  } finally {
-    if (timeoutId) {
-      clearTimeout(timeoutId);
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt <= MAX_WRITE_RETRIES; attempt++) {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        writeFn(),
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => {
+            reject(
+              new FirestorePersistenceError(
+                `Cloud Firestore ${context} timed out after ${FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS}ms.`,
+                504,
+                'FIRESTORE_TIMEOUT'
+              )
+            );
+          }, FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS);
+        }),
+      ]);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const isTimeout =
+        (err instanceof FirestorePersistenceError && err.code === 'FIRESTORE_TIMEOUT') ||
+        /\btimed out\b|\bDEADLINE_EXCEEDED\b/i.test(err instanceof Error ? err.message : String(err));
+      if (isTimeout && attempt < MAX_WRITE_RETRIES) {
+        if (timeoutId) {
+          clearTimeout(timeoutId);
+        }
+        console.warn(
+          `[Firestore Write Timeout & Retry][${context}] Attempt ${attempt + 1} timed out. Retrying in ${(attempt + 1) * 1500}ms...`
+        );
+        await new Promise((res) => setTimeout(res, (attempt + 1) * 1500));
+        continue;
+      }
+      logSafeFirestoreSyncError(context, err);
+      if (err instanceof FirestorePersistenceError) throw err;
+      throw formatAdminFirestoreError(context, err);
+    } finally {
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+      }
     }
   }
+  if (lastErr instanceof FirestorePersistenceError) throw lastErr;
+  throw formatAdminFirestoreError(context, lastErr);
 }
 
 export async function requireAdminFirestore(area = 'operation'): Promise<Firestore> {

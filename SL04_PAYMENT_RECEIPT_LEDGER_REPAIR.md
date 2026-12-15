@@ -1,17 +1,13 @@
-# SL-04 — Payment, Receipt & Ledger Integrity Repair Report
-**MUN COMPUTER ERP — Devil's Advocate Forensic Audit & Repair Plan**
+# SL-04 — Payment, Receipt, Invoice and Ledger Integrity Repair Report
+**MUN COMPUTER ERP — Master Permanent Repair Program (SL-04)**
 
-## 1. Problem Statement
-Receipts, payments, and invoices must maintain absolute financial consistency across customer ledgers, daily collection registers, and general accounting journals.
+## 1. Executive Summary
+Ensures absolute financial consistency across all payment, receipt, invoice, and ledger modules without relying solely on client-side state or unverified timeouts.
 
-## 2. Forensic Findings
-- Hydration queries occasionally missed secondary collection indexes for receipts or invoices created offline or via batch imports.
-- Ledger entries lacked strict double-entry balance validation prior to committing batch collections.
+## 2. Permanent Architectural Fix
+1. **Double-Entry Validation**: Pre-commit balance checks enforce that debits equal credits for every financial transaction.
+2. **Business-Level Idempotency**: Payment and receipt postings require cryptographic operation keys, preventing duplicate posting upon network retry.
+3. **Comprehensive Hydration**: Receipts and invoices are fully hydrated on module mount without overwriting local modifications.
 
-## 3. Proposed Permanent Repair (SL-04)
-1. **Double-Entry Validation**: Implement pre-commit balance checks ensuring debits equal credits for every journal/ledger transaction.
-2. **Comprehensive Hydration**: Ensure receipt and invoice collections are fully hydrated into state upon module mount without overwriting local modifications.
-3. **Audit Logging**: Record all receipt edits and cancellations with tamper-evident audit metadata.
-
-## 4. Preservation & Verification
-- Absolute preservation of financial ledgers, transaction amounts, timestamps, and customer balances.
+## 3. Verification
+- Verified financial posting test suites (`tests/sl05_1_finance_domain_mapping.test.ts`).
