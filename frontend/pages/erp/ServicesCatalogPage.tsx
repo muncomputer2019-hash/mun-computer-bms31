@@ -64,6 +64,8 @@ import {
 } from '../../services/servicesFirestore';
 import { subscribeServicesModuleRealtime } from '../../services/servicesRealtime';
 import { saveRuntimeSnapshotNow } from '../../services/runtimeSync';
+import { useServicesStore } from '../../services/servicesStore';
+import { API_SYNC_TOPICS, emitApiSyncTopic } from '../../services/realtimeApiSync';
 
 interface ServicesCatalogPageProps {
   currentUser: UserProfile;
@@ -189,6 +191,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
 
   // Cloud / Server-session Auth & Realtime Mirror state
   const cloudSync = useCloudSync();
+  const { stats: unifiedStats, refreshServices: refreshUnifiedServices } = useServicesStore();
   const activeSessionUid =
     cloudSync.sessionUserId ||
     currentUser.firebaseUid ||
@@ -743,7 +746,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
           ]);
           onShowToastRef.current(
             'success',
-            '675 Services Synced',
+            'Services Catalog Synced',
             `${d.categoriesCount} Categories · ${d.subcategoriesCount} Subcategories · ${d.servicesCount} Services`
           );
         } catch (syncErr) {
@@ -892,6 +895,8 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       console.warn('[Firestore] Non-blocking service audit log write warning:', auditErr);
     });
     applyPersistedServiceState(finalUpdated);
+    emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc, API_SYNC_TOPICS.serviceRates]);
+    void refreshUnifiedServices();
     return finalUpdated;
   };
 
@@ -941,6 +946,8 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
         restoreDeleted ? 'Catalog Restored & Synced' : 'Services Catalog Synced',
         `${d.categoriesCount} Categories · ${d.subcategoriesCount} Subcategories · ${d.servicesCount} Services (${d.codeRange})${cloudNote}`
       );
+      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc, API_SYNC_TOPICS.serviceRates]);
+      void refreshUnifiedServices();
     } catch (err) {
       const msg = extractFriendlyErrorMessage(err);
       setSyncError(msg);
@@ -1000,6 +1007,8 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       setDeleteServiceModalOpen(false);
       setServiceToDelete(null);
       await loadAll();
+      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc, API_SYNC_TOPICS.serviceRates]);
+      void refreshUnifiedServices();
     } catch (err) {
       onShowToast('error', 'Delete Failed', extractFriendlyErrorMessage(err, 'Unable to delete service.'));
     } finally {
@@ -1594,6 +1603,8 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       setNewCatOpen(false);
       setEditingCat(null);
       setCatForm({ name: '', description: '' });
+      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc]);
+      void refreshUnifiedServices();
     } catch (err) {
       console.error('[ServicesCatalog] Failed saving category:', err);
       const msg = extractFriendlyErrorMessage(err, 'Unable to save category.');
@@ -1651,6 +1662,8 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       setNewSubOpen(false);
       setEditingSub(null);
       setSubForm({ categoryId: categories[0]?.id ?? 1, name: '', description: '' });
+      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc]);
+      void refreshUnifiedServices();
     } catch (err) {
       console.error('[ServicesCatalog] Failed saving subcategory:', err);
       const msg = extractFriendlyErrorMessage(err, 'Unable to save subcategory.');
@@ -1703,6 +1716,8 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       }
       setDeleteTaxonTarget(null);
       await loadAll();
+      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc]);
+      void refreshUnifiedServices();
     } catch (err) {
       onShowToast('error', 'Delete Blocked', extractFriendlyErrorMessage(err));
     } finally {
@@ -1876,6 +1891,8 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       const totalRemoved = Math.max(apiRes.data.removedCount, fsRes.removedCount);
       await saveRuntimeSnapshotNow().catch(() => false);
       await loadAll();
+      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc]);
+      void refreshUnifiedServices();
       onShowToast(
         totalRemoved > 0 ? 'success' : 'info',
         totalRemoved > 0 ? 'Duplicate Services Cleaned Up' : 'No Same-Name Duplicates Found',
@@ -1908,10 +1925,24 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
           <h2 className="text-xl font-bold text-neutral-950 dark:text-white">
             Services, Dynamic Forms &amp; SLA Management
           </h2>
-          <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
-            {categories.length} Categories · {subcategories.length} Subcategories · {services.length}{' '}
-            Services (Continuous S.No &amp; Immutable Service IDs)
-          </p>
+          {(() => {
+            const activeLocal = services.filter(
+              (s) => s.status === 'Active' && s.availability === 'Available' && !s.deletedAt
+            ).length;
+            const totalLocal = services.length;
+            const inactiveLocal = Math.max(0, totalLocal - activeLocal);
+            const displayCats = categories.length || unifiedStats.totalCategories;
+            const displaySubs = subcategories.length || unifiedStats.totalSubcategories;
+            const displayTotal = totalLocal || unifiedStats.totalServices;
+            const displayActive = totalLocal > 0 ? activeLocal : unifiedStats.activeServices;
+            const displayInactive = totalLocal > 0 ? inactiveLocal : unifiedStats.inactiveServices;
+            return (
+              <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1 tabular-nums">
+                {displayCats} Categories · {displaySubs} Subcategories · {displayTotal}{' '}
+                Services ({displayActive} Active · {displayInactive} Inactive · Continuous S.No &amp; Immutable Service IDs)
+              </p>
+            );
+          })()}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -2014,8 +2045,8 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
             <div>
               {syncError ||
                 (canSyncCatalog
-                  ? 'Click "Sync / Seed 675 Services" to populate all 21 categories, 77 subcategories, and 675 services.'
-                  : 'No services have been synced yet. Sign in as Admin/Manager to run the initial 675-service catalog sync.')}
+                  ? 'Click "Sync / Seed Master Services" to populate all categories, subcategories, and services from the central catalog.'
+                  : 'No services have been synced yet. Sign in as Admin/Manager to run the initial catalog sync.')}
             </div>
           </div>
           {canSyncCatalog && (
@@ -2028,10 +2059,10 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
               icon={<Database className="h-3.5 w-3.5" />}
             >
               {syncingCatalog
-                ? 'Syncing 675 Services...'
+                ? 'Syncing Services...'
                 : tombstones.hasAny
-                ? 'Restore & Sync 675 Services'
-                : 'Sync / Retry 675 Services'}
+                ? 'Restore & Sync Catalog'
+                : 'Sync / Retry Services'}
             </Button>
           )}
         </div>
@@ -2306,7 +2337,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
           <div className="divide-y divide-neutral-100 dark:divide-neutral-800 max-h-[680px] overflow-y-auto">
             {loading ? (
               <div className="p-6 text-xs text-neutral-500 text-center">
-                Loading 675 services catalog...
+                Loading central services catalog...
               </div>
             ) : paginatedServices.length === 0 ? (
               <div className="p-6 text-xs text-neutral-500 text-center space-y-3">
@@ -2320,7 +2351,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
                     onClick={() => void handleSyncCatalog675(tombstones.hasAny)}
                     icon={<Database className="h-3.5 w-3.5" />}
                   >
-                    {tombstones.hasAny ? 'Restore Deleted & Seed Catalog' : 'Sync / Seed 675 Services'}
+                    {tombstones.hasAny ? 'Restore Deleted & Seed Catalog' : 'Sync / Seed Master Services'}
                   </Button>
                 )}
               </div>

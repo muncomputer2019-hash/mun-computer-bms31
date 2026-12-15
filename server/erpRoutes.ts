@@ -33,11 +33,6 @@ import {
 import { ModuleKey, PermissionType, SecurityLogRecord, ServerUser } from './types.js';
 import type { FinanceStore } from './finance/financeStore.js';
 import type { CscStore } from './cscStore.js';
-import {
-  getUnifiedCatalogStats,
-  getUnifiedDashboardOrderStats,
-  reconcileUnifiedCatalog,
-} from './unifiedCatalogSync.js';
 import { calculateDiscountedBilling, DiscountType } from '../shared/billingDiscount.js';
 import { sendFast2SmsTemplateMessage } from './fast2smsService.js';
 import {
@@ -245,7 +240,7 @@ function resolveErpMutationTopics(method: string, path: string): string[] {
   }
   if (cleanPath.startsWith('/customers')) return ['mun:customers-changed'];
   if (cleanPath.startsWith('/service') || cleanPath.startsWith('/reference-fields')) {
-    return ['mun:services-changed', 'mun:csc-changed', 'mun:service-rates-changed', 'mun:appointments-changed'];
+    return ['mun:services-changed'];
   }
   if (
     cleanPath.startsWith('/applications') ||
@@ -254,13 +249,13 @@ function resolveErpMutationTopics(method: string, path: string): string[] {
     cleanPath.startsWith('/follow-ups') ||
     cleanPath.startsWith('/documents')
   ) {
-    return ['mun:applications-changed', 'mun:reports-changed'];
+    return ['mun:applications-changed'];
   }
   if (cleanPath.startsWith('/payments')) {
-    return ['mun:payments-changed', 'mun:receipts-changed', 'mun:applications-changed', 'mun:reports-changed'];
+    return ['mun:payments-changed', 'mun:receipts-changed', 'mun:applications-changed'];
   }
   if (cleanPath.startsWith('/refunds')) {
-    return ['mun:refunds-changed', 'mun:payments-changed', 'mun:applications-changed', 'mun:reports-changed'];
+    return ['mun:refunds-changed', 'mun:payments-changed', 'mun:applications-changed'];
   }
   if (cleanPath.startsWith('/expenses')) return ['mun:expenses-changed'];
   if (cleanPath.startsWith('/income')) return ['mun:income-changed'];
@@ -278,12 +273,6 @@ export function registerErpRoutes(
   financeStore?: FinanceStore,
   cscStore?: CscStore
 ) {
-  const syncUnifiedFromErp = (preferredSource: 'auto' | 'erp' = 'auto') => {
-    if (cscStore) {
-      reconcileUnifiedCatalog({ erpStore: erp, cscStore, phase03Store: p3 }, { preferredSource });
-    }
-  };
-
   const CUSTOMER_RESERVATIONS_COLLECTION = 'customerReservations';
   const CUSTOMER_RESERVATION_IDEMP_COLLECTION = 'customerReservationIdempotency';
 
@@ -4382,7 +4371,6 @@ export function registerErpRoutes(
     if (!actor) return;
     const restoreDeleted = Boolean(req.body?.restoreDeleted);
     erp.syncCatalog675(actor.userId, { restoreDeleted });
-    syncUnifiedFromErp('erp');
     if (restoreDeleted) {
       const firestore = getFirebaseAdminFirestore();
       if (firestore) {
@@ -4436,10 +4424,6 @@ export function registerErpRoutes(
     const actor = checkPerm(req, res, 'services', 'EDIT');
     if (!actor) return;
     const result = erp.deduplicateServicesByName();
-    if (cscStore) {
-      cscStore.deduplicateServicesByName();
-    }
-    syncUnifiedFromErp('erp');
     if (result.removedCount > 0) {
       erp.addActivity({
         actorUserId: actor.userId,
@@ -4511,7 +4495,6 @@ export function registerErpRoutes(
   app.get('/api/erp/service-categories', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'services', 'VIEW');
     if (!actor) return;
-    syncUnifiedFromErp('auto');
     const sorted = [...erp.serviceCategories].sort(
       (a, b) => (a.displayOrder ?? a.id) - (b.displayOrder ?? b.id)
     );
@@ -4560,7 +4543,6 @@ export function registerErpRoutes(
       updatedAt: now,
     };
     erp.serviceCategories.push(cat);
-    syncUnifiedFromErp('erp');
     erp.addActivity({
       actorUserId: actor.userId,
       actorRole: actor.role,
@@ -4616,7 +4598,6 @@ export function registerErpRoutes(
     }
     cat.updatedBy = actor.userId;
     cat.updatedAt = now;
-    syncUnifiedFromErp('erp');
 
     erp.addActivity({
       actorUserId: actor.userId,
@@ -4647,7 +4628,6 @@ export function registerErpRoutes(
 
     const removed = erp.serviceCategories.splice(idx, 1)[0];
     erp.deletedCategoryCodes.add(removed.code);
-    syncUnifiedFromErp('erp');
     erp.addActivity({
       actorUserId: actor.userId,
       actorRole: actor.role,
@@ -4675,7 +4655,6 @@ export function registerErpRoutes(
     cat.approvedBy = actor.userId;
     cat.updatedBy = actor.userId;
     cat.updatedAt = new Date().toISOString();
-    syncUnifiedFromErp('erp');
     return ok(res, cat, `Category "${cat.name}" updated to ${cat.status}.`);
   });
 
@@ -4688,7 +4667,6 @@ export function registerErpRoutes(
     if (!canView) {
       return fail(res, 'Forbidden: Missing services.VIEW permission.', 403);
     }
-    syncUnifiedFromErp('auto');
     const categoryId = req.query.categoryId ? Number(req.query.categoryId) : null;
     const list = erp.serviceSubcategories
       .filter((sc) => (categoryId ? sc.categoryId === categoryId : true))
@@ -4742,7 +4720,6 @@ export function registerErpRoutes(
       updatedAt: now,
     };
     erp.serviceSubcategories.push(created);
-    syncUnifiedFromErp('erp');
     erp.addActivity({
       actorUserId: actor.userId,
       actorRole: actor.role,
@@ -4803,7 +4780,6 @@ export function registerErpRoutes(
         svc.categoryName = parentCat.name;
       }
     }
-    syncUnifiedFromErp('erp');
 
     erp.addActivity({
       actorUserId: actor.userId,
@@ -4833,7 +4809,6 @@ export function registerErpRoutes(
 
     const removed = erp.serviceSubcategories.splice(idx, 1)[0];
     erp.deletedSubcategoryCodes.add(removed.code);
-    syncUnifiedFromErp('erp');
     erp.addActivity({
       actorUserId: actor.userId,
       actorRole: actor.role,
@@ -4855,7 +4830,6 @@ export function registerErpRoutes(
   app.get('/api/erp/services', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'services', 'VIEW');
     if (!actor) return;
-    syncUnifiedFromErp('auto');
 
     const includeDeleted = String(req.query.includeDeleted ?? '') === 'true';
     const categoryIdFilter = req.query.categoryId ? Number(req.query.categoryId) : null;
@@ -5116,7 +5090,7 @@ export function registerErpRoutes(
       deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
       summary: `Created Service ${created.serviceCode} (${created.serviceId}) — ${created.name} [S.No ${created.serialNumber}].`,
     });
-    syncUnifiedFromErp('erp');
+    req.app?.locals?.unifiedServicesStore?.syncFromErpService?.(created, actor.userId);
 
     return ok(res, erp.withServiceSerial(created), `Service ${created.serviceCode} created.`, 201);
   }));
@@ -5294,8 +5268,6 @@ export function registerErpRoutes(
       });
     }
 
-    syncUnifiedFromErp('erp');
-
     erp.addActivity({
       actorUserId: actor.userId,
       actorRole: actor.role,
@@ -5311,6 +5283,7 @@ export function registerErpRoutes(
       deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
       summary: `Updated Service ${svc.serviceCode} (${svc.name}): Charge ₹${svc.totalCustomerCharge}, Status ${svc.status}.`,
     });
+    req.app?.locals?.unifiedServicesStore?.syncFromErpService?.(svc, actor.userId);
 
     return ok(
       res,
@@ -5340,7 +5313,6 @@ export function registerErpRoutes(
     if (p3Rate) {
       p3Rate.status = nextStatus === 'Active' ? 'active' : 'inactive';
     }
-    syncUnifiedFromErp('erp');
 
     erp.addActivity({
       actorUserId: actor.userId,
@@ -5357,6 +5329,7 @@ export function registerErpRoutes(
       deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
       summary: `Service ${svc.serviceCode} (${svc.name}) status changed to ${nextStatus}.`,
     });
+    req.app?.locals?.unifiedServicesStore?.syncFromErpService?.(svc, actor.userId);
 
     return ok(res, erp.withServiceSerial(svc), `Service ${svc.serviceCode} marked ${nextStatus}.`);
   });
@@ -5397,25 +5370,6 @@ export function registerErpRoutes(
     const prevOrder = erp.services.map((s) => s.displayOrder);
     erp.deletedServiceIds.add(removed.serviceId);
     erp.deletedServiceCodes.add(removed.serviceCode);
-    const normRemovedName = normalizeServiceName(removed.name);
-    if (cscStore) {
-      const removedCsc = cscStore.services.filter(
-        (cs) =>
-          cs.id === removed.serviceId ||
-          cs.code === removed.serviceCode ||
-          normalizeServiceName(cs.name) === normRemovedName
-      );
-      for (const cs of removedCsc) {
-        erp.deletedServiceIds.add(cs.id);
-        erp.deletedServiceCodes.add(cs.code);
-      }
-      cscStore.services = cscStore.services.filter(
-        (cs) =>
-          cs.id !== removed.serviceId &&
-          cs.code !== removed.serviceCode &&
-          normalizeServiceName(cs.name) !== normRemovedName
-      );
-    }
     try {
       await runCoordinatorProtectedDirectWrite({
         collection: 'deleted_services',
@@ -5441,7 +5395,10 @@ export function registerErpRoutes(
       p3.serviceRates.splice(p3Idx, 1);
     }
     erp.reindexServiceDisplayOrder();
-    syncUnifiedFromErp('erp');
+    req.app?.locals?.unifiedServicesStore?.syncFromErpService?.(
+      { ...removed, deletedAt: new Date().toISOString(), status: 'Archived', availability: 'Unavailable' },
+      actor.userId
+    );
 
     erp.addActivity({
       actorUserId: actor.userId,
@@ -5586,7 +5543,6 @@ export function registerErpRoutes(
     ) {
       return fail(res, 'Forbidden: Missing dashboard.VIEW permission.', 403);
     }
-    syncUnifiedFromErp('auto');
     const visibleApps = erp.applications.filter(
       (a) => !a.archivedAt && canAccessApplication(actor, a)
     );
@@ -5614,12 +5570,6 @@ export function registerErpRoutes(
       }
     }
     const totalExpenses = erp.expenses.reduce((s, e) => s + e.amount, 0);
-    const catalogStats = cscStore
-      ? getUnifiedCatalogStats({ erpStore: erp, cscStore, phase03Store: p3 })
-      : null;
-    const orderStats = cscStore
-      ? getUnifiedDashboardOrderStats({ erpStore: erp, cscStore, phase03Store: p3 })
-      : null;
 
     return ok(res, {
       kpis: {
@@ -5637,29 +5587,7 @@ export function registerErpRoutes(
         totalCollection: totalRevenue,
         totalExpenses,
         netCashBalance: totalRevenue - totalExpenses,
-        ...(catalogStats
-          ? {
-              totalCategories: catalogStats.totalCategories,
-              activeCategories: catalogStats.activeCategories,
-              totalSubcategories: catalogStats.totalSubcategories,
-              activeSubcategories: catalogStats.activeSubcategories,
-              totalServices: catalogStats.totalServices,
-              activeServices: catalogStats.activeServices,
-              inactiveServices: catalogStats.inactiveServices,
-              summaryLabel: catalogStats.summaryLabel,
-            }
-          : {}),
-        ...(orderStats
-          ? {
-              totalOrders: orderStats.orders,
-              totalSales: orderStats.sales,
-              unifiedCollection: orderStats.collection,
-              totalDue: orderStats.due,
-            }
-          : {}),
       },
-      catalogStats,
-      orderStats,
       reminders: {
         pendingFollowUps: pendingFollowUps.length,
         missingOrPendingDocs: pendingDocApps.length,
@@ -5902,7 +5830,12 @@ export function registerErpRoutes(
         return fail(res, `Forbidden: ${svcPerm.reason}`, 403);
       }
 
-      let effectiveUnitCharge = round2(Number(svc.customerCharge || 0));
+      const unifiedMatch = req.app?.locals?.unifiedServicesStore?.getServiceById?.(svc.serviceId);
+      const baseCharge =
+        unifiedMatch && Number(svc.customerCharge || 0) === 0 && Number(unifiedMatch.price || 0) > 0
+          ? Number(unifiedMatch.price)
+          : Number(svc.customerCharge || 0);
+      let effectiveUnitCharge = round2(baseCharge);
       if (rawItem?.unitCharge !== undefined && rawItem?.unitCharge !== null && !Number.isNaN(Number(rawItem.unitCharge))) {
         const overrideCharge = Number(rawItem.unitCharge);
         if (!Number.isFinite(overrideCharge) || overrideCharge < 0) {

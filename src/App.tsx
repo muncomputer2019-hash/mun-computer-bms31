@@ -4,12 +4,12 @@
  */
 
 import { MunComputerApp } from '../frontend/App';
-import { ServicesStoreProvider } from '../frontend/context/ServicesStoreContext';
+import { ServicesProvider } from '../frontend/services/servicesStore';
 
 export default function App() {
   return (
-    <ServicesStoreProvider>
+    <ServicesProvider>
       <MunComputerApp />
-    </ServicesStoreProvider>
+    </ServicesProvider>
   );
 }

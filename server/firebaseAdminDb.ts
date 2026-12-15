@@ -4912,7 +4912,8 @@ export async function syncAnnapurnaCaseToFirebase(record: AnnapurnaCaseRecord): 
 
 export async function hydrateAnnapurnaCasesFromFirebase(target: {
   cases: AnnapurnaCaseRecord[];
-  hydrateSnapshot: (snap: { cases: AnnapurnaCaseRecord[]; caseCounter: number }) => void;
+  seedFyCounter?: (fy: string, seq: number) => void;
+  hydrateSnapshot: (snap: { cases: AnnapurnaCaseRecord[]; caseCounter: number; fyCounters?: Record<string, number> }) => void;
 }): Promise<void> {
   try {
     const firestore = await getFirebaseAdminFirestore();
@@ -4921,6 +4922,7 @@ export async function hydrateAnnapurnaCasesFromFirebase(target: {
     if (snap.empty) return;
     const map = new Map<string, AnnapurnaCaseRecord>();
     let maxCounter = 0;
+    const fyCounters: Record<string, number> = {};
     for (const c of target.cases) {
       map.set(c.caseId, c);
     }
@@ -4928,9 +4930,18 @@ export async function hydrateAnnapurnaCasesFromFirebase(target: {
       const data = d.data() as AnnapurnaCaseRecord;
       if (!data?.caseId) continue;
       map.set(data.caseId, data);
-      const match = /-(\d+)$/.exec(data.caseId);
-      if (match) {
-        maxCounter = Math.max(maxCounter, Number(match[1]) || 0);
+      const fyMatch = /^ANN-(\d{4}-\d{2})-(\d+)$/.exec(data.caseId);
+      if (fyMatch) {
+        const fy = fyMatch[1];
+        const seq = Number(fyMatch[2]) || 0;
+        fyCounters[fy] = Math.max(fyCounters[fy] || 0, seq);
+        maxCounter = Math.max(maxCounter, seq);
+        target.seedFyCounter?.(fy, seq);
+      } else {
+        const match = /-(\d+)$/.exec(data.caseId);
+        if (match) {
+          maxCounter = Math.max(maxCounter, Number(match[1]) || 0);
+        }
       }
     }
     target.hydrateSnapshot({
@@ -4938,6 +4949,7 @@ export async function hydrateAnnapurnaCasesFromFirebase(target: {
         String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
       ),
       caseCounter: maxCounter,
+      fyCounters,
     });
   } catch (err) {
     console.error(

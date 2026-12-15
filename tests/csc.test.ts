@@ -113,7 +113,7 @@ test('CSC Parts 1-4: 21 Categories, 550+ Services + 30 PM-JAY initialize with BL
 
     const catRes = await requestApi(baseUrl, 'GET', '/api/csc/categories', undefined, adminCookies);
     assert.equal(catRes.status, 200);
-    assert.equal(catRes.body.data.length, 22, 'Must expose all 22 unified service categories');
+    assert.equal(catRes.body.data.length, 21, 'Must seed all 21 official CSC service categories');
 
     const svcRes = await requestApi(baseUrl, 'GET', '/api/csc/services', undefined, adminCookies);
     assert.equal(svcRes.status, 200);
@@ -680,7 +680,7 @@ test('CSC Parts 7, 13, 14, 15: Operator RBAC, Customer Portal isolation, 24 KPIs
     // Admin 24-KPI Dashboard & 25 CSC Reports
     const kpiRes = await requestApi(baseUrl, 'GET', '/api/csc/dashboard-kpis', undefined, adminCookies);
     assert.equal(kpiRes.status, 200);
-    assert.equal(kpiRes.body.data.totalCategories, 22);
+    assert.equal(kpiRes.body.data.totalCategories, 21);
     assert.ok(kpiRes.body.data.totalServices >= 550);
     assert.equal(kpiRes.body.data.totalOrders, 2);
     assert.equal(kpiRes.body.data.totalSales, 180);

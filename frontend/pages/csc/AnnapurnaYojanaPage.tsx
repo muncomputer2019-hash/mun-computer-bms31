@@ -1,44 +1,65 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Calendar,
   CheckCircle2,
   ClipboardCheck,
+  Clock,
   FilePlus2,
-  IndianRupee,
-  Printer,
   RefreshCw,
   Search,
-  ShieldAlert,
-  Upload,
+  Settings,
+  ShieldCheck,
+  UserCheck,
 } from 'lucide-react';
 import {
-  ALL_ANNAPURNA_CASE_STATUSES,
-  ALLOWED_ANNAPURNA_TRANSITIONS,
-  ADMIN_MANAGER_ONLY_ANNAPURNA_STATUSES,
+  AnnapurnaCaseAuditEntry,
   AnnapurnaCaseRecord,
-  AnnapurnaCaseStatus,
+  AnnapurnaFollowUpTask,
+  AnnapurnaModuleSettings,
+  AnnapurnaRoleKey,
+  CASE_MANAGEMENT_RATION_CATEGORIES,
   DEFAULT_ANNAPURNA_CHECKLIST,
-  RATION_CARD_CATEGORIES,
-  RationCardCategory,
+  createDefaultAnnapurnaSettings,
 } from '../../../shared/annapurnaTypes';
 import { Button } from '../../components/Button';
 import { MobileNumberInput } from '../../components/MobileNumberInput';
 import { Modal } from '../../components/Modal';
 import { StatusText } from '../../components/StatusText';
+import { AnnapurnaCalendarAdminTab } from '../../components/annapurna/AnnapurnaCalendarAdminTab';
+import { AnnapurnaCaseDossierModal } from '../../components/annapurna/AnnapurnaCaseDossierModal';
+import { AnnapurnaSettingsAdminTab } from '../../components/annapurna/AnnapurnaSettingsAdminTab';
 import { UserProfile } from '../../modules/types';
 import {
   annapurnaApi,
+  AnnapurnaCustomerSearchItem,
+  AnnapurnaDuplicateCheckResult,
+  AnnapurnaFollowUpsResponse,
+  AnnapurnaSchedulerSnapshot,
   saveAnnapurnaCaseToFirestore,
   subscribeAnnapurnaCasesFromFirestore,
 } from '../../services/annapurnaFirestore';
 import { useCloudSync } from '../../services/cloudSync';
 import { extractFriendlyErrorMessage } from '../../services/firebase';
-import { formatDateIST, formatINR } from '../../services/formatters';
-import { STORAGE_NOT_ENABLED_MESSAGE } from '../../services/storageService';
+import { formatDateIST, formatINR, getCurrentFyLabelIST } from '../../services/formatters';
 
 interface AnnapurnaYojanaPageProps {
   currentUser: UserProfile;
   onShowToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
+}
+
+function formatTime12hIST(iso?: string | null): string {
+  if (!iso) return '—';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return String(iso);
+  const d = formatDateIST(dt);
+  const t = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  }).format(dt);
+  return `${d} ${t} IST`;
 }
 
 export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
@@ -46,54 +67,80 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
   onShowToast,
 }) => {
   const cloudSync = useCloudSync();
+  const [activeTab, setActiveTab] = useState<'cases' | 'calendar' | 'settings' | 'audit'>('cases');
+  const [followUpBucket, setFollowUpBucket] = useState<'overdue' | 'today' | 'upcoming' | 'completed'>('today');
+
   const [baseCases, setBaseCases] = useState<AnnapurnaCaseRecord[]>([]);
   const [cloudCases, setCloudCases] = useState<AnnapurnaCaseRecord[]>([]);
+  const [settings, setSettings] = useState<AnnapurnaModuleSettings>(() => createDefaultAnnapurnaSettings());
+  const [schedulerSnapshot, setSchedulerSnapshot] = useState<AnnapurnaSchedulerSnapshot | null>(null);
+  const [followUpsData, setFollowUpsData] = useState<AnnapurnaFollowUpsResponse>({
+    todayIst: '',
+    overdue: [],
+    today: [],
+    upcoming: [],
+    completed: [],
+    all: [],
+  });
+  const [auditLogs, setAuditLogs] = useState<AnnapurnaCaseAuditEntry[]>([]);
+
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<string>('ALL');
-  const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
+  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [categoryFilter, setCategoryFilter] = useState('ALL');
+  const [showArchived, setShowArchived] = useState(false);
 
-  // Create Case Modal
+  // Selected Case Dossier
+  const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null);
+
+  // New Case Modal State
   const [createOpen, setCreateOpen] = useState(false);
   const [savingCreate, setSavingCreate] = useState(false);
+
+  // Customer Search (Existing Customer Integration)
+  const [customerQuery, setCustomerQuery] = useState('');
+  const [customerResults, setCustomerResults] = useState<AnnapurnaCustomerSearchItem[]>([]);
+  const [searchingCustomers, setSearchingCustomers] = useState(false);
+  const [selectedCustomer, setSelectedCustomer] = useState<AnnapurnaCustomerSearchItem | null>(null);
+
+  // 17 Case Form Fields
   const [beneficiaryName, setBeneficiaryName] = useState('');
   const [guardianName, setGuardianName] = useState('');
   const [mobile, setMobile] = useState('');
+  const [village, setVillage] = useState('');
+  const [blockMunicipality, setBlockMunicipality] = useState('');
+  const [district, setDistrict] = useState('');
+  const [pinCode, setPinCode] = useState('');
+  const [headOfFamilyName, setHeadOfFamilyName] = useState('');
   const [rationCardNumber, setRationCardNumber] = useState('');
-  const [rationCardCategory, setRationCardCategory] = useState<RationCardCategory>('Annapurna');
+  const [rationCardCategory, setRationCardCategory] = useState<'PHH' | 'AAY'>('PHH');
   const [aadhaarLast4, setAadhaarLast4] = useState('');
-  const [familyMembersCount, setFamilyMembersCount] = useState('2');
-  const [headOfFamilyAge, setHeadOfFamilyAge] = useState('66');
-  const [village, setVillage] = useState('Mamudpur');
-  const [blockMunicipality, setBlockMunicipality] = useState('Domkal');
-  const [district, setDistrict] = useState('Murshidabad');
-  const [pinCode, setPinCode] = useState('742406');
-  const [schemeSubType, setSchemeSubType] = useState<AnnapurnaCaseRecord['schemeSubType']>('Annapurna Anna Yojana');
-  const [entitlementKgPerMonth, setEntitlementKgPerMonth] = useState('10');
-  const [monthlySubsidyAmount, setMonthlySubsidyAmount] = useState('1000');
-  const [serviceCharge, setServiceCharge] = useState('100');
-  const [govtFee, setGovtFee] = useState('0');
+  const [serviceCharge, setServiceCharge] = useState('');
+  const [govtFee, setGovtFee] = useState('');
+  const [portalClaimRefNo, setPortalClaimRefNo] = useState('');
+  const [portalClaimDepartmentCode, setPortalClaimDepartmentCode] = useState('CITIZEN_PORTAL');
+  const [initialStatus, setInitialStatus] = useState('New Application');
   const [remarks, setRemarks] = useState('');
+  const [smsConsentGranted, setSmsConsentGranted] = useState(false);
+  const [whatsappConsentGranted, setWhatsappConsentGranted] = useState(false);
 
-  // Case Detail Drawer / Modal
-  const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null);
-  const [nextStatus, setNextStatus] = useState<AnnapurnaCaseStatus>('Document Verification');
-  const [statusRemarks, setStatusRemarks] = useState('');
-  const [savingStatus, setSavingStatus] = useState(false);
+  // Duplicate Warning & Override State
+  const [dupCheck, setDupCheck] = useState<AnnapurnaDuplicateCheckResult | null>(null);
+  const [duplicateOverride, setDuplicateOverride] = useState(false);
+  const [duplicateOverrideReason, setDuplicateOverrideReason] = useState('');
 
-  // Disbursement Tranche Form
-  const [trancheMonth, setTrancheMonth] = useState(() => new Date().toISOString().slice(0, 7));
-  const [trancheAmount, setTrancheAmount] = useState('1000');
-  const [trancheKg, setTrancheKg] = useState('10');
-  const [trancheMode, setTrancheMode] = useState<'DBT' | 'Bank Transfer' | 'Cash' | 'Food Grain Voucher'>('DBT');
-  const [trancheRefNo, setTrancheRefNo] = useState('');
-  const [trancheRemarks, setTrancheRemarks] = useState('');
-  const [savingTranche, setSavingTranche] = useState(false);
+  const roleKey = currentUser.role as AnnapurnaRoleKey;
+  const hasPerm = useCallback(
+    (k: keyof AnnapurnaModuleSettings['permissionMatrix']) =>
+      (settings.permissionMatrix[k] || []).includes(roleKey),
+    [roleKey, settings.permissionMatrix]
+  );
 
-  const isAdminOrManager = currentUser.role === 'ADMIN' || currentUser.role === 'MANAGER';
-  const canCreateCase =
-    isAdminOrManager ||
-    (currentUser.role === 'STAFF' && Boolean(currentUser.permissions?.['applications.ADD']));
+  const isAdmin = currentUser.role === 'ADMIN';
+  const canCreateCase = hasPerm('createCase');
+  const canEditCases = hasPerm('editCase');
+  const canFollowUp = hasPerm('createFollowUp');
+  const canViewAuditLogs = hasPerm('viewAuditLogs');
 
   const cases = useMemo(() => {
     const map = new Map<string, AnnapurnaCaseRecord>();
@@ -109,34 +156,37 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
     [cases, selectedCaseId]
   );
 
-  useEffect(() => {
-    if (!selectedCase) return;
-    const allowed = ALLOWED_ANNAPURNA_TRANSITIONS[selectedCase.status] || [];
-    if (allowed.length > 0) {
-      setNextStatus(allowed[0]);
-    }
-    setTrancheAmount(String(selectedCase.monthlySubsidyAmount || 1000));
-    setTrancheKg(String(selectedCase.entitlementKgPerMonth || 10));
-  }, [selectedCase]);
-
   const activeSessionUid =
     cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
 
-  const loadData = useCallback(async () => {
+  const loadAllData = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await annapurnaApi.listCases();
-      setBaseCases(res.data);
+      const [casesRes, settingsRes, fupsRes] = await Promise.all([
+        annapurnaApi.listCases({ includeArchived: showArchived }),
+        annapurnaApi.getSettings(),
+        annapurnaApi.listFollowUps().catch(() => null),
+      ]);
+      setBaseCases(casesRes.data || []);
+      if (settingsRes.data?.settings) {
+        setSettings(settingsRes.data.settings);
+        const defStatus = settingsRes.data.settings.statuses.find((s) => s.isDefault && s.active);
+        if (defStatus) setInitialStatus(defStatus.label);
+      }
+      setSchedulerSnapshot(settingsRes.data?.schedulerSnapshot || null);
+      if (fupsRes?.data) {
+        setFollowUpsData(fupsRes.data);
+      }
     } catch (err) {
-      onShowToast('error', 'Failed to load Annapurna cases', extractFriendlyErrorMessage(err));
+      onShowToast('error', 'Failed to load Annapurna module', extractFriendlyErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [onShowToast]);
+  }, [onShowToast, showArchived]);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    void loadAllData();
+  }, [loadAllData]);
 
   useEffect(() => {
     if (!activeSessionUid) return;
@@ -148,173 +198,264 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
     return () => unsub();
   }, [activeSessionUid, currentUser.role, currentUser.status]);
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return cases.filter((c) => {
-      if (statusFilter !== 'ALL' && c.status !== statusFilter) return false;
-      if (categoryFilter !== 'ALL' && c.rationCardCategory !== categoryFilter) return false;
-      if (!q) return true;
-      return (
-        c.caseId.toLowerCase().includes(q) ||
-        c.beneficiaryName.toLowerCase().includes(q) ||
-        c.rationCardNumber.toLowerCase().includes(q) ||
-        c.mobile.toLowerCase().includes(q) ||
-        c.village.toLowerCase().includes(q)
-      );
-    });
-  }, [cases, statusFilter, categoryFilter, search]);
+  useEffect(() => {
+    if (activeTab !== 'audit' || !canViewAuditLogs) return;
+    annapurnaApi
+      .getAuditLogs()
+      .then((res) => setAuditLogs(res.data || []))
+      .catch(() => {});
+  }, [activeTab, canViewAuditLogs]);
 
-  const summary = useMemo(() => {
-    let disbursedTotal = 0;
-    let beneficiaries = 0;
-    let pending = 0;
-    let approvedOrActive = 0;
-    for (const c of cases) {
-      if (c.status !== 'Rejected') beneficiaries += Number(c.familyMembersCount || 1);
-      if (['Draft', 'Submitted', 'Document Verification', 'On Hold'].includes(c.status)) pending += 1;
-      if (['Verified', 'Approved', 'Disbursed', 'Completed'].includes(c.status)) approvedOrActive += 1;
-      for (const tr of c.trancheHistory || []) disbursedTotal += Number(tr.amount || 0);
+  // Customer Search Handler
+  const handleCustomerSearch = useCallback(async (q: string) => {
+    setSearchingCustomers(true);
+    try {
+      const res = await annapurnaApi.searchCustomers(q);
+      setCustomerResults(res.data || []);
+    } catch {
+      setCustomerResults([]);
+    } finally {
+      setSearchingCustomers(false);
     }
-    return {
-      total: cases.length,
-      pending,
-      approvedOrActive,
-      beneficiaries,
-      disbursedTotal,
-    };
-  }, [cases]);
+  }, []);
+
+  useEffect(() => {
+    if (!createOpen) return;
+    const t = setTimeout(() => {
+      void handleCustomerSearch(customerQuery);
+    }, 200);
+    return () => clearTimeout(t);
+  }, [createOpen, customerQuery, handleCustomerSearch]);
+
+  // Duplicate check trigger on Customer / Ration Card / Mobile changes
+  useEffect(() => {
+    if (!createOpen) return;
+    if (!selectedCustomer && !rationCardNumber && mobile.length < 10) {
+      setDupCheck(null);
+      return;
+    }
+    const t = setTimeout(() => {
+      annapurnaApi
+        .checkDuplicate({
+          customerId: selectedCustomer?.customerId,
+          rationCardNumber: rationCardNumber || undefined,
+          mobile: mobile || undefined,
+        })
+        .then((res) => setDupCheck(res.data))
+        .catch(() => {});
+    }, 250);
+    return () => clearTimeout(t);
+  }, [createOpen, selectedCustomer, rationCardNumber, mobile]);
+
+  const handleSelectCustomer = (c: AnnapurnaCustomerSearchItem) => {
+    setSelectedCustomer(c);
+    setBeneficiaryName(c.fullName);
+    setGuardianName(c.guardianName);
+    setMobile(c.mobile);
+    setVillage(c.village);
+    setBlockMunicipality(c.blockMunicipality);
+    setDistrict(c.district);
+    setPinCode(c.pinCode);
+    setAadhaarLast4(c.aadhaarLast4 || '');
+    setSmsConsentGranted(Boolean(c.smsConsent));
+    setWhatsappConsentGranted(Boolean(c.whatsappConsent));
+    setDuplicateOverride(false);
+    setDuplicateOverrideReason('');
+  };
+
+  const resetCreateForm = () => {
+    setSelectedCustomer(null);
+    setCustomerQuery('');
+    setBeneficiaryName('');
+    setGuardianName('');
+    setMobile('');
+    setVillage('');
+    setBlockMunicipality('');
+    setDistrict('');
+    setPinCode('');
+    setHeadOfFamilyName('');
+    setRationCardNumber('');
+    setRationCardCategory('PHH');
+    setAadhaarLast4('');
+    setServiceCharge(
+      settings.defaultServiceCharge !== null && settings.defaultServiceCharge !== undefined
+        ? String(settings.defaultServiceCharge)
+        : ''
+    );
+    setGovtFee(
+      settings.defaultGovtFee !== null && settings.defaultGovtFee !== undefined
+        ? String(settings.defaultGovtFee)
+        : ''
+    );
+    setPortalClaimRefNo('');
+    setRemarks('');
+    setSmsConsentGranted(false);
+    setWhatsappConsentGranted(false);
+    setDupCheck(null);
+    setDuplicateOverride(false);
+    setDuplicateOverrideReason('');
+  };
+
+  const handleOpenCreate = () => {
+    resetCreateForm();
+    setCreateOpen(true);
+  };
 
   const handleCreateCase = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!selectedCustomer) {
+      onShowToast('error', 'Select Existing Customer', 'Search and select an existing Customer first (no duplicate customer creation).');
+      return;
+    }
+    if (mobile.replace(/\D/g, '').length !== 10) {
+      onShowToast('error', 'Invalid Mobile', 'Mobile number must be exactly 10 digits.');
+      return;
+    }
+    if (pinCode && !/^\d{6}$/.test(pinCode)) {
+      onShowToast('error', 'Invalid PIN Code', 'PIN Code must be 6 digits.');
+      return;
+    }
+    const scNum = serviceCharge.trim() === '' ? null : Number(serviceCharge);
+    const gfNum = govtFee.trim() === '' ? null : Number(govtFee);
+    if ((scNum !== null && scNum < 0) || (gfNum !== null && gfNum < 0)) {
+      onShowToast('error', 'Invalid Fee', 'CSC Service Charge and Government Fee cannot be negative.');
+      return;
+    }
+
     setSavingCreate(true);
     try {
       const res = await annapurnaApi.createCase({
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: selectedCustomer.customerId,
+        customerDocId: selectedCustomer.customerDocId,
         beneficiaryName,
         guardianName,
         mobile,
-        rationCardNumber,
-        rationCardCategory,
-        aadhaarLast4,
-        familyMembersCount: Number(familyMembersCount) || 1,
-        headOfFamilyAge: Number(headOfFamilyAge) || 65,
         village,
         blockMunicipality,
         district,
         pinCode,
-        schemeSubType,
-        entitlementKgPerMonth: Number(entitlementKgPerMonth) || 0,
-        monthlySubsidyAmount: Number(monthlySubsidyAmount) || 0,
-        serviceCharge: Number(serviceCharge) || 0,
-        govtFee: Number(govtFee) || 0,
+        headOfFamilyName,
+        rationCardNumber: settings.rationCardMode === 'HIDDEN' ? '' : rationCardNumber,
+        rationCardCategory,
+        aadhaarLast4: aadhaarLast4 || undefined,
+        serviceCharge: scNum,
+        govtFee: gfNum,
+        portalClaimRefNo: portalClaimRefNo || undefined,
+        portalClaimDepartmentCode: portalClaimRefNo ? portalClaimDepartmentCode : undefined,
+        status: initialStatus,
         remarks,
+        smsConsentGranted,
+        whatsappConsentGranted,
+        duplicateOverride,
+        duplicateOverrideReason: duplicateOverride ? duplicateOverrideReason : undefined,
         documentsChecklist: DEFAULT_ANNAPURNA_CHECKLIST,
       });
       await saveAnnapurnaCaseToFirestore(res.data);
       setBaseCases((prev) => [res.data, ...prev]);
       setCreateOpen(false);
-      setBeneficiaryName('');
-      setGuardianName('');
-      setMobile('');
-      setRationCardNumber('');
-      setAadhaarLast4('');
-      setRemarks('');
-      onShowToast('success', 'Annapurna Case Registered', `${res.data.caseId} synced to Cloud Firestore.`);
+      resetCreateForm();
+      onShowToast(
+        'success',
+        'Annapurna Case Created',
+        `${res.data.caseId} linked to ${selectedCustomer.customerId} and saved atomically.`
+      );
     } catch (err) {
-      onShowToast('error', 'Registration Failed', extractFriendlyErrorMessage(err));
+      onShowToast('error', 'Case Creation Failed', extractFriendlyErrorMessage(err));
     } finally {
       setSavingCreate(false);
     }
   };
 
-  const handleToggleChecklistItem = async (target: AnnapurnaCaseRecord, key: string) => {
-    const updatedChecklist = target.documentsChecklist.map((item) =>
-      item.key === key
-        ? {
-            ...item,
-            verified: !item.verified,
-            verifiedBy: !item.verified ? currentUser.userId : undefined,
-            verifiedAt: !item.verified ? new Date().toISOString() : undefined,
-          }
-        : item
-    );
+  const handleCompleteFollowUpQuick = async (f: AnnapurnaFollowUpTask) => {
     try {
-      const res = await annapurnaApi.updateCase(target.caseId, {
-        documentsChecklist: updatedChecklist,
-      });
-      await saveAnnapurnaCaseToFirestore(res.data);
-      setBaseCases((prev) => prev.map((c) => (c.caseId === res.data.caseId ? res.data : c)));
-      onShowToast('success', 'Document Verification Updated', `${target.caseId} checklist saved.`);
+      await annapurnaApi.completeFollowUp(f.followUpId, 'Marked done from Follow-ups queue');
+      await loadAllData();
+      onShowToast('success', 'Follow-up Completed', `${f.caseId} task closed.`);
     } catch (err) {
-      onShowToast('error', 'Checklist Update Failed', extractFriendlyErrorMessage(err));
+      onShowToast('error', 'Action Failed', extractFriendlyErrorMessage(err));
     }
   };
 
-  const handleTransitionStatus = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedCase) return;
-    setSavingStatus(true);
-    try {
-      const res = await annapurnaApi.transitionStatus(selectedCase.caseId, {
-        nextStatus,
-        remarks: statusRemarks,
-      });
-      await saveAnnapurnaCaseToFirestore(res.data);
-      setBaseCases((prev) => prev.map((c) => (c.caseId === res.data.caseId ? res.data : c)));
-      setStatusRemarks('');
-      onShowToast('success', 'Case Status Updated', `${res.data.caseId} -> ${res.data.status}`);
-    } catch (err) {
-      onShowToast('error', 'Status Transition Failed', extractFriendlyErrorMessage(err));
-    } finally {
-      setSavingStatus(false);
-    }
-  };
+  const filteredCases = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return cases.filter((c) => {
+      if (!showArchived && c.isArchived) return false;
+      if (statusFilter !== 'ALL' && c.status !== statusFilter) return false;
+      if (categoryFilter !== 'ALL' && c.rationCardCategory !== categoryFilter) return false;
+      if (!q) return true;
+      return (
+        c.caseId.toLowerCase().includes(q) ||
+        (c.customerId || '').toLowerCase().includes(q) ||
+        c.beneficiaryName.toLowerCase().includes(q) ||
+        c.rationCardNumber.toLowerCase().includes(q) ||
+        c.mobile.toLowerCase().includes(q) ||
+        c.village.toLowerCase().includes(q) ||
+        (c.portalClaimRefNo || '').toLowerCase().includes(q)
+      );
+    });
+  }, [cases, showArchived, statusFilter, categoryFilter, search]);
 
-  const handleDisburseTranche = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedCase) return;
-    setSavingTranche(true);
-    try {
-      const res = await annapurnaApi.disburseTranche(selectedCase.caseId, {
-        amount: Number(trancheAmount) || 0,
-        entitlementKg: Number(trancheKg) || 0,
-        installmentMonth: trancheMonth,
-        paymentMode: trancheMode,
-        referenceNo: trancheRefNo,
-        remarks: trancheRemarks,
-      });
-      await saveAnnapurnaCaseToFirestore(res.data);
-      setBaseCases((prev) => prev.map((c) => (c.caseId === res.data.caseId ? res.data : c)));
-      setTrancheRefNo('');
-      setTrancheRemarks('');
-      onShowToast('success', 'Disbursement Recorded', `Tranche logged for ${res.data.caseId}.`);
-    } catch (err) {
-      onShowToast('error', 'Disbursement Failed', extractFriendlyErrorMessage(err));
-    } finally {
-      setSavingTranche(false);
-    }
-  };
+  const kpis = useMemo(() => {
+    const active = cases.filter((c) => !c.isArchived);
+    const inProgress = active.filter((c) =>
+      [
+        'New Application',
+        'Under Process',
+        'Under Further Verification',
+        'Document Verification Pending',
+        'Sent to Higher Authority',
+        'Draft',
+        'Submitted',
+        'Document Verification',
+        'On Hold',
+      ].includes(c.status)
+    ).length;
+    const approvedOrPaid = active.filter((c) =>
+      ['Approved', 'Payment Pending', 'Payment Released', 'Disposed / Closed', 'Verified', 'Disbursed', 'Completed'].includes(
+        c.status
+      )
+    ).length;
+    const openFollowUps = followUpsData.overdue.length + followUpsData.today.length + followUpsData.upcoming.length;
+    return {
+      totalActive: active.length,
+      inProgress,
+      approvedOrPaid,
+      openFollowUps,
+    };
+  }, [cases, followUpsData]);
 
-  const handlePrintCaseDossier = (c: AnnapurnaCaseRecord) => {
-    window.print();
-    onShowToast('info', 'Print Prepared', `Case summary prepared for ${c.caseId}.`);
-  };
+  const activeFollowUpList =
+    followUpBucket === 'overdue'
+      ? followUpsData.overdue
+      : followUpBucket === 'today'
+        ? followUpsData.today
+        : followUpBucket === 'upcoming'
+          ? followUpsData.upcoming
+          : followUpsData.completed;
+
+  const activeStatuses = useMemo(
+    () => settings.statuses.filter((s) => s.active && !s.archivedAt),
+    [settings.statuses]
+  );
 
   return (
     <div className="space-y-5">
+      {/* Header */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div>
           <h2 className="text-xl font-bold tracking-tight text-neutral-950 dark:text-white">
             Annapurna Yojana Case Management
           </h2>
           <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
-            Food security &amp; senior beneficiary case lifecycle · Ration Card KYC (masked Aadhaar only), checklist verification, Admin/Manager approval &amp; DBT/grain tranche ledger.
+            Integrated ERP Case Lifecycle ({getCurrentFyLabelIST()}) · Linked Existing Customers · Department References &amp; Re-appeals · IST Working Calendar &amp; Internal Follow-ups.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button
             variant="outline"
             size="sm"
-            onClick={loadData}
+            onClick={() => void loadAllData()}
             loading={loading}
             icon={<RefreshCw className="h-3.5 w-3.5" />}
           >
@@ -324,7 +465,7 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
             <Button
               variant="primary"
               size="sm"
-              onClick={() => setCreateOpen(true)}
+              onClick={handleOpenCreate}
               icon={<FilePlus2 className="h-3.5 w-3.5" />}
             >
               New Annapurna Case
@@ -333,343 +474,700 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
         </div>
       </div>
 
-      {/* KPI Row */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
-          <div className="text-xs text-neutral-500">Total Registered Cases</div>
-          <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-neutral-950 dark:text-white">
-            {summary.total}
-          </div>
-          <div className="text-[11px] text-neutral-500 mt-0.5">
-            {summary.beneficiaries} covered family members
-          </div>
-        </div>
-        <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
-          <div className="text-xs text-neutral-500">Pending Verification / Hold</div>
-          <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-amber-700 dark:text-amber-400">
-            {summary.pending}
-          </div>
-          <div className="text-[11px] text-neutral-500 mt-0.5">Requires KYC / Ration review</div>
-        </div>
-        <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
-          <div className="text-xs text-neutral-500">Verified / Approved Cases</div>
-          <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-            {summary.approvedOrActive}
-          </div>
-          <div className="text-[11px] text-neutral-500 mt-0.5">Active scheme beneficiaries</div>
-        </div>
-        <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
-          <div className="text-xs text-neutral-500">Total DBT / Subsidy Disbursed</div>
-          <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-blue-800 dark:text-blue-400">
-            {formatINR(summary.disbursedTotal)}
-          </div>
-          <div className="text-[11px] text-neutral-500 mt-0.5">Audit-verified tranches</div>
-        </div>
+      {/* Top Module Tabs */}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-neutral-200 dark:border-neutral-800 pb-2 text-xs">
+        <button
+          type="button"
+          onClick={() => setActiveTab('cases')}
+          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium cursor-pointer ${
+            activeTab === 'cases'
+              ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+              : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+          }`}
+        >
+          <ClipboardCheck className="h-3.5 w-3.5" />
+          <span>Cases &amp; Follow-ups</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('calendar')}
+          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium cursor-pointer ${
+            activeTab === 'calendar'
+              ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+              : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+          }`}
+        >
+          <Calendar className="h-3.5 w-3.5" />
+          <span>Calendar &amp; Working Days</span>
+        </button>
+        {isAdmin && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('settings')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium cursor-pointer ${
+              activeTab === 'settings'
+                ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+                : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+            }`}
+          >
+            <Settings className="h-3.5 w-3.5" />
+            <span>Admin Settings</span>
+          </button>
+        )}
+        {canViewAuditLogs && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('audit')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium cursor-pointer ${
+              activeTab === 'audit'
+                ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+                : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+            }`}
+          >
+            <ShieldCheck className="h-3.5 w-3.5" />
+            <span>Append-Only Audit Log</span>
+          </button>
+        )}
       </div>
 
-      {/* Filters */}
-      <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-3.5 flex flex-wrap items-center gap-3 text-xs">
-        <div className="relative flex-1 min-w-[220px]">
-          <Search className="h-3.5 w-3.5 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search by Case ID, Beneficiary Name, Ration Card No, Mobile, Village..."
-            className="w-full h-9 pl-9 pr-3 bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-          />
-        </div>
-        <select
-          value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value)}
-          className="h-9 px-3 bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-        >
-          <option value="ALL">All Statuses</option>
-          {ALL_ANNAPURNA_CASE_STATUSES.map((s) => (
-            <option key={s} value={s}>{s}</option>
-          ))}
-        </select>
-        <select
-          value={categoryFilter}
-          onChange={(e) => setCategoryFilter(e.target.value)}
-          className="h-9 px-3 bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-        >
-          <option value="ALL">All Ration Categories</option>
-          {RATION_CARD_CATEGORIES.map((cat) => (
-            <option key={cat} value={cat}>{cat}</option>
-          ))}
-        </select>
-      </div>
+      {/* TAB 1: CASES & FOLLOW-UPS */}
+      {activeTab === 'cases' && (
+        <div className="space-y-5">
+          {/* KPI Row */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
+              <div className="text-xs text-neutral-500">Active Cases</div>
+              <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-neutral-950 dark:text-white">
+                {kpis.totalActive}
+              </div>
+              <div className="text-[11px] text-neutral-500 mt-0.5">Soft-archived excluded</div>
+            </div>
+            <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
+              <div className="text-xs text-neutral-500">Under Process / Verification</div>
+              <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-amber-700 dark:text-amber-400">
+                {kpis.inProgress}
+              </div>
+              <div className="text-[11px] text-neutral-500 mt-0.5">Active workflow queue</div>
+            </div>
+            <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
+              <div className="text-xs text-neutral-500">Approved / Payment / Closed</div>
+              <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                {kpis.approvedOrPaid}
+              </div>
+              <div className="text-[11px] text-neutral-500 mt-0.5">Verified outcomes</div>
+            </div>
+            <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
+              <div className="text-xs text-neutral-500">Internal Follow-ups</div>
+              <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-blue-800 dark:text-blue-400">
+                {kpis.openFollowUps}
+              </div>
+              <div className="text-[11px] text-neutral-500 mt-0.5 font-mono">
+                Overdue {followUpsData.overdue.length} · Today {followUpsData.today.length} · Upcoming {followUpsData.upcoming.length}
+              </div>
+            </div>
+          </div>
 
-      {/* Cases Table */}
-      <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead className="bg-neutral-50 dark:bg-neutral-950 border-b border-neutral-200 dark:border-neutral-800 text-neutral-500">
-              <tr>
-                <th className="px-4 py-2.5">Case ID</th>
-                <th className="px-4 py-2.5">Beneficiary &amp; Address</th>
-                <th className="px-4 py-2.5">Ration Card</th>
-                <th className="px-4 py-2.5">Entitlement</th>
-                <th className="px-4 py-2.5">Tranches</th>
-                <th className="px-4 py-2.5">Status</th>
-                <th className="px-4 py-2.5 text-right">Manage</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-neutral-100 dark:divide-neutral-800">
-              {filtered.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="px-4 py-8 text-center text-neutral-500">
-                    No Annapurna Yojana cases found. Click &ldquo;New Annapurna Case&rdquo; to register a beneficiary dossier.
-                  </td>
-                </tr>
-              ) : (
-                filtered.map((c) => {
-                  const totalDisbursed = c.trancheHistory.reduce((s, t) => s + Number(t.amount || 0), 0);
-                  return (
-                    <tr key={c.caseId} className="hover:bg-neutral-50 dark:hover:bg-neutral-800/40">
-                      <td className="px-4 py-3 font-mono font-semibold text-neutral-950 dark:text-white">
-                        <div>{c.caseId}</div>
-                        <div className="text-[11px] font-normal text-neutral-500">{formatDateIST(c.createdAt)}</div>
-                      </td>
-                      <td className="px-4 py-3">
-                        <div className="font-semibold text-neutral-950 dark:text-white">{c.beneficiaryName}</div>
-                        <div className="text-[11px] text-neutral-500">
-                          {c.mobile} · {c.village}, {c.blockMunicipality}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3 font-mono">
-                        <div className="font-semibold">{c.rationCardNumber}</div>
-                        <div className="text-[11px] text-neutral-500">
-                          {c.rationCardCategory} · Family: {c.familyMembersCount}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3 font-mono tabular-nums">
-                        <div>{c.entitlementKgPerMonth} kg/mo</div>
-                        <div className="text-[11px] text-neutral-500">{formatINR(c.monthlySubsidyAmount)}/mo</div>
-                      </td>
-                      <td className="px-4 py-3 font-mono tabular-nums">
-                        <div>{c.trancheHistory.length} tranche(s)</div>
-                        <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
-                          {formatINR(totalDisbursed)}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3">
-                        <StatusText status={c.status} />
-                      </td>
-                      <td className="px-4 py-3 text-right">
+          {/* Separate Overdue / Today / Upcoming Follow-up Queue */}
+          <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-semibold text-sm text-neutral-950 dark:text-white flex items-center gap-2">
+                <Clock className="h-4 w-4 text-blue-700" />
+                <span>Follow-up Task Queue (Internal Staff Tasks — Does Not Auto-Book Appointments)</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { id: 'overdue', label: `Overdue (${followUpsData.overdue.length})`, danger: followUpsData.overdue.length > 0 },
+                  { id: 'today', label: `Today (${followUpsData.today.length})` },
+                  { id: 'upcoming', label: `Upcoming (${followUpsData.upcoming.length})` },
+                  { id: 'completed', label: `Completed / Auto-Closed (${followUpsData.completed.length})` },
+                ].map((b) => (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() => setFollowUpBucket(b.id as typeof followUpBucket)}
+                    className={`px-2.5 py-1 rounded border font-medium cursor-pointer ${
+                      followUpBucket === b.id
+                        ? 'bg-blue-900 text-white border-blue-900'
+                        : b.danger
+                          ? 'border-red-300 bg-red-50 text-red-700 dark:bg-red-950/30 dark:text-red-300'
+                          : 'border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300'
+                    }`}
+                  >
+                    {b.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {activeFollowUpList.length === 0 ? (
+              <div className="text-neutral-500 py-2">No follow-ups in this bucket.</div>
+            ) : (
+              <div className="divide-y divide-neutral-100 dark:divide-neutral-800 max-h-48 overflow-y-auto">
+                {activeFollowUpList.map((f) => (
+                  <div key={f.followUpId} className="py-2 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="font-mono font-semibold">{f.caseId}</span> · {f.beneficiaryName} ({f.mobile}) ·{' '}
+                      <span className="font-mono text-blue-700 dark:text-blue-400">
+                        Due {formatDateIST(f.scheduledDate)}
+                      </span>
+                      {f.departmentName ? ` · ${f.departmentName} (${f.referenceNumber})` : ''}
+                      <div className="text-[11px] text-neutral-500">
+                        {f.notes}
+                        {f.shiftReason ? ` · Shifted from off/holiday: ${f.shiftReason}` : ''}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button variant="outline" size="sm" onClick={() => setSelectedCaseId(f.caseId)}>
+                        Open Case
+                      </Button>
+                      {f.status === 'Open' && canFollowUp && (
                         <Button
-                          variant="outline"
+                          variant="primary"
                           size="sm"
-                          onClick={() => setSelectedCaseId(c.caseId)}
-                          icon={<ClipboardCheck className="h-3.5 w-3.5" />}
+                          onClick={() => void handleCompleteFollowUpQuick(f)}
                         >
-                          Open Dossier
+                          Done
                         </Button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Filters */}
+          <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-3.5 flex flex-wrap items-center gap-3 text-xs">
+            <div className="relative flex-1 min-w-[220px]">
+              <Search className="h-3.5 w-3.5 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search Case ID, Customer ID, Beneficiary, Ration Card, Mobile, Portal Ref..."
+                className="w-full h-9 pl-9 pr-3 bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              />
+            </div>
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="h-9 px-3 bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+            >
+              <option value="ALL">All Statuses</option>
+              {settings.statuses.map((s) => (
+                <option key={s.code} value={s.label}>
+                  {s.label}{!s.active ? ' (Archived)' : ''}
+                </option>
+              ))}
+            </select>
+            <select
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              className="h-9 px-3 bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+            >
+              <option value="ALL">All Categories</option>
+              {CASE_MANAGEMENT_RATION_CATEGORIES.map((cat) => (
+                <option key={cat} value={cat}>
+                  {cat}
+                </option>
+              ))}
+            </select>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showArchived}
+                onChange={(e) => setShowArchived(e.target.checked)}
+              />
+              <span>Show Archived</span>
+            </label>
+          </div>
+
+          {/* Cases Table */}
+          <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-neutral-50 dark:bg-neutral-950 border-b border-neutral-200 dark:border-neutral-800 text-neutral-500">
+                  <tr>
+                    <th className="px-4 py-2.5">Temp App ID &amp; Customer</th>
+                    <th className="px-4 py-2.5">Beneficiary &amp; Address</th>
+                    <th className="px-4 py-2.5">Ration Card</th>
+                    <th className="px-4 py-2.5">Portal Ref</th>
+                    <th className="px-4 py-2.5">CSC / Govt Fee</th>
+                    <th className="px-4 py-2.5">Status</th>
+                    <th className="px-4 py-2.5 text-right">Manage</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-100 dark:divide-neutral-800">
+                  {filteredCases.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-8 text-center text-neutral-500">
+                        No Annapurna Yojana cases found. Click &ldquo;New Annapurna Case&rdquo; to link an existing Customer and create a case.
                       </td>
                     </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
+                  ) : (
+                    filteredCases.map((c) => (
+                      <tr key={c.caseId} className={`hover:bg-neutral-50 dark:hover:bg-neutral-800/40 ${c.isArchived ? 'opacity-60' : ''}`}>
+                        <td className="px-4 py-3 font-mono">
+                          <div className="font-semibold text-neutral-950 dark:text-white">{c.caseId}</div>
+                          <div className="text-[11px] text-neutral-500">
+                            {c.customerId || 'Legacy'} · {formatDateIST(c.createdAt)}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="font-semibold text-neutral-950 dark:text-white flex items-center gap-1.5">
+                            <span>{c.beneficiaryName}</span>
+                            {c.profileSyncAvailable && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px]">
+                                Profile Sync
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-neutral-500">
+                            {c.mobile} · {c.village}, {c.blockMunicipality}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 font-mono">
+                          <div className="font-semibold">
+                            {c.rationCardNumber || '—'}
+                          </div>
+                          <div className="text-[11px] text-neutral-500">
+                            {c.rationCardCategory}{c.rationCardRedacted ? ' (Masked)' : ''}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 font-mono">
+                          <div>{c.portalClaimRefNo || '—'}</div>
+                          {c.references && c.references.length > 0 && (
+                            <div className="text-[11px] text-blue-700 dark:text-blue-400">
+                              +{c.references.length} Ref(s)
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 font-mono tabular-nums">
+                          <div>{formatINR((c.serviceCharge ?? 0) + (c.govtFee ?? 0))}</div>
+                          <div className="text-[11px] text-neutral-500">
+                            SC {c.serviceCharge !== null ? c.serviceCharge : '—'} / Gov {c.govtFee !== null ? c.govtFee : '—'}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3">
+                          <StatusText status={c.status} />
+                          {c.isArchived && <div className="text-[10px] text-amber-600 mt-0.5">Archived</div>}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => setSelectedCaseId(c.caseId)}
+                            icon={<ClipboardCheck className="h-3.5 w-3.5" />}
+                          >
+                            Open Case
+                          </Button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
-      </div>
+      )}
 
-      {/* Create Case Modal */}
+      {/* TAB 2: CALENDAR & WORKING DAYS */}
+      {activeTab === 'calendar' && (
+        <AnnapurnaCalendarAdminTab
+          calendar={settings.calendar}
+          schedulerSnapshot={schedulerSnapshot}
+          isAdmin={isAdmin}
+          canEditCases={canEditCases}
+          onCalendarUpdated={loadAllData}
+          onShowToast={onShowToast}
+        />
+      )}
+
+      {/* TAB 3: ADMIN SETTINGS */}
+      {activeTab === 'settings' && isAdmin && (
+        <AnnapurnaSettingsAdminTab
+          settings={settings}
+          onSettingsUpdated={loadAllData}
+          onShowToast={onShowToast}
+        />
+      )}
+
+      {/* TAB 4: APPEND-ONLY AUDIT LOG */}
+      {activeTab === 'audit' && canViewAuditLogs && (
+        <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg overflow-hidden text-xs">
+          <div className="px-4 py-3 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between">
+            <h3 className="font-semibold text-sm text-neutral-950 dark:text-white">
+              Annapurna Module Append-Only Audit Log ({auditLogs.length})
+            </h3>
+            <span className="text-[11px] text-neutral-500">Immutable · Read-Only</span>
+          </div>
+          <div className="overflow-x-auto max-h-[520px] overflow-y-auto">
+            <table className="w-full text-left border-collapse">
+              <thead className="bg-neutral-50 dark:bg-neutral-950 border-b border-neutral-200 dark:border-neutral-800 text-neutral-500">
+                <tr>
+                  <th className="px-3 py-2">Time (IST 12h)</th>
+                  <th className="px-3 py-2">Actor</th>
+                  <th className="px-3 py-2">Action</th>
+                  <th className="px-3 py-2">Case ID</th>
+                  <th className="px-3 py-2">Details / Before → After</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-neutral-100 dark:divide-neutral-800">
+                {auditLogs.map((log, i) => (
+                  <tr key={log.auditId || `${log.timestamp}-${i}`}>
+                    <td className="px-3 py-2 font-mono whitespace-nowrap">{formatTime12hIST(log.timestamp)}</td>
+                    <td className="px-3 py-2 font-mono">
+                      {log.actorUserId} ({log.actorRole})
+                    </td>
+                    <td className="px-3 py-2 font-mono font-semibold">{log.action}</td>
+                    <td className="px-3 py-2 font-mono">{log.caseId || 'SYSTEM'}</td>
+                    <td className="px-3 py-2">
+                      <div>{log.note || log.reason || '—'}</div>
+                      {(log.beforeValues || log.afterValues) && (
+                        <div className="text-[10px] font-mono text-neutral-500 mt-0.5">
+                          {log.beforeValues ? `Before: ${JSON.stringify(log.beforeValues)}` : ''}{' '}
+                          {log.afterValues ? `→ After: ${JSON.stringify(log.afterValues)}` : ''}
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* NEW CASE MODAL (EXISTING CUSTOMER SEARCH + 17 FIELDS + DUPLICATE WARNING) */}
       <Modal
         isOpen={createOpen}
         onClose={() => setCreateOpen(false)}
-        title="Register Annapurna Yojana Beneficiary Case"
-        description="Permanent structured case records are stored in Cloud Firestore (appmuncomputerorg). Sensitive Aadhaar numbers are stored strictly masked."
+        title="New Annapurna Yojana Case"
+        description="Search & link an existing Customer first (never creates duplicate Customers). Temporary Application ID is generated atomically by Financial Year."
         size="lg"
       >
         <form onSubmit={handleCreateCase} className="space-y-4 text-xs">
+          {/* Step 1: Existing Customer Search */}
+          <div className="p-3.5 rounded-md bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="font-semibold text-neutral-950 dark:text-white flex items-center gap-1.5">
+                <UserCheck className="h-4 w-4 text-blue-700" />
+                <span>1. Existing Customer Search (Customer ID / Name / Mobile) *</span>
+              </label>
+              {selectedCustomer && (
+                <span className="font-mono text-emerald-700 dark:text-emerald-400 font-semibold flex items-center gap-1">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Linked: {selectedCustomer.customerId}
+                </span>
+              )}
+            </div>
+            <div className="relative">
+              <Search className="h-3.5 w-3.5 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                value={customerQuery}
+                onChange={(e) => setCustomerQuery(e.target.value)}
+                placeholder="Type Customer ID (e.g. CUS-...), Name, or 10-digit Mobile..."
+                className="w-full h-9 pl-9 pr-3 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              />
+            </div>
+            {searchingCustomers ? (
+              <div className="text-neutral-500">Searching ERP customers...</div>
+            ) : customerResults.length > 0 ? (
+              <div className="max-h-32 overflow-y-auto divide-y divide-neutral-200 dark:divide-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded bg-white dark:bg-neutral-900">
+                {customerResults.map((cust) => {
+                  const chosen = selectedCustomer?.customerId === cust.customerId;
+                  return (
+                    <button
+                      key={cust.customerId}
+                      type="button"
+                      onClick={() => handleSelectCustomer(cust)}
+                      className={`w-full px-3 py-2 text-left flex flex-wrap items-center justify-between gap-2 cursor-pointer ${
+                        chosen
+                          ? 'bg-blue-50 dark:bg-blue-950/40'
+                          : 'hover:bg-neutral-50 dark:hover:bg-neutral-800'
+                      }`}
+                    >
+                      <span>
+                        <span className="font-mono font-semibold">{cust.customerId}</span> ·{' '}
+                        <span className="font-semibold">{cust.fullName}</span> ({cust.mobile})
+                      </span>
+                      <span className="text-[11px] text-neutral-500">
+                        {cust.village}, {cust.blockMunicipality}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="text-[11px] text-neutral-500">
+                No matching Customer found. Register the Customer in the Customers directory first if needed.
+              </div>
+            )}
+          </div>
+
+          {/* Duplicate Case Warning */}
+          {dupCheck?.hasDuplicates && (
+            <div className="p-3 rounded-md bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 space-y-2 text-amber-950 dark:text-amber-100">
+              <div className="font-semibold flex items-center gap-1.5">
+                <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" />
+                <span>Duplicate Open Case Warning ({dupCheck.matches.length} match)</span>
+              </div>
+              <div className="space-y-1 text-[11px]">
+                {dupCheck.matches.map((m) => (
+                  <div key={m.caseId} className="font-mono">
+                    {m.caseId} — {m.beneficiaryName} [{m.status}] · Matched: {m.matchedBy.join(', ')}
+                  </div>
+                ))}
+              </div>
+              {dupCheck.canOverride ? (
+                <div className="pt-1 space-y-1.5">
+                  <label className="inline-flex items-center gap-1.5 font-semibold cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={duplicateOverride}
+                      onChange={(e) => setDuplicateOverride(e.target.checked)}
+                    />
+                    <span>Override Duplicate Warning (Authorized Role Only — Logged in Audit)</span>
+                  </label>
+                  {duplicateOverride && (
+                    <input
+                      required
+                      value={duplicateOverrideReason}
+                      onChange={(e) => setDuplicateOverrideReason(e.target.value)}
+                      placeholder="Mandatory reason for overriding duplicate case warning..."
+                      className="w-full h-8 px-2.5 bg-white dark:bg-neutral-900 border border-amber-400 rounded"
+                    />
+                  )}
+                </div>
+              ) : (
+                <div className="text-[11px] font-semibold text-red-700 dark:text-red-300">
+                  Your role cannot override duplicate cases. Please request a Manager or Admin.
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 17-Field Case Form */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
             <div>
-              <label className="block font-medium mb-1">Beneficiary Full Name *</label>
+              <label className="block font-medium mb-1">1. Temporary Application ID</label>
+              <input
+                readOnly
+                value="Auto-generated FY Atomic ID (ANN-YYYY-YY-######)"
+                className="w-full h-9 px-2.5 font-mono text-[11px] bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-md text-neutral-500"
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">2. Linked Customer ID *</label>
+              <input
+                readOnly
+                value={selectedCustomer?.customerId || 'Select Customer above'}
+                className="w-full h-9 px-2.5 font-mono bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">3. Beneficiary Name *</label>
               <input
                 required
                 value={beneficiaryName}
                 onChange={(e) => setBeneficiaryName(e.target.value)}
-                placeholder="Full beneficiary name"
-                className="w-full h-9 px-3 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
               />
             </div>
             <div>
-              <label className="block font-medium mb-1">Father / Spouse / Guardian Name</label>
+              <label className="block font-medium mb-1">4. Father / Spouse / Guardian</label>
               <input
                 value={guardianName}
                 onChange={(e) => setGuardianName(e.target.value)}
-                placeholder="Guardian name"
-                className="w-full h-9 px-3 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                placeholder="Editable if missing on Customer"
+                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
               />
             </div>
             <div>
-              <label className="block font-medium mb-1">Mobile Number *</label>
+              <label className="block font-medium mb-1">5. Mobile Number (10 digits) *</label>
               <MobileNumberInput
                 required
                 value={mobile}
                 onChange={(val) => setMobile(val)}
-                aria-label="Beneficiary mobile number"
+                aria-label="Beneficiary Mobile Number"
               />
             </div>
             <div>
-              <label className="block font-medium mb-1">Ration Card Number *</label>
+              <label className="block font-medium mb-1">6. Village / Ward</label>
               <input
-                required
-                value={rationCardNumber}
-                onChange={(e) => setRationCardNumber(e.target.value.toUpperCase())}
-                placeholder="e.g. AAY-WB-742406-001"
-                className="w-full h-9 px-3 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                value={village}
+                onChange={(e) => setVillage(e.target.value)}
+                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
               />
             </div>
             <div>
-              <label className="block font-medium mb-1">Ration Card Category *</label>
+              <label className="block font-medium mb-1">7. Block / Municipality</label>
+              <input
+                value={blockMunicipality}
+                onChange={(e) => setBlockMunicipality(e.target.value)}
+                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">8. District</label>
+              <input
+                value={district}
+                onChange={(e) => setDistrict(e.target.value)}
+                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">9. PIN Code (6 digits)</label>
+              <input
+                maxLength={6}
+                value={pinCode}
+                onChange={(e) => setPinCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="6-digit PIN"
+                className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">10. Head of Family Name</label>
+              <input
+                value={headOfFamilyName}
+                onChange={(e) => setHeadOfFamilyName(e.target.value)}
+                placeholder="Case-specific Head of Family"
+                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              />
+            </div>
+            {settings.rationCardMode !== 'HIDDEN' && (
+              <div>
+                <label className="block font-medium mb-1">
+                  11. Ration Card Number {settings.rationCardMode === 'MANDATORY' ? '*' : '(Optional)'}
+                </label>
+                <input
+                  required={settings.rationCardMode === 'MANDATORY'}
+                  value={rationCardNumber}
+                  onChange={(e) => setRationCardNumber(e.target.value.toUpperCase())}
+                  placeholder="Ration Card Number"
+                  className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+            )}
+            <div>
+              <label className="block font-medium mb-1">12. Ration Card Category *</label>
               <select
                 value={rationCardCategory}
-                onChange={(e) => setRationCardCategory(e.target.value as RationCardCategory)}
-                className="w-full h-9 px-3 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                onChange={(e) => setRationCardCategory(e.target.value as 'PHH' | 'AAY')}
+                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
               >
-                {RATION_CARD_CATEGORIES.map((cat) => (
-                  <option key={cat} value={cat}>{cat}</option>
+                {CASE_MANAGEMENT_RATION_CATEGORIES.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
                 ))}
               </select>
             </div>
             <div>
-              <label className="block font-medium mb-1">Aadhaar Last 4 Digits (Masked Only)</label>
+              <label className="block font-medium mb-1">13. CSC Service Charge (₹ Optional)</label>
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                value={serviceCharge}
+                onChange={(e) => setServiceCharge(e.target.value)}
+                placeholder="Blank (no default)"
+                className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">14. Government Fee (₹ Optional)</label>
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                value={govtFee}
+                onChange={(e) => setGovtFee(e.target.value)}
+                placeholder="Blank or 0"
+                className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">15. Citizen Portal Claim / Ref No</label>
+              <input
+                value={portalClaimRefNo}
+                onChange={(e) => setPortalClaimRefNo(e.target.value)}
+                placeholder="Department-unique Reference"
+                className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Portal / Dept Scope</label>
+              <select
+                value={portalClaimDepartmentCode}
+                onChange={(e) => setPortalClaimDepartmentCode(e.target.value)}
+                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              >
+                <option value="CITIZEN_PORTAL">Citizen Portal</option>
+                {settings.departments
+                  .filter((d) => d.active && !d.archivedAt)
+                  .map((d) => (
+                    <option key={d.code} value={d.code}>
+                      {d.name}
+                    </option>
+                  ))}
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium mb-1">16. Initial Application Status *</label>
+              <select
+                value={initialStatus}
+                onChange={(e) => setInitialStatus(e.target.value)}
+                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              >
+                {activeStatuses.map((s) => (
+                  <option key={s.code} value={s.label}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Aadhaar Last 4 Digits (Optional, Masked Only)</label>
               <input
                 maxLength={4}
                 value={aadhaarLast4}
                 onChange={(e) => setAadhaarLast4(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                placeholder="e.g. 9012"
-                className="w-full h-9 px-3 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                placeholder="Last 4 digits only"
+                className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
               />
-            </div>
-            <div>
-              <label className="block font-medium mb-1">Scheme Variant</label>
-              <select
-                value={schemeSubType}
-                onChange={(e) => setSchemeSubType(e.target.value as AnnapurnaCaseRecord['schemeSubType'])}
-                className="w-full h-9 px-3 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              >
-                <option value="Annapurna Anna Yojana">Annapurna Anna Yojana</option>
-                <option value="Antyodaya Senior Support">Antyodaya Senior Support</option>
-                <option value="State Food Subsidy Assistance">State Food Subsidy Assistance</option>
-              </select>
-            </div>
-            <div>
-              <label className="block font-medium mb-1">Family Members Count</label>
-              <input
-                type="number"
-                min="1"
-                max="30"
-                value={familyMembersCount}
-                onChange={(e) => setFamilyMembersCount(e.target.value)}
-                className="w-full h-9 px-3 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              />
-            </div>
-            <div>
-              <label className="block font-medium mb-1">Head of Family Age (Years)</label>
-              <input
-                type="number"
-                min="18"
-                max="120"
-                value={headOfFamilyAge}
-                onChange={(e) => setHeadOfFamilyAge(e.target.value)}
-                className="w-full h-9 px-3 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              />
-            </div>
-            <div>
-              <label className="block font-medium mb-1">Village / Ward</label>
-              <input
-                value={village}
-                onChange={(e) => setVillage(e.target.value)}
-                className="w-full h-9 px-3 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              />
-            </div>
-            <div>
-              <label className="block font-medium mb-1">Block / Municipality</label>
-              <input
-                value={blockMunicipality}
-                onChange={(e) => setBlockMunicipality(e.target.value)}
-                className="w-full h-9 px-3 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              />
-            </div>
-            <div>
-              <label className="block font-medium mb-1">District &amp; PIN</label>
-              <div className="flex gap-2">
-                <input
-                  value={district}
-                  onChange={(e) => setDistrict(e.target.value)}
-                  className="flex-1 h-9 px-2 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-                />
-                <input
-                  value={pinCode}
-                  onChange={(e) => setPinCode(e.target.value)}
-                  className="w-24 h-9 px-2 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-                />
-              </div>
-            </div>
-            <div>
-              <label className="block font-medium mb-1">Grain Entitlement (kg/mo)</label>
-              <input
-                type="number"
-                min="0"
-                value={entitlementKgPerMonth}
-                onChange={(e) => setEntitlementKgPerMonth(e.target.value)}
-                className="w-full h-9 px-3 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              />
-            </div>
-            <div>
-              <label className="block font-medium mb-1">Monthly Subsidy Value (INR ₹)</label>
-              <input
-                type="number"
-                min="0"
-                value={monthlySubsidyAmount}
-                onChange={(e) => setMonthlySubsidyAmount(e.target.value)}
-                className="w-full h-9 px-3 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              />
-            </div>
-            <div>
-              <label className="block font-medium mb-1">CSC Service Charge + Govt Fee (₹)</label>
-              <div className="flex gap-2">
-                <input
-                  type="number"
-                  min="0"
-                  value={serviceCharge}
-                  onChange={(e) => setServiceCharge(e.target.value)}
-                  placeholder="Service"
-                  className="flex-1 h-9 px-2 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-                />
-                <input
-                  type="number"
-                  min="0"
-                  value={govtFee}
-                  onChange={(e) => setGovtFee(e.target.value)}
-                  placeholder="Govt"
-                  className="flex-1 h-9 px-2 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-                />
-              </div>
             </div>
           </div>
 
           <div>
-            <label className="block font-medium mb-1">Intake Notes / Remarks</label>
+            <label className="block font-medium mb-1">17. Case Remarks / Intake Notes</label>
             <textarea
               rows={2}
               value={remarks}
               onChange={(e) => setRemarks(e.target.value)}
-              placeholder="Eligibility notes, ration dealer FPS code, or physical verification remarks..."
+              placeholder="Document remarks, citizen portal notes, or special instructions..."
               className="w-full p-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
             />
           </div>
 
-          <div className="p-3 rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 flex items-start gap-2 text-amber-900 dark:text-amber-200">
-            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-            <span>
-              Document scans cannot be uploaded while Firebase Storage is unprovisioned ({STORAGE_NOT_ENABLED_MESSAGE}). Record physical document verification statuses inside the dossier checklist.
-            </span>
+          <div className="flex flex-wrap gap-4 p-2.5 rounded bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={smsConsentGranted}
+                onChange={(e) => setSmsConsentGranted(e.target.checked)}
+              />
+              <span>SMS Notification Consent Granted</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={whatsappConsentGranted}
+                onChange={(e) => setWhatsappConsentGranted(e.target.checked)}
+              />
+              <span>WhatsApp Notification Consent Granted</span>
+            </label>
           </div>
 
           <div className="flex justify-end gap-2 pt-2">
@@ -677,7 +1175,7 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
               Cancel
             </Button>
             <Button type="submit" variant="primary" loading={savingCreate}>
-              Save &amp; Sync Case
+              Create Case &amp; Sync Snapshot
             </Button>
           </div>
         </form>
@@ -685,236 +1183,22 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
 
       {/* Case Dossier Modal */}
       {selectedCase && (
-        <Modal
-          isOpen={Boolean(selectedCase)}
+        <AnnapurnaCaseDossierModal
+          caseItem={selectedCase}
+          settings={settings}
+          currentUser={currentUser}
           onClose={() => setSelectedCaseId(null)}
-          title={`Annapurna Case Dossier — ${selectedCase.caseId}`}
-          description={`${selectedCase.beneficiaryName} · Ration Card ${selectedCase.rationCardNumber} (${selectedCase.rationCardCategory})`}
-          size="lg"
-        >
-          <div className="space-y-5 text-xs">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3 rounded-md bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800">
-              <div>
-                <div className="text-neutral-500">Current Status</div>
-                <div className="mt-0.5"><StatusText status={selectedCase.status} /></div>
-              </div>
-              <div>
-                <div className="text-neutral-500">Beneficiary Mobile</div>
-                <div className="font-mono font-semibold mt-0.5">{selectedCase.mobile}</div>
-              </div>
-              <div>
-                <div className="text-neutral-500">Aadhaar Masked</div>
-                <div className="font-mono font-semibold mt-0.5">{selectedCase.aadhaarMasked || 'Not recorded'}</div>
-              </div>
-              <div>
-                <div className="text-neutral-500">Monthly Entitlement</div>
-                <div className="font-mono font-semibold mt-0.5">
-                  {selectedCase.entitlementKgPerMonth} kg / {formatINR(selectedCase.monthlySubsidyAmount)}
-                </div>
-              </div>
-            </div>
-
-            {/* Verification Checklist + Storage Disabled Notice */}
-            <div className="border border-neutral-200 dark:border-neutral-800 rounded-md p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h4 className="font-semibold text-neutral-950 dark:text-white flex items-center gap-1.5">
-                  <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-                  <span>Document Readiness &amp; KYC Checklist</span>
-                </h4>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onShowToast('error', 'STORAGE_NOT_ENABLED', STORAGE_NOT_ENABLED_MESSAGE)
-                  }
-                  className="inline-flex items-center gap-1 text-[11px] font-medium px-2.5 py-1 rounded border border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300 cursor-pointer"
-                >
-                  <Upload className="h-3 w-3" />
-                  <span>Upload Scan (Storage Disabled)</span>
-                </button>
-              </div>
-              <div className="divide-y divide-neutral-100 dark:divide-neutral-800">
-                {selectedCase.documentsChecklist.map((docItem) => (
-                  <label
-                    key={docItem.key}
-                    className="py-2 flex items-center justify-between gap-3 cursor-pointer"
-                  >
-                    <span className="flex items-center gap-2">
-                      <input
-                        type="checkbox"
-                        checked={docItem.verified}
-                        onChange={() => void handleToggleChecklistItem(selectedCase, docItem.key)}
-                        className="h-4 w-4 accent-blue-700"
-                      />
-                      <span className="font-medium text-neutral-900 dark:text-neutral-100">
-                        {docItem.label}
-                        {docItem.required && <span className="text-red-600 ml-1">*</span>}
-                      </span>
-                    </span>
-                    <span className="font-mono text-[11px] text-neutral-500">
-                      {docItem.verified ? `Verified (${docItem.verifiedBy || 'Operator'})` : 'Pending'}
-                    </span>
-                  </label>
-                ))}
-              </div>
-            </div>
-
-            {/* Workflow Status Transition */}
-            {(ALLOWED_ANNAPURNA_TRANSITIONS[selectedCase.status] || []).length > 0 && (
-              <form
-                onSubmit={handleTransitionStatus}
-                className="border border-neutral-200 dark:border-neutral-800 rounded-md p-4 space-y-3"
-              >
-                <div className="font-semibold text-neutral-950 dark:text-white flex items-center gap-1.5">
-                  <ShieldAlert className="h-4 w-4 text-blue-700" />
-                  <span>Workflow Transition (RBAC Enforced)</span>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
-                  <div>
-                    <label className="block font-medium mb-1">Next Status</label>
-                    <select
-                      value={nextStatus}
-                      onChange={(e) => setNextStatus(e.target.value as AnnapurnaCaseStatus)}
-                      className="w-full h-9 px-3 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-                    >
-                      {(ALLOWED_ANNAPURNA_TRANSITIONS[selectedCase.status] || []).map((st) => {
-                        const blockedForStaff =
-                          !isAdminOrManager && ADMIN_MANAGER_ONLY_ANNAPURNA_STATUSES.has(st);
-                        return (
-                          <option key={st} value={st} disabled={blockedForStaff}>
-                            {st}{blockedForStaff ? ' (Admin/Manager Only)' : ''}
-                          </option>
-                        );
-                      })}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block font-medium mb-1">
-                      Verification / Decision Remarks {(nextStatus === 'Rejected' || nextStatus === 'On Hold') ? '*' : ''}
-                    </label>
-                    <input
-                      value={statusRemarks}
-                      onChange={(e) => setStatusRemarks(e.target.value)}
-                      placeholder="Notes for status change..."
-                      className="w-full h-9 px-3 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-                    />
-                  </div>
-                  <Button type="submit" variant="primary" size="sm" loading={savingStatus}>
-                    Apply Transition
-                  </Button>
-                </div>
-              </form>
-            )}
-
-            {/* Disbursement Tranche Tracking (Admin/Manager Only) */}
-            <div className="border border-neutral-200 dark:border-neutral-800 rounded-md p-4 space-y-3">
-              <div className="font-semibold text-neutral-950 dark:text-white flex items-center gap-1.5">
-                <IndianRupee className="h-4 w-4 text-emerald-700" />
-                <span>Subsidy &amp; Grain Disbursement Ledger ({selectedCase.trancheHistory.length})</span>
-              </div>
-              {selectedCase.trancheHistory.length > 0 ? (
-                <div className="divide-y divide-neutral-100 dark:divide-neutral-800">
-                  {selectedCase.trancheHistory.map((t) => (
-                    <div key={t.trancheId} className="py-2 flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <span className="font-mono font-semibold">{t.trancheId}</span> · Month{' '}
-                        <span className="font-mono">{t.installmentMonth}</span> · {t.paymentMode} ({t.referenceNo})
-                      </div>
-                      <div className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">
-                        {formatINR(t.amount)} · {t.entitlementKg || 0} kg
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="text-neutral-500">No disbursement tranches recorded yet.</div>
-              )}
-
-              {isAdminOrManager && ['Approved', 'Disbursed'].includes(selectedCase.status) && (
-                <form
-                  onSubmit={handleDisburseTranche}
-                  className="pt-3 border-t border-neutral-100 dark:border-neutral-800 grid grid-cols-1 sm:grid-cols-5 gap-2 items-end"
-                >
-                  <div>
-                    <label className="block font-medium mb-1">Month</label>
-                    <input
-                      type="month"
-                      value={trancheMonth}
-                      onChange={(e) => setTrancheMonth(e.target.value)}
-                      className="w-full h-9 px-2 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-                    />
-                  </div>
-                  <div>
-                    <label className="block font-medium mb-1">Amount (₹)</label>
-                    <input
-                      type="number"
-                      min="0"
-                      value={trancheAmount}
-                      onChange={(e) => setTrancheAmount(e.target.value)}
-                      className="w-full h-9 px-2 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-                    />
-                  </div>
-                  <div>
-                    <label className="block font-medium mb-1">Grain (kg)</label>
-                    <input
-                      type="number"
-                      min="0"
-                      value={trancheKg}
-                      onChange={(e) => setTrancheKg(e.target.value)}
-                      className="w-full h-9 px-2 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-                    />
-                  </div>
-                  <div>
-                    <label className="block font-medium mb-1">Mode &amp; Ref</label>
-                    <select
-                      value={trancheMode}
-                      onChange={(e) => setTrancheMode(e.target.value as typeof trancheMode)}
-                      className="w-full h-9 px-2 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-                    >
-                      <option value="DBT">DBT</option>
-                      <option value="Bank Transfer">Bank Transfer</option>
-                      <option value="Food Grain Voucher">Food Grain Voucher</option>
-                      <option value="Cash">Cash</option>
-                    </select>
-                  </div>
-                  <Button type="submit" variant="primary" size="sm" loading={savingTranche}>
-                    Disburse Tranche
-                  </Button>
-                </form>
-              )}
-            </div>
-
-            {/* Audit Trail */}
-            <div className="border border-neutral-200 dark:border-neutral-800 rounded-md p-4 space-y-2">
-              <div className="font-semibold text-neutral-950 dark:text-white">Case Audit Trail</div>
-              <div className="max-h-36 overflow-y-auto divide-y divide-neutral-100 dark:divide-neutral-800">
-                {selectedCase.auditTrail.map((a, idx) => (
-                  <div key={`${a.timestamp}-${idx}`} className="py-1.5 flex items-center justify-between gap-2">
-                    <span>
-                      <span className="font-mono font-semibold">{a.action}</span> — {a.note || ''}
-                    </span>
-                    <span className="font-mono text-[11px] text-neutral-500">
-                      {a.actorUserId} · {formatDateIST(a.timestamp)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex justify-end gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => handlePrintCaseDossier(selectedCase)}
-                icon={<Printer className="h-3.5 w-3.5" />}
-              >
-                Print Summary
-              </Button>
-              <Button variant="secondary" size="sm" onClick={() => setSelectedCaseId(null)}>
-                Close
-              </Button>
-            </div>
-          </div>
-        </Modal>
+          onCaseUpdated={(updated) => {
+            setBaseCases((prev) => {
+              const exists = prev.some((c) => c.caseId === updated.caseId);
+              return exists
+                ? prev.map((c) => (c.caseId === updated.caseId ? updated : c))
+                : [updated, ...prev];
+            });
+          }}
+          onGlobalRefresh={loadAllData}
+          onShowToast={onShowToast}
+        />
       )}
     </div>
   );

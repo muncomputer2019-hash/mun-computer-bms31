@@ -48,6 +48,8 @@ import { useCloudSync } from '../../services/cloudSync';
 import { saveRuntimeSnapshotNow } from '../../services/runtimeSync';
 import { formatDateIST, formatDateTimeIST, formatINR } from '../../services/formatters';
 import { extractFriendlyErrorMessage } from '../../services/firebase';
+import { useServicesStore } from '../../services/servicesStore';
+import { API_SYNC_TOPICS, emitApiSyncTopic } from '../../services/realtimeApiSync';
 
 interface CscServicesAndRatesPageProps {
   currentUser: UserProfile;
@@ -117,6 +119,10 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
 }) => {
   const { t } = useLanguage();
   const cloudSync = useCloudSync();
+  const {
+    stats: unifiedStats,
+    refreshServices: refreshUnifiedServices,
+  } = useServicesStore();
   const [baseCategories, setBaseCategories] = useState<CscCategory[]>([]);
   const [cloudCategories, setCloudCategories] = useState<CscCategory[]>([]);
   const [baseServices, setBaseServices] = useState<CscService[]>([]);
@@ -298,6 +304,25 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
 
   const blankCount = useMemo(() => services.filter((s) => !s.rateConfigured).length, [services]);
   const configuredCount = services.length - blankCount;
+  const activeCount = useMemo(
+    () =>
+      unifiedStats.totalServices > 0
+        ? unifiedStats.activeServices
+        : services.filter((s) => s.active).length,
+    [unifiedStats, services]
+  );
+  const inactiveCount = useMemo(
+    () =>
+      unifiedStats.totalServices > 0
+        ? unifiedStats.inactiveServices
+        : services.filter((s) => !s.active).length,
+    [unifiedStats, services]
+  );
+  const displayCategoriesCount =
+    unifiedStats.totalCategories > 0 ? unifiedStats.totalCategories : categories.length;
+  const displaySubcategoriesCount = unifiedStats.totalSubcategories;
+  const displayServicesCount =
+    unifiedStats.totalServices > 0 ? unifiedStats.totalServices : services.length;
 
   const openRateModal = (svc: CscService) => {
     setRateError(null);
@@ -394,6 +419,8 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
       );
       setRateModalService(null);
       await loadData();
+      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc, API_SYNC_TOPICS.serviceRates]);
+      void refreshUnifiedServices();
     } catch (err) {
       console.error('[CSC] Failed saving service rate:', err);
       const msg = extractFriendlyErrorMessage(err, 'Unable to update service rate.');
@@ -451,6 +478,8 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
       onShowToast('success', editingCat ? 'Category Updated & Saved' : 'Category Created & Saved');
       setCatModalOpen(false);
       await loadData();
+      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc]);
+      void refreshUnifiedServices();
     } catch (err) {
       console.error('[CSC] Failed saving CSC category:', err);
       const msg = extractFriendlyErrorMessage(err, 'Unable to save category.');
@@ -567,6 +596,8 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
       );
       setSvcModalOpen(false);
       await loadData();
+      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc, API_SYNC_TOPICS.serviceRates]);
+      void refreshUnifiedServices();
     } catch (err) {
       console.error('[CSC] Failed saving CSC service:', err);
       const msg = extractFriendlyErrorMessage(err, 'Unable to save service.');
@@ -616,6 +647,8 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
       setCloudServiceOverrides((prev) => [...prev.filter((s) => s.id !== cloudSaved.id), cloudSaved]);
       onShowToast('success', 'Service Duplicated', `${cloudSaved.name} created with blank rate.`);
       await loadData();
+      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc]);
+      void refreshUnifiedServices();
     } catch (err) {
       console.error('[CSC] Failed duplicating CSC service:', err);
       onShowToast('error', 'Duplicate Failed', extractFriendlyErrorMessage(err));
@@ -637,6 +670,8 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
       const totalRemoved = Math.max(apiRes.data.removedCount, fsRes.removedCount);
       await saveRuntimeSnapshotNow().catch(() => false);
       await loadData();
+      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc]);
+      void refreshUnifiedServices();
       onShowToast(
         totalRemoved > 0 ? 'success' : 'info',
         totalRemoved > 0 ? 'Duplicate Services Removed' : 'No Same-Name Duplicates Found',
@@ -658,14 +693,14 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
       {/* Header */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div>
-          <h2 className="text-xl font-bold tracking-tight text-neutral-950 dark:text-white">
+            <h2 className="text-xl font-bold tracking-tight text-neutral-950 dark:text-white">
             {viewMode === 'categories'
               ? t.navLabels['csc-service-categories'] ?? 'Service Categories'
-              : t.navLabels['csc-services'] ?? `Sub-Services (${services.length})`}
+              : t.navLabels['csc-services'] ?? `Sub-Services (${displayServicesCount})`}
           </h2>
-          <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
-            {categories.length} Categories · {services.length} Sub-Services ({configuredCount} Rate Set ·{' '}
-            {blankCount} Blank/Unconfigured) · All rates start blank until explicitly set by Admin.
+          <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1 tabular-nums">
+            {displayCategoriesCount} Categories · {displaySubcategoriesCount} Subcategories · {displayServicesCount} Services ({activeCount} Active · {inactiveCount} Inactive · {configuredCount} Rate Set ·{' '}
+            {blankCount} Blank/Unconfigured)
           </p>
         </div>
 
@@ -682,7 +717,7 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
                 }`}
               >
                 <FolderTree className="h-3.5 w-3.5" />
-                {t.navLabels['csc-service-categories'] ?? 'Service Categories'} ({categories.length})
+                {t.navLabels['csc-service-categories'] ?? 'Service Categories'} ({displayCategoriesCount})
               </button>
               <button
                 type="button"
@@ -697,7 +732,7 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
                 }`}
               >
                 <ListTree className="h-3.5 w-3.5" />
-                {t.navLabels['csc-services'] ?? `Sub-Services (${services.length})`}
+                {t.navLabels['csc-services'] ?? `Sub-Services (${displayServicesCount})`}
               </button>
               {viewMode === 'sub-services' && (
                 <button
@@ -817,13 +852,13 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
             <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
               <div className="text-xs text-neutral-500 dark:text-neutral-400">Service Categories</div>
               <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-neutral-950 dark:text-white">
-                {categories.length}
+                {displayCategoriesCount}
               </div>
             </div>
             <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
-              <div className="text-xs text-neutral-500 dark:text-neutral-400">Total Sub-Services</div>
+              <div className="text-xs text-neutral-500 dark:text-neutral-400">Total Services ({activeCount} Active · {inactiveCount} Inactive)</div>
               <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-neutral-950 dark:text-white">
-                {services.length}
+                {displayServicesCount}
               </div>
             </div>
             <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
@@ -862,7 +897,7 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
                   onNavigate('csc-services');
                 }}
               >
-                Browse All {services.length} Sub-Services
+                Browse All {displayServicesCount} Sub-Services
               </Button>
             )}
           </div>
@@ -1115,7 +1150,7 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
                     setSearch(e.target.value);
                     setPage(1);
                   }}
-                  placeholder="Search 550+ services by name, code, sub-group..."
+                  placeholder={`Search ${displayServicesCount} services by name, code, sub-group...`}
                   className="w-full h-9 pl-8 pr-3 text-xs bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
                 />
               </div>

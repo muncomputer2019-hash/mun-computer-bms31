@@ -21,7 +21,7 @@ import {
   uploadAttachmentToFirebaseStorage,
 } from '../../services/storageService';
 import { extractFriendlyErrorMessage } from '../../services/firebase';
-import { formatDateIST, formatINR, formatTimeIST } from '../../services/formatters';
+import { formatDateIST, formatINR } from '../../services/formatters';
 import { CscReceiptPrintModal } from './CscReceiptPrintModal';
 
 interface CustomerPortalPageProps {
@@ -200,7 +200,7 @@ export const CustomerPortalPage: React.FC<CustomerPortalPageProps> = ({
                   <td className="px-4 py-2.5 font-mono font-semibold">{apt.appointmentId}</td>
                   <td className="px-4 py-2.5">{apt.serviceName}</td>
                   <td className="px-4 py-2.5 font-mono">
-                    {formatDateIST(apt.appointmentDate)} · {formatTimeIST(apt.slotStartTime)}
+                    {formatDateIST(apt.appointmentDate)} · {apt.slotStartTime}
                   </td>
                   <td className="px-4 py-2.5">
                     <StatusText status={apt.status} />

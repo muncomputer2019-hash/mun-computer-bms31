@@ -66,34 +66,11 @@ export function formatAppointmentDateDDMMYYYY(input: string | Date | null | unde
   return formatted.includes('/') ? formatted.replace(/\//g, '-') : formatted;
 }
 
-/** Converts "15:45" to "03:45 PM". Values that are already 12-hour (AM/PM) are returned as they are. */
-export function formatTime12hIST(hhmm: string | null | undefined): string {
-  if (!hhmm) return '—';
-  const clean = String(hhmm).trim().replace(/\s*IST$/i, '');
-  if (/(am|pm)$/i.test(clean)) return clean.toUpperCase();
-  const m = /^(\d{1,2}):(\d{2})$/.exec(clean);
-  if (!m) return clean;
-  const hh24 = Number(m[1]) % 24;
-  const mm = Number(m[2]);
-  if (!Number.isFinite(hh24) || !Number.isFinite(mm) || mm > 59) return clean;
-  const meridiem = hh24 >= 12 ? 'PM' : 'AM';
-  const hh12 = hh24 % 12 === 0 ? 12 : hh24 % 12;
-  return `${String(hh12).padStart(2, '0')}:${String(mm).padStart(2, '0')} ${meridiem}`;
-}
-
-/** Slot start time in 12-hour format, e.g. "03:45 PM". */
 export function formatTimeIST(hhmm: string | null | undefined): string {
-  return formatTime12hIST(hhmm);
-}
-
-/** Slot range in 12-hour format, e.g. "03:45 PM - 04:00 PM". */
-export function formatSlotRangeIST(
-  startHHMM: string | null | undefined,
-  endHHMM: string | null | undefined
-): string {
-  if (!startHHMM) return '—';
-  if (!endHHMM) return formatTime12hIST(startHHMM);
-  return `${formatTime12hIST(startHHMM)} - ${formatTime12hIST(endHHMM)}`;
+  if (!hhmm) return '—';
+  const clean = String(hhmm).trim();
+  if (/ist$/i.test(clean)) return clean;
+  return `${clean} IST`;
 }
 
 export function getTodayIsoIST(offsetDays = 0): string {

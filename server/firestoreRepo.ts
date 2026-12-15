@@ -4226,11 +4226,29 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
   // 5. Annapurna Yojana Module
   if (include('annapurna')) {
     const ann = stores.annapurnaStore;
+    const annSnap = ann.exportSnapshot();
     collectArrayDocs(ops, 'annapurnaCases', ann.cases, (c) => String(c.caseId));
     ops.push({
       collection: 'sequences',
       id: 'annapurnaSequences',
-      data: { caseCounter: ann.exportSnapshot().caseCounter },
+      data: {
+        caseCounter: annSnap.caseCounter,
+        fyCounters: annSnap.fyCounters || {},
+      },
+    });
+    ops.push({
+      collection: 'masterSettings',
+      id: 'annapurnaSettings',
+      data: { settings: annSnap.settings || {} },
+    });
+    ops.push({
+      collection: 'masterSettings',
+      id: 'annapurnaCaseAux',
+      data: {
+        references: annSnap.references || [],
+        followUps: annSnap.followUps || [],
+        auditLogs: annSnap.auditLogs || [],
+      },
     });
   }
 
@@ -5796,11 +5814,22 @@ export async function hydrateAllStoresFromFirestore(
   } as never);
 
   // Hydrate Annapurna
-  const annSeq = seqMap.get('annapurnaSequences') as { caseCounter?: number } | undefined;
-  if (annapurnaDocs.length > 0) {
+  const annSeq = seqMap.get('annapurnaSequences') as
+    | { caseCounter?: number; fyCounters?: Record<string, number> }
+    | undefined;
+  const annSettingsDoc = masterMap.get('annapurnaSettings')?.settings as Record<string, unknown> | undefined;
+  const annAuxDoc = masterMap.get('annapurnaCaseAux') as
+    | { references?: unknown[]; followUps?: unknown[]; auditLogs?: unknown[] }
+    | undefined;
+  if (annapurnaDocs.length > 0 || annSeq || annSettingsDoc || annAuxDoc) {
     stores.annapurnaStore.hydrateSnapshot({
       cases: annapurnaDocs.map((d) => d.data as never),
       caseCounter: Number(annSeq?.caseCounter || annapurnaDocs.length),
+      ...(annSeq?.fyCounters ? { fyCounters: annSeq.fyCounters } : {}),
+      ...(annSettingsDoc ? { settings: annSettingsDoc as never } : {}),
+      ...(Array.isArray(annAuxDoc?.references) ? { references: annAuxDoc!.references as never } : {}),
+      ...(Array.isArray(annAuxDoc?.followUps) ? { followUps: annAuxDoc!.followUps as never } : {}),
+      ...(Array.isArray(annAuxDoc?.auditLogs) ? { auditLogs: annAuxDoc!.auditLogs as never } : {}),
     });
   }
 
@@ -6577,8 +6606,8 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
   if (clean.startsWith('/api/erp/rewards') || clean.startsWith('/api/rewards')) {
     return ['rewards', 'erp', 'phase08'];
   }
-  if (clean.startsWith('/api/erp/service') || clean.startsWith('/api/csc/categories') || clean.startsWith('/api/csc/services')) {
-    return ['erp', 'csc', 'phase03', 'appointments', 'phase08'];
+  if (clean.startsWith('/api/erp/services') || clean.startsWith('/api/services')) {
+    return ['erp', 'phase03', 'csc', 'phase08'];
   }
   if (
     clean === '/api/erp/payments' ||
@@ -6631,9 +6660,6 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
   if (clean.startsWith('/api/qa/') || clean.startsWith('/api/v1/qa/')) {
     return ['qa', 'phase08'];
   }
-  if (clean === '/api/service-rates' || clean.startsWith('/api/service-rates/')) {
-    return ['phase03', 'erp', 'csc', 'appointments', 'phase08'];
-  }
   if (
     [
       '/api/master-settings',
@@ -6658,36 +6684,14 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
 
 export function resolveSseTopicsForDomains(domains: RepoDomain[]): string[] {
   const topics = new Set<string>();
-  const addAllFrontendTopics = () => {
-    [
-      'mun:customers-changed',
-      'mun:applications-changed',
-      'mun:payments-changed',
-      'mun:expenses-changed',
-      'mun:refunds-changed',
-      'mun:daily-cash-changed',
-      'mun:invoices-changed',
-      'mun:receipts-changed',
-      'mun:services-changed',
-      'mun:master-settings-changed',
-      'mun:service-rates-changed',
-      'mun:appointments-changed',
-      'mun:csc-changed',
-      'mun:reports-changed',
-      'mun:finance-changed',
-      'mun:rewards-changed',
-      'mun:users-changed',
-      'runtime_updated',
-    ].forEach((t) => topics.add(t));
-  };
-
   for (const d of domains) {
     if (d === 'all') {
-      [
+      return [
         'security',
         'users',
         'master-settings',
         'erp',
+        'services',
         'appointments',
         'rewards',
         'csc',
@@ -6696,53 +6700,13 @@ export function resolveSseTopicsForDomains(domains: RepoDomain[]): string[] {
         'reports',
         'phase08',
         'qa',
-      ].forEach((t) => topics.add(t));
-      addAllFrontendTopics();
-      return Array.from(topics);
+      ];
     }
-    if (d === 'security') {
-      topics.add('users').add('security').add('mun:users-changed');
-    } else if (d === 'phase03') {
-      topics
-        .add('master-settings')
-        .add('mun:master-settings-changed')
-        .add('mun:service-rates-changed')
-        .add('mun:services-changed');
-    } else if (d === 'erp') {
-      topics
-        .add('erp')
-        .add('mun:services-changed')
-        .add('mun:customers-changed')
-        .add('mun:applications-changed')
-        .add('mun:payments-changed')
-        .add('mun:reports-changed');
-    } else if (d === 'csc') {
-      topics
-        .add('csc')
-        .add('mun:csc-changed')
-        .add('mun:services-changed')
-        .add('mun:service-rates-changed')
-        .add('mun:reports-changed');
-    } else if (d === 'appointments') {
-      topics.add('appointments').add('mun:appointments-changed').add('mun:services-changed');
-    } else if (d === 'finance') {
-      topics
-        .add('finance')
-        .add('mun:finance-changed')
-        .add('mun:payments-changed')
-        .add('mun:expenses-changed')
-        .add('mun:refunds-changed')
-        .add('mun:daily-cash-changed')
-        .add('mun:reports-changed');
-    } else if (d === 'reports') {
-      topics.add('reports').add('mun:reports-changed');
-    } else if (d === 'rewards') {
-      topics.add('rewards').add('mun:rewards-changed');
-    } else if (d === 'annapurna') {
-      topics.add('annapurna').add('mun:annapurna-changed');
-    } else {
-      topics.add(d);
-    }
+    if (d === 'security') topics.add('users').add('security');
+    else if (d === 'phase03') topics.add('master-settings').add('services');
+    else if (d === 'erp') topics.add('erp').add('services').add('reports');
+    else if (d === 'csc') topics.add('csc').add('services').add('reports');
+    else topics.add(d);
   }
   return Array.from(topics);
 }

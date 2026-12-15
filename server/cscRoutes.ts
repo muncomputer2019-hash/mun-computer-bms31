@@ -41,10 +41,6 @@ import {
   withOperationLock,
 } from './firestoreRepo.js';
 import { getClientIp } from './clientIp.js';
-import {
-  getUnifiedDashboardKpis,
-  reconcileUnifiedCatalog,
-} from './unifiedCatalogSync.js';
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -79,28 +75,6 @@ export function registerCscRoutes(
   erpStore?: ErpStore,
   onPersistRuntime?: () => void
 ): void {
-  const syncUnifiedFromCsc = (preferredSource: 'auto' | 'csc' = 'auto') => {
-    if (erpStore) {
-      reconcileUnifiedCatalog({ erpStore, cscStore, phase03Store }, { preferredSource });
-    }
-  };
-
-  const emitUnifiedCatalogEvents = (req: Request, action: string) => {
-    const emitFn = req.app?.locals?.emitServerEvent as
-      | ((topic: string, payload?: Record<string, unknown>) => void)
-      | undefined;
-    if (typeof emitFn === 'function') {
-      [
-        'mun:services-changed',
-        'mun:csc-changed',
-        'mun:service-rates-changed',
-        'mun:appointments-changed',
-        'mun:reports-changed',
-      ].forEach((topic) => emitFn(topic, { source: 'csc', action }));
-    }
-    onPersistRuntime?.();
-  };
-
   const resolveCustomerForPortal = (actor: ServerUser) =>
     cscStore.customers.find(
       (c) => c.portalUid === actor.userId || (actor.mobile && c.mobile === actor.mobile)
@@ -278,7 +252,6 @@ export function registerCscRoutes(
   // 1. BOOTSTRAP & PUBLIC-SAFE CATALOG METADATA
   // ==========================================================================
   app.get('/api/csc/workspace', requireAuth, (req: AuthedRequest, res) => {
-    syncUnifiedFromCsc('auto');
     const actor = req.authUser!;
     const effective = securityStore.getEffectivePermissions(actor);
     const portalCust = actor.role === 'CUSTOMER' ? resolveCustomerForPortal(actor) : undefined;
@@ -317,13 +290,6 @@ export function registerCscRoutes(
           : []
         : cscStore.customers;
 
-    const kpis =
-      actor.role === 'CUSTOMER'
-        ? null
-        : erpStore
-          ? getUnifiedDashboardKpis({ erpStore, cscStore, phase03Store })
-          : cscStore.getDashboardKpis();
-
     return ok(res, {
       categories: cscStore.categories,
       servicesCount: cscStore.services.length,
@@ -337,7 +303,10 @@ export function registerCscRoutes(
       grievances: myGrievances,
       paymentMethods: cscStore.paymentMethods,
       effectivePermissions: effective,
-      kpis,
+      kpis:
+        actor.role === 'CUSTOMER'
+          ? null
+          : cscStore.getDashboardKpis(),
     });
   });
 
@@ -352,9 +321,6 @@ export function registerCscRoutes(
     }
     const fromDate = typeof req.query.fromDate === 'string' ? req.query.fromDate : undefined;
     const toDate = typeof req.query.toDate === 'string' ? req.query.toDate : undefined;
-    if (erpStore) {
-      return ok(res, getUnifiedDashboardKpis({ erpStore, cscStore, phase03Store }, { fromDate, toDate }));
-    }
     return ok(res, cscStore.getDashboardKpis({ fromDate, toDate }));
   });
 
@@ -362,7 +328,6 @@ export function registerCscRoutes(
   // 2. CATEGORIES & SERVICES + DYNAMIC RATE ENGINE (PARTS 1, 2, 3, 4)
   // ==========================================================================
   app.get('/api/csc/categories', requireAuth, (_req, res) => {
-    syncUnifiedFromCsc('auto');
     return ok(res, cscStore.categories);
   });
 
@@ -373,8 +338,7 @@ export function registerCscRoutes(
     }
     try {
       const cat = cscStore.createCategory(req.body ?? {});
-      syncUnifiedFromCsc('csc');
-      emitUnifiedCatalogEvents(req, 'create_category');
+      req.app?.locals?.unifiedServicesStore?.syncFromCscCategory?.(cat);
       securityStore.addAuditLog({
         actorUserId: actor.userId,
         action: 'CSC_CATEGORY_CREATE',
@@ -396,8 +360,7 @@ export function registerCscRoutes(
     }
     try {
       const cat = cscStore.updateCategory(req.params.id, req.body ?? {});
-      syncUnifiedFromCsc('csc');
-      emitUnifiedCatalogEvents(req, 'update_category');
+      req.app?.locals?.unifiedServicesStore?.syncFromCscCategory?.(cat);
       return ok(res, cat, 'Category updated.');
     } catch (err) {
       return fail(res, err instanceof Error ? err.message : 'Unable to update category.', 422);
@@ -405,7 +368,6 @@ export function registerCscRoutes(
   });
 
   app.get('/api/csc/services', requireAuth, (req: AuthedRequest, res) => {
-    syncUnifiedFromCsc('auto');
     const categoryId = typeof req.query.categoryId === 'string' ? req.query.categoryId : '';
     const moduleTag = typeof req.query.moduleTag === 'string' ? req.query.moduleTag : '';
     const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
@@ -446,8 +408,7 @@ export function registerCscRoutes(
     }
     try {
       const svc = cscStore.createService(req.body ?? {}, actor.userId);
-      syncUnifiedFromCsc('csc');
-      emitUnifiedCatalogEvents(req, 'create_service');
+      req.app?.locals?.unifiedServicesStore?.syncFromCscService?.(svc, actor.userId);
       securityStore.addAuditLog({
         actorUserId: actor.userId,
         action: 'CSC_SERVICE_CREATE',
@@ -470,8 +431,7 @@ export function registerCscRoutes(
     }
     try {
       const svc = cscStore.updateService(req.params.id, req.body ?? {}, actor.userId);
-      syncUnifiedFromCsc('csc');
-      emitUnifiedCatalogEvents(req, 'update_service');
+      req.app?.locals?.unifiedServicesStore?.syncFromCscService?.(svc, actor.userId);
       return ok(res, svc, 'Service updated.');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to update service.';
@@ -485,8 +445,6 @@ export function registerCscRoutes(
       return fail(res, 'Forbidden: Missing services.EDIT permission to clean up duplicate services.', 403);
     }
     const result = cscStore.deduplicateServicesByName();
-    syncUnifiedFromCsc('csc');
-    emitUnifiedCatalogEvents(req, 'dedupe_services');
     securityStore.addAuditLog({
       actorUserId: actor.userId,
       action: 'CSC_SERVICE_DEDUPE',
@@ -512,8 +470,7 @@ export function registerCscRoutes(
     }
     try {
       const copy = cscStore.duplicateService(req.params.id, actor.userId);
-      syncUnifiedFromCsc('csc');
-      emitUnifiedCatalogEvents(req, 'duplicate_service');
+      req.app?.locals?.unifiedServicesStore?.syncFromCscService?.(copy, actor.userId);
       return ok(res, copy, 'Service duplicated with blank rate.', 201);
     } catch (err) {
       return fail(res, err instanceof Error ? err.message : 'Unable to duplicate service.', 422);
@@ -539,8 +496,7 @@ export function registerCscRoutes(
     }
     try {
       const result = cscStore.updateServiceRate(req.params.id, req.body ?? {}, actor.userId);
-      syncUnifiedFromCsc('csc');
-      emitUnifiedCatalogEvents(req, 'update_rate');
+      req.app?.locals?.unifiedServicesStore?.syncFromCscService?.(result.service, actor.userId);
       securityStore.addAuditLog({
         actorUserId: actor.userId,
         action: 'CSC_RATE_UPDATE',

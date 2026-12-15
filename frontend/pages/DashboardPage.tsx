@@ -40,6 +40,7 @@ import { extractFriendlyErrorMessage } from '../services/firebase';
 import { formatDateIST, formatINR, getCurrentFyLabelIST, getTodayIsoIST } from '../services/formatters';
 import { QuickCreateMode } from '../components/QuickCreateModal';
 import { useLanguage } from '../i18n/translations';
+import { useServicesStore } from '../services/servicesStore';
 
 interface DashboardPageProps {
   currentUser?: UserProfile;
@@ -104,15 +105,22 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const [cscKpiLoading, setCscKpiLoading] = useState(false);
 
   const role = currentUser?.role ?? 'ADMIN';
+  const { stats: unifiedStats, refreshStats: refreshUnifiedStats } = useServicesStore();
 
   const loadCscKpis = useCallback(async (opts?: { notifyOnError?: boolean }): Promise<{ ok: boolean; error?: string }> => {
     if (role === 'CUSTOMER') return { ok: true };
     setCscKpiLoading(true);
     try {
-      const res = await cscApi.getDashboardKpis({
-        fromDate: kpiFromDate || undefined,
-        toDate: kpiToDate || undefined,
-      });
+      const [res] = await Promise.all([
+        cscApi.getDashboardKpis({
+          fromDate: kpiFromDate || undefined,
+          toDate: kpiToDate || undefined,
+        }),
+        refreshUnifiedStats({
+          fromDate: kpiFromDate || undefined,
+          toDate: kpiToDate || undefined,
+        }).catch(() => null),
+      ]);
       setCscKpis(res.data);
       return { ok: true };
     } catch (err) {
@@ -127,7 +135,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     } finally {
       setCscKpiLoading(false);
     }
-  }, [role, kpiFromDate, kpiToDate, onShowToast]);
+  }, [role, kpiFromDate, kpiToDate, onShowToast, refreshUnifiedStats]);
 
   useEffect(() => {
     void loadCscKpis({ notifyOnError: true });
@@ -956,7 +964,21 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       </section>
 
       {/* Part 13: CSC Digital Service Center — 24 Operational KPIs */}
-      {role !== 'CUSTOMER' && cscKpis && (
+      {role !== 'CUSTOMER' && cscKpis && (() => {
+        const useUnifiedCatalog = unifiedStats.totalServices > 0 || unifiedStats.totalCategories > 0;
+        const liveCategoriesCount = useUnifiedCatalog ? unifiedStats.totalCategories : cscKpis.totalCategories;
+        const liveSubcategoriesCount = unifiedStats.totalSubcategories;
+        const liveTotalServicesCount = useUnifiedCatalog ? unifiedStats.totalServices : cscKpis.totalServices;
+        const liveActiveServicesCount = useUnifiedCatalog ? unifiedStats.activeServices : cscKpis.activeServices;
+        const liveInactiveServicesCount = useUnifiedCatalog ? unifiedStats.inactiveServices : cscKpis.inactiveServices;
+        const liveOrdersCount = useUnifiedCatalog && unifiedStats.orders !== undefined ? unifiedStats.orders : cscKpis.totalOrders;
+        const liveSalesAmount = useUnifiedCatalog && unifiedStats.sales !== undefined ? unifiedStats.sales : cscKpis.totalSales;
+        const liveCollectionAmount = useUnifiedCatalog && unifiedStats.collection !== undefined ? unifiedStats.collection : cscKpis.totalCollection;
+        const liveDueAmount = useUnifiedCatalog && unifiedStats.due !== undefined ? unifiedStats.due : cscKpis.totalDue;
+        const liveTodaysSales = useUnifiedCatalog && unifiedStats.todaysSales !== undefined ? unifiedStats.todaysSales : cscKpis.todaysSales;
+        const liveMonthlySales = useUnifiedCatalog && unifiedStats.monthlySales !== undefined ? unifiedStats.monthlySales : cscKpis.monthlySales;
+        const liveCustomersCount = useUnifiedCatalog && unifiedStats.totalCustomers !== undefined ? Math.max(unifiedStats.totalCustomers, cscKpis.totalCustomers) : cscKpis.totalCustomers;
+        return (
         <section
           aria-label="CSC Digital Center 24 Operational KPIs"
           className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-5 space-y-4"
@@ -966,8 +988,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               <h3 className="text-sm font-semibold text-neutral-950 dark:text-white">
                 CSC Digital Service Center · 24 Live Operational KPIs
               </h3>
-              <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-                Real-time telemetry across 21 Categories, 550+ Services, PVC Printing, Grievances, PM-JAY, MMSBY &amp; e-KYC
+              <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 tabular-nums">
+                Real-time telemetry across {liveCategoriesCount} Categories · {liveSubcategoriesCount} Subcategories · {liveTotalServicesCount} Services ({liveActiveServicesCount} Active · {liveInactiveServicesCount} Inactive), PVC Printing, Grievances, PM-JAY, MMSBY &amp; e-KYC
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1010,20 +1032,20 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           {/* 24 KPI Cards */}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
             {[
-              { label: 'Total Customers', value: String(cscKpis.totalCustomers), mono: false },
-              { label: 'Total Categories', value: String(cscKpis.totalCategories), mono: false },
-              { label: 'Total Services', value: String(cscKpis.totalServices), mono: false },
-              { label: 'Active Services', value: String(cscKpis.activeServices), mono: false, tone: 'text-emerald-700 dark:text-emerald-400' },
-              { label: 'Inactive Services', value: String(cscKpis.inactiveServices), mono: false },
-              { label: 'Total Orders', value: String(cscKpis.totalOrders), mono: false },
+              { label: 'Total Customers', value: String(liveCustomersCount), mono: false },
+              { label: 'Total Categories', value: String(liveCategoriesCount), mono: false },
+              { label: 'Total Services', value: String(liveTotalServicesCount), mono: false },
+              { label: 'Active Services', value: String(liveActiveServicesCount), mono: false, tone: 'text-emerald-700 dark:text-emerald-400' },
+              { label: 'Inactive Services', value: String(liveInactiveServicesCount), mono: false },
+              { label: 'Total Orders', value: String(liveOrdersCount), mono: false },
               { label: 'Pending Applications', value: String(cscKpis.pendingApplications), mono: false, tone: 'text-amber-600 dark:text-amber-400' },
               { label: 'Processing Apps', value: String(cscKpis.processingApplications), mono: false, tone: 'text-blue-800 dark:text-blue-400' },
               { label: 'Completed Apps', value: String(cscKpis.completedApplications), mono: false, tone: 'text-emerald-700 dark:text-emerald-400' },
-              { label: 'Total Sales', value: formatINR(cscKpis.totalSales), mono: true },
-              { label: 'Total Collection', value: formatINR(cscKpis.totalCollection), mono: true, tone: 'text-emerald-700 dark:text-emerald-400' },
-              { label: 'Total Due', value: formatINR(cscKpis.totalDue), mono: true, tone: 'text-red-600 dark:text-red-400' },
-              { label: "Today's Sales", value: formatINR(cscKpis.todaysSales), mono: true },
-              { label: 'Monthly Sales', value: formatINR(cscKpis.monthlySales), mono: true },
+              { label: 'Total Sales', value: formatINR(liveSalesAmount), mono: true },
+              { label: 'Total Collection', value: formatINR(liveCollectionAmount), mono: true, tone: 'text-emerald-700 dark:text-emerald-400' },
+              { label: 'Total Due', value: formatINR(liveDueAmount), mono: true, tone: 'text-red-600 dark:text-red-400' },
+              { label: "Today's Sales", value: formatINR(liveTodaysSales), mono: true },
+              { label: 'Monthly Sales', value: formatINR(liveMonthlySales), mono: true },
               { label: 'PVC Individual Orders', value: String(cscKpis.pvcIndividualOrders), mono: false },
               { label: 'PVC Wholesale Orders', value: String(cscKpis.pvcWholesaleOrders), mono: false },
               { label: 'Total PVC Cards Printed', value: String(cscKpis.totalPvcCardsPrinted), mono: false },
@@ -1152,7 +1174,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             </div>
           </div>
         </section>
-      )}
+        );
+      })()}
 
       {/* Main Content Split: Recent Applications Table + Overviews */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

@@ -1,4 +1,4 @@
-export type AnnapurnaCaseStatus =
+export type LegacyAnnapurnaCaseStatus =
   | 'Draft'
   | 'Submitted'
   | 'Document Verification'
@@ -9,55 +9,144 @@ export type AnnapurnaCaseStatus =
   | 'On Hold'
   | 'Rejected';
 
+export type CaseManagementAnnapurnaStatus =
+  | 'New Application'
+  | 'Under Process'
+  | 'Under Further Verification'
+  | 'Document Verification Pending'
+  | 'Sent to Higher Authority'
+  | 'Approved'
+  | 'Rejected'
+  | 'Payment Pending'
+  | 'Payment Released'
+  | 'Disposed / Closed';
+
+export type AnnapurnaCaseStatus = LegacyAnnapurnaCaseStatus | CaseManagementAnnapurnaStatus;
+
+export const CASE_MANAGEMENT_DEFAULT_STATUSES: CaseManagementAnnapurnaStatus[] = [
+  'New Application',
+  'Under Process',
+  'Under Further Verification',
+  'Document Verification Pending',
+  'Sent to Higher Authority',
+  'Approved',
+  'Rejected',
+  'Payment Pending',
+  'Payment Released',
+  'Disposed / Closed',
+];
+
 export const ALL_ANNAPURNA_CASE_STATUSES: AnnapurnaCaseStatus[] = [
+  ...CASE_MANAGEMENT_DEFAULT_STATUSES,
   'Draft',
   'Submitted',
   'Document Verification',
   'Verified',
-  'Approved',
   'Disbursed',
   'Completed',
   'On Hold',
-  'Rejected',
 ];
 
-export const ALLOWED_ANNAPURNA_TRANSITIONS: Record<AnnapurnaCaseStatus, AnnapurnaCaseStatus[]> = {
+export const ALLOWED_ANNAPURNA_TRANSITIONS: Record<string, AnnapurnaCaseStatus[]> = {
+  // Legacy transitions preserved for existing test suites
   Draft: ['Submitted', 'Document Verification', 'On Hold', 'Rejected'],
   Submitted: ['Document Verification', 'Verified', 'On Hold', 'Rejected'],
   'Document Verification': ['Verified', 'Approved', 'On Hold', 'Rejected'],
   Verified: ['Approved', 'On Hold', 'Rejected'],
-  Approved: ['Disbursed', 'Completed', 'On Hold', 'Rejected'],
-  Disbursed: ['Disbursed', 'Completed', 'On Hold'],
+  Approved: [
+    'Payment Pending',
+    'Payment Released',
+    'Disposed / Closed',
+    'Disbursed',
+    'Completed',
+    'On Hold',
+    'Rejected',
+  ],
+  Disbursed: ['Disbursed', 'Completed', 'Disposed / Closed', 'On Hold'],
   'On Hold': ['Submitted', 'Document Verification', 'Verified', 'Approved', 'Rejected'],
   Completed: [],
   Rejected: [],
+  // Case Management workflow transitions
+  'New Application': [
+    'Under Process',
+    'Under Further Verification',
+    'Document Verification Pending',
+    'Sent to Higher Authority',
+    'Approved',
+    'Rejected',
+    'Disposed / Closed',
+  ],
+  'Under Process': [
+    'Under Further Verification',
+    'Document Verification Pending',
+    'Sent to Higher Authority',
+    'Approved',
+    'Rejected',
+    'Payment Pending',
+    'Disposed / Closed',
+  ],
+  'Under Further Verification': [
+    'Under Process',
+    'Document Verification Pending',
+    'Sent to Higher Authority',
+    'Approved',
+    'Rejected',
+    'Disposed / Closed',
+  ],
+  'Document Verification Pending': [
+    'Under Process',
+    'Under Further Verification',
+    'Sent to Higher Authority',
+    'Approved',
+    'Rejected',
+    'Disposed / Closed',
+  ],
+  'Sent to Higher Authority': [
+    'Under Further Verification',
+    'Document Verification Pending',
+    'Approved',
+    'Rejected',
+    'Payment Pending',
+    'Disposed / Closed',
+  ],
+  'Payment Pending': ['Payment Released', 'Disposed / Closed'],
+  'Payment Released': ['Disposed / Closed'],
+  'Disposed / Closed': [],
 };
 
 export const ADMIN_MANAGER_ONLY_ANNAPURNA_STATUSES = new Set<AnnapurnaCaseStatus>([
   'Approved',
+  'Payment Released',
   'Disbursed',
   'Completed',
+  'Disposed / Closed',
   'Rejected',
 ]);
 
 export type RationCardCategory =
-  | 'AAY'
   | 'PHH'
+  | 'AAY'
   | 'SPHH'
   | 'RKSY-I'
   | 'RKSY-II'
   | 'Annapurna'
   | 'BPL';
 
+export const CASE_MANAGEMENT_RATION_CATEGORIES: Array<'PHH' | 'AAY'> = ['PHH', 'AAY'];
+
 export const RATION_CARD_CATEGORIES: RationCardCategory[] = [
-  'AAY',
   'PHH',
+  'AAY',
   'SPHH',
   'RKSY-I',
   'RKSY-II',
   'Annapurna',
   'BPL',
 ];
+
+export type RationCardFieldMode = 'MANDATORY' | 'OPTIONAL' | 'HIDDEN';
+
+export type AnnapurnaRoleKey = 'ADMIN' | 'MANAGER' | 'STAFF' | 'AUDITOR' | 'EMPLOYEE' | 'CUSTOMER';
 
 export interface AnnapurnaDocumentCheckItem {
   key: string;
@@ -84,43 +173,280 @@ export interface AnnapurnaTrancheRecord {
 }
 
 export interface AnnapurnaCaseAuditEntry {
+  auditId?: string;
   timestamp: string;
   actorUserId: string;
   actorRole: string;
   action: string;
+  caseId?: string;
   fromStatus?: string;
   toStatus?: string;
+  reason?: string;
+  beforeValues?: Record<string, unknown> | null;
+  afterValues?: Record<string, unknown> | null;
   note?: string;
+}
+
+export interface AnnapurnaStatusHistoryEntry {
+  id: string;
+  oldStatus: string;
+  newStatus: string;
+  changedBy: string;
+  changedByRole: string;
+  timestamp: string;
+  reason?: string;
+  confirmed?: boolean;
+}
+
+export interface AnnapurnaRemarksHistoryEntry {
+  id: string;
+  previousRemarks: string;
+  newRemarks: string;
+  changedBy: string;
+  changedByRole: string;
+  timestamp: string;
+}
+
+export interface AnnapurnaCustomerSnapshot {
+  customerId: string;
+  customerDocId: string;
+  fullName: string;
+  fatherOrHusbandName: string;
+  mobile: string;
+  village: string;
+  blockMunicipality: string;
+  district: string;
+  pinCode: string;
+  smsConsent?: boolean;
+  whatsappConsent?: boolean;
+  customerUpdatedAt?: string;
+  capturedAt: string;
+}
+
+export type AnnapurnaReferenceStatus =
+  | 'Open'
+  | 'In Progress'
+  | 'Pending Response'
+  | 'Re-appeal'
+  | 'Closed';
+
+export interface AnnapurnaReferenceHistoryEntry {
+  timestamp: string;
+  actorUserId: string;
+  actorRole: string;
+  oldStatus?: string;
+  newStatus?: string;
+  oldRemarks?: string;
+  newRemarks?: string;
+  note?: string;
+}
+
+export interface AnnapurnaCaseReference {
+  referenceId: string;
+  caseId: string;
+  departmentCode: string;
+  departmentName: string;
+  otherOptionName?: string;
+  contactMethod: string;
+  referenceNumber: string;
+  filingDate: string; // YYYY-MM-DD (IST)
+  status: AnnapurnaReferenceStatus;
+  remarks: string;
+  followUpIntervalDays: number | null;
+  nextFollowUpDate: string | null; // YYYY-MM-DD (IST working day)
+  isReappeal?: boolean;
+  parentReferenceId?: string | null;
+  statusHistory: AnnapurnaReferenceHistoryEntry[];
+  remarksHistory: AnnapurnaReferenceHistoryEntry[];
+  isArchived?: boolean;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AnnapurnaFollowUpStatus = 'Open' | 'Completed' | 'Auto-Closed' | 'Rescheduled';
+
+export interface AnnapurnaFollowUpTask {
+  followUpId: string;
+  caseId: string;
+  customerId?: string;
+  beneficiaryName: string;
+  mobile: string;
+  referenceId?: string | null;
+  departmentCode?: string;
+  departmentName?: string;
+  referenceNumber?: string;
+  startingDate: string; // YYYY-MM-DD
+  intervalDays: number;
+  scheduledDate: string; // YYYY-MM-DD (shifted to working day)
+  originalComputedDate: string; // YYYY-MM-DD before holiday shift
+  shiftReason?: string | null;
+  status: AnnapurnaFollowUpStatus;
+  notes: string;
+  linkedAppointmentId?: string | null;
+  completedBy?: string | null;
+  completedAt?: string | null;
+  completionNotes?: string | null;
+  rescheduleHistory?: Array<{
+    fromDate: string;
+    toDate: string;
+    reason: string;
+    changedBy: string;
+    changedAt: string;
+  }>;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AnnapurnaDepartmentConfig {
+  code: string;
+  name: string;
+  contactMethods: string[];
+  defaultFollowUpIntervalDays: number | null;
+  isOtherType?: boolean;
+  otherSubOptions?: string[];
+  active: boolean;
+  archivedAt?: string | null;
+  displayOrder: number;
+  updatedBy?: string;
+  updatedAt?: string;
+}
+
+export interface AnnapurnaStatusConfig {
+  code: string;
+  label: string;
+  displayOrder: number;
+  isDefault?: boolean;
+  isTerminal?: boolean;
+  isRejected?: boolean;
+  allowsReappeal?: boolean;
+  requiresConfirmation?: boolean;
+  requiresApprovalPermission?: boolean;
+  active: boolean;
+  archivedAt?: string | null;
+  updatedBy?: string;
+  updatedAt?: string;
+}
+
+export interface AnnapurnaHalfDayRule {
+  enabled: boolean;
+  startTime: string; // 24h HH:mm e.g. '09:00'
+  endTime: string; // 24h HH:mm e.g. '13:00'
+  tiffinEnabled: boolean; // Friday default false
+}
+
+export type AnnapurnaHolidayCategory =
+  | 'GOVERNMENT_HOLIDAY'
+  | 'LOCAL_HOLIDAY'
+  | 'SPECIAL_SHOP_CLOSURE'
+  | 'SPECIAL_WORKING_DAY';
+
+export interface AnnapurnaHolidayEntry {
+  holidayId: string;
+  date: string; // YYYY-MM-DD
+  name: string;
+  category: AnnapurnaHolidayCategory;
+  closureType: 'FULL_DAY' | 'HALF_DAY';
+  startTime?: string; // for SPECIAL_WORKING_DAY or HALF_DAY closure open window
+  endTime?: string;
+  tiffinEnabled?: boolean;
+  active: boolean;
+  archivedAt?: string | null;
+  notes?: string;
+  history: Array<{
+    action: 'CREATED' | 'UPDATED' | 'ARCHIVED' | 'RESTORED';
+    actorUserId: string;
+    timestamp: string;
+    note?: string;
+  }>;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AnnapurnaCalendarSettings {
+  weeklyOffDays: number[]; // 0=Sun..6=Sat (default [0] Sunday off)
+  halfDayRules: Record<number, AnnapurnaHalfDayRule>; // default { 5: { enabled: true, startTime: '09:00', endTime: '13:00', tiffinEnabled: false } }
+  holidays: AnnapurnaHolidayEntry[];
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface AnnapurnaPermissionMatrix {
+  manageSettings: AnnapurnaRoleKey[];
+  createCase: AnnapurnaRoleKey[];
+  editCase: AnnapurnaRoleKey[];
+  archiveCase: AnnapurnaRoleKey[];
+  createReference: AnnapurnaRoleKey[];
+  createFollowUp: AnnapurnaRoleKey[];
+  approveStatus: AnnapurnaRoleKey[];
+  duplicateOverride: AnnapurnaRoleKey[];
+  viewFullRationCard: AnnapurnaRoleKey[];
+  viewFamilyDetails: AnnapurnaRoleKey[];
+  bookAppointment: AnnapurnaRoleKey[];
+  viewAuditLogs: AnnapurnaRoleKey[];
+}
+
+export interface AnnapurnaModuleSettings {
+  rationCardMode: RationCardFieldMode;
+  defaultServiceCharge: number | null;
+  defaultGovtFee: number | null;
+  departments: AnnapurnaDepartmentConfig[];
+  statuses: AnnapurnaStatusConfig[];
+  calendar: AnnapurnaCalendarSettings;
+  permissionMatrix: AnnapurnaPermissionMatrix;
+  updatedAt: string;
+  updatedBy: string;
 }
 
 export interface AnnapurnaCaseRecord {
   id: number;
-  caseId: string;
+  caseId: string; // ANN-YYYY-YY-NNNNNN (temporaryApplicationId)
+  temporaryApplicationId?: string;
+  financialYear?: string;
   beneficiaryName: string;
   guardianName: string;
   mobile: string;
   altMobile?: string;
   customerId?: string;
+  customerDocId?: string;
   customerUid?: string;
+  customerSnapshot?: AnnapurnaCustomerSnapshot;
+  headOfFamilyName?: string;
   rationCardNumber: string;
+  rationCardMasked?: string;
+  rationCardRedacted?: boolean;
   rationCardCategory: RationCardCategory;
   aadhaarMasked?: string;
+  aadhaarLast4?: string;
   familyMembersCount: number;
-  headOfFamilyAge: number;
+  headOfFamilyAge?: number;
   village: string;
   blockMunicipality: string;
   district: string;
   pinCode: string;
   bankAccountMasked?: string;
   ifscCode?: string;
-  schemeSubType: 'Annapurna Anna Yojana' | 'Antyodaya Senior Support' | 'State Food Subsidy Assistance';
+  schemeSubType?: 'Annapurna Anna Yojana' | 'Antyodaya Senior Support' | 'State Food Subsidy Assistance';
   entitlementKgPerMonth: number;
   monthlySubsidyAmount: number;
-  serviceCharge: number;
-  govtFee: number;
+  serviceCharge: number | null;
+  govtFee: number | null;
   totalFee: number;
   paidAmount: number;
+  portalClaimRefNo?: string;
+  portalClaimDepartmentCode?: string;
+  smsConsentGranted?: boolean;
+  whatsappConsentGranted?: boolean;
   status: AnnapurnaCaseStatus;
+  references?: AnnapurnaCaseReference[];
+  statusHistory?: AnnapurnaStatusHistoryEntry[];
+  remarksHistory?: AnnapurnaRemarksHistoryEntry[];
+  linkedAppointmentIds?: string[];
+  duplicateOverrideUsed?: boolean;
+  duplicateOverrideReason?: string | null;
+  duplicateMatchedCaseIds?: string[];
   trancheHistory: AnnapurnaTrancheRecord[];
   documentsChecklist: AnnapurnaDocumentCheckItem[];
   assignedStaffId?: string;
@@ -129,15 +455,159 @@ export interface AnnapurnaCaseRecord {
   remarks?: string;
   rejectionReason?: string;
   holdReason?: string;
+  isArchived?: boolean;
+  archivedAt?: string | null;
+  archivedBy?: string | null;
+  archiveReason?: string | null;
   createdAt: string;
   updatedAt: string;
   auditTrail: AnnapurnaCaseAuditEntry[];
+  // Dynamic UI fields computed at read time
+  profileSyncAvailable?: boolean;
+  profileDiffFields?: string[];
 }
 
 export const DEFAULT_ANNAPURNA_CHECKLIST: AnnapurnaDocumentCheckItem[] = [
   { key: 'ration_card', label: 'Valid Digital Ration Card', required: true, verified: false },
   { key: 'aadhaar_ekyc', label: 'Aadhaar e-KYC Verification (Last 4 Only)', required: true, verified: false },
-  { key: 'age_proof', label: 'Senior Citizen / Eligibility Age Proof', required: true, verified: false },
-  { key: 'income_cert', label: 'Income / BPL Self-Declaration', required: false, verified: false },
-  { key: 'bank_passbook', label: 'DBT-Linked Bank Passbook Verification', required: false, verified: false },
+  { key: 'age_proof', label: 'Eligibility & Identity Document Check', required: true, verified: false },
+  { key: 'income_cert', label: 'Head of Family / Address Verification', required: false, verified: false },
+  { key: 'bank_passbook', label: 'Supporting Portal Receipt / Acknowledgement', required: false, verified: false },
 ];
+
+export function maskRationCardNumber(raw?: string | null): string {
+  const clean = String(raw || '').trim();
+  if (!clean) return '';
+  if (clean.length <= 4) return clean;
+  return `${'X'.repeat(Math.max(4, clean.length - 4))}${clean.slice(-4)}`;
+}
+
+export function createDefaultAnnapurnaDepartments(): AnnapurnaDepartmentConfig[] {
+  const now = '2026-04-01T00:00:00.000Z';
+  return [
+    {
+      code: 'CMO',
+      name: 'CMO',
+      contactMethods: ['CMO Portal', 'Official Email', 'Physical Grievance'],
+      defaultFollowUpIntervalDays: 7,
+      active: true,
+      displayOrder: 1,
+      updatedAt: now,
+    },
+    {
+      code: 'MLA',
+      name: 'MLA',
+      contactMethods: ['MLA Office Letter', 'In Person', 'Email'],
+      defaultFollowUpIntervalDays: 7,
+      active: true,
+      displayOrder: 2,
+      updatedAt: now,
+    },
+    {
+      code: 'CPGRAMS',
+      name: 'CPGRAMS',
+      contactMethods: ['CPGRAMS Online Portal'],
+      defaultFollowUpIntervalDays: 15,
+      active: true,
+      displayOrder: 3,
+      updatedAt: now,
+    },
+    {
+      code: 'RTI_FILE',
+      name: 'RTI File',
+      contactMethods: ['RTI Online Portal', 'Registered Post / Speed Post'],
+      defaultFollowUpIntervalDays: 30,
+      active: true,
+      displayOrder: 4,
+      updatedAt: now,
+    },
+    {
+      code: 'WCD',
+      name: 'Women & Child Development',
+      contactMethods: ['Department Portal', 'Official Email', 'Block Office Submission'],
+      defaultFollowUpIntervalDays: 10,
+      active: true,
+      displayOrder: 5,
+      updatedAt: now,
+    },
+    {
+      code: 'SOCIAL_WELFARE_MAIL',
+      name: 'Social Welfare Mail',
+      contactMethods: ['Official Email', 'District Office Mail'],
+      defaultFollowUpIntervalDays: 10,
+      active: true,
+      displayOrder: 6,
+      updatedAt: now,
+    },
+    {
+      code: 'OTHER',
+      name: 'Other',
+      contactMethods: ['Admin Listed Channel', 'Official Portal', 'Written Application'],
+      defaultFollowUpIntervalDays: 7,
+      isOtherType: true,
+      otherSubOptions: ['BDO Office Desk', 'SDO Office Desk', 'DM Grievance Cell', 'Food & Supplies Inspector'],
+      active: true,
+      displayOrder: 7,
+      updatedAt: now,
+    },
+  ];
+}
+
+export function createDefaultAnnapurnaStatuses(): AnnapurnaStatusConfig[] {
+  const now = '2026-04-01T00:00:00.000Z';
+  return CASE_MANAGEMENT_DEFAULT_STATUSES.map((label, index) => ({
+    code: label.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, ''),
+    label,
+    displayOrder: index + 1,
+    isDefault: label === 'New Application',
+    isTerminal: label === 'Disposed / Closed',
+    isRejected: label === 'Rejected',
+    allowsReappeal: label === 'Rejected',
+    requiresConfirmation: label === 'Approved' || label === 'Payment Released',
+    requiresApprovalPermission:
+      label === 'Approved' || label === 'Payment Released' || label === 'Disposed / Closed' || label === 'Rejected',
+    active: true,
+    updatedAt: now,
+  }));
+}
+
+export function createDefaultAnnapurnaSettings(): AnnapurnaModuleSettings {
+  const now = '2026-04-01T00:00:00.000Z';
+  return {
+    rationCardMode: 'OPTIONAL',
+    defaultServiceCharge: null,
+    defaultGovtFee: null,
+    departments: createDefaultAnnapurnaDepartments(),
+    statuses: createDefaultAnnapurnaStatuses(),
+    calendar: {
+      weeklyOffDays: [0], // Sunday full-day off
+      halfDayRules: {
+        5: {
+          enabled: true,
+          startTime: '09:00',
+          endTime: '13:00',
+          tiffinEnabled: false,
+        },
+      },
+      holidays: [],
+      updatedAt: now,
+      updatedBy: 'SYSTEM',
+    },
+    permissionMatrix: {
+      manageSettings: ['ADMIN'],
+      createCase: ['ADMIN', 'MANAGER', 'STAFF'],
+      editCase: ['ADMIN', 'MANAGER', 'STAFF'],
+      archiveCase: ['ADMIN', 'MANAGER'],
+      createReference: ['ADMIN', 'MANAGER', 'STAFF'],
+      createFollowUp: ['ADMIN', 'MANAGER', 'STAFF'],
+      approveStatus: ['ADMIN', 'MANAGER'],
+      duplicateOverride: ['ADMIN', 'MANAGER'],
+      viewFullRationCard: ['ADMIN', 'MANAGER'],
+      viewFamilyDetails: ['ADMIN', 'MANAGER', 'STAFF'],
+      bookAppointment: ['ADMIN', 'MANAGER', 'STAFF'],
+      viewAuditLogs: ['ADMIN', 'MANAGER', 'AUDITOR'],
+    },
+    updatedAt: now,
+    updatedBy: 'SYSTEM',
+  };
+}

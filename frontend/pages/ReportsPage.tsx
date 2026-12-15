@@ -29,6 +29,7 @@ import {
   subscribeExpensesFromFirestore,
   subscribePaymentsFromFirestore,
 } from '../services/erpFirestore';
+import { useServicesStore } from '../services/servicesStore';
 
 export const REPORT_TYPES = [
   'Daily Collection Report',
@@ -137,6 +138,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
   const [liveSummary, setLiveSummary] = useState<Awaited<ReturnType<typeof erpApi.getReportsSummary>>['data'] | null>(null);
   const [financeMain, setFinanceMain] = useState<FinanceOverviewPayload | null>(null);
   const [financeConsolidated, setFinanceConsolidated] = useState<FinanceOverviewPayload | null>(null);
+  const { services: unifiedServices, stats: unifiedStats } = useServicesStore();
 
   const activeSessionUid =
     cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
@@ -322,7 +324,45 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
       case 'Service-wise Report':
       case 'Service Profit Report': {
         const svcRows = liveSummary?.serviceSummary ?? [];
+        const statsByServiceId = new Map(svcRows.map((sr) => [sr.serviceId, sr]));
         const totalProfit = svcRows.reduce((s, r) => s + r.profit, 0);
+        if (svcRows.length > 0 && selectedReport === 'Service Profit Report') {
+          return {
+            headers: ['Service ID', 'Service Name', 'Applications', 'Revenue Collected', isAdmin ? 'Unit Profit Est.' : 'Rate Catalog'],
+            rows: svcRows.map((sr) => {
+              const liveSvc = unifiedServices.find((u) => u.serviceId === sr.serviceId);
+              return {
+                id: sr.serviceId,
+                col1: liveSvc ? `${liveSvc.serviceCode} (${sr.serviceId})` : sr.serviceId,
+                col2: liveSvc ? `${liveSvc.name} · ${liveSvc.categoryName}` : sr.serviceName,
+                col3: `${sr.count} filings${liveSvc ? ` · Fee ${formatCurrency(liveSvc.price)}` : ''}`,
+                col4: formatCurrency(sr.revenue),
+                amount: isAdmin ? formatCurrency(sr.profit) : `${sr.count}`,
+              };
+            }),
+            summaryTotal: isAdmin ? formatCurrency(totalProfit) : `${svcRows.length} services`,
+          };
+        }
+        if (unifiedServices.length > 0) {
+          const catalogRows = unifiedServices.map((u) => {
+            const perf = statsByServiceId.get(u.serviceId);
+            return {
+              id: u.serviceId,
+              col1: `${u.serviceCode} · ${u.categoryName}`,
+              col2: u.name,
+              col3: `Fee ${formatCurrency(u.price)} · SLA ${u.slaSummary}`,
+              col4: `${u.active ? 'Active' : 'Inactive'}${perf ? ` · ${perf.count} filings` : ''}`,
+              amount: perf
+                ? formatCurrency(isAdmin && selectedReport === 'Service Profit Report' ? perf.profit : perf.revenue)
+                : formatCurrency(u.price),
+            };
+          });
+          return {
+            headers: ['Code & Category', 'Service Name', 'Current Fee & SLA', 'Status & Volume', selectedReport === 'Service Profit Report' && isAdmin ? 'Profit / Catalog Fee' : 'Revenue / Catalog Fee'],
+            rows: catalogRows,
+            summaryTotal: `${unifiedServices.length} Services (${unifiedStats.activeServices} Active · ${unifiedStats.inactiveServices} Inactive)`,
+          };
+        }
         return {
           headers: ['Service ID', 'Service Name', 'Applications', 'Revenue Collected', isAdmin ? 'Unit Profit Est.' : 'Rate Catalog'],
           rows:
@@ -816,7 +856,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
         };
       }
     }
-  }, [selectedReport, livePayments, liveExpenses, liveCustomers, liveApps, liveSummary, serviceRates, dailyCashClosings, financeMain, financeConsolidated, isAdmin]);
+  }, [selectedReport, livePayments, liveExpenses, liveCustomers, liveApps, liveSummary, serviceRates, dailyCashClosings, financeMain, financeConsolidated, isAdmin, unifiedServices, unifiedStats]);
 
   const filteredRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -921,8 +961,8 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
           <h2 className="text-xl font-bold text-neutral-950 dark:text-white">
             {t.reportsTitle}
           </h2>
-          <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
-            {availableReportTypes.length} live Enterprise MIS reports · {getCurrentFyLabelIST()} (INR ₹ &amp; DD/MM/YYYY IST) · Every export is audit-logged
+          <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1 tabular-nums">
+            {availableReportTypes.length} live Enterprise MIS reports · {unifiedStats.categories} Categories · {unifiedStats.subcategories} Subcategories · {unifiedStats.totalServices} Services ({unifiedStats.activeServices} Active) · {getCurrentFyLabelIST()} (INR ₹ &amp; DD/MM/YYYY IST) · Every export is audit-logged
           </p>
         </div>
 

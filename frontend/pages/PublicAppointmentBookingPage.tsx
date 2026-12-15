@@ -28,10 +28,10 @@ import { ShopLogoContainer } from '../components/PrintLayout';
 import {
   formatAppointmentDateDDMMYYYY,
   formatINR,
-  formatSlotRangeIST,
   formatTimeIST,
   getTodayIsoIST,
 } from '../services/formatters';
+import { useServicesStore } from '../services/servicesStore';
 
 interface PublicAppointmentBookingPageProps {
   initialMode?: 'book' | 'track';
@@ -113,6 +113,12 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
   const [trackLoading, setTrackLoading] = useState(false);
   const [trackError, setTrackError] = useState<string | null>(null);
 
+  const {
+    services: unifiedServices,
+    getServiceById: getUnifiedServiceById,
+    refreshServices: refreshUnifiedServices,
+  } = useServicesStore();
+
   const loadConfig = useCallback(async () => {
     setLoadingConfig(true);
     setConfigError(null);
@@ -120,12 +126,13 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
       const cfg = await appointmentApi.getPublicConfig();
       setConfig(cfg);
       setSelectedDate((prev) => prev || cfg.todayIst);
+      void refreshUnifiedServices();
     } catch (err) {
       setConfigError(err instanceof Error ? err.message : 'Unable to load booking portal.');
     } finally {
       setLoadingConfig(false);
     }
-  }, []);
+  }, [refreshUnifiedServices]);
 
   useEffect(() => {
     void loadConfig();
@@ -209,11 +216,49 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
       .catch(() => setSlipQrDataUrl(''));
   }, [confirmedSlip]);
 
+  const mergedConfigServices = useMemo<PublicAppointmentServiceItem[]>(() => {
+    const base = config?.services ?? [];
+    if (base.length === 0 && unifiedServices.length === 0) return [];
+    const mapped = base.map((svc) => {
+      const live =
+        getUnifiedServiceById(svc.serviceId) ?? getUnifiedServiceById(svc.serviceCode);
+      if (!live) return svc;
+      return {
+        ...svc,
+        name: live.name || svc.name,
+        categoryName: live.categoryName || svc.categoryName,
+        customerCharge: live.price ?? svc.customerCharge,
+      };
+    });
+    return mapped.filter((svc) => {
+      const live =
+        getUnifiedServiceById(svc.serviceId) ?? getUnifiedServiceById(svc.serviceCode);
+      return live ? live.active && live.appointmentBookingEnabled !== false : true;
+    });
+  }, [config, unifiedServices, getUnifiedServiceById]);
+
+  const resolvedSelectedService = useMemo<PublicAppointmentServiceItem | null>(() => {
+    if (!selectedService) return null;
+    const fromMerged = mergedConfigServices.find(
+      (s) => s.serviceId === selectedService.serviceId
+    );
+    if (fromMerged) return fromMerged;
+    const live =
+      getUnifiedServiceById(selectedService.serviceId) ??
+      getUnifiedServiceById(selectedService.serviceCode);
+    if (!live) return selectedService;
+    return {
+      ...selectedService,
+      name: live.name || selectedService.name,
+      categoryName: live.categoryName || selectedService.categoryName,
+      customerCharge: live.price ?? selectedService.customerCharge,
+    };
+  }, [selectedService, mergedConfigServices, getUnifiedServiceById]);
+
   const filteredServices = useMemo(() => {
-    if (!config) return [];
     const q = serviceSearch.trim().toLowerCase();
-    if (!q) return config.services.slice(0, 60);
-    return config.services
+    if (!q) return mergedConfigServices.slice(0, 60);
+    return mergedConfigServices
       .filter(
         (s) =>
           s.name.toLowerCase().includes(q) ||
@@ -221,7 +266,7 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
           s.categoryName.toLowerCase().includes(q)
       )
       .slice(0, 60);
-  }, [config, serviceSearch]);
+  }, [mergedConfigServices, serviceSearch]);
 
   const cleanMobile10 = mobile.replace(/\D/g, '').slice(-10);
   const isOtpVerifiedForCurrentMobile = Boolean(
@@ -419,6 +464,7 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
     setOtpError(null);
     setBookingError(null);
     setTab('book');
+    void refreshUnifiedServices();
   };
 
   return (
@@ -777,13 +823,13 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
                 </div>
               </div>
 
-              {selectedService ? (
+              {resolvedSelectedService ? (
                 <div className="p-3.5 rounded-lg bg-blue-50 border border-blue-200 flex items-center justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="text-xs font-bold text-blue-950">{selectedService.name}</div>
+                    <div className="text-xs font-bold text-blue-950">{resolvedSelectedService.name}</div>
                     <div className="text-[11px] text-blue-800 font-mono mt-0.5">
-                      {selectedService.serviceCode} · {selectedService.categoryName} · Est. Fee:{' '}
-                      {formatINR(selectedService.customerCharge)}
+                      {resolvedSelectedService.serviceCode} · {resolvedSelectedService.categoryName} · Est. Fee:{' '}
+                      {formatINR(resolvedSelectedService.customerCharge)}
                     </div>
                   </div>
                   <button
@@ -1093,7 +1139,7 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
                     !slotsData.isClosed &&
                     slotsData.bookingEnabled !== false &&
                     slotsData.remainingCapacity > 0 && (
-                      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-2">
                         {slotsData.slots.map((slot) => {
                           const isSelected = selectedSlotStart === slot.slotStartTime;
                           const isAvailable = slot.status === 'AVAILABLE';
@@ -1103,7 +1149,7 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
                               type="button"
                               disabled={!isAvailable}
                               onClick={() => setSelectedSlotStart(slot.slotStartTime)}
-                              className={`px-2.5 py-2 rounded-md border text-xs font-mono tabular-nums whitespace-nowrap transition-colors ${
+                              className={`px-2.5 py-2 rounded-md border text-xs font-mono tabular-nums transition-colors ${
                                 isSelected
                                   ? 'bg-blue-800 text-white border-blue-900 font-bold'
                                   : isAvailable
@@ -1115,10 +1161,10 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
                                   ? 'Past time in IST'
                                   : slot.status === 'BOOKED'
                                     ? 'Already booked'
-                                    : formatSlotRangeIST(slot.slotStartTime, slot.slotEndTime)
+                                    : `${formatTimeIST(slot.slotStartTime)} (${slot.label})`
                               }
                             >
-                              {formatSlotRangeIST(slot.slotStartTime, slot.slotEndTime)}
+                              {formatTimeIST(slot.slotStartTime)}
                             </button>
                           );
                         })}

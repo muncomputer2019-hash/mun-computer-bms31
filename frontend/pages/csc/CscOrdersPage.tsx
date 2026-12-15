@@ -44,6 +44,8 @@ import { useCompanyBranding } from '../../services/companyBranding';
 import { formatDateIST, formatDateTimeIST, formatINR } from '../../services/formatters';
 import { CscReceiptPrintModal } from './CscReceiptPrintModal';
 import { extractFriendlyErrorMessage } from '../../services/firebase';
+import { useServicesStore } from '../../services/servicesStore';
+import { API_SYNC_TOPICS, emitApiSyncTopic } from '../../services/realtimeApiSync';
 
 interface CscOrdersPageProps {
   currentUser: UserProfile;
@@ -60,6 +62,7 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
 }) => {
   const cloudSync = useCloudSync();
   const { maxDiscountPercent } = useCompanyBranding();
+  const { refreshStats: refreshUnifiedStats } = useServicesStore();
   const [baseServices, setBaseServices] = useState<CscService[]>([]);
   const [cloudServiceOverrides, setCloudServiceOverrides] = useState<CscService[]>([]);
   const [baseOrders, setBaseOrders] = useState<CscOrderRecord[]>([]);
@@ -452,6 +455,8 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
       setAdvancePay('0');
       setSelectedOrder(savedOrder);
       void loadData();
+      emitApiSyncTopic([API_SYNC_TOPICS.csc, API_SYNC_TOPICS.reports]);
+      void refreshUnifiedStats();
     } catch (err) {
       const msg = extractFriendlyErrorMessage(err, 'Unable to create CSC order.');
       setOrderError(msg);
@@ -501,6 +506,8 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
       onShowToast('success', 'Status Updated', `${savedOrder.orderId} → ${savedOrder.applicationStatus}`);
       setStatusRemarks('');
       void loadData();
+      emitApiSyncTopic([API_SYNC_TOPICS.csc, API_SYNC_TOPICS.reports]);
+      void refreshUnifiedStats();
     } catch (err) {
       onShowToast('error', 'Status Update Failed', extractFriendlyErrorMessage(err));
     }
@@ -578,6 +585,8 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
       setCollectAmt('');
       onShowToast('success', 'Transaction Recorded', `Receipt ${receiptNo} synced to cloud.`);
       void loadData();
+      emitApiSyncTopic([API_SYNC_TOPICS.csc, API_SYNC_TOPICS.payments, API_SYNC_TOPICS.reports]);
+      void refreshUnifiedStats();
     } catch (err) {
       onShowToast('error', 'Payment Error', extractFriendlyErrorMessage(err));
     }

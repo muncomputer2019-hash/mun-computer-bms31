@@ -59,10 +59,11 @@ import { PrintDocumentHeader } from '../../components/PrintLayout';
 import {
   formatAppointmentDateDDMMYYYY,
   formatINR,
-  formatSlotRangeIST,
   formatTimeIST,
   getTodayIsoIST,
 } from '../../services/formatters';
+import { useServicesStore } from '../../services/servicesStore';
+import { API_SYNC_TOPICS, emitApiSyncTopic } from '../../services/realtimeApiSync';
 
 function resolveCustomerMobile10(c: ErpCustomerItem): string {
   return String(c.mobile || c.phone || c.whatsapp || '')
@@ -355,6 +356,11 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
   onShowToast,
 }) => {
   const cloudSync = useCloudSync();
+  const {
+    services: unifiedServices,
+    getServiceById: getUnifiedServiceById,
+    refreshServices: refreshUnifiedServices,
+  } = useServicesStore();
   const isAdmin = currentUser.role === 'ADMIN';
   const canInternalOverride = ['ADMIN', 'MANAGER', 'STAFF'].includes(currentUser.role);
   const apptPerms = currentUser.permissions?.appointments;
@@ -691,12 +697,82 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
       .catch(() => setInspectSlipQr(''));
   }, [inspectTarget]);
 
-  const activeServices = useMemo(
-    () =>
-      services
-        .filter((s) => s.status === 'Active' && s.availability === 'Available' && !s.deletedAt)
-        .sort((a, b) => a.name.localeCompare(b.name)),
-    [services]
+  const activeServices = useMemo(() => {
+    const baseList: ErpServiceItem[] =
+      services.length > 0
+        ? services.map((s) => {
+            const live = getUnifiedServiceById(s.serviceId) ?? getUnifiedServiceById(s.serviceCode);
+            if (!live) return s;
+            return {
+              ...s,
+              name: live.name || s.name,
+              categoryName: live.categoryName || s.categoryName,
+              customerCharge: live.price ?? s.customerCharge,
+              totalCustomerCharge: live.price ?? s.totalCustomerCharge,
+              serviceCharge: live.serviceCharge ?? s.serviceCharge,
+              govtFee: live.govtFee ?? s.govtFee,
+              status: live.status,
+              availability: live.availability,
+            };
+          })
+        : unifiedServices.map((u) => ({
+            id: Number(u.displayOrder ?? 0),
+            serviceId: u.serviceId,
+            serviceCode: u.serviceCode,
+            serialNumber: u.serialNumber,
+            name: u.name,
+            categoryId: u.categoryId,
+            categoryName: u.categoryName,
+            subcategoryId: u.subcategoryId,
+            subcategoryName: u.subcategoryName,
+            description: u.description,
+            displayOrder: u.displayOrder,
+            serviceCharge: u.serviceCharge,
+            serviceCost: 0,
+            govtFee: u.govtFee,
+            additionalCharges: u.additionalCharges,
+            totalCustomerCharge: u.price,
+            customerCharge: u.price,
+            profitAmount: 0,
+            termsAndConditions: 'Standard citizen service instructions apply.',
+            status: u.status,
+            availability: u.availability,
+            sla: {
+              processingMode: 'FIXED',
+              expectedDays: u.slaDays,
+              minDays: u.slaDays,
+              maxDays: u.slaDays,
+              dayType: 'CALENDAR',
+              excludeHolidays: false,
+              startEvent: 'ON_SUBMIT',
+              pauseOnStatuses: [],
+              warningThresholdPct: 80,
+              breachThresholdHours: 24,
+            },
+            requiredDocuments: [],
+            currentFormVersion: 1,
+            formVersions: [],
+            automationRules: [],
+            processingTimeHistory: [],
+            deletedAt: null,
+            createdBy: 'SYSTEM',
+            updatedBy: 'SYSTEM',
+            createdAt: u.updatedAt || '',
+            updatedAt: u.updatedAt || '',
+          }));
+    return baseList
+      .filter((s) => s.status === 'Active' && s.availability === 'Available' && !s.deletedAt)
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [services, unifiedServices, getUnifiedServiceById]);
+
+  const selectedCreateService = useMemo(
+    () => activeServices.find((s) => s.serviceId === createForm.serviceId) ?? null,
+    [activeServices, createForm.serviceId]
+  );
+
+  const selectedEditService = useMemo(
+    () => activeServices.find((s) => s.serviceId === editForm.serviceId) ?? null,
+    [activeServices, editForm.serviceId]
   );
 
   const handleOpenCreateModal = (prefillSlot?: string) => {
@@ -764,6 +840,8 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
         `${res.data.appointment.appointmentId} (${res.data.appointment.tokenNumber})`
       );
       setEditTarget(null);
+      emitApiSyncTopic(API_SYNC_TOPICS.appointments);
+      void refreshUnifiedServices();
       void loadWorkspace();
     } catch (err) {
       onShowToast('error', 'Update Failed', err instanceof Error ? err.message : undefined);
@@ -799,6 +877,8 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
       );
       setCreateOpen(false);
       setSelectedDate(createForm.appointmentDate);
+      emitApiSyncTopic(API_SYNC_TOPICS.appointments);
+      void refreshUnifiedServices();
       void loadWorkspace();
     } catch (err) {
       onShowToast('error', 'Booking Failed', err instanceof Error ? err.message : undefined);
@@ -1128,7 +1208,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
                 {slotsData.bookedCount}/{slotsData.dailyCapacity} Occupied
               </span>
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-1.5">
+            <div className="grid grid-cols-4 sm:grid-cols-8 md:grid-cols-10 lg:grid-cols-12 gap-1.5">
               {slotsData.slots.map((s) => {
                 const open = s.status === 'AVAILABLE';
                 return (
@@ -1144,16 +1224,16 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
                         if (match) setInspectTarget(match);
                       }
                     }}
-                    className={`px-2 py-1.5 rounded border text-[11px] font-mono tabular-nums text-center whitespace-nowrap transition-colors ${
+                    className={`px-2 py-1.5 rounded border text-[11px] font-mono tabular-nums text-center transition-colors ${
                       open && canAdd
                         ? 'bg-white dark:bg-neutral-950 border-neutral-300 dark:border-neutral-700 hover:border-blue-700 text-neutral-900 dark:text-neutral-100'
                         : s.status === 'BOOKED'
                           ? 'bg-blue-50 dark:bg-blue-950/50 border-blue-200 dark:border-blue-800 text-blue-900 dark:text-blue-200 font-semibold'
                           : 'bg-neutral-100 dark:bg-neutral-900 border-neutral-200 dark:border-neutral-800 text-neutral-400 cursor-not-allowed'
                     }`}
-                    title={s.appointmentId ? `Booked: ${s.appointmentId}` : `${formatSlotRangeIST(s.slotStartTime, s.slotEndTime)} (${s.status})`}
+                    title={s.appointmentId ? `Booked: ${s.appointmentId}` : `${formatTimeIST(s.slotStartTime)} (${s.status})`}
                   >
-                    {formatSlotRangeIST(s.slotStartTime, s.slotEndTime)}
+                    {formatTimeIST(s.slotStartTime)}
                   </button>
                 );
               })}
@@ -1442,6 +1522,18 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
                   </option>
                 ))}
               </select>
+              {selectedCreateService && (
+                <div className="mt-1.5 px-2.5 py-1.5 rounded bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                  <span className="text-neutral-600 dark:text-neutral-400">
+                    {selectedCreateService.serviceCode} · {selectedCreateService.categoryName} · SLA{' '}
+                    {getUnifiedServiceById(selectedCreateService.serviceId)?.slaSummary ||
+                      `${selectedCreateService.sla?.expectedDays ?? 3} day(s)`}
+                  </span>
+                  <span className="font-bold text-neutral-950 dark:text-white tabular-nums">
+                    Auto-filled Fee: {formatINR(selectedCreateService.customerCharge)}
+                  </span>
+                </div>
+              )}
             </div>
             <div>
               <label className="block font-semibold mb-1">Customer Full Name *</label>
@@ -1725,6 +1817,18 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
                     </option>
                   ))}
                 </select>
+                {selectedEditService && (
+                  <div className="mt-1.5 px-2.5 py-1.5 rounded bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                    <span className="text-neutral-600 dark:text-neutral-400">
+                      {selectedEditService.serviceCode} · {selectedEditService.categoryName} · SLA{' '}
+                      {getUnifiedServiceById(selectedEditService.serviceId)?.slaSummary ||
+                        `${selectedEditService.sla?.expectedDays ?? 3} day(s)`}
+                    </span>
+                    <span className="font-bold text-neutral-950 dark:text-white tabular-nums">
+                      Service Fee: {formatINR(selectedEditService.customerCharge)}
+                    </span>
+                  </div>
+                )}
               </div>
               <div>
                 <label className="block font-semibold mb-1">Customer Full Name *</label>
@@ -1873,7 +1977,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
                     .filter((s) => s.status === 'AVAILABLE' && s.slotStartTime !== editTarget.slotStartTime)
                     .map((s) => (
                       <option key={s.slotStartTime} value={s.slotStartTime}>
-                        {s.label}
+                        {formatTimeIST(s.slotStartTime)} ({s.label})
                       </option>
                     ))}
                 </select>
@@ -2162,7 +2266,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
           <div className="p-3 rounded bg-amber-50 border border-amber-200 text-amber-900 flex items-start gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
             <span>
-              Cancelling frees the {formatTimeIST(cancelTarget?.slotStartTime)} slot and restores daily capacity while retaining full audit history.
+              Cancelling frees the {cancelTarget?.slotStartTime} slot and restores daily capacity while retaining full audit history.
             </span>
           </div>
           <div>

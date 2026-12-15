@@ -62,7 +62,7 @@ export const SIDEBAR_NAV_ITEMS: NavItemConfig[] = [
     id: 'services',
     label: 'Services',
     group: 'Operations',
-    description: 'Master service catalog (21 Categories, 77 Subcategories, 675+ Services), dynamic form builder, required documents, SLA timeline, automation rules, and pricing.',
+    description: 'Master service catalog (central categories, subcategories & services), dynamic form builder, required documents, SLA timeline, automation rules, and pricing.',
     phaseStatus: 'Phase 03 Active',
     mysqlTables: ['services', 'service_categories', 'service_form_versions', 'service_sla_configs', 'service_automation_rules'],
     apiEndpoints: ['GET /api/erp/services', 'POST /api/erp/services/:serviceId/form-versions'],

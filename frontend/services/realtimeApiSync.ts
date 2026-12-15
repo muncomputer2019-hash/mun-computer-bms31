@@ -78,6 +78,18 @@ export function setActiveServerApiSession(next: {
       ensureSharedEventSource();
     }
   }
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.dispatchEvent === 'function' &&
+    typeof CustomEvent === 'function' &&
+    (wasAuthenticated !== activeServerApiSession.authenticated || prevUserId !== activeServerApiSession.userId)
+  ) {
+    window.dispatchEvent(
+      new CustomEvent('mun:api-session-changed', {
+        detail: { ...activeServerApiSession },
+      })
+    );
+  }
 }
 
 export function getActiveServerApiSession(): ServerApiSessionState {
