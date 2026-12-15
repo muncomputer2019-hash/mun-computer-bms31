@@ -25,6 +25,7 @@ import { Button } from '../../components/Button';
 import { StatusText } from '../../components/StatusText';
 import { Modal } from '../../components/Modal';
 import { exportBackupBundleJson } from '../../services/clientExportService';
+import { formatDateTimeIST, formatTimeIST } from '../../services/formatters';
 import { FirebaseCloudBackupPanel } from './FirebaseCloudBackupPanel';
 
 interface BackupRecoveryPageProps {
@@ -332,10 +333,10 @@ export const BackupRecoveryPage: React.FC<BackupRecoveryPageProps> = ({
                 <StatusText status={sch.lastStatus} />
               </div>
               <div className="text-[11px] font-mono text-neutral-500">
-                Run IST: {sch.runTimeIst} · {sch.enabled ? 'ENABLED' : 'PAUSED'}
+                Run IST: {formatTimeIST(sch.runTimeIst)} · {sch.enabled ? 'ENABLED' : 'PAUSED'}
               </div>
               <div className="text-[11px] text-neutral-500 truncate">
-                Last: {sch.lastRunAt ? sch.lastRunAt.slice(0, 19).replace('T', ' ') : 'Never'}
+                Last: {sch.lastRunAt ? formatDateTimeIST(sch.lastRunAt) : 'Never'}
               </div>
               {currentUser.role === 'ADMIN' && (
                 <Button variant="outline" size="sm" onClick={() => handleRunSchedule(sch.scheduleCode)} icon={<Play className="h-3 w-3" />}>

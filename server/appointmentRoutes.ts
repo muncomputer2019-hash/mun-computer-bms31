@@ -2658,8 +2658,30 @@ export function registerAppointmentRoutes(
       target.type = req.body.type;
       target.isClosed = target.type !== 'SPECIAL_WORKING_DAY';
     }
-    if (req.body?.customStartTime !== undefined) target.customStartTime = req.body.customStartTime || undefined;
-    if (req.body?.customEndTime !== undefined) target.customEndTime = req.body.customEndTime || undefined;
+    if (req.body?.customStartTime !== undefined) {
+      const rawStart = String(req.body.customStartTime || '').trim();
+      if (!rawStart) {
+        target.customStartTime = undefined;
+      } else {
+        const normalizedStart = normalizeTimeTo24h(rawStart);
+        if (!normalizedStart || parseHhMmToMinutes(normalizedStart) < 0) {
+          return fail(res, 'Custom start time must be a valid IST time.', 400);
+        }
+        target.customStartTime = normalizedStart;
+      }
+    }
+    if (req.body?.customEndTime !== undefined) {
+      const rawEnd = String(req.body.customEndTime || '').trim();
+      if (!rawEnd) {
+        target.customEndTime = undefined;
+      } else {
+        const normalizedEnd = normalizeTimeTo24h(rawEnd);
+        if (!normalizedEnd || parseHhMmToMinutes(normalizedEnd) < 0) {
+          return fail(res, 'Custom end time must be a valid IST time.', 400);
+        }
+        target.customEndTime = normalizedEnd;
+      }
+    }
     if (req.body?.notes !== undefined) target.notes = sanitizeText(String(req.body.notes || '')).slice(0, 240);
     target.updatedAt = new Date().toISOString();
     try {

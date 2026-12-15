@@ -7,6 +7,7 @@ import { ServerUser } from './types.js';
 import { DocumentType, LanguageCode, NotificationTemplateItem } from './phase03Types.js';
 import { decryptSensitiveField, generateNumericOtp, sanitizeText, sha256 } from './crypto.js';
 import { sanitizePaymentQrImageUrl } from '../shared/paymentQr.js';
+import { normalizeTimeTo24h } from '../shared/appointmentHelpers.js';
 import {
   cleanFast2SmsApiKey,
   sendFast2SmsOtp,
@@ -1874,10 +1875,11 @@ export function registerPhase03Routes(
         body.defaultExportFormat === 'CSV'
           ? body.defaultExportFormat
           : cur.defaultExportFormat;
-      const nextTime =
-        typeof body.autoReportTime === 'string' && /^\d{2}:\d{2}$/.test(body.autoReportTime.trim())
-          ? body.autoReportTime.trim()
-          : cur.autoReportTime;
+      const normalizedAutoTime =
+        typeof body.autoReportTime === 'string'
+          ? normalizeTimeTo24h(body.autoReportTime.trim())
+          : null;
+      const nextTime = normalizedAutoTime ?? cur.autoReportTime;
       p3.reportSettings = {
         defaultExportFormat: nextFormat,
         autoDailyReportEnabled:

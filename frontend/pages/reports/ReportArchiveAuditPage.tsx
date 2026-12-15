@@ -11,6 +11,7 @@ import {
   subscribeReportAuditLogsFromFirestore,
 } from '../../services/reportFirestore';
 import { Button } from '../../components/Button';
+import { formatDateTimeIST } from '../../services/formatters';
 
 interface ReportArchiveAuditPageProps {
   currentUser: UserProfile;
@@ -369,7 +370,7 @@ export const ReportArchiveAuditPage: React.FC<ReportArchiveAuditPageProps> = ({
               {auditLogs.map((log) => (
                 <tr key={log.id}>
                   <td className="px-4 py-2.5 font-mono text-[11px] whitespace-nowrap">
-                    {log.createdAt.slice(0, 19).replace('T', ' ')}
+                    {formatDateTimeIST(log.createdAt)}
                   </td>
                   <td className="px-4 py-2.5 font-mono">
                     {log.actorUserId} ({log.actorRole})

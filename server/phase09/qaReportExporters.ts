@@ -21,7 +21,7 @@ export function buildQaReportDatasets(
   const readiness = overview.releaseReadiness;
   const fy = deriveFyCode(new Date().toISOString().slice(0, 10));
   const generatedAt = new Date().toISOString();
-  const dateRangeLabel = `As of ${formatDateTimeISTServer(generatedAt)} IST`;
+  const dateRangeLabel = `As of ${formatDateTimeISTServer(generatedAt)}`;
 
   const datasets: ReportDataset[] = [];
 

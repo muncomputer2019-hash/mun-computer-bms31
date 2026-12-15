@@ -15,6 +15,7 @@ import {
   subscribeReportSchedulesFromFirestore,
 } from '../../services/reportFirestore';
 import { Button } from '../../components/Button';
+import { formatTimeIST } from '../../services/formatters';
 
 interface ScheduledReportsPageProps {
   onShowToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
@@ -309,7 +310,7 @@ export const ScheduledReportsPage: React.FC<ScheduledReportsPageProps> = ({ onSh
                     </div>
                   </td>
                   <td className="px-4 py-2.5 font-mono">
-                    {s.frequency} ({s.runTimeIst} IST)
+                    {s.frequency} ({formatTimeIST(s.runTimeIst)})
                   </td>
                   <td className="px-4 py-2.5">
                     <div>{s.exportFormat}</div>

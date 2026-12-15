@@ -2558,6 +2558,14 @@ export function registerAnnapurnaRoutes(
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return fail(res, 'Valid date (YYYY-MM-DD) is required.', 422);
     if (!name) return fail(res, 'Holiday / closure title is required.', 422);
 
+    const rawStartTime = typeof body.startTime === 'string' ? body.startTime.trim() : '';
+    const rawEndTime = typeof body.endTime === 'string' ? body.endTime.trim() : '';
+    const startTime = rawStartTime ? normalizeTimeTo24h(rawStartTime) : undefined;
+    const endTime = rawEndTime ? normalizeTimeTo24h(rawEndTime) : undefined;
+    if ((rawStartTime && !startTime) || (rawEndTime && !endTime)) {
+      return fail(res, 'Valid start/end time (12-hour AM/PM IST) is required.', 422);
+    }
+
     const now = new Date().toISOString();
     const entry: AnnapurnaHolidayEntry = {
       holidayId: `ANNHOL-${date}-${Date.now()}`,
@@ -2565,8 +2573,8 @@ export function registerAnnapurnaRoutes(
       name,
       category,
       closureType,
-      ...(body.startTime ? { startTime: String(body.startTime) } : {}),
-      ...(body.endTime ? { endTime: String(body.endTime) } : {}),
+      ...(startTime ? { startTime } : {}),
+      ...(endTime ? { endTime } : {}),
       ...(body.tiffinEnabled !== undefined ? { tiffinEnabled: Boolean(body.tiffinEnabled) } : {}),
       active: true,
       archivedAt: null,
@@ -2621,8 +2629,26 @@ export function registerAnnapurnaRoutes(
 
     if (typeof body.name === 'string' && body.name.trim()) item.name = sanitizeText(body.name).trim();
     if (body.closureType === 'FULL_DAY' || body.closureType === 'HALF_DAY') item.closureType = body.closureType;
-    if (body.startTime !== undefined) item.startTime = body.startTime ? String(body.startTime) : undefined;
-    if (body.endTime !== undefined) item.endTime = body.endTime ? String(body.endTime) : undefined;
+    if (body.startTime !== undefined) {
+      const rawStart = String(body.startTime || '').trim();
+      if (!rawStart) {
+        item.startTime = undefined;
+      } else {
+        const normalizedStart = normalizeTimeTo24h(rawStart);
+        if (!normalizedStart) return fail(res, 'Valid start time (12-hour AM/PM IST) is required.', 422);
+        item.startTime = normalizedStart;
+      }
+    }
+    if (body.endTime !== undefined) {
+      const rawEnd = String(body.endTime || '').trim();
+      if (!rawEnd) {
+        item.endTime = undefined;
+      } else {
+        const normalizedEnd = normalizeTimeTo24h(rawEnd);
+        if (!normalizedEnd) return fail(res, 'Valid end time (12-hour AM/PM IST) is required.', 422);
+        item.endTime = normalizedEnd;
+      }
+    }
     if (body.active === false) {
       item.active = false;
       item.archivedAt = now;

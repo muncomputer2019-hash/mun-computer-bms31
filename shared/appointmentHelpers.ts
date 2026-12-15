@@ -107,6 +107,15 @@ export function formatSlotRange12h(startHHMM: string, endHHMM: string): string {
 
 export function formatDateTime12hIST(input: string | Date | null | undefined): string {
   if (!input) return '—';
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    const preformatted = /^(\d{2}\/\d{2}\/\d{4}\s+\d{1,2}:\d{2}\s+(?:AM|PM))(?:\s+IST)?$/i.exec(
+      trimmed
+    );
+    if (preformatted) {
+      return `${preformatted[1].replace(/\b(am|pm)\b/i, (m) => m.toUpperCase())} IST`;
+    }
+  }
   const date = typeof input === 'string' ? new Date(input) : input;
   if (Number.isNaN(date.getTime())) return String(input);
 

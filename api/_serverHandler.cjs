@@ -38086,13 +38086,40 @@ var DEFAULT_LUNCH_END_TIME = "14:00";
 var DEFAULT_SLOT_DURATION_MINUTES = 15;
 var DEFAULT_MIN_ADVANCE_MINUTES = 30;
 var DEFAULT_MAX_CUSTOMERS_PER_SLOT = 1;
-function parseTimeToMinutes(hhmm) {
-  const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || "").trim());
-  if (!m) return NaN;
+function parse12hTimeTo24h(input) {
+  const clean = String(input || "").trim().replace(/\s*IST$/i, "").trim();
+  const m = /^(\d{1,2}):(\d{2})\s*(AM|PM)$/i.exec(clean);
+  if (!m) return null;
+  const hh12 = Number(m[1]);
+  const mm = Number(m[2]);
+  const meridiem = m[3].toUpperCase();
+  if (!Number.isInteger(hh12) || hh12 < 1 || hh12 > 12) return null;
+  if (!Number.isInteger(mm) || mm < 0 || mm > 59) return null;
+  let hh24 = hh12;
+  if (meridiem === "AM") {
+    hh24 = hh12 === 12 ? 0 : hh12;
+  } else {
+    hh24 = hh12 === 12 ? 12 : hh12 + 12;
+  }
+  return `${String(hh24).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+}
+function normalizeTimeTo24h(input) {
+  const clean = String(input || "").trim().replace(/\s*IST$/i, "").trim();
+  if (!clean) return null;
+  if (/\b(AM|PM)\b/i.test(clean)) {
+    return parse12hTimeTo24h(clean);
+  }
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(clean);
+  if (!m) return null;
   const hh = Number(m[1]);
   const mm = Number(m[2]);
-  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return NaN;
-  return hh * 60 + mm;
+  return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+}
+function parseTimeToMinutes(hhmm) {
+  const normalized = normalizeTimeTo24h(hhmm);
+  if (!normalized) return NaN;
+  const [hhStr, mmStr] = normalized.split(":");
+  return Number(hhStr) * 60 + Number(mmStr);
 }
 function formatMinutesToHHMM(totalMinutes) {
   const hh = Math.floor(totalMinutes / 60);
@@ -38110,6 +38137,48 @@ function formatTime12h(hhmm) {
 }
 function formatSlotRange12h(startHHMM, endHHMM) {
   return `${formatTime12h(startHHMM)} - ${formatTime12h(endHHMM)}`;
+}
+function formatDateTime12hIST(input) {
+  if (!input) return "\u2014";
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    const preformatted = /^(\d{2}\/\d{2}\/\d{4}\s+\d{1,2}:\d{2}\s+(?:AM|PM))(?:\s+IST)?$/i.exec(
+      trimmed
+    );
+    if (preformatted) {
+      return `${preformatted[1].replace(/\b(am|pm)\b/i, (m) => m.toUpperCase())} IST`;
+    }
+  }
+  const date = typeof input === "string" ? new Date(input) : input;
+  if (Number.isNaN(date.getTime())) return String(input);
+  try {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Kolkata",
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false
+    }).formatToParts(date);
+    const day = parts.find((p) => p.type === "day")?.value ?? "01";
+    const month = parts.find((p) => p.type === "month")?.value ?? "01";
+    const year = parts.find((p) => p.type === "year")?.value ?? "2026";
+    let hh = Number(parts.find((p) => p.type === "hour")?.value ?? 0);
+    const mm = Number(parts.find((p) => p.type === "minute")?.value ?? 0);
+    if (hh === 24) hh = 0;
+    const time12 = formatTime12h(`${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`);
+    return `${day}/${month}/${year} ${time12} IST`;
+  } catch {
+    const ist = new Date(date.getTime() + 330 * 60 * 1e3);
+    const day = String(ist.getUTCDate()).padStart(2, "0");
+    const month = String(ist.getUTCMonth() + 1).padStart(2, "0");
+    const year = ist.getUTCFullYear();
+    const time12 = formatTime12h(
+      `${String(ist.getUTCHours()).padStart(2, "0")}:${String(ist.getUTCMinutes()).padStart(2, "0")}`
+    );
+    return `${day}/${month}/${year} ${time12} IST`;
+  }
 }
 function createSeededWbOfficialHolidays(actor = "SYSTEM") {
   const now = "2026-01-01T00:00:00.000Z";
@@ -59213,7 +59282,8 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       const body = req.body ?? {};
       const cur = p3.reportSettings;
       const nextFormat = body.defaultExportFormat === "PDF" || body.defaultExportFormat === "Excel" || body.defaultExportFormat === "CSV" ? body.defaultExportFormat : cur.defaultExportFormat;
-      const nextTime = typeof body.autoReportTime === "string" && /^\d{2}:\d{2}$/.test(body.autoReportTime.trim()) ? body.autoReportTime.trim() : cur.autoReportTime;
+      const normalizedAutoTime = typeof body.autoReportTime === "string" ? normalizeTimeTo24h(body.autoReportTime.trim()) : null;
+      const nextTime = normalizedAutoTime ?? cur.autoReportTime;
       p3.reportSettings = {
         defaultExportFormat: nextFormat,
         autoDailyReportEnabled: typeof body.autoDailyReportEnabled === "boolean" ? body.autoDailyReportEnabled : cur.autoDailyReportEnabled,
@@ -66828,12 +66898,17 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!followUpDate || !reason) {
       return fail(res, "Follow-up date and reason are required.", 422);
     }
+    const rawFollowUpTime = sanitizeText(String(followUpTime || "11:00")).trim();
+    const normalizedFollowUpTime = normalizeTimeTo24h(rawFollowUpTime);
+    if (!normalizedFollowUpTime) {
+      return fail(res, "Valid follow-up time (12-hour AM/PM IST) is required.", 422);
+    }
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const item = {
       id: erp.nextNumericId("followUp"),
       applicationNo: application.applicationNo,
       followUpDate: sanitizeText(String(followUpDate)),
-      followUpTime: sanitizeText(String(followUpTime || "11:00")),
+      followUpTime: normalizedFollowUpTime,
       reason: sanitizeText(String(reason)),
       assignedStaffId: sanitizeText(String(assignedStaffId || application.assignedStaffId || actor.userId)),
       status: "Pending",
@@ -72988,17 +73063,7 @@ function formatDateISTServer(input) {
   return `${day}/${month}/${year}`;
 }
 function formatDateTimeISTServer(input) {
-  if (!input) return "\u2014";
-  const d = typeof input === "string" ? new Date(input) : input;
-  if (Number.isNaN(d.getTime())) return String(input);
-  const datePart = formatDateISTServer(d);
-  const timePart = new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Kolkata",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false
-  }).format(d);
-  return `${datePart} ${timePart} IST`;
+  return formatDateTime12hIST(input);
 }
 function normalizeToIsoDate(input) {
   if (!input) return "";
@@ -75936,9 +76001,10 @@ function isValidIsoDate(dateStr) {
   return check2.getUTCFullYear() === y && check2.getUTCMonth() === m - 1 && check2.getUTCDate() === d;
 }
 function parseHhMmToMinutes(hhmm) {
-  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(hhmm || "").trim());
-  if (!m) return -1;
-  return Number(m[1]) * 60 + Number(m[2]);
+  const normalized = normalizeTimeTo24h(hhmm);
+  if (!normalized) return -1;
+  const [hhStr, mmStr] = normalized.split(":");
+  return Number(hhStr) * 60 + Number(mmStr);
 }
 function formatMinutesToHhMm(totalMins) {
   const clamped = Math.max(0, Math.min(23 * 60 + 59, totalMins));
@@ -75953,9 +76019,9 @@ function sanitizeAppointmentForResponse(record) {
   const { trackingTokenHash: _omit, ...safe } = record;
   return {
     ...safe,
-    slotStartTimeDisplay: safe.slotStartTimeDisplay || formatTime12h(safe.slotStartTime),
-    slotEndTimeDisplay: safe.slotEndTimeDisplay || formatTime12h(safe.slotEndTime),
-    slotLabelDisplay: safe.slotLabelDisplay || formatSlotRange12h(safe.slotStartTime, safe.slotEndTime)
+    slotStartTimeDisplay: formatTime12h(safe.slotStartTime),
+    slotEndTimeDisplay: formatTime12h(safe.slotEndTime),
+    slotLabelDisplay: formatSlotRange12h(safe.slotStartTime, safe.slotEndTime)
   };
 }
 function formatDateDdMmYyyy(isoDate) {
@@ -76016,7 +76082,7 @@ function buildConfirmationSlip(record, p3) {
     slotEndTime: record.slotEndTime,
     slotStartTimeDisplay: formatTime12h(record.slotStartTime),
     slotEndTimeDisplay: formatTime12h(record.slotEndTime),
-    appointmentTimeDisplay: `${record.slotStartTime} IST`,
+    appointmentTimeDisplay: `${formatTime12h(record.slotStartTime)} IST`,
     slotRangeIst: `${formatSlotRange12h(record.slotStartTime, record.slotEndTime)} IST`,
     slotLabel: formatSlotRange12h(record.slotStartTime, record.slotEndTime),
     slotDurationMinutes: record.slotDurationMinutes,
@@ -76350,7 +76416,7 @@ async function generateAppointmentSlipPdfBuffer(record, p3) {
       bulletY += 16;
     }
     doc.font("Helvetica").fontSize(8).fillColor("#64748b").text(
-      `Generated by MUN COMPUTER Appointment Desk | Booked on ${new Date(slip.bookedAt).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST`,
+      `Generated by MUN COMPUTER Appointment Desk | Booked on ${formatDateTime12hIST(slip.bookedAt)}`,
       40,
       770,
       { width: 515, align: "center" }
@@ -77027,7 +77093,8 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     const remarks = sanitizeText(String(req.body?.remarks || "")).slice(0, 400);
     const serviceId = sanitizeText(String(req.body?.serviceId || ""));
     const appointmentDate = String(req.body?.appointmentDate || "").trim();
-    const slotStartTime = String(req.body?.slotStartTime || "").trim();
+    const rawSlotStart = String(req.body?.slotStartTime || "").trim();
+    const slotStartTime = normalizeTimeTo24h(rawSlotStart) || rawSlotStart;
     const bookingSessionId = sanitizeText(String(req.body?.bookingSessionId || ""));
     const bookingToken = String(req.body?.bookingToken || "").trim();
     const mobCheck = normalizeAppointmentMobile(req.body?.mobile);
@@ -77050,7 +77117,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       return fail3(res, "Valid appointment date (YYYY-MM-DD) is required.", 400);
     }
     if (parseHhMmToMinutes(slotStartTime) < 0) {
-      return fail3(res, "Valid slot start time (HH:mm) is required.", 400);
+      return fail3(res, "Valid appointment time (12-hour AM/PM IST) is required.", 400);
     }
     let otpDb = null;
     try {
@@ -77242,7 +77309,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
             actorUserId: "PUBLIC_PORTAL",
             actorRole: "PUBLIC",
             action: "BOOKED",
-            newValue: `${appointmentDate} ${requestedSlot.slotStartTime} (${tokenAlloc.tokenNumber})`,
+            newValue: `${formatDateDdMmYyyy(appointmentDate)} ${formatTime12h(requestedSlot.slotStartTime)} IST (${tokenAlloc.tokenNumber})`,
             notes: `Automatic confirmation via Public Online Booking (${mobCheck.mobile})`
           }
         ],
@@ -77426,11 +77493,15 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     const prevSnapshot = JSON.stringify(cur);
     const nextSlotDuration = req.body?.slotDurationMinutes !== void 0 ? Math.trunc(Number(req.body.slotDurationMinutes)) : cur.slotDurationMinutes;
     const nextAdvanceDays = req.body?.advanceBookingDays !== void 0 ? Math.trunc(Number(req.body.advanceBookingDays)) : cur.advanceBookingDays;
-    const nextStartTime = typeof req.body?.startTime === "string" && req.body.startTime.trim() ? req.body.startTime.trim() : cur.startTime;
-    const nextEndTime = typeof req.body?.endTime === "string" && req.body.endTime.trim() ? req.body.endTime.trim() : cur.endTime;
+    const rawStartTime = typeof req.body?.startTime === "string" && req.body.startTime.trim() ? req.body.startTime.trim() : cur.startTime;
+    const rawEndTime = typeof req.body?.endTime === "string" && req.body.endTime.trim() ? req.body.endTime.trim() : cur.endTime;
+    const nextStartTime = normalizeTimeTo24h(rawStartTime) || "";
+    const nextEndTime = normalizeTimeTo24h(rawEndTime) || "";
     const nextLunchEnabled = typeof req.body?.lunchBreakEnabled === "boolean" ? req.body.lunchBreakEnabled : cur.lunchBreakEnabled !== false;
-    const nextLunchStartTime = typeof req.body?.lunchStartTime === "string" && req.body.lunchStartTime.trim() ? req.body.lunchStartTime.trim() : cur.lunchStartTime || DEFAULT_LUNCH_START_TIME;
-    const nextLunchEndTime = typeof req.body?.lunchEndTime === "string" && req.body.lunchEndTime.trim() ? req.body.lunchEndTime.trim() : cur.lunchEndTime || DEFAULT_LUNCH_END_TIME;
+    const rawLunchStartTime = typeof req.body?.lunchStartTime === "string" && req.body.lunchStartTime.trim() ? req.body.lunchStartTime.trim() : cur.lunchStartTime || DEFAULT_LUNCH_START_TIME;
+    const rawLunchEndTime = typeof req.body?.lunchEndTime === "string" && req.body.lunchEndTime.trim() ? req.body.lunchEndTime.trim() : cur.lunchEndTime || DEFAULT_LUNCH_END_TIME;
+    const nextLunchStartTime = normalizeTimeTo24h(rawLunchStartTime) || "";
+    const nextLunchEndTime = normalizeTimeTo24h(rawLunchEndTime) || "";
     const nextMinAdvance = req.body?.minAdvanceBookingMinutes !== void 0 ? Math.trunc(Number(req.body.minAdvanceBookingMinutes)) : cur.minAdvanceBookingMinutes ?? 30;
     const nextCancelCutoff = req.body?.cancelCutoffMinutes !== void 0 ? Math.trunc(Number(req.body.cancelCutoffMinutes)) : cur.cancelCutoffMinutes ?? 60;
     const nextMaxPerSlot = req.body?.maxCustomersPerSlot !== void 0 ? Math.trunc(Number(req.body.maxCustomersPerSlot)) : cur.maxCustomersPerSlot ?? 1;
@@ -77452,7 +77523,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     const startMin = parseHhMmToMinutes(nextStartTime);
     const endMin = parseHhMmToMinutes(nextEndTime);
     if (startMin < 0 || endMin <= startMin) {
-      return fail3(res, "Opening and closing times must be valid HH:mm with closing after opening.", 400);
+      return fail3(res, "Opening and closing times must be valid IST times with closing after opening.", 400);
     }
     if (nextLunchEnabled) {
       const lStart = parseHhMmToMinutes(nextLunchStartTime);
@@ -77553,13 +77624,15 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     const b = req.body ?? {};
     const cur = erp.appointmentSettings;
     const prev = cur.perServiceSettings?.[service.serviceId];
-    const startTime = typeof b.startTime === "string" && b.startTime.trim() ? b.startTime.trim() : prev?.startTime;
-    const endTime = typeof b.endTime === "string" && b.endTime.trim() ? b.endTime.trim() : prev?.endTime;
-    if (startTime && parseHhMmToMinutes(startTime) < 0) {
-      return fail3(res, "Invalid service start time (HH:mm).", 400);
+    const rawStartTime = typeof b.startTime === "string" && b.startTime.trim() ? b.startTime.trim() : prev?.startTime;
+    const rawEndTime = typeof b.endTime === "string" && b.endTime.trim() ? b.endTime.trim() : prev?.endTime;
+    const startTime = rawStartTime ? normalizeTimeTo24h(rawStartTime) || "" : void 0;
+    const endTime = rawEndTime ? normalizeTimeTo24h(rawEndTime) || "" : void 0;
+    if (rawStartTime && (!startTime || parseHhMmToMinutes(startTime) < 0)) {
+      return fail3(res, "Invalid service start time (IST).", 400);
     }
-    if (endTime && parseHhMmToMinutes(endTime) < 0) {
-      return fail3(res, "Invalid service end time (HH:mm).", 400);
+    if (rawEndTime && (!endTime || parseHhMmToMinutes(endTime) < 0)) {
+      return fail3(res, "Invalid service end time (IST).", 400);
     }
     const effStart = startTime || cur.startTime;
     const effEnd = endTime || cur.endTime;
@@ -77570,6 +77643,13 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     const maxCustomersPerSlot = b.maxCustomersPerSlot !== void 0 ? Math.max(1, Math.min(20, Math.trunc(Number(b.maxCustomersPerSlot)))) : prev?.maxCustomersPerSlot;
     const advanceBookingDays = b.advanceBookingDays !== void 0 ? Math.max(1, Math.min(90, Math.trunc(Number(b.advanceBookingDays)))) : prev?.advanceBookingDays;
     const minAdvanceBookingMinutes = b.minAdvanceBookingMinutes !== void 0 ? Math.max(0, Math.min(1440, Math.trunc(Number(b.minAdvanceBookingMinutes)))) : prev?.minAdvanceBookingMinutes;
+    const rawLunchStart = typeof b.lunchStartTime === "string" && b.lunchStartTime.trim() ? b.lunchStartTime.trim() : prev?.lunchStartTime;
+    const rawLunchEnd = typeof b.lunchEndTime === "string" && b.lunchEndTime.trim() ? b.lunchEndTime.trim() : prev?.lunchEndTime;
+    const normalizedLunchStart = rawLunchStart ? normalizeTimeTo24h(rawLunchStart) || void 0 : void 0;
+    const normalizedLunchEnd = rawLunchEnd ? normalizeTimeTo24h(rawLunchEnd) || void 0 : void 0;
+    if (rawLunchStart && !normalizedLunchStart || rawLunchEnd && !normalizedLunchEnd) {
+      return fail3(res, "Invalid service lunch break start/end time (IST).", 400);
+    }
     const entry = {
       serviceId: service.serviceId,
       bookingEnabled: typeof b.bookingEnabled === "boolean" ? b.bookingEnabled : prev?.bookingEnabled ?? true,
@@ -77577,8 +77657,8 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       startTime,
       endTime,
       lunchBreakEnabled: typeof b.lunchBreakEnabled === "boolean" ? b.lunchBreakEnabled : prev?.lunchBreakEnabled,
-      lunchStartTime: typeof b.lunchStartTime === "string" && b.lunchStartTime.trim() ? b.lunchStartTime.trim() : prev?.lunchStartTime,
-      lunchEndTime: typeof b.lunchEndTime === "string" && b.lunchEndTime.trim() ? b.lunchEndTime.trim() : prev?.lunchEndTime,
+      lunchStartTime: normalizedLunchStart,
+      lunchEndTime: normalizedLunchEnd,
       workingDays: Array.isArray(b.workingDays) ? b.workingDays.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 0 && n <= 6) : prev?.workingDays,
       maxCustomersPerSlot,
       advanceBookingDays,
@@ -77641,10 +77721,12 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     const isClosed = type !== "SPECIAL_WORKING_DAY";
-    const customStartTime = !isClosed && typeof req.body?.customStartTime === "string" && req.body.customStartTime.trim() ? req.body.customStartTime.trim() : void 0;
-    const customEndTime = !isClosed && typeof req.body?.customEndTime === "string" && req.body.customEndTime.trim() ? req.body.customEndTime.trim() : void 0;
-    if (customStartTime && parseHhMmToMinutes(customStartTime) < 0 || customEndTime && parseHhMmToMinutes(customEndTime) < 0) {
-      return fail3(res, "Custom start/end times must be valid HH:mm.", 400);
+    const rawCustomStart = !isClosed && typeof req.body?.customStartTime === "string" && req.body.customStartTime.trim() ? req.body.customStartTime.trim() : void 0;
+    const rawCustomEnd = !isClosed && typeof req.body?.customEndTime === "string" && req.body.customEndTime.trim() ? req.body.customEndTime.trim() : void 0;
+    const customStartTime = rawCustomStart ? normalizeTimeTo24h(rawCustomStart) || "" : void 0;
+    const customEndTime = rawCustomEnd ? normalizeTimeTo24h(rawCustomEnd) || "" : void 0;
+    if (rawCustomStart && (!customStartTime || parseHhMmToMinutes(customStartTime) < 0) || rawCustomEnd && (!customEndTime || parseHhMmToMinutes(customEndTime) < 0)) {
+      return fail3(res, "Custom start/end times must be valid IST times.", 400);
     }
     const record = {
       holidayId: `HOL-${date}-${import_node_crypto13.default.randomBytes(2).toString("hex").toUpperCase()}`,
@@ -77790,8 +77872,30 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       target.type = req.body.type;
       target.isClosed = target.type !== "SPECIAL_WORKING_DAY";
     }
-    if (req.body?.customStartTime !== void 0) target.customStartTime = req.body.customStartTime || void 0;
-    if (req.body?.customEndTime !== void 0) target.customEndTime = req.body.customEndTime || void 0;
+    if (req.body?.customStartTime !== void 0) {
+      const rawStart = String(req.body.customStartTime || "").trim();
+      if (!rawStart) {
+        target.customStartTime = void 0;
+      } else {
+        const normalizedStart = normalizeTimeTo24h(rawStart);
+        if (!normalizedStart || parseHhMmToMinutes(normalizedStart) < 0) {
+          return fail3(res, "Custom start time must be a valid IST time.", 400);
+        }
+        target.customStartTime = normalizedStart;
+      }
+    }
+    if (req.body?.customEndTime !== void 0) {
+      const rawEnd = String(req.body.customEndTime || "").trim();
+      if (!rawEnd) {
+        target.customEndTime = void 0;
+      } else {
+        const normalizedEnd = normalizeTimeTo24h(rawEnd);
+        if (!normalizedEnd || parseHhMmToMinutes(normalizedEnd) < 0) {
+          return fail3(res, "Custom end time must be a valid IST time.", 400);
+        }
+        target.customEndTime = normalizedEnd;
+      }
+    }
     if (req.body?.notes !== void 0) target.notes = sanitizeText(String(req.body.notes || "")).slice(0, 240);
     target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
     try {
@@ -77968,7 +78072,8 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     const remarks = sanitizeText(String(req.body?.remarks || "")).slice(0, 400);
     const serviceId = sanitizeText(String(req.body?.serviceId || ""));
     const appointmentDate = String(req.body?.appointmentDate || "").trim();
-    const slotStartTime = String(req.body?.slotStartTime || "").trim();
+    const rawSlotStart = String(req.body?.slotStartTime || "").trim();
+    const slotStartTime = normalizeTimeTo24h(rawSlotStart) || rawSlotStart;
     const assignedStaffId = sanitizeText(String(req.body?.assignedStaffId || "")) || null;
     const assignedCounterCode = sanitizeText(String(req.body?.assignedCounterCode || "")) || null;
     const capacityOverride = Boolean(req.body?.capacityOverride);
@@ -77992,7 +78097,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     }
     const slotMins = parseHhMmToMinutes(slotStartTime);
     if (slotMins < 0) {
-      return fail3(res, "Valid slot start time (HH:mm) is required.", 400);
+      return fail3(res, "Valid appointment time (12-hour AM/PM IST) is required.", 400);
     }
     if (capacityOverride) {
       if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
@@ -78086,7 +78191,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
           actorUserId: actor.userId,
           actorRole: actor.role,
           action: "BOOKED",
-          newValue: `${appointmentDate} ${slotStartTime} (${tokenAlloc.tokenNumber})`,
+          newValue: `${formatDateDdMmYyyy(appointmentDate)} ${formatTime12h(slotStartTime)} IST (${tokenAlloc.tokenNumber})`,
           notes: `Admin Created Booking by ${actor.userId}`
         }
       ];
@@ -78099,7 +78204,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
           previousValue: `${dayInfo.bookedCount}/${settings.dailyCapacity}`,
           newValue: `${dayInfo.bookedCount + 1}/${settings.dailyCapacity}`,
           reason: overrideReason,
-          notes: `Admin capacity/schedule override applied on ${appointmentDate} ${slotStartTime}`
+          notes: `Admin capacity/schedule override applied on ${formatDateDdMmYyyy(appointmentDate)} ${formatTime12h(slotStartTime)} IST`
         });
         securityStore.addSecurityLog({
           actorUserId: actor.userId,
@@ -78107,7 +78212,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
           result: "SUCCESS",
           ipAddress: getClientIp(req),
           deviceInfo: String(req.headers["user-agent"] || "Web"),
-          summary: `Admin Capacity Override on Appointment ${formattedAppointmentId} (${appointmentDate} ${slotStartTime}): ${overrideReason}`
+          summary: `Admin Capacity Override on Appointment ${formattedAppointmentId} (${formatDateDdMmYyyy(appointmentDate)} ${formatTime12h(slotStartTime)} IST): ${overrideReason}`
         });
       }
       const record2 = {
@@ -78250,13 +78355,14 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         return { errorStatus: 404, errorMessage: "Selected service not found." };
       }
       const nextDate = req.body?.appointmentDate !== void 0 ? String(req.body.appointmentDate || "").trim() : record2.appointmentDate;
-      const nextSlotStart = req.body?.slotStartTime !== void 0 ? String(req.body.slotStartTime || "").trim() : record2.slotStartTime;
+      const rawNextSlot = req.body?.slotStartTime !== void 0 ? String(req.body.slotStartTime || "").trim() : record2.slotStartTime;
+      const nextSlotStart = normalizeTimeTo24h(rawNextSlot) || "";
       if (!isValidIsoDate(nextDate)) {
         return { errorStatus: 400, errorMessage: "Valid appointment date (YYYY-MM-DD) is required." };
       }
       const slotMins = parseHhMmToMinutes(nextSlotStart);
       if (slotMins < 0) {
-        return { errorStatus: 400, errorMessage: "Valid slot start time (HH:mm) is required." };
+        return { errorStatus: 400, errorMessage: "Valid appointment time (12-hour AM/PM IST) is required." };
       }
       const scheduleChanged = nextDate !== record2.appointmentDate || nextSlotStart !== record2.slotStartTime;
       const dateChanged = nextDate !== record2.appointmentDate;
@@ -78363,7 +78469,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       if (scheduleChanged) changedFields.push("schedule");
       if ((nextCounterCode || "") !== (record2.assignedCounterCode || "")) changedFields.push("counter");
       if ((nextStaffId || "") !== (record2.assignedStaffId || "")) changedFields.push("staff");
-      const prevSummary = `${record2.customerName} (${record2.mobile}) \xB7 ${record2.serviceCode} \xB7 ${formatDateDdMmYyyy(record2.appointmentDate)} ${record2.slotStartTime} IST`;
+      const prevSummary = `${record2.customerName} (${record2.mobile}) \xB7 ${record2.serviceCode} \xB7 ${formatDateDdMmYyyy(record2.appointmentDate)} ${formatTime12h(record2.slotStartTime)} IST`;
       if (dateChanged) {
         const nextTok = erp.allocateNextDailyToken(nextDate);
         record2.tokenNumber = nextTok.tokenNumber;
@@ -78390,7 +78496,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       record2.assignedStaffName = nextStaffName;
       record2.assignedCounterCode = nextCounterCode;
       record2.updatedAt = nowIso;
-      const newSummary = `${record2.customerName} (${record2.mobile}) \xB7 ${record2.serviceCode} \xB7 ${formatDateDdMmYyyy(record2.appointmentDate)} ${record2.slotStartTime} IST (${record2.tokenNumber})`;
+      const newSummary = `${record2.customerName} (${record2.mobile}) \xB7 ${record2.serviceCode} \xB7 ${formatDateDdMmYyyy(record2.appointmentDate)} ${formatTime12h(record2.slotStartTime)} IST (${record2.tokenNumber})`;
       const reason = sanitizeText(String(req.body?.reason || ""));
       record2.auditHistory.push({
         at: nowIso,
@@ -78439,11 +78545,12 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     const actor = req.authUser;
     const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
     const newDate = String(req.body?.appointmentDate || "").trim();
-    const newSlotStart = String(req.body?.slotStartTime || "").trim();
+    const rawNewSlotStart = String(req.body?.slotStartTime || "").trim();
+    const newSlotStart = normalizeTimeTo24h(rawNewSlotStart) || rawNewSlotStart;
     const reason = sanitizeText(String(req.body?.reason || ""));
     const capacityOverride = Boolean(req.body?.capacityOverride);
     if (!isValidIsoDate(newDate) || parseHhMmToMinutes(newSlotStart) < 0) {
-      return fail3(res, "Valid target appointmentDate (YYYY-MM-DD) and slotStartTime (HH:mm) are required.", 400);
+      return fail3(res, "Valid target appointmentDate (YYYY-MM-DD) and appointment time (12-hour AM/PM IST) are required.", 400);
     }
     if (!reason || reason.length < 3) {
       return fail3(res, "Reschedule reason is required.", 422);
@@ -78534,8 +78641,8 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         actorUserId: actor.userId,
         actorRole: actor.role,
         action: "RESCHEDULED",
-        previousValue: `${prevDate} ${prevSlot}`,
-        newValue: `${newDate} ${newSlotStart} (${record2.tokenNumber})`,
+        previousValue: `${formatDateDdMmYyyy(prevDate)} ${formatTime12h(prevSlot)} IST`,
+        newValue: `${formatDateDdMmYyyy(newDate)} ${formatTime12h(newSlotStart)} IST (${record2.tokenNumber})`,
         reason
       });
       try {
@@ -78604,7 +78711,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         appointment: sanitizeAppointmentForResponse(record),
         slip: buildConfirmationSlip(record, p3)
       },
-      `Appointment ${record.appointmentId} rescheduled to ${formatDateDdMmYyyy(record.appointmentDate)} (${record.tokenNumber}).`
+      `Appointment ${record.appointmentId} rescheduled to ${formatDateDdMmYyyy(record.appointmentDate)} \xB7 ${formatTime12h(record.slotStartTime)} IST (${record.tokenNumber}).`
     );
   });
   app.patch("/api/appointments/:appointmentId/status", requireAuth, requireAppointmentPerm("EDIT"), async (req, res) => {
@@ -78689,7 +78796,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
             record: record2,
             eventKey: "APPOINTMENT_CANCELLED",
             actorUserId: actor.userId,
-            messagePreview: `Appointment ${record2.appointmentId} for ${formatDateDdMmYyyy(record2.appointmentDate)} has been cancelled. Reason: ${reason}.`
+            messagePreview: `Appointment ${record2.appointmentId} for ${formatDateDdMmYyyy(record2.appointmentDate)} at ${formatTime12h(record2.slotStartTime)} IST has been cancelled. Reason: ${reason}.`
           });
         } catch (err) {
           const opCtx = operationContextStorage.getStore();
@@ -79023,7 +79130,8 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     const settings = erp.appointmentSettings;
     const serviceId = sanitizeText(String(req.body?.serviceId || ""));
     const appointmentDate = String(req.body?.appointmentDate || "").trim();
-    const slotStartTime = String(req.body?.slotStartTime || "").trim();
+    const rawSlotStart = String(req.body?.slotStartTime || "").trim();
+    const slotStartTime = normalizeTimeTo24h(rawSlotStart) || rawSlotStart;
     const remarks = sanitizeText(String(req.body?.remarks || "")).slice(0, 400);
     const customerName = sanitizeText(String(req.body?.customerName || prof.resolvedName || ""));
     const fatherOrHusbandName = sanitizeText(String(req.body?.fatherOrHusbandName || prof.matchedCust?.fatherOrHusbandName || ""));
@@ -79047,7 +79155,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       return fail3(res, "Valid appointment date (YYYY-MM-DD) is required.", 400);
     }
     if (parseHhMmToMinutes(slotStartTime) < 0) {
-      return fail3(res, "Valid slot start time (HH:mm) is required.", 400);
+      return fail3(res, "Valid appointment time (12-hour AM/PM IST) is required.", 400);
     }
     const atomicRes = await erp.runAppointmentAtomic(async () => {
       const dayInfo = generateSlotsForDate(erp, appointmentDate, /* @__PURE__ */ new Date(), service.serviceId, true);
@@ -79158,7 +79266,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
             actorUserId: actor.userId,
             actorRole: actor.role,
             action: "BOOKED",
-            newValue: `${appointmentDate} ${requestedSlot.slotStartTime} (${tokenAlloc.tokenNumber})`,
+            newValue: `${formatDateDdMmYyyy(appointmentDate)} ${formatTime12h(requestedSlot.slotStartTime)} IST (${tokenAlloc.tokenNumber})`,
             notes: `Booked via logged-in Customer Portal (${mobCheck.mobile})`
           }
         ],
@@ -79280,7 +79388,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
           record: record2,
           eventKey: "APPOINTMENT_CANCELLED",
           actorUserId: actor.userId,
-          messagePreview: `Appointment ${record2.appointmentId} for ${formatDateDdMmYyyy(record2.appointmentDate)} cancelled by customer.`
+          messagePreview: `Appointment ${record2.appointmentId} for ${formatDateDdMmYyyy(record2.appointmentDate)} at ${formatTime12h(record2.slotStartTime)} IST cancelled by customer.`
         });
       } catch (err) {
         const opCtx = operationContextStorage.getStore();
@@ -79307,10 +79415,11 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     const actor = req.authUser;
     const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
     const newDate = String(req.body?.appointmentDate || "").trim();
-    const newSlotStart = String(req.body?.slotStartTime || "").trim();
+    const rawNewSlotStart = String(req.body?.slotStartTime || "").trim();
+    const newSlotStart = normalizeTimeTo24h(rawNewSlotStart) || rawNewSlotStart;
     const reason = sanitizeText(String(req.body?.reason || "")) || "Rescheduled by customer from portal";
     if (!isValidIsoDate(newDate) || parseHhMmToMinutes(newSlotStart) < 0) {
-      return fail3(res, "Valid target appointmentDate (YYYY-MM-DD) and slotStartTime (HH:mm) are required.", 400);
+      return fail3(res, "Valid target appointmentDate (YYYY-MM-DD) and appointment time (12-hour AM/PM IST) are required.", 400);
     }
     const result = await erp.runAppointmentAtomic(async () => {
       const record2 = erp.appointments.find((a) => a.appointmentId.toUpperCase() === appointmentId);
@@ -79379,8 +79488,8 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         actorUserId: actor.userId,
         actorRole: actor.role,
         action: "RESCHEDULED",
-        previousValue: `${prevDate} ${prevSlot}`,
-        newValue: `${newDate} ${newSlotStart} (${record2.tokenNumber})`,
+        previousValue: `${formatDateDdMmYyyy(prevDate)} ${formatTime12h(prevSlot)} IST`,
+        newValue: `${formatDateDdMmYyyy(newDate)} ${formatTime12h(newSlotStart)} IST (${record2.tokenNumber})`,
         reason,
         notes: "Rescheduled via Customer Portal"
       });
@@ -84384,7 +84493,7 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
         channels: Array.isArray(b.channels) && b.channels.length > 0 ? b.channels : ["INTERNAL"],
         recipients: Array.isArray(b.recipients) ? b.recipients.map(String) : [],
         filters: b.filters ?? {},
-        runTimeIst: String(b.runTimeIst || "21:00"),
+        runTimeIst: normalizeTimeTo24h(String(b.runTimeIst || "21:00")) || "21:00",
         nextRunAt: reportStore.computeNextRunIso(freq),
         lastRunAt: null,
         lastStatus: "NEVER_RUN",
@@ -84431,7 +84540,11 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
       if (b.exportFormat) sched.exportFormat = b.exportFormat;
       if (Array.isArray(b.channels)) sched.channels = b.channels;
       if (Array.isArray(b.recipients)) sched.recipients = b.recipients.map(String);
-      if (b.runTimeIst) sched.runTimeIst = String(b.runTimeIst);
+      if (b.runTimeIst) {
+        const normalizedRunTime = normalizeTimeTo24h(String(b.runTimeIst));
+        if (!normalizedRunTime) return fail5(res, "Valid run time (IST) is required.", 422);
+        sched.runTimeIst = normalizedRunTime;
+      }
       sched.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
       reportStore.addAuditLog({
         actorUserId: actor.userId,
@@ -93423,7 +93536,7 @@ function buildQaReportDatasets(qaStore, actorUserId) {
   const readiness = overview.releaseReadiness;
   const fy = deriveFyCode((/* @__PURE__ */ new Date()).toISOString().slice(0, 10));
   const generatedAt = (/* @__PURE__ */ new Date()).toISOString();
-  const dateRangeLabel = `As of ${formatDateTimeISTServer(generatedAt)} IST`;
+  const dateRangeLabel = `As of ${formatDateTimeISTServer(generatedAt)}`;
   const datasets = [];
   datasets.push({
     reportKey: "QA_EXECUTIVE_SUMMARY",
@@ -98695,10 +98808,10 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
         const dow = Number(k);
         if (!Number.isInteger(dow) || dow < 0 || dow > 6 || !v || typeof v !== "object") continue;
         const rule = v;
-        const startTime = String(rule.startTime || "09:00");
-        const endTime = String(rule.endTime || "13:00");
-        if (!Number.isFinite(parseTimeToMinutes(startTime)) || !Number.isFinite(parseTimeToMinutes(endTime))) {
-          return fail8(res, "Invalid half-day start or end time (expected HH:mm).", 422);
+        const startTime = normalizeTimeTo24h(String(rule.startTime || "09:00")) || "";
+        const endTime = normalizeTimeTo24h(String(rule.endTime || "13:00")) || "";
+        if (!startTime || !endTime || !Number.isFinite(parseTimeToMinutes(startTime)) || !Number.isFinite(parseTimeToMinutes(endTime))) {
+          return fail8(res, "Invalid half-day start or end time (expected 12-hour AM/PM IST or HH:mm).", 422);
         }
         nextHalf[dow] = {
           enabled: Boolean(rule.enabled),
@@ -98743,6 +98856,13 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     const closureType = body.closureType === "HALF_DAY" ? "HALF_DAY" : "FULL_DAY";
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return fail8(res, "Valid date (YYYY-MM-DD) is required.", 422);
     if (!name) return fail8(res, "Holiday / closure title is required.", 422);
+    const rawStartTime = typeof body.startTime === "string" ? body.startTime.trim() : "";
+    const rawEndTime = typeof body.endTime === "string" ? body.endTime.trim() : "";
+    const startTime = rawStartTime ? normalizeTimeTo24h(rawStartTime) : void 0;
+    const endTime = rawEndTime ? normalizeTimeTo24h(rawEndTime) : void 0;
+    if (rawStartTime && !startTime || rawEndTime && !endTime) {
+      return fail8(res, "Valid start/end time (12-hour AM/PM IST) is required.", 422);
+    }
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const entry = {
       holidayId: `ANNHOL-${date}-${Date.now()}`,
@@ -98750,8 +98870,8 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       name,
       category,
       closureType,
-      ...body.startTime ? { startTime: String(body.startTime) } : {},
-      ...body.endTime ? { endTime: String(body.endTime) } : {},
+      ...startTime ? { startTime } : {},
+      ...endTime ? { endTime } : {},
       ...body.tiffinEnabled !== void 0 ? { tiffinEnabled: Boolean(body.tiffinEnabled) } : {},
       active: true,
       archivedAt: null,
@@ -98796,8 +98916,26 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     let histAction = "UPDATED";
     if (typeof body.name === "string" && body.name.trim()) item.name = sanitizeText(body.name).trim();
     if (body.closureType === "FULL_DAY" || body.closureType === "HALF_DAY") item.closureType = body.closureType;
-    if (body.startTime !== void 0) item.startTime = body.startTime ? String(body.startTime) : void 0;
-    if (body.endTime !== void 0) item.endTime = body.endTime ? String(body.endTime) : void 0;
+    if (body.startTime !== void 0) {
+      const rawStart = String(body.startTime || "").trim();
+      if (!rawStart) {
+        item.startTime = void 0;
+      } else {
+        const normalizedStart = normalizeTimeTo24h(rawStart);
+        if (!normalizedStart) return fail8(res, "Valid start time (12-hour AM/PM IST) is required.", 422);
+        item.startTime = normalizedStart;
+      }
+    }
+    if (body.endTime !== void 0) {
+      const rawEnd = String(body.endTime || "").trim();
+      if (!rawEnd) {
+        item.endTime = void 0;
+      } else {
+        const normalizedEnd = normalizeTimeTo24h(rawEnd);
+        if (!normalizedEnd) return fail8(res, "Valid end time (12-hour AM/PM IST) is required.", 422);
+        item.endTime = normalizedEnd;
+      }
+    }
     if (body.active === false) {
       item.active = false;
       item.archivedAt = now;
@@ -98875,25 +99013,29 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
             calendar: annapurnaStore.settings.calendar,
             existingAppointments: erpStore.appointments
           });
+          const targetSlotTime24 = normalizeTimeTo24h(move.newSlotStartTime) || move.newSlotStartTime;
           const targetSlot = slotsInfo.slots.find(
-            (s2) => s2.slotStartTime === move.newSlotStartTime && s2.status === "AVAILABLE"
+            (s2) => s2.slotStartTime === targetSlotTime24 && s2.status === "AVAILABLE"
           );
           if (!targetSlot) {
-            throw new Error(`Target slot ${move.newDate} ${move.newSlotStartTime} is unavailable.`);
+            throw new Error(`Target slot ${move.newDate} ${formatTime12h(targetSlotTime24)} IST is unavailable.`);
           }
           appt.rescheduledFromDate = appt.appointmentDate;
           appt.rescheduledFromSlot = appt.slotStartTime;
           appt.appointmentDate = move.newDate;
           appt.slotStartTime = targetSlot.slotStartTime;
           appt.slotEndTime = targetSlot.slotEndTime;
+          appt.slotStartTimeDisplay = formatTime12h(targetSlot.slotStartTime);
+          appt.slotEndTimeDisplay = formatTime12h(targetSlot.slotEndTime);
+          appt.slotLabelDisplay = formatSlotRange12h(targetSlot.slotStartTime, targetSlot.slotEndTime);
           appt.updatedAt = now;
           appt.auditHistory.push({
             at: now,
             actorUserId: actor.userId,
             actorRole: actor.role,
             action: "RESCHEDULED",
-            previousValue: `${appt.rescheduledFromDate} ${appt.rescheduledFromSlot}`,
-            newValue: `${move.newDate} ${targetSlot.slotStartTime}`,
+            previousValue: `${appt.rescheduledFromDate} ${formatTime12h(appt.rescheduledFromSlot)} IST`,
+            newValue: `${move.newDate} ${formatTime12h(targetSlot.slotStartTime)} IST`,
             reason: "Holiday/Closure reschedule"
           });
           rescheduledBookings.push(appt);
@@ -98934,14 +99076,15 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     if (!targetCase) return fail8(res, "Annapurna case not found.", 404);
     const body = req.body ?? {};
     const appointmentDate = sanitizeText(String(body.appointmentDate || "")).trim();
-    const slotStartTime = sanitizeText(String(body.slotStartTime || "")).trim();
+    const rawSlotStart = sanitizeText(String(body.slotStartTime || "")).trim();
+    const slotStartTime = normalizeTimeTo24h(rawSlotStart) || "";
     const smsConsent = body.smsConsent !== void 0 ? Boolean(body.smsConsent) : Boolean(targetCase.smsConsentGranted);
     const whatsappConsent = body.whatsappConsent !== void 0 ? Boolean(body.whatsappConsent) : Boolean(targetCase.whatsappConsentGranted);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(appointmentDate)) {
       return fail8(res, "Valid appointmentDate (YYYY-MM-DD) is required.", 422);
     }
-    if (!/^\d{2}:\d{2}$/.test(slotStartTime)) {
-      return fail8(res, "Valid slotStartTime (HH:mm) is required.", 422);
+    if (!slotStartTime) {
+      return fail8(res, "Valid appointment time (12-hour AM/PM IST) is required.", 422);
     }
     if (body.notifyCustomer && !smsConsent && !whatsappConsent) {
       return fail8(res, "Customer SMS or WhatsApp consent is required to send appointment notifications.", 422);
@@ -99050,7 +99193,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
               actorUserId: actor.userId,
               actorRole: actor.role,
               action: "BOOKED",
-              newValue: `${appointmentDate} ${matchedSlot.slotStartTime} (${tokenAlloc.tokenNumber})`,
+              newValue: `${appointmentDate} ${formatTime12h(matchedSlot.slotStartTime)} IST (${tokenAlloc.tokenNumber})`,
               notes: `Optional appointment booked from Annapurna Case ${targetCase.caseId}`
             }
           ],

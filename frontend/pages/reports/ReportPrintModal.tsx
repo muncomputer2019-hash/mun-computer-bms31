@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Printer, FileDown, Lock, X, Check } from 'lucide-react';
 import { CompanyProfileSettings } from '../../modules/types';
-import { formatINR } from '../../services/formatters';
+import { formatDateTimeIST, formatINR } from '../../services/formatters';
 import { ReportColumnDef, ReportDataset, reportApi } from '../../services/reportApi';
 import { auth, extractFriendlyErrorMessage } from '../../services/firebase';
 import { saveReportAuditLogToFirestore } from '../../services/reportFirestore';
@@ -428,7 +428,7 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
                   </div>
                   <div className="text-right text-[11px] text-neutral-600 shrink-0 tabular-nums">
                     <div className="font-bold text-neutral-950">FY {dataset.financialYear}</div>
-                    <div>{dataset.generatedAt}</div>
+                    <div>{formatDateTimeIST(dataset.generatedAt)}</div>
                     <div>By: {dataset.generatedBy}</div>
                   </div>
                 </header>

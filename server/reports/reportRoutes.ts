@@ -13,6 +13,7 @@ import {
   ReportDataEngine,
   formatDateTimeISTServer,
 } from './reportDataEngine.js';
+import { normalizeTimeTo24h } from '../../shared/appointmentHelpers.js';
 import { ReportSchedulerService } from './reportScheduler.js';
 import { ReportStore } from './reportStore.js';
 import {
@@ -791,7 +792,7 @@ export function registerReportRoutes(
         channels: Array.isArray(b.channels) && b.channels.length > 0 ? b.channels : ['INTERNAL'],
         recipients: Array.isArray(b.recipients) ? b.recipients.map(String) : [],
         filters: (b.filters ?? {}) as ReportFilterInput,
-        runTimeIst: String(b.runTimeIst || '21:00'),
+        runTimeIst: normalizeTimeTo24h(String(b.runTimeIst || '21:00')) || '21:00',
         nextRunAt: reportStore.computeNextRunIso(freq),
         lastRunAt: null,
         lastStatus: 'NEVER_RUN',
@@ -839,7 +840,11 @@ export function registerReportRoutes(
       if (b.exportFormat) sched.exportFormat = b.exportFormat;
       if (Array.isArray(b.channels)) sched.channels = b.channels;
       if (Array.isArray(b.recipients)) sched.recipients = b.recipients.map(String);
-      if (b.runTimeIst) sched.runTimeIst = String(b.runTimeIst);
+      if (b.runTimeIst) {
+        const normalizedRunTime = normalizeTimeTo24h(String(b.runTimeIst));
+        if (!normalizedRunTime) return fail(res, 'Valid run time (IST) is required.', 422);
+        sched.runTimeIst = normalizedRunTime;
+      }
       sched.updatedAt = new Date().toISOString();
 
       reportStore.addAuditLog({

@@ -126,6 +126,18 @@ test('12-hour AM/PM formatting, parsing, and midnight/noon validation rules', ()
   assert.equal(formatDateTime12hIST('2026-06-15T10:30:00.000Z'), expectedIst);
   assert.equal(formatDateTimeIST('2026-06-15T10:30:00.000Z'), expectedIst);
   assert.equal(formatDateTimeISTServer('2026-06-15T10:30:00.000Z'), expectedIst);
+
+  // Midnight (12:00 AM IST) & Noon (12:00 PM IST) UTC->IST date/meridiem boundaries
+  assert.equal(formatDateTime12hIST('2026-06-14T18:30:00.000Z'), '15/06/2026 12:00 AM IST');
+  assert.equal(formatDateTimeIST('2026-06-14T18:30:00.000Z'), '15/06/2026 12:00 AM IST');
+  assert.equal(formatDateTimeISTServer('2026-06-14T18:30:00.000Z'), '15/06/2026 12:00 AM IST');
+  assert.equal(formatDateTime12hIST('2026-06-15T06:30:00.000Z'), '15/06/2026 12:00 PM IST');
+  assert.equal(formatDateTimeIST('2026-06-15T06:30:00.000Z'), '15/06/2026 12:00 PM IST');
+  assert.equal(formatDateTimeISTServer('2026-06-15T06:30:00.000Z'), '15/06/2026 12:00 PM IST');
+
+  // Pre-formatted DD/MM/YYYY 12h IST strings remain intact without day/month flip
+  assert.equal(formatDateTime12hIST('06/12/2026 04:00 PM IST'), '06/12/2026 04:00 PM IST');
+  assert.equal(formatDateTime12hIST('06/12/2026 12:00 am'), '06/12/2026 12:00 AM IST');
 });
 
 test('Booking, rescheduling, cancellation notifications, slips, follow-ups & legacy Firebase records enforce 12-hour AM/PM IST', async () => {
@@ -294,6 +306,49 @@ test('Booking, rescheduling, cancellation notifications, slips, follow-ups & leg
       assert.equal(fuRes.status, 201);
       assert.equal(fuRes.body.data.followUpTime, '15:45');
     }
+
+    // 8. Special Working Day holiday create & PUT update normalize 12h AM/PM customStartTime/customEndTime
+    const holDate = addDaysIstDate(targetDate, 20);
+    const holCreate = await apiReq(
+      baseUrl,
+      'POST',
+      '/api/appointments/holidays',
+      {
+        date: holDate,
+        name: 'Special Sunday Camp',
+        type: 'SPECIAL_WORKING_DAY',
+        customStartTime: '10:00 AM',
+        customEndTime: '02:30 PM',
+      },
+      adminCookies
+    );
+    assert.equal(holCreate.status, 201);
+    const holId = holCreate.body.data.holiday.holidayId;
+    assert.equal(holCreate.body.data.holiday.customStartTime, '10:00');
+    assert.equal(holCreate.body.data.holiday.customEndTime, '14:30');
+
+    const holUpdate = await apiReq(
+      baseUrl,
+      'PUT',
+      `/api/appointments/holidays/${encodeURIComponent(holId)}`,
+      {
+        customStartTime: '12:00 PM',
+        customEndTime: '05:00 PM',
+      },
+      adminCookies
+    );
+    assert.equal(holUpdate.status, 200);
+    assert.equal(holUpdate.body.data.holiday.customStartTime, '12:00');
+    assert.equal(holUpdate.body.data.holiday.customEndTime, '17:00');
+
+    const holBadUpdate = await apiReq(
+      baseUrl,
+      'PUT',
+      `/api/appointments/holidays/${encodeURIComponent(holId)}`,
+      { customStartTime: '13:00 PM' },
+      adminCookies
+    );
+    assert.equal(holBadUpdate.status, 400);
   } finally {
     server.close();
   }
