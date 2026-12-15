@@ -37108,6 +37108,12 @@ function dedupeServicesByNormalizedName(items) {
     groups
   };
 }
+var BUSINESS_TAX_CATEGORY_CODE = "CAT-11";
+var GST_INCOME_TAX_SUBCATEGORY_NAME = "GST & Income Tax Services";
+var ADDITIVE_PAN_TAX_SERVICE_NAMES = [
+  "PAN Card Reprint",
+  "PAN Card Find"
+];
 
 // shared/servicesCatalog675.ts
 function getRawItems(rawCode) {
@@ -38028,6 +38034,48 @@ var CATALOG_SERVICES_675 = [];
       serviceInstructions: agriInstructions
     });
   }
+  const businessTaxCat = CATALOG_CATEGORIES_21.find(
+    (c) => c.code === BUSINESS_TAX_CATEGORY_CODE
+  );
+  const gstTaxSub = businessTaxCat ? CATALOG_SUBCATEGORIES.find(
+    (sc) => sc.categoryId === businessTaxCat.id && sc.name === GST_INCOME_TAX_SUBCATEGORY_NAME
+  ) : void 0;
+  if (businessTaxCat && gstTaxSub) {
+    for (const panServiceName of ADDITIVE_PAN_TAX_SERVICE_NAMES) {
+      const normKey = normalizeServiceName(panServiceName);
+      if (!normKey || seenNormalizedNames.has(normKey)) {
+        continue;
+      }
+      seenNormalizedNames.add(normKey);
+      const orderNum = srvSeq++;
+      const serviceId = `MCS-2026-27-${String(orderNum).padStart(6, "0")}`;
+      const serviceCode = `MC2627SRV-${String(orderNum).padStart(3, "0")}`;
+      CATALOG_SERVICES_675.push({
+        id: orderNum,
+        serviceId,
+        serviceCode,
+        name: panServiceName,
+        categoryId: businessTaxCat.id,
+        categoryCode: businessTaxCat.code,
+        categoryName: businessTaxCat.name,
+        subcategoryId: gstTaxSub.id,
+        subcategoryCode: gstTaxSub.code,
+        subcategoryName: gstTaxSub.name,
+        description: `${businessTaxCat.name} \xB7 ${gstTaxSub.name} \u2014 ${panServiceName}`,
+        displayOrder: orderNum,
+        expectedDays: 5,
+        requiredDocuments: [
+          {
+            docKey: "applicant_id_proof",
+            label: "Applicant ID Proof (Masked Aadhaar / Voter ID / PAN)",
+            category: "Identity Proof",
+            required: true
+          }
+        ],
+        serviceInstructions: "Verify applicant identity, masked Aadhaar / existing PAN details, and consent before submitting PAN card assistance."
+      });
+    }
+  }
 })();
 
 // shared/appointmentHelpers.ts
@@ -38335,6 +38383,7 @@ var ErpStore = class {
     this.serviceCodeMutex = Promise.resolve();
     this.deletedServiceIds = /* @__PURE__ */ new Set();
     this.deletedServiceCodes = /* @__PURE__ */ new Set();
+    this.deletedServiceNames = /* @__PURE__ */ new Set();
     this.deletedCategoryCodes = /* @__PURE__ */ new Set();
     this.deletedSubcategoryCodes = /* @__PURE__ */ new Set();
     this.deletedCustomerIds = /* @__PURE__ */ new Set();
@@ -38453,6 +38502,18 @@ var ErpStore = class {
       return `${String(startYear).slice(-2)}${String(startYear + 1).slice(-2)}`;
     }
   }
+  allocateNextServiceCodeSync(fyCodeOverride) {
+    const fyCode = fyCodeOverride && /^\d{4}$/.test(fyCodeOverride) ? fyCodeOverride : this.getIndianFinancialYearCode();
+    let nextSeq = (this.serviceCodeSequences[fyCode] ?? 0) + 1;
+    let candidate = `MC${fyCode}SRV-${String(nextSeq).padStart(3, "0")}`;
+    while (this.issuedServiceCodes.has(candidate) || this.deletedServiceCodes.has(candidate) || this.services.some((s2) => s2.serviceCode === candidate)) {
+      nextSeq += 1;
+      candidate = `MC${fyCode}SRV-${String(nextSeq).padStart(3, "0")}`;
+    }
+    this.serviceCodeSequences[fyCode] = nextSeq;
+    this.issuedServiceCodes.add(candidate);
+    return { serviceCode: candidate, fyCode, seqNumber: nextSeq };
+  }
   async allocateNextServiceCode(fyCodeOverride) {
     const prev = this.serviceCodeMutex;
     let release;
@@ -38461,16 +38522,7 @@ var ErpStore = class {
     });
     await prev;
     try {
-      const fyCode = fyCodeOverride && /^\d{4}$/.test(fyCodeOverride) ? fyCodeOverride : this.getIndianFinancialYearCode();
-      let nextSeq = (this.serviceCodeSequences[fyCode] ?? 0) + 1;
-      let candidate = `MC${fyCode}SRV-${String(nextSeq).padStart(3, "0")}`;
-      while (this.issuedServiceCodes.has(candidate) || this.services.some((s2) => s2.serviceCode === candidate)) {
-        nextSeq += 1;
-        candidate = `MC${fyCode}SRV-${String(nextSeq).padStart(3, "0")}`;
-      }
-      this.serviceCodeSequences[fyCode] = nextSeq;
-      this.issuedServiceCodes.add(candidate);
-      return { serviceCode: candidate, fyCode, seqNumber: nextSeq };
+      return this.allocateNextServiceCodeSync(fyCodeOverride);
     } finally {
       release();
     }
@@ -38602,6 +38654,7 @@ var ErpStore = class {
     return {
       deletedServiceIds: Array.from(this.deletedServiceIds),
       deletedServiceCodes: Array.from(this.deletedServiceCodes),
+      deletedServiceNames: Array.from(this.deletedServiceNames),
       deletedCategoryCodes: Array.from(this.deletedCategoryCodes),
       deletedSubcategoryCodes: Array.from(this.deletedSubcategoryCodes),
       deletedCustomerIds: Array.from(this.deletedCustomerIds),
@@ -38684,6 +38737,7 @@ var ErpStore = class {
       issuedServiceCodes: Array.from(this.issuedServiceCodes.values()),
       deletedServiceIds: Array.from(this.deletedServiceIds),
       deletedServiceCodes: Array.from(this.deletedServiceCodes),
+      deletedServiceNames: Array.from(this.deletedServiceNames),
       deletedCategoryCodes: Array.from(this.deletedCategoryCodes),
       deletedSubcategoryCodes: Array.from(this.deletedSubcategoryCodes),
       deletedCustomerIds: Array.from(this.deletedCustomerIds),
@@ -38709,6 +38763,9 @@ var ErpStore = class {
       this.deletedServiceCodes = new Set(
         Array.isArray(snapshot.deletedServiceCodes) ? snapshot.deletedServiceCodes.filter(Boolean) : []
       );
+      this.deletedServiceNames = new Set(
+        Array.isArray(snapshot.deletedServiceNames) ? snapshot.deletedServiceNames.map((n) => normalizeServiceName(n)).filter(Boolean) : []
+      );
       this.deletedCategoryCodes = new Set(
         Array.isArray(snapshot.deletedCategoryCodes) ? snapshot.deletedCategoryCodes.filter(Boolean) : []
       );
@@ -38727,6 +38784,10 @@ var ErpStore = class {
       }
       for (const code of Array.isArray(snapshot.deletedServiceCodes) ? snapshot.deletedServiceCodes : []) {
         if (code) this.deletedServiceCodes.add(code);
+      }
+      for (const name of Array.isArray(snapshot.deletedServiceNames) ? snapshot.deletedServiceNames : []) {
+        const norm = normalizeServiceName(name);
+        if (norm) this.deletedServiceNames.add(norm);
       }
       for (const code of Array.isArray(snapshot.deletedCategoryCodes) ? snapshot.deletedCategoryCodes : []) {
         if (code) this.deletedCategoryCodes.add(code);
@@ -39434,6 +39495,7 @@ var ErpStore = class {
       this.deletedSubcategoryCodes.clear();
       this.deletedServiceIds.clear();
       this.deletedServiceCodes.clear();
+      this.deletedServiceNames.clear();
     }
     const now = (/* @__PURE__ */ new Date()).toISOString();
     for (const cat of CATALOG_CATEGORIES_21) {
@@ -39479,18 +39541,24 @@ var ErpStore = class {
       }
     }
     this.deduplicateServicesByName();
+    this.syncSequencesFromCollections();
     const existingNormalizedNames = new Set(
       this.services.filter((s2) => !s2.deletedAt).map((s2) => normalizeServiceName(s2.name)).filter(Boolean)
     );
+    const additiveAllocatableNames = new Set(
+      ADDITIVE_PAN_TAX_SERVICE_NAMES.map((name) => normalizeServiceName(name))
+    );
     for (const def of CATALOG_SERVICES_675) {
-      if (!restoreDeleted && (this.deletedServiceIds.has(def.serviceId) || this.deletedServiceCodes.has(def.serviceCode) || !activeCatIds.has(def.categoryId))) {
+      const normName = normalizeServiceName(def.name);
+      const isAdditiveAllocatable = additiveAllocatableNames.has(normName);
+      if (!restoreDeleted && (this.deletedServiceIds.has(def.serviceId) || this.deletedServiceCodes.has(def.serviceCode) || normName && this.deletedServiceNames.has(normName) || !activeCatIds.has(def.categoryId))) {
         continue;
       }
       const existingMatch = this.services.find(
         (s2) => s2.serviceId === def.serviceId || s2.serviceCode === def.serviceCode
       );
-      if (existingMatch) {
-        if (!existingMatch.deletedAt && def.categoryCode === "CAT-22" && existingMatch.categoryId === 1) {
+      if (normName && existingNormalizedNames.has(normName)) {
+        if (existingMatch && !existingMatch.deletedAt && def.categoryCode === "CAT-22" && existingMatch.categoryId === 1) {
           existingMatch.categoryId = def.categoryId;
           existingMatch.categoryName = def.categoryName;
           existingMatch.subcategoryId = def.subcategoryId;
@@ -39500,95 +39568,115 @@ var ErpStore = class {
         }
         continue;
       }
-      const normName = normalizeServiceName(def.name);
-      if (!normName || !existingNormalizedNames.has(normName)) {
-        if (normName) existingNormalizedNames.add(normName);
-        const numId = Math.max(this.nextNumericId("service"), def.id);
-        this.issuedServiceCodes.add(def.serviceCode);
-        this.services.push({
-          id: numId,
-          serviceId: def.serviceId,
-          serviceCode: def.serviceCode,
-          name: def.name,
-          categoryId: def.categoryId,
-          categoryName: def.categoryName,
-          subcategoryId: def.subcategoryId,
-          subcategoryName: def.subcategoryName,
-          description: def.description,
-          serviceCharge: 0,
-          serviceCost: 0,
-          govtFee: 0,
-          additionalCharges: 0,
-          totalCustomerCharge: 0,
-          customerCharge: 0,
-          profitAmount: 0,
-          status: "Active",
-          availability: "Available",
-          serviceInstructions: def.serviceInstructions,
-          termsAndConditions: def.serviceInstructions,
-          displayOrder: def.displayOrder,
-          sla: {
-            processingMode: "FIXED",
-            expectedDays: def.expectedDays,
-            minDays: 1,
-            maxDays: Math.max(def.expectedDays + 2, 3),
-            dayType: "WORKING",
-            excludeHolidays: true,
-            startEvent: "ON_SUBMIT",
-            pauseOnStatuses: ["Pending Customer", "Pending Office", "On Hold"],
-            warningThresholdPct: 75,
-            breachThresholdHours: 72,
-            escalateToManagerAtWarning: true,
-            escalateToAdminAtBreach: true
-          },
-          requiredDocuments: def.requiredDocuments.map((d) => ({
-            docKey: d.docKey,
-            label: d.label,
-            category: d.category,
-            required: d.required,
-            allowMultiple: false,
-            allowedFormats: ["PDF", "JPG", "JPEG", "PNG"],
-            maxSizeMb: 10,
-            instructions: "Valid government identity proof.",
-            enabled: true
-          })),
-          currentFormVersion: 1,
-          formVersions: [
-            {
-              versionNo: 1,
-              publishedAt: now,
-              publishedBy: actorUserId,
-              status: "published",
-              fields: Array.isArray(def.formFields) && def.formFields.length > 0 ? def.formFields.map((f) => ({ ...f })) : [
-                { fieldKey: "applicant_name", label: "Applicant Full Name", fieldType: "short_text", required: true, displayOrder: 1, enabled: true },
-                { fieldKey: "applicant_mobile", label: "Mobile Number", fieldType: "mobile", required: true, displayOrder: 2, enabled: true },
-                { fieldKey: "service_notes", label: "Service Request Notes / Details", fieldType: "long_text", required: false, displayOrder: 3, enabled: true }
-              ]
-            }
-          ],
-          automationRules: [
-            {
-              id: "AUTO-GEN-1",
-              name: "Auto-generate Application Reference Number",
-              trigger: "APPLICATION_SUBMITTED",
-              conditionStatus: "Submitted",
-              actionType: "GENERATE_REF_NO",
-              actionParam: "MCS_PREFIX",
-              enabled: true,
-              versionNo: 1,
-              executionCount: 0,
-              lastRunAt: null,
-              lastError: null
-            }
-          ],
-          processingTimeHistory: [],
-          deletedAt: null,
-          createdBy: actorUserId,
-          updatedBy: actorUserId,
-          createdAt: now,
-          updatedAt: now
-        });
+      let targetServiceId = def.serviceId;
+      let targetServiceCode = def.serviceCode;
+      let targetDisplayOrder = def.displayOrder;
+      if (existingMatch) {
+        if (!isAdditiveAllocatable) {
+          if (!existingMatch.deletedAt && def.categoryCode === "CAT-22" && existingMatch.categoryId === 1) {
+            existingMatch.categoryId = def.categoryId;
+            existingMatch.categoryName = def.categoryName;
+            existingMatch.subcategoryId = def.subcategoryId;
+            existingMatch.subcategoryName = def.subcategoryName;
+            existingMatch.updatedBy = actorUserId;
+            existingMatch.updatedAt = now;
+          }
+          continue;
+        }
+        let nextIdCandidate = this.phase03Store.docSequence.allocateNextSync("SERVICE", "MCS");
+        while (this.deletedServiceIds.has(nextIdCandidate) || this.services.some((s2) => s2.serviceId === nextIdCandidate)) {
+          nextIdCandidate = this.phase03Store.docSequence.allocateNextSync("SERVICE", "MCS");
+        }
+        targetServiceId = nextIdCandidate;
+        targetServiceCode = this.allocateNextServiceCodeSync().serviceCode;
+        targetDisplayOrder = this.services.filter((s2) => !s2.deletedAt).length + 1;
       }
+      if (normName) existingNormalizedNames.add(normName);
+      const numId = Math.max(this.nextNumericId("service"), def.id);
+      this.issuedServiceCodes.add(targetServiceCode);
+      this.services.push({
+        id: numId,
+        serviceId: targetServiceId,
+        serviceCode: targetServiceCode,
+        name: def.name,
+        categoryId: def.categoryId,
+        categoryName: def.categoryName,
+        subcategoryId: def.subcategoryId,
+        subcategoryName: def.subcategoryName,
+        description: def.description,
+        serviceCharge: 0,
+        serviceCost: 0,
+        govtFee: 0,
+        additionalCharges: 0,
+        totalCustomerCharge: 0,
+        customerCharge: 0,
+        profitAmount: 0,
+        status: "Active",
+        availability: "Available",
+        serviceInstructions: def.serviceInstructions,
+        termsAndConditions: def.serviceInstructions,
+        displayOrder: targetDisplayOrder,
+        sla: {
+          processingMode: "FIXED",
+          expectedDays: def.expectedDays,
+          minDays: 1,
+          maxDays: Math.max(def.expectedDays + 2, 3),
+          dayType: "WORKING",
+          excludeHolidays: true,
+          startEvent: "ON_SUBMIT",
+          pauseOnStatuses: ["Pending Customer", "Pending Office", "On Hold"],
+          warningThresholdPct: 75,
+          breachThresholdHours: 72,
+          escalateToManagerAtWarning: true,
+          escalateToAdminAtBreach: true
+        },
+        requiredDocuments: def.requiredDocuments.map((d) => ({
+          docKey: d.docKey,
+          label: d.label,
+          category: d.category,
+          required: d.required,
+          allowMultiple: false,
+          allowedFormats: ["PDF", "JPG", "JPEG", "PNG"],
+          maxSizeMb: 10,
+          instructions: "Valid government identity proof.",
+          enabled: true
+        })),
+        currentFormVersion: 1,
+        formVersions: [
+          {
+            versionNo: 1,
+            publishedAt: now,
+            publishedBy: actorUserId,
+            status: "published",
+            fields: Array.isArray(def.formFields) && def.formFields.length > 0 ? def.formFields.map((f) => ({ ...f })) : [
+              { fieldKey: "applicant_name", label: "Applicant Full Name", fieldType: "short_text", required: true, displayOrder: 1, enabled: true },
+              { fieldKey: "applicant_mobile", label: "Mobile Number", fieldType: "mobile", required: true, displayOrder: 2, enabled: true },
+              { fieldKey: "service_notes", label: "Service Request Notes / Details", fieldType: "long_text", required: false, displayOrder: 3, enabled: true }
+            ]
+          }
+        ],
+        automationRules: [
+          {
+            id: "AUTO-GEN-1",
+            name: "Auto-generate Application Reference Number",
+            trigger: "APPLICATION_SUBMITTED",
+            conditionStatus: "Submitted",
+            actionType: "GENERATE_REF_NO",
+            actionParam: "MCS_PREFIX",
+            enabled: true,
+            versionNo: 1,
+            executionCount: 0,
+            lastRunAt: null,
+            lastError: null
+          }
+        ],
+        processingTimeHistory: [],
+        deletedAt: null,
+        createdBy: actorUserId,
+        updatedBy: actorUserId,
+        createdAt: now,
+        updatedAt: now
+      });
     }
     this.serviceCodeSequences["2627"] = Math.max(
       this.serviceCodeSequences["2627"] ?? 0,
@@ -42285,14 +42373,16 @@ async function hydratePhase03IntegrationsFromFirebase(target, opts) {
   phase03IntegrationsInFlight.set(target, promise);
   return promise;
 }
-async function syncDeletedServiceToFirebase(serviceId, serviceCode) {
+async function syncDeletedServiceToFirebase(serviceId, serviceCode, serviceName) {
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore("deleted_services write");
   const safeId = sanitizeKey(serviceId || serviceCode);
+  const cleanName = typeof serviceName === "string" ? serviceName.trim() : "";
   try {
     await firestore.collection("deleted_services").doc(safeId).set({
       serviceId,
       serviceCode,
+      ...cleanName ? { serviceName: cleanName } : {},
       deletedAt: (/* @__PURE__ */ new Date()).toISOString()
     });
   } catch (err) {
@@ -49443,6 +49533,7 @@ function buildDomainOps(domain, stores) {
           exportLogs: erp.exportLogs,
           deletedCategoryCodes: Array.from(erp.deletedCategoryCodes),
           deletedSubcategoryCodes: Array.from(erp.deletedSubcategoryCodes),
+          deletedServiceNames: Array.from(erp.deletedServiceNames),
           deletedApplicationNos: Array.from(erp.deletedApplicationNos)
         },
         anchor: stores
@@ -50831,10 +50922,21 @@ async function hydrateAllStoresFromFirestore(stores, opts) {
   const dedupedErpCustomers = Array.from(erpCustomerConflicts.values()).map((entry) => entry.record);
   const deletedServiceIds = new Set(Array.from(stores.erpStore.deletedServiceIds));
   const deletedServiceCodes = new Set(Array.from(stores.erpStore.deletedServiceCodes));
+  const deletedServiceNames = new Set(Array.from(stores.erpStore.deletedServiceNames));
   for (const ds of deletedServicesDocs) {
     if (typeof ds.data.serviceId === "string") deletedServiceIds.add(ds.data.serviceId);
     if (typeof ds.data.serviceCode === "string") deletedServiceCodes.add(ds.data.serviceCode);
+    if (typeof ds.data.serviceName === "string") {
+      const norm = ds.data.serviceName.trim().replace(/\s+/g, " ").toLowerCase();
+      if (norm) deletedServiceNames.add(norm);
+    }
     if (ds.id) deletedServiceIds.add(ds.id);
+  }
+  if (Array.isArray(erpAux.deletedServiceNames)) {
+    for (const n of erpAux.deletedServiceNames) {
+      const norm = String(n || "").trim().replace(/\s+/g, " ").toLowerCase();
+      if (norm) deletedServiceNames.add(norm);
+    }
   }
   stores.erpStore.hydrateSnapshot({
     ...dedupedErpCustomers.length > 0 ? { customers: dedupedErpCustomers } : {},
@@ -50844,6 +50946,7 @@ async function hydrateAllStoresFromFirestore(stores, opts) {
     ...servicesDocs.length > 0 ? { services: servicesDocs.map((d) => d.data) } : {},
     deletedServiceIds: Array.from(deletedServiceIds),
     deletedServiceCodes: Array.from(deletedServiceCodes),
+    deletedServiceNames: Array.from(deletedServiceNames),
     ...applicationsDocs.length > 0 ? { applications: applicationsDocs.map((d) => d.data) } : {},
     ...uploadedDocs.some((d) => Boolean(d.data.fileUuid) && !isPhase03UploadedDoc(d)) ? {
       documents: uploadedDocs.filter((d) => Boolean(d.data.fileUuid) && !isPhase03UploadedDoc(d)).map((d) => d.data)
@@ -56715,6 +56818,19 @@ var DocumentSequenceGenerator = class {
       this.issued.add(`${prefix}-${fy}-${String(serial).padStart(6, "0")}`);
     }
   }
+  allocateNextSync(docType, prefix, date = /* @__PURE__ */ new Date()) {
+    const fy = this.getCurrentFinancialYear(date);
+    const key = `${docType}:${fy}`;
+    let next = (this.counters.get(key) ?? 0) + 1;
+    let code = `${prefix}-${fy}-${String(next).padStart(6, "0")}`;
+    while (this.issued.has(code)) {
+      next += 1;
+      code = `${prefix}-${fy}-${String(next).padStart(6, "0")}`;
+    }
+    this.counters.set(key, next);
+    this.issued.add(code);
+    return code;
+  }
   async allocateNext(docType, prefix, date = /* @__PURE__ */ new Date()) {
     let release;
     const wait = this.lock;
@@ -56723,17 +56839,7 @@ var DocumentSequenceGenerator = class {
     });
     await wait;
     try {
-      const fy = this.getCurrentFinancialYear(date);
-      const key = `${docType}:${fy}`;
-      let next = (this.counters.get(key) ?? 0) + 1;
-      let code = `${prefix}-${fy}-${String(next).padStart(6, "0")}`;
-      while (this.issued.has(code)) {
-        next += 1;
-        code = `${prefix}-${fy}-${String(next).padStart(6, "0")}`;
-      }
-      this.counters.set(key, next);
-      this.issued.add(code);
-      return code;
+      return this.allocateNextSync(docType, prefix, date);
     } finally {
       release();
     }
@@ -64179,7 +64285,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const actor = checkPerm(req, res, "services", "EDIT");
     if (!actor) return;
     const restoreDeleted = Boolean(req.body?.restoreDeleted);
+    const prevServiceIds = new Set(erp.services.map((s2) => s2.serviceId));
     erp.syncCatalog675(actor.userId, { restoreDeleted });
+    for (const svc of erp.services) {
+      if (!svc.deletedAt && !prevServiceIds.has(svc.serviceId)) {
+        req.app?.locals?.unifiedServicesStore?.syncFromErpService?.(svc, actor.userId);
+      }
+    }
     if (restoreDeleted) {
       const firestore = getFirebaseAdminFirestore();
       if (firestore) {
@@ -64736,6 +64848,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       updatedAt: now
     };
     erp.services.push(created);
+    if (normNewName) {
+      erp.deletedServiceNames.delete(normNewName);
+    }
     erp.reindexServiceDisplayOrder();
     p3.serviceRates.push({
       id: p3.serviceRates.length + 1,
@@ -64992,23 +65107,29 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       );
     }
     const removed = erp.services.splice(idx, 1)[0];
+    const removedNormName = normalizeServiceName(removed.name);
+    const hadDeletedNormName = removedNormName ? erp.deletedServiceNames.has(removedNormName) : false;
     const prevRateSnap = fastCloneSnapshotValue(p3.serviceRates);
     const prevOrder = erp.services.map((s2) => s2.displayOrder);
     erp.deletedServiceIds.add(removed.serviceId);
     erp.deletedServiceCodes.add(removed.serviceCode);
+    if (removedNormName) erp.deletedServiceNames.add(removedNormName);
     try {
       await runCoordinatorProtectedDirectWrite({
         collection: "deleted_services",
         docId: removed.serviceId,
         label: "deleted_services/create",
         rawBody: req.body,
-        writeFn: () => syncDeletedServiceToFirebase(removed.serviceId, removed.serviceCode)
+        writeFn: () => syncDeletedServiceToFirebase(removed.serviceId, removed.serviceCode, removed.name)
       });
     } catch (err) {
       if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
         erp.services.splice(idx, 0, removed);
         erp.deletedServiceIds.delete(removed.serviceId);
         erp.deletedServiceCodes.delete(removed.serviceCode);
+        if (removedNormName && !hadDeletedNormName) {
+          erp.deletedServiceNames.delete(removedNormName);
+        }
         p3.serviceRates = prevRateSnap;
         erp.services.forEach((s2, i) => {
           if (prevOrder[i] !== void 0) s2.displayOrder = prevOrder[i];
@@ -96352,6 +96473,10 @@ var AnnapurnaStore = class {
     if (!fy || !Number.isFinite(seq) || seq <= 0) return;
     this.fyCounters[fy] = Math.max(this.fyCounters[fy] ?? 0, Math.trunc(seq));
   }
+  syncCaseCounter(count) {
+    if (!Number.isFinite(count) || count <= 0) return;
+    this.caseCounter = Math.max(this.caseCounter, Math.trunc(count));
+  }
   /**
    * Allocates ERP-style Financial-Year atomic Case ID: ANN-2026-27-000001
    * Resets sequence automatically when Financial Year changes (2026-27 -> 2027-28).
@@ -96641,8 +96766,44 @@ function resolveBlockMunicipalityFromCustomer(c) {
   if (!c) return "";
   const extra = c;
   if (extra.blockMunicipality) return sanitizeText(String(extra.blockMunicipality)).trim();
+  if (extra.municipality) return sanitizeText(String(extra.municipality)).trim();
   if (extra.block) return sanitizeText(String(extra.block)).trim();
   return sanitizeText(c.policeStation || c.postOffice || "").trim();
+}
+function resolveGuardianNameFromCustomer(c) {
+  if (!c) return "";
+  const extra = c;
+  return sanitizeText(
+    String(c.fatherOrHusbandName || extra.guardianName || extra.careOf || "")
+  ).trim();
+}
+function resolveVillageWardFromCustomer(c) {
+  if (!c) return "";
+  const extra = c;
+  const village = sanitizeText(String(c.village || "")).trim();
+  const ward = sanitizeText(String(extra.ward || extra.wardNo || "")).trim();
+  if (village && ward && !village.toLowerCase().includes(ward.toLowerCase())) {
+    return `${village}, ${ward}`;
+  }
+  if (village) return village;
+  if (ward) return ward;
+  const present = sanitizeText(String(c.presentAddress || "")).trim();
+  if (present) {
+    const firstPart = present.split(",")[0]?.trim() || "";
+    if (firstPart && firstPart.toLowerCase() !== String(c.district || "").trim().toLowerCase() && firstPart !== String(c.pinCode || "").trim()) {
+      return firstPart;
+    }
+  }
+  return "";
+}
+function resolveCustomerAadhaarLast4(c) {
+  if (!c) return "";
+  const extra = c;
+  const direct = String(c.aadhaarLast4 || "").replace(/\D/g, "").slice(-4);
+  if (direct.length === 4) return direct;
+  const maskedRaw = String(extra.aadhaarMasked || extra.aadhaar || "").trim();
+  const match = maskedRaw.match(/(\d{4})$/);
+  return match ? match[1] : "";
 }
 function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth, options = {}) {
   const { erpStore, phase03Store, phase08Store, onPersistRuntime } = options;
@@ -96690,15 +96851,17 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     if (!live) return { profileSyncAvailable: false, profileDiffFields: [] };
     const snap = record.customerSnapshot;
     const diffs = [];
+    const liveGuardian = resolveGuardianNameFromCustomer(live);
+    const liveVillage = resolveVillageWardFromCustomer(live);
+    const liveBlock = resolveBlockMunicipalityFromCustomer(live);
     if (sanitizeText(live.fullName || "") !== sanitizeText(snap.fullName || "")) diffs.push("Beneficiary Name");
-    if (sanitizeText(live.fatherOrHusbandName || "") !== sanitizeText(snap.fatherOrHusbandName || "")) {
+    if (liveGuardian !== sanitizeText(snap.fatherOrHusbandName || "")) {
       diffs.push("Guardian Name");
     }
     if (String(live.mobile || "").slice(-10) !== String(snap.mobile || "").slice(-10)) {
       diffs.push("Mobile");
     }
-    if (sanitizeText(live.village || "") !== sanitizeText(snap.village || "")) diffs.push("Village / Ward");
-    const liveBlock = resolveBlockMunicipalityFromCustomer(live);
+    if (liveVillage !== sanitizeText(snap.village || "")) diffs.push("Village / Ward");
     if (liveBlock !== sanitizeText(snap.blockMunicipality || "")) diffs.push("Block / Municipality");
     if (sanitizeText(live.district || "") !== sanitizeText(snap.district || "")) diffs.push("District");
     if (sanitizeText(live.pinCode || "") !== sanitizeText(snap.pinCode || "")) diffs.push("PIN Code");
@@ -96753,6 +96916,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
           status: c.status,
           createdAt: c.createdAt,
           rationCardMasked: maskRationCardNumber(c.rationCardNumber),
+          matchedBy: reasons,
           matchReasons: reasons
         });
       }
@@ -96824,30 +96988,38 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
     const list = (erpStore?.customers || []).filter((c) => !c.deletedAt && !c.isArchived).filter((c) => {
       if (!q) return true;
-      return c.customerId.toLowerCase().includes(q) || c.fullName.toLowerCase().includes(q) || c.mobile.toLowerCase().includes(q) || (c.village || "").toLowerCase().includes(q);
-    }).slice(0, 25).map((c) => {
+      const guardian = resolveGuardianNameFromCustomer(c).toLowerCase();
+      const villageWard = resolveVillageWardFromCustomer(c).toLowerCase();
+      const blockMun = resolveBlockMunicipalityFromCustomer(c).toLowerCase();
+      return c.customerId.toLowerCase().includes(q) || c.fullName.toLowerCase().includes(q) || guardian.includes(q) || c.mobile.toLowerCase().includes(q) || (c.whatsapp || "").toLowerCase().includes(q) || villageWard.includes(q) || blockMun.includes(q) || (c.district || "").toLowerCase().includes(q) || (c.pinCode || "").toLowerCase().includes(q) || (c.presentAddress || "").toLowerCase().includes(q);
+    }).sort(
+      (a, b) => String(b.updatedAt || b.createdAt || "").localeCompare(
+        String(a.updatedAt || a.createdAt || "")
+      )
+    ).slice(0, 50).map((c) => {
       const smsConsent = Boolean(
         c.consents?.find((cn) => cn.category === "SMS_CONSENT")?.granted
       );
       const whatsappConsent = Boolean(
         c.consents?.find((cn) => cn.category === "WHATSAPP_CONSENT")?.granted
       );
+      const mobile10 = String(c.mobile || c.whatsapp || "").replace(/\D/g, "").slice(-10);
       const duplicateCases = findDuplicateCases({
         customerId: c.customerId,
-        mobile: c.mobile
+        mobile: mobile10
       });
       return {
         customerId: c.customerId,
         customerDocId: c.customerId,
         // Firestore doc ID in erp_customers / customers
         fullName: c.fullName,
-        guardianName: c.fatherOrHusbandName || "",
-        mobile: String(c.mobile || "").replace(/\D/g, "").slice(-10),
-        village: c.village || "",
+        guardianName: resolveGuardianNameFromCustomer(c),
+        mobile: mobile10,
+        village: resolveVillageWardFromCustomer(c),
         blockMunicipality: resolveBlockMunicipalityFromCustomer(c),
-        district: c.district || "",
-        pinCode: c.pinCode || "",
-        aadhaarLast4: c.aadhaarLast4 || "",
+        district: sanitizeText(String(c.district || "")).trim(),
+        pinCode: String(c.pinCode || "").replace(/\D/g, "").slice(0, 6),
+        aadhaarLast4: resolveCustomerAadhaarLast4(c),
         smsConsent,
         whatsappConsent,
         updatedAt: c.updatedAt,
@@ -96911,10 +97083,10 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       String(body.beneficiaryName || linkedCustomer?.fullName || "")
     ).trim();
     const guardianName = sanitizeText(
-      String(body.guardianName ?? linkedCustomer?.fatherOrHusbandName ?? "")
+      String(body.guardianName ?? resolveGuardianNameFromCustomer(linkedCustomer))
     ).trim();
     const mobileRaw = sanitizeText(
-      String(body.mobile || linkedCustomer?.mobile || "")
+      String(body.mobile || linkedCustomer?.mobile || linkedCustomer?.whatsapp || "")
     ).replace(/\D/g, "");
     const rationCardNumber = sanitizeText(String(body.rationCardNumber || "")).toUpperCase().replace(/[^A-Z0-9/-]/g, "").trim();
     const pinCode = sanitizeText(String(body.pinCode ?? linkedCustomer?.pinCode ?? "")).replace(/\D/g, "").slice(0, 6);
@@ -97043,12 +97215,12 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
               customerId: linkedCustomer.customerId,
               customerDocId: linkedCustomer.customerId,
               fullName: linkedCustomer.fullName,
-              fatherOrHusbandName: linkedCustomer.fatherOrHusbandName || "",
-              mobile: String(linkedCustomer.mobile || "").replace(/\D/g, "").slice(-10),
-              village: linkedCustomer.village || "",
+              fatherOrHusbandName: resolveGuardianNameFromCustomer(linkedCustomer),
+              mobile: String(linkedCustomer.mobile || linkedCustomer.whatsapp || "").replace(/\D/g, "").slice(-10),
+              village: resolveVillageWardFromCustomer(linkedCustomer),
               blockMunicipality: resolveBlockMunicipalityFromCustomer(linkedCustomer),
-              district: linkedCustomer.district || "",
-              pinCode: linkedCustomer.pinCode || "",
+              district: sanitizeText(String(linkedCustomer.district || "")).trim(),
+              pinCode: String(linkedCustomer.pinCode || "").replace(/\D/g, "").slice(0, 6),
               smsConsent: Boolean(
                 linkedCustomer.consents?.find((cn) => cn.category === "SMS_CONSENT")?.granted
               ),
@@ -97103,7 +97275,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
               aadhaarLast4: extractAadhaarLast4(body),
               familyMembersCount: Math.max(1, Math.min(30, Number(body.familyMembersCount || 1) || 1)),
               headOfFamilyAge: body.headOfFamilyAge ? Math.max(1, Math.min(120, Number(body.headOfFamilyAge) || 60)) : void 0,
-              village: sanitizeText(String(body.village ?? linkedCustomer?.village ?? "")).slice(0, 120),
+              village: sanitizeText(String(body.village ?? resolveVillageWardFromCustomer(linkedCustomer))).slice(0, 120),
               blockMunicipality: sanitizeText(
                 String(body.blockMunicipality ?? resolveBlockMunicipalityFromCustomer(linkedCustomer))
               ).slice(0, 120),
@@ -97177,13 +97349,15 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
                 const memSeq = annapurnaStore.getFyCounter(fy);
                 const fsSeq = Number(fyCounters[fy] || 0);
                 const nextSeq = Math.max(memSeq, fsSeq) + 1;
+                const nextCaseCounter = Math.max(Number(seqData.caseCounter || 0) + 1, nextSeq);
                 const allocatedId = `ANN-${fy}-${String(nextSeq).padStart(6, "0")}`;
                 fyCounters[fy] = nextSeq;
                 caseId = allocatedId;
                 annapurnaStore.seedFyCounter(fy, nextSeq);
+                annapurnaStore.syncCaseCounter(nextCaseCounter);
                 record = buildRecordWithCaseId(allocatedId);
                 tx.set(seqRef, {
-                  caseCounter: Math.max(Number(seqData.caseCounter || 0) + 1, nextSeq),
+                  caseCounter: nextCaseCounter,
                   fyCounters,
                   updatedAt: now
                 });
@@ -97277,6 +97451,8 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     }
     const prevSnapshot = structuredClone(target);
     const now = (/* @__PURE__ */ new Date()).toISOString();
+    const nextGuardian = resolveGuardianNameFromCustomer(live);
+    const nextVillage = resolveVillageWardFromCustomer(live);
     const nextBlock = resolveBlockMunicipalityFromCustomer(live);
     const prevFields = {
       beneficiaryName: target.beneficiaryName,
@@ -97288,9 +97464,9 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       pinCode: target.pinCode
     };
     target.beneficiaryName = live.fullName;
-    if (live.fatherOrHusbandName) target.guardianName = live.fatherOrHusbandName;
-    target.mobile = String(live.mobile || "").replace(/\D/g, "").slice(-10) || target.mobile;
-    target.village = live.village || target.village;
+    if (nextGuardian) target.guardianName = nextGuardian;
+    target.mobile = String(live.mobile || live.whatsapp || "").replace(/\D/g, "").slice(-10) || target.mobile;
+    target.village = nextVillage || target.village;
     target.blockMunicipality = nextBlock || target.blockMunicipality;
     target.district = live.district || target.district;
     target.pinCode = live.pinCode || target.pinCode;
@@ -97298,9 +97474,9 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       customerId: live.customerId,
       customerDocId: live.customerId,
       fullName: live.fullName,
-      fatherOrHusbandName: live.fatherOrHusbandName || "",
-      mobile: String(live.mobile || "").replace(/\D/g, "").slice(-10),
-      village: live.village || "",
+      fatherOrHusbandName: nextGuardian,
+      mobile: String(live.mobile || live.whatsapp || "").replace(/\D/g, "").slice(-10),
+      village: nextVillage,
       blockMunicipality: nextBlock,
       district: live.district || "",
       pinCode: live.pinCode || "",

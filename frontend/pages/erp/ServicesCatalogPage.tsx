@@ -72,6 +72,7 @@ import { API_SYNC_TOPICS, emitApiSyncTopic } from '../../services/realtimeApiSyn
 interface ServicesCatalogPageProps {
   currentUser: UserProfile;
   onStartApplicationForService: (serviceId: string) => void;
+  onOpenAnnapurnaCases?: (options?: { openNewCase?: boolean }) => void;
   onShowToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
@@ -184,6 +185,7 @@ const slugifyKey = (val: string, fallback: string): string => {
 export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
   currentUser,
   onStartApplicationForService,
+  onOpenAnnapurnaCases,
   onShowToast,
 }) => {
   // Backend RBAC: ADMIN owns master service/category/subcategory configuration; MANAGER can view & sync baseline
@@ -2562,6 +2564,18 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
                       </Button>
                     </>
                   )}
+                  {onOpenAnnapurnaCases &&
+                    /annapurna|ration\s*card|khadya\s*sathi/i.test(
+                      `${selectedService.name} ${selectedService.subcategoryName || ''}`
+                    ) && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => onOpenAnnapurnaCases({ openNewCase: true })}
+                      >
+                        New Annapurna Case
+                      </Button>
+                    )}
                   <Button
                     size="sm"
                     variant="primary"

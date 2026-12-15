@@ -1006,11 +1006,11 @@ test('Parts 1-6: Final Sidebar Structure, Continuous Service Serial Numbers, Ful
   const opsItems = SIDEBAR_NAV_ITEMS.filter((item) => item.group === 'Operations');
   assert.deepEqual(
     opsItems.map((i) => i.id),
-    ['customers', 'services', 'applications', 'appointments', 'feedback']
+    ['customers', 'services', 'applications', 'appointments', 'annapurna-yojana', 'feedback']
   );
   assert.deepEqual(
     opsItems.map((i) => i.label),
-    ['Customers', 'Services', 'Applications', 'Appointments', 'Customer Feedback']
+    ['Customers', 'Services', 'Applications', 'Appointments', 'Annapurna Yojana Cases', 'Customer Feedback']
   );
   assert.equal(
     SIDEBAR_NAV_ITEMS.some((i) => (i.group as string) === 'CSC Digital Center'),

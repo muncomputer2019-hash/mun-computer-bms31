@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
+  ClipboardCheck,
   Copy,
   CreditCard,
   Edit3,
@@ -57,6 +58,7 @@ interface CscServicesAndRatesPageProps {
   selectedCategoryId?: string;
   onSelectCategoryId?: (categoryId: string) => void;
   onNavigate?: (page: PageKey) => void;
+  onOpenAnnapurnaCases?: (options?: { openNewCase?: boolean }) => void;
   onStartOrderForService?: (serviceId: string) => void;
   onShowToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
@@ -65,8 +67,15 @@ function getWorkflowLinkForService(svc: CscService): {
   page: PageKey;
   label: string;
   Icon: React.ComponentType<{ className?: string }>;
+  openNewCase?: boolean;
 } | null {
   const lowerName = svc.name.toLowerCase();
+  if (lowerName.includes('annapurna')) {
+    return { page: 'annapurna-yojana', label: 'New Annapurna Case', Icon: ClipboardCheck, openNewCase: true };
+  }
+  if (lowerName.includes('khadya sathi') || lowerName.includes('ration card')) {
+    return { page: 'annapurna-yojana', label: 'Annapurna Cases', Icon: ClipboardCheck, openNewCase: true };
+  }
   if (svc.moduleTag === 'PVC' || svc.categoryId === 'CAT-09') {
     return { page: 'csc-pvc', label: 'PVC Desk', Icon: CreditCard };
   }
@@ -114,6 +123,7 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
   selectedCategoryId,
   onSelectCategoryId,
   onNavigate,
+  onOpenAnnapurnaCases,
   onStartOrderForService,
   onShowToast,
 }) => {
@@ -1265,13 +1275,19 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
                             )}
                             {(() => {
                               const wf = getWorkflowLinkForService(svc);
-                              if (!wf || !onNavigate) return null;
+                              if (!wf || (!onNavigate && !onOpenAnnapurnaCases)) return null;
                               const WfIcon = wf.Icon;
                               return (
                                 <Button
                                   variant="outline"
                                   size="sm"
-                                  onClick={() => onNavigate(wf.page)}
+                                  onClick={() => {
+                                    if (wf.page === 'annapurna-yojana' && onOpenAnnapurnaCases) {
+                                      onOpenAnnapurnaCases({ openNewCase: wf.openNewCase });
+                                      return;
+                                    }
+                                    onNavigate?.(wf.page);
+                                  }}
                                   icon={<WfIcon className="h-3 w-3" />}
                                 >
                                   {wf.label}

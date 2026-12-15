@@ -91,7 +91,7 @@ export const SIDEBAR_NAV_ITEMS: NavItemConfig[] = [
   {
     id: 'annapurna-yojana',
     label: 'Annapurna Yojana Cases',
-    group: 'Citizen Portal',
+    group: 'Operations',
     description: 'Beneficiary ration card case registration, KYC checklist, workflow approvals & DBT/voucher tranche disbursement.',
     phaseStatus: 'Phase 09 Active',
     mysqlTables: ['annapurna_cases', 'annapurna_tranches'],

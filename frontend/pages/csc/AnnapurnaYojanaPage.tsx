@@ -45,6 +45,8 @@ import { formatDateIST, formatINR, getCurrentFyLabelIST } from '../../services/f
 
 interface AnnapurnaYojanaPageProps {
   currentUser: UserProfile;
+  autoOpenCreate?: boolean;
+  onConsumeAutoOpenCreate?: () => void;
   onShowToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
@@ -64,6 +66,8 @@ function formatTime12hIST(iso?: string | null): string {
 
 export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
   currentUser,
+  autoOpenCreate = false,
+  onConsumeAutoOpenCreate,
   onShowToast,
 }) => {
   const cloudSync = useCloudSync();
@@ -249,21 +253,21 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
 
   const handleSelectCustomer = (c: AnnapurnaCustomerSearchItem) => {
     setSelectedCustomer(c);
-    setBeneficiaryName(c.fullName);
-    setGuardianName(c.guardianName);
-    setMobile(c.mobile);
-    setVillage(c.village);
-    setBlockMunicipality(c.blockMunicipality);
-    setDistrict(c.district);
-    setPinCode(c.pinCode);
-    setAadhaarLast4(c.aadhaarLast4 || '');
+    setBeneficiaryName(c.fullName || '');
+    setGuardianName(c.guardianName || '');
+    setMobile(c.mobile || '');
+    setVillage(c.village || '');
+    setBlockMunicipality(c.blockMunicipality || '');
+    setDistrict(c.district || '');
+    setPinCode(c.pinCode || '');
+    setAadhaarLast4(String(c.aadhaarLast4 || '').replace(/\D/g, '').slice(-4));
     setSmsConsentGranted(Boolean(c.smsConsent));
     setWhatsappConsentGranted(Boolean(c.whatsappConsent));
     setDuplicateOverride(false);
     setDuplicateOverrideReason('');
   };
 
-  const resetCreateForm = () => {
+  const resetCreateForm = useCallback(() => {
     setSelectedCustomer(null);
     setCustomerQuery('');
     setBeneficiaryName('');
@@ -294,12 +298,20 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
     setDupCheck(null);
     setDuplicateOverride(false);
     setDuplicateOverrideReason('');
-  };
+  }, [settings.defaultGovtFee, settings.defaultServiceCharge]);
 
-  const handleOpenCreate = () => {
+  const handleOpenCreate = useCallback(() => {
     resetCreateForm();
     setCreateOpen(true);
-  };
+  }, [resetCreateForm]);
+
+  useEffect(() => {
+    if (!autoOpenCreate || loading) return;
+    if (canCreateCase) {
+      handleOpenCreate();
+    }
+    onConsumeAutoOpenCreate?.();
+  }, [autoOpenCreate, canCreateCase, handleOpenCreate, loading, onConsumeAutoOpenCreate]);
 
   const handleCreateCase = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -850,26 +862,83 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
         <form onSubmit={handleCreateCase} className="space-y-4 text-xs">
           {/* Step 1: Existing Customer Search */}
           <div className="p-3.5 rounded-md bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="font-semibold text-neutral-950 dark:text-white flex items-center gap-1.5">
                 <UserCheck className="h-4 w-4 text-blue-700" />
-                <span>1. Existing Customer Search (Customer ID / Name / Mobile) *</span>
+                <span>1. Select Existing Customer from Register (Auto-Fills Beneficiary Details) *</span>
               </label>
               {selectedCustomer && (
-                <span className="font-mono text-emerald-700 dark:text-emerald-400 font-semibold flex items-center gap-1">
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  Linked: {selectedCustomer.customerId}
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-emerald-700 dark:text-emerald-400 font-semibold flex items-center gap-1">
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    Linked: {selectedCustomer.customerId}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCustomer(null)}
+                    className="text-[11px] px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
               )}
             </div>
-            <div className="relative">
-              <Search className="h-3.5 w-3.5 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                value={customerQuery}
-                onChange={(e) => setCustomerQuery(e.target.value)}
-                placeholder="Type Customer ID (e.g. CUS-...), Name, or 10-digit Mobile..."
-                className="w-full h-9 pl-9 pr-3 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              />
+            {selectedCustomer && (
+              <div className="px-2.5 py-1.5 rounded bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-[11px] text-emerald-900 dark:text-emerald-200">
+                <span className="font-mono font-semibold">{selectedCustomer.customerId}</span> ·{' '}
+                <span className="font-semibold">{selectedCustomer.fullName}</span>
+                {selectedCustomer.guardianName ? ` (C/O ${selectedCustomer.guardianName})` : ''} ·{' '}
+                <span className="font-mono">{selectedCustomer.mobile}</span>
+                {[
+                  selectedCustomer.village,
+                  selectedCustomer.blockMunicipality,
+                  selectedCustomer.district,
+                  selectedCustomer.pinCode,
+                ]
+                  .filter(Boolean)
+                  .join(', ')
+                  ? ` · ${[
+                      selectedCustomer.village,
+                      selectedCustomer.blockMunicipality,
+                      selectedCustomer.district,
+                      selectedCustomer.pinCode,
+                    ]
+                      .filter(Boolean)
+                      .join(', ')}`
+                  : ''}
+              </div>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div className="relative">
+                <Search className="h-3.5 w-3.5 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  value={customerQuery}
+                  onChange={(e) => setCustomerQuery(e.target.value)}
+                  placeholder="Search by Customer ID / Name / Mobile Number / Village..."
+                  className="w-full h-9 pl-9 pr-3 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+              <select
+                aria-label="Select Customer from Register"
+                value={selectedCustomer?.customerId || ''}
+                onChange={(e) => {
+                  const found = customerResults.find((c) => c.customerId === e.target.value);
+                  if (found) handleSelectCustomer(found);
+                }}
+                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              >
+                <option value="">
+                  {searchingCustomers
+                    ? 'Loading Customers register...'
+                    : `Select Customer (${customerResults.length} loaded)...`}
+                </option>
+                {customerResults.map((cust) => (
+                  <option key={cust.customerId} value={cust.customerId}>
+                    {cust.customerId} · {cust.fullName} ({cust.mobile})
+                    {cust.village ? ` · ${cust.village}` : ''}
+                  </option>
+                ))}
+              </select>
             </div>
             {searchingCustomers ? (
               <div className="text-neutral-500">Searching ERP customers...</div>
@@ -877,6 +946,14 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
               <div className="max-h-32 overflow-y-auto divide-y divide-neutral-200 dark:divide-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded bg-white dark:bg-neutral-900">
                 {customerResults.map((cust) => {
                   const chosen = selectedCustomer?.customerId === cust.customerId;
+                  const addressLine = [
+                    cust.village,
+                    cust.blockMunicipality,
+                    cust.district,
+                    cust.pinCode,
+                  ]
+                    .filter(Boolean)
+                    .join(', ');
                   return (
                     <button
                       key={cust.customerId}
@@ -890,10 +967,11 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                     >
                       <span>
                         <span className="font-mono font-semibold">{cust.customerId}</span> ·{' '}
-                        <span className="font-semibold">{cust.fullName}</span> ({cust.mobile})
+                        <span className="font-semibold">{cust.fullName}</span>
+                        {cust.guardianName ? ` (C/O ${cust.guardianName})` : ''} ({cust.mobile})
                       </span>
                       <span className="text-[11px] text-neutral-500">
-                        {cust.village}, {cust.blockMunicipality}
+                        {addressLine || 'Address not set'}
                       </span>
                     </button>
                   );
@@ -914,11 +992,17 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                 <span>Duplicate Open Case Warning ({dupCheck.matches.length} match)</span>
               </div>
               <div className="space-y-1 text-[11px]">
-                {dupCheck.matches.map((m) => (
-                  <div key={m.caseId} className="font-mono">
-                    {m.caseId} — {m.beneficiaryName} [{m.status}] · Matched: {m.matchedBy.join(', ')}
-                  </div>
-                ))}
+                {dupCheck.matches.map((m) => {
+                  const reasons =
+                    m.matchedBy ||
+                    (m as unknown as { matchReasons?: string[] }).matchReasons ||
+                    [];
+                  return (
+                    <div key={m.caseId} className="font-mono">
+                      {m.caseId} — {m.beneficiaryName} [{m.status}] · Matched: {reasons.join(', ')}
+                    </div>
+                  );
+                })}
               </div>
               {dupCheck.canOverride ? (
                 <div className="pt-1 space-y-1.5">
@@ -1129,7 +1213,14 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
               </select>
             </div>
             <div>
-              <label className="block font-medium mb-1">Aadhaar Last 4 Digits (Optional, Masked Only)</label>
+              <label className="block font-medium mb-1">
+                Aadhaar Last 4 Digits (Optional, Masked Only)
+                {aadhaarLast4.length === 4 && (
+                  <span className="ml-1.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-400">
+                    XXXX-XXXX-{aadhaarLast4}
+                  </span>
+                )}
+              </label>
               <input
                 maxLength={4}
                 value={aadhaarLast4}

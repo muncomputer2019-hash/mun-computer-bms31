@@ -180,7 +180,7 @@ test('Annapurna Case Management E2E: Customer link & sync prompt, Financial/Rati
     assert.ok(customer, 'ERP store should contain the created customer');
     const initialCustomerCount = env.erpStore.customers.length;
 
-    // 1. Search Existing Customer
+    // 1. Search Existing Customer (Name, Guardian, Mobile, Address fields for auto-fill)
     const searchRes = await apiJson(
       baseUrl,
       'GET',
@@ -189,7 +189,15 @@ test('Annapurna Case Management E2E: Customer link & sync prompt, Financial/Rati
       staff.cookies
     );
     assert.equal(searchRes.status, 200);
-    assert.equal(searchRes.body.data[0].customerId, customer.customerId);
+    const searchItem = searchRes.body.data[0];
+    assert.equal(searchItem.customerId, customer.customerId);
+    assert.equal(searchItem.fullName, 'Ramesh Mondal');
+    assert.equal(searchItem.guardianName, 'Haripada Mondal');
+    assert.equal(searchItem.mobile, '9830011223');
+    assert.equal(searchItem.village, 'Mamudpur');
+    assert.equal(searchItem.blockMunicipality, 'Domkal');
+    assert.equal(searchItem.district, 'Murshidabad');
+    assert.equal(searchItem.pinCode, '742406');
 
     // 2. Negative Fee Rejected & Zero Hardcoded Defaults
     const negFeeRes = await apiJson(

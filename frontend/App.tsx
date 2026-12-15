@@ -461,6 +461,7 @@ export function MunComputerApp() {
   const [quickReportKey, setQuickReportKey] = useState<string | null>(null);
   const [cscLaunchServiceId, setCscLaunchServiceId] = useState<string | null>(null);
   const [cscSelectedCategoryId, setCscSelectedCategoryId] = useState<string>('ALL');
+  const [annapurnaAutoOpenCreate, setAnnapurnaAutoOpenCreate] = useState(false);
 
   // Modals & Notifications
   const [quickCreateOpen, setQuickCreateOpen] = useState(false);
@@ -2057,6 +2058,10 @@ export function MunComputerApp() {
               });
               setActivePage('applications');
             }}
+            onOpenAnnapurnaCases={(opts) => {
+              setAnnapurnaAutoOpenCreate(Boolean(opts?.openNewCase));
+              handleNavigate('annapurna-yojana');
+            }}
             onShowToast={showToast}
           />
         );
@@ -2323,6 +2328,10 @@ export function MunComputerApp() {
             selectedCategoryId={cscSelectedCategoryId}
             onSelectCategoryId={setCscSelectedCategoryId}
             onNavigate={handleNavigate}
+            onOpenAnnapurnaCases={(opts) => {
+              setAnnapurnaAutoOpenCreate(Boolean(opts?.openNewCase));
+              handleNavigate('annapurna-yojana');
+            }}
             onStartOrderForService={(serviceId) => {
               setCscLaunchServiceId(serviceId);
               setActivePage('csc-orders');
@@ -2351,14 +2360,24 @@ export function MunComputerApp() {
               setCscLaunchServiceId(serviceId);
               setActivePage('csc-orders');
             }}
-            onOpenAnnapurnaCases={() => setActivePage('annapurna-yojana')}
+            onOpenAnnapurnaCases={(opts) => {
+              setAnnapurnaAutoOpenCreate(Boolean(opts?.openNewCase));
+              handleNavigate('annapurna-yojana');
+            }}
             onShowToast={showToast}
           />
         );
       case 'csc-operators':
         return <OperatorControlPage currentUser={user} onShowToast={showToast} />;
       case 'annapurna-yojana':
-        return <AnnapurnaYojanaPage currentUser={user} onShowToast={showToast} />;
+        return (
+          <AnnapurnaYojanaPage
+            currentUser={user}
+            autoOpenCreate={annapurnaAutoOpenCreate}
+            onConsumeAutoOpenCreate={() => setAnnapurnaAutoOpenCreate(false)}
+            onShowToast={showToast}
+          />
+        );
       case 'customer-portal':
         return <CustomerPortalPage currentUser={user} onShowToast={showToast} />;
       default: {

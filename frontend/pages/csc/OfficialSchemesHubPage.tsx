@@ -24,7 +24,7 @@ import { formatINR } from '../../services/formatters';
 interface OfficialSchemesHubPageProps {
   currentUser: UserProfile;
   onStartOrderForService?: (serviceId: string) => void;
-  onOpenAnnapurnaCases?: () => void;
+  onOpenAnnapurnaCases?: (options?: { openNewCase?: boolean }) => void;
   onShowToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
@@ -139,9 +139,14 @@ export const OfficialSchemesHubPage: React.FC<OfficialSchemesHubPageProps> = ({
               Register ration card cases, verify KYC checklists, approve workflows, and disburse DBT/voucher tranches.
             </p>
           </div>
-          <Button variant="primary" size="sm" onClick={onOpenAnnapurnaCases}>
-            Open Annapurna Cases
-          </Button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <Button variant="outline" size="sm" onClick={() => onOpenAnnapurnaCases()}>
+              Open Annapurna Cases
+            </Button>
+            <Button variant="primary" size="sm" onClick={() => onOpenAnnapurnaCases({ openNewCase: true })}>
+              New Annapurna Case
+            </Button>
+          </div>
         </div>
       )}
 
