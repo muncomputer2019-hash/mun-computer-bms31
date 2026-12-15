@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { SecurityStore } from './securityStore.js';
 import { Phase03Store } from './phase03Store.js';
 import type { ErpStore } from './erpStore.js';
+import { reconcileUnifiedCatalog } from './unifiedCatalogSync.js';
 import { ServerUser } from './types.js';
 import { DocumentType, LanguageCode, NotificationTemplateItem } from './phase03Types.js';
 import { decryptSensitiveField, generateNumericOtp, sanitizeText, sha256 } from './crypto.js';
@@ -287,6 +288,42 @@ export function registerPhase03Routes(
         (r) => r.serviceCode.toUpperCase() === String(serviceCode).trim().toUpperCase()
       );
 
+      const syncErpAndCscFromRate = (codeUpper: string, nextCharge: number, nextCost: number) => {
+        if (!erpStore) return;
+        const matched = erpStore.services.find(
+          (s) => !s.deletedAt && s.serviceCode.toUpperCase() === codeUpper
+        );
+        if (matched) {
+          const prevGovt = Number(matched.govtFee ?? 0);
+          const prevAdd = Number(matched.additionalCharges ?? 0);
+          const nextServiceCharge = Math.max(0, Math.round((nextCharge - prevGovt - prevAdd) * 100) / 100);
+          matched.serviceCharge = nextServiceCharge;
+          matched.serviceCost = nextCost;
+          matched.totalCustomerCharge = nextCharge;
+          matched.customerCharge = nextCharge;
+          matched.profitAmount = Math.round((nextCharge - prevGovt - nextCost) * 100) / 100;
+          matched.updatedBy = actor.userId;
+          matched.updatedAt = now;
+        }
+        const bundle = req.app?.locals?.storeBundle as
+          | { erpStore?: ErpStore; cscStore?: import('./cscStore.js').CscStore; phase03Store?: Phase03Store }
+          | undefined;
+        if (bundle?.erpStore && bundle?.cscStore) {
+          reconcileUnifiedCatalog(
+            { erpStore: bundle.erpStore, cscStore: bundle.cscStore, phase03Store: bundle.phase03Store ?? p3 },
+            { preferredSource: 'erp' }
+          );
+        }
+        const emitFn = req.app?.locals?.emitServerEvent as
+          | ((topic: string, payload?: Record<string, unknown>) => void)
+          | undefined;
+        if (emitFn) {
+          ['mun:services-changed', 'mun:csc-changed', 'mun:service-rates-changed', 'mun:appointments-changed'].forEach(
+            (topic) => emitFn(topic, { source: 'phase03_service_rates', serviceCode: codeUpper })
+          );
+        }
+      };
+
       if (existing) {
         const nextVer = existing.currentVersion + 1;
         const oldCharge = existing.customerCharge;
@@ -317,6 +354,7 @@ export function registerPhase03Routes(
           changedBy: actor.userId,
           approvedBy: actor.userId,
         });
+        syncErpAndCscFromRate(existing.serviceCode.toUpperCase(), charge, cost);
         return apiOk(res, existing, `Updated ${existing.serviceCode} to v${nextVer}.`);
       }
 
@@ -347,6 +385,7 @@ export function registerPhase03Routes(
         ],
       };
       p3.serviceRates.unshift(newRate);
+      syncErpAndCscFromRate(newRate.serviceCode.toUpperCase(), charge, cost);
       return apiOk(res, newRate, `Created service rate ${newRate.serviceCode}.`, 201);
     }
   );

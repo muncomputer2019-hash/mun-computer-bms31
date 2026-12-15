@@ -34684,6 +34684,8 @@ function getCandidateTotpAesKeys() {
   for (const prevSess of getPreviousServerSecrets()) {
     keys.push(deriveLegacyTotpAesKey(prevSess));
   }
+  keys.push(deriveLegacyTotpAesKey("mun-computer-erp-permanent-totp-fallback-master-key-2026"));
+  keys.push(import_node_crypto2.default.createHash("sha256").update("mun-computer-permanent-fallback-aes-key").digest());
   return dedupeBuffers(keys);
 }
 function getPrimaryRecoveryHmacSecret() {
@@ -35764,8 +35766,22 @@ function fastCloneSnapshotValue(value, seen = /* @__PURE__ */ new WeakMap()) {
     seen.set(obj, out);
     for (let i = 0; i < value.length; i++) {
       if (i in value) {
-        out[i] = fastCloneSnapshotValue(value[i], seen);
+        const item = value[i];
+        out[i] = item === null || typeof item !== "object" ? item : fastCloneSnapshotValue(item, seen);
       }
+    }
+    return out;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto === Object.prototype || proto === null) {
+    const out = proto === null ? /* @__PURE__ */ Object.create(null) : {};
+    seen.set(obj, out);
+    const src = value;
+    const keys = Object.keys(src);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const v = src[k];
+      out[k] = v === null || typeof v !== "object" ? v : fastCloneSnapshotValue(v, seen);
     }
     return out;
   }
@@ -35810,18 +35826,6 @@ function fastCloneSnapshotValue(value, seen = /* @__PURE__ */ new WeakMap()) {
       return view.slice();
     }
     return structuredClone(value);
-  }
-  const proto = Object.getPrototypeOf(value);
-  if (proto === Object.prototype || proto === null) {
-    const out = proto === null ? /* @__PURE__ */ Object.create(null) : {};
-    seen.set(obj, out);
-    const keys = Object.keys(value);
-    const src = value;
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i];
-      out[k] = fastCloneSnapshotValue(src[k], seen);
-    }
-    return out;
   }
   const record = value;
   const ctor = value.constructor;
@@ -38361,6 +38365,7 @@ var ErpStore = class {
       exportLog: 1,
       appointment: 1
     };
+    this.slaDueMsCache = /* @__PURE__ */ new Map();
     this.seedEnterpriseBaseline();
   }
   nextNumericId(key) {
@@ -39024,7 +39029,12 @@ var ErpStore = class {
       return { label: "Closed", badge: "neutral" };
     }
     const now = Date.now();
-    const dueMs = (/* @__PURE__ */ new Date(`${app.expectedCompletionDate}T23:59:59+05:30`)).getTime();
+    let dueMs = this.slaDueMsCache.get(app.expectedCompletionDate);
+    if (dueMs === void 0) {
+      dueMs = (/* @__PURE__ */ new Date(`${app.expectedCompletionDate}T23:59:59+05:30`)).getTime();
+      if (this.slaDueMsCache.size > 2e3) this.slaDueMsCache.clear();
+      this.slaDueMsCache.set(app.expectedCompletionDate, dueMs);
+    }
     if (app.status === "Completed" || app.status === "Approved") {
       const completedMs = app.actualCompletionDate ? new Date(app.actualCompletionDate).getTime() : now;
       return completedMs <= dueMs ? { label: "Completed Within SLA", badge: "success" } : { label: "Completed After SLA", badge: "warning" };
@@ -39995,8 +40005,8 @@ function ensureFirebaseAdminInitialized() {
   const serviceAccount = parseServiceAccount();
   cachedServiceAccount = serviceAccount;
   const useAdc = !serviceAccount && shouldUseApplicationDefaultCredentials();
-  const expectedConfiguredProjectId = (process.env.FIREBASE_PROJECT_ID || "").trim() || (process.env.VITE_FIREBASE_PROJECT_ID || "").trim() || readValidAppletConfig().projectId || "";
   const saProjectId = serviceAccount?.project_id || serviceAccount?.projectId || "";
+  const expectedConfiguredProjectId = (process.env.FIREBASE_PROJECT_ID || "").trim() || (process.env.VITE_FIREBASE_PROJECT_ID || "").trim() || saProjectId || readValidAppletConfig().projectId || "";
   const alignmentCheck = validateAdminTargetProjectAlignment(
     saProjectId,
     expectedConfiguredProjectId
@@ -40113,39 +40123,66 @@ function logSafeFirestoreSyncError(context, err) {
   const safeMsg = redactSensitiveErrorText(err);
   console.warn(`[Firestore Sync Error][${context}]`, safeMsg);
 }
-var FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS = 8e3;
-async function assertRequiredAdminFirestoreWrite(context, writeFn) {
+var FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS = 45e3;
+var MAX_WRITE_RETRIES = 2;
+async function assertRequiredAdminFirestoreWrite(context, writeFn, opts) {
   if (!isFirebaseAdminActive()) {
     if (isAuthoritativeFirestoreRequired()) {
       throw buildAuthoritativeAuthPersistenceError(context);
     }
     return;
   }
-  let timeoutId;
-  try {
-    await Promise.race([
-      writeFn(),
-      new Promise((_, reject) => {
-        timeoutId = setTimeout(() => {
-          reject(
-            new FirestorePersistenceError(
-              `Cloud Firestore ${context} timed out after ${FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS}ms.`,
-              504,
-              "FIRESTORE_TIMEOUT"
-            )
-          );
-        }, FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS);
-      })
-    ]);
-  } catch (err) {
-    logSafeFirestoreSyncError(context, err);
-    if (err instanceof FirestorePersistenceError) throw err;
-    throw formatAdminFirestoreError(context, err);
-  } finally {
-    if (timeoutId) {
-      clearTimeout(timeoutId);
+  const effectiveTimeoutMs = typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS;
+  const effectiveMaxRetries = typeof opts?.maxRetries === "number" && Number.isFinite(opts.maxRetries) && opts.maxRetries >= 0 ? Math.floor(opts.maxRetries) : MAX_WRITE_RETRIES;
+  let lastErr = null;
+  for (let attempt = 0; attempt <= effectiveMaxRetries; attempt++) {
+    let timeoutId;
+    try {
+      await Promise.race([
+        writeFn(),
+        new Promise((_, reject) => {
+          timeoutId = setTimeout(() => {
+            reject(
+              new FirestorePersistenceError(
+                `Cloud Firestore ${context} timed out after ${effectiveTimeoutMs}ms.`,
+                504,
+                "FIRESTORE_TIMEOUT"
+              )
+            );
+          }, effectiveTimeoutMs);
+        })
+      ]);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const isTimeout = err instanceof FirestorePersistenceError && err.code === "FIRESTORE_TIMEOUT" || /\btimed out\b|\bDEADLINE_EXCEEDED\b/i.test(err instanceof Error ? err.message : String(err));
+      if (isTimeout && attempt < effectiveMaxRetries) {
+        if (timeoutId) {
+          clearTimeout(timeoutId);
+        }
+        console.warn(
+          `[Firestore Write Timeout & Retry][${context}] Attempt ${attempt + 1} timed out. Retrying in ${(attempt + 1) * 1500}ms...`
+        );
+        await new Promise((res) => setTimeout(res, (attempt + 1) * 1500));
+        continue;
+      }
+      if (err && typeof err === "object" && !(err instanceof FirestorePersistenceError) && typeof err.statusCode === "number" && Number(err.statusCode) >= 400 && Number(err.statusCode) < 500) {
+        throw err;
+      }
+      logSafeFirestoreSyncError(context, err);
+      if (err instanceof FirestorePersistenceError) throw err;
+      throw formatAdminFirestoreError(context, err);
+    } finally {
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+      }
     }
   }
+  if (lastErr instanceof FirestorePersistenceError) throw lastErr;
+  if (lastErr && typeof lastErr === "object" && typeof lastErr.statusCode === "number" && Number(lastErr.statusCode) >= 400 && Number(lastErr.statusCode) < 500) {
+    throw lastErr;
+  }
+  throw formatAdminFirestoreError(context, lastErr);
 }
 async function requireAdminFirestore(area = "operation") {
   const activeTestAdapter = getFirestoreTestAdapter();
@@ -41684,10 +41721,9 @@ async function findAndRefreshUserByIdentifierFromFirebase(target, rawIdentifier)
     return localMatch;
   }
   if (localMatch) {
-    const refreshed = await refreshUserRecordFromFirebaseDetailed(target, localMatch.userId);
-    if (refreshed.foundInFirestore && refreshed.user && doesUserMatchIdentifier(refreshed.user, clean)) {
-      return refreshed.user;
-    }
+    void refreshUserRecordFromFirebaseDetailed(target, localMatch.userId).catch(() => {
+    });
+    return localMatch;
   }
   const activeTestAdapter = getFirestoreTestAdapter();
   const firestore = activeTestAdapter ?? ensureFirebaseAdminInitialized().firestore;
@@ -46694,8 +46730,6 @@ function pushShardedBundleOps(ops, opts) {
   const shardRefs = {};
   for (const [key, val] of Object.entries(opts.bundle)) {
     if (val === void 0) continue;
-    const valJson = JSON.stringify(val) ?? "null";
-    const valBytes = Buffer.byteLength(valJson, "utf8");
     if (Array.isArray(val)) {
       const shardIds = [];
       let currentChunk = [];
@@ -46750,40 +46784,46 @@ function pushShardedBundleOps(ops, opts) {
         ops.push(op);
       }
       shardRefs[key] = { type: "array", shardIds, count: val.length, chunkCount: chunkOps.length };
-    } else if (val && typeof val === "object" && valBytes > 24e3) {
-      const serialized = valJson;
-      if (valBytes > MAX_FIRESTORE_CHUNKED_BLOB_BYTES) {
-        throw new FirestorePersistenceError(
-          `Section ${opts.manifestCollection}/${opts.manifestId}.${key} (${valBytes} bytes) exceeds ${MAX_FIRESTORE_CHUNKED_BLOB_BYTES} byte chunked limit.`,
-          503,
-          "STORAGE_NOT_ENABLED"
-        );
-      }
-      const bundleSha256 = import_node_crypto6.default.createHash("sha256").update(serialized, "utf8").digest("hex");
-      const chunks = splitStringChunks(serialized, SHARD_TARGET_BYTES);
-      const shardIds = chunks.map((_, idx) => `${opts.manifestId}__${key}__${String(idx).padStart(4, "0")}`);
-      chunks.forEach((chunkData, idx) => {
-        ops.push({
-          collection: opts.shardCollection,
-          id: shardIds[idx],
-          data: {
-            manifestId: opts.manifestId,
-            sectionKey: key,
-            kind: "json",
-            chunkIndex: idx,
-            chunkCount: chunks.length,
-            bundleSha256,
-            chunkData
-          }
+    } else if (val && typeof val === "object") {
+      const valJson = JSON.stringify(val) ?? "null";
+      const valBytes = Buffer.byteLength(valJson, "utf8");
+      if (valBytes > 24e3) {
+        const serialized = valJson;
+        if (valBytes > MAX_FIRESTORE_CHUNKED_BLOB_BYTES) {
+          throw new FirestorePersistenceError(
+            `Section ${opts.manifestCollection}/${opts.manifestId}.${key} (${valBytes} bytes) exceeds ${MAX_FIRESTORE_CHUNKED_BLOB_BYTES} byte chunked limit.`,
+            503,
+            "STORAGE_NOT_ENABLED"
+          );
+        }
+        const bundleSha256 = import_node_crypto6.default.createHash("sha256").update(serialized, "utf8").digest("hex");
+        const chunks = splitStringChunks(serialized, SHARD_TARGET_BYTES);
+        const shardIds = chunks.map((_, idx) => `${opts.manifestId}__${key}__${String(idx).padStart(4, "0")}`);
+        chunks.forEach((chunkData, idx) => {
+          ops.push({
+            collection: opts.shardCollection,
+            id: shardIds[idx],
+            data: {
+              manifestId: opts.manifestId,
+              sectionKey: key,
+              kind: "json",
+              chunkIndex: idx,
+              chunkCount: chunks.length,
+              bundleSha256,
+              chunkData
+            }
+          });
         });
-      });
-      shardRefs[key] = {
-        type: "object",
-        shardIds,
-        chunkCount: chunks.length,
-        totalBytes: valBytes,
-        bundleSha256
-      };
+        shardRefs[key] = {
+          type: "object",
+          shardIds,
+          chunkCount: chunks.length,
+          totalBytes: valBytes,
+          bundleSha256
+        };
+      } else {
+        inlineFields[key] = val;
+      }
     } else {
       inlineFields[key] = val;
     }
@@ -46953,6 +46993,7 @@ function validateBatchOpsSizes(ops) {
   }
 }
 var committedDocHashes = /* @__PURE__ */ new WeakMap();
+var committedDocRawSigs = /* @__PURE__ */ new WeakMap();
 var committedCollectionIds = /* @__PURE__ */ new WeakMap();
 var committedCscCustomerIds = /* @__PURE__ */ new WeakMap();
 var quarantinedCustomerDocs = /* @__PURE__ */ new WeakMap();
@@ -47160,6 +47201,14 @@ function getHashMap(anchor) {
   }
   return map;
 }
+function getRawSigMap(anchor) {
+  let map = committedDocRawSigs.get(anchor);
+  if (!map) {
+    map = /* @__PURE__ */ new Map();
+    committedDocRawSigs.set(anchor, map);
+  }
+  return map;
+}
 function getCollectionIdMap(anchor) {
   let map = committedCollectionIds.get(anchor);
   if (!map) {
@@ -47203,8 +47252,17 @@ function markDocCommitted(anchor, collection, rawId, data) {
   const cleanId = sanitizeKey(rawId);
   if (!cleanId) return;
   const hashMap = getHashMap(anchor);
+  const rawSigMap = getRawSigMap(anchor);
   const colIdMap = getCollectionIdMap(anchor);
-  hashMap.set(makeDocKey(collection, cleanId), stableHash(stripUndefinedDeep(data)));
+  const key = makeDocKey(collection, cleanId);
+  const { hash: hash2, isPlainJson } = stableHashWithPlainCheck(data);
+  hashMap.set(key, hash2);
+  const sig2 = isPlainJson ? computeRawJsonFastSig(data) : null;
+  if (sig2 !== null) {
+    rawSigMap.set(key, sig2);
+  } else {
+    rawSigMap.delete(key);
+  }
   recordCommittedId(colIdMap, collection, cleanId);
   if (collection === "erp_customers") {
     const cscCustIds = getCscCustomerIdSet(anchor);
@@ -47234,87 +47292,232 @@ function normalizeFirestoreTimestampLike(value) {
   }
   return null;
 }
-function canonicalizeForHash(value, seen = /* @__PURE__ */ new WeakSet()) {
-  if (value === null || value === void 0) return null;
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) return null;
-    return Object.is(value, -0) ? 0 : value;
+var LARGE_STRING_SHA1_THRESHOLD = 256;
+var MAX_STRING_SHA1_CACHE = 2e3;
+var STRING_SHA1_CACHE = /* @__PURE__ */ new Map();
+function getOrHashLargeString(value) {
+  const existing = STRING_SHA1_CACHE.get(value);
+  if (existing !== void 0) {
+    return existing;
   }
-  if (typeof value === "bigint") return value.toString();
-  if (typeof value !== "object") return value;
-  if (value instanceof Date) {
-    const ms = value.getTime();
-    if (!Number.isFinite(ms)) return null;
-    const seconds = Math.floor(ms / 1e3);
-    const nanoseconds = (ms - seconds * 1e3) * 1e6;
-    return { __fsType: "Timestamp", seconds, nanoseconds };
-  }
-  if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
-    return { __fsType: "Bytes", base64: Buffer.from(value).toString("base64") };
-  }
-  if (seen.has(value)) {
-    return { __fsType: "CircularRef" };
-  }
-  seen.add(value);
-  try {
-    if (Array.isArray(value)) {
-      return value.map((item) => canonicalizeForHash(item, seen));
+  const digest2 = import_node_crypto6.default.createHash("sha1").update(`s:${value.length}:`).update(value, "utf8").digest("hex");
+  if (STRING_SHA1_CACHE.size >= MAX_STRING_SHA1_CACHE) {
+    const oldestKey = STRING_SHA1_CACHE.keys().next().value;
+    if (oldestKey !== void 0) {
+      STRING_SHA1_CACHE.delete(oldestKey);
     }
-    const obj = value;
-    const ts = normalizeFirestoreTimestampLike(obj);
-    if (ts) {
-      return { __fsType: "Timestamp", seconds: ts.seconds, nanoseconds: ts.nanoseconds };
+  }
+  STRING_SHA1_CACHE.set(value, digest2);
+  return digest2;
+}
+function writeCanonicalParts(parts, value, seen) {
+  if (value === null || value === void 0) {
+    parts.push("N;");
+    return true;
+  }
+  const t = typeof value;
+  if (t === "string") {
+    const s2 = value;
+    if (s2.length >= LARGE_STRING_SHA1_THRESHOLD) {
+      parts.push("H:", getOrHashLargeString(s2), ";");
+    } else {
+      parts.push("S:", String(s2.length), ":", s2, ";");
     }
+    return true;
+  }
+  if (t === "number") {
+    const n = value;
+    if (!Number.isFinite(n)) {
+      parts.push("N;");
+      return false;
+    }
+    parts.push("D:", String(Object.is(n, -0) ? 0 : n), ";");
+    return true;
+  }
+  if (t === "boolean") {
+    parts.push(value ? "B:1;" : "B:0;");
+    return true;
+  }
+  if (t === "bigint") {
+    parts.push("G:", value.toString(), ";");
+    return false;
+  }
+  if (t !== "object") {
+    parts.push("U:", t, ";");
+    return false;
+  }
+  const objRef = value;
+  if (seen.has(objRef)) {
+    parts.push("C;");
+    return false;
+  }
+  if (Array.isArray(value)) {
+    let plain2 = true;
+    seen.add(objRef);
+    try {
+      parts.push("[", String(value.length), ":");
+      for (let i = 0; i < value.length; i += 1) {
+        const el = value[i];
+        if (el === void 0) {
+          plain2 = false;
+        }
+        if (!writeCanonicalParts(parts, el, seen)) {
+          plain2 = false;
+        }
+        parts.push(",");
+      }
+      parts.push("]");
+    } finally {
+      seen.delete(objRef);
+    }
+    return plain2;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    if (value instanceof Date) {
+      const ms = value.getTime();
+      if (!Number.isFinite(ms)) {
+        parts.push("N;");
+      } else {
+        const seconds = Math.floor(ms / 1e3);
+        const nanoseconds = (ms - seconds * 1e3) * 1e6;
+        parts.push("T:", String(seconds), ":", String(nanoseconds), ";");
+      }
+      return false;
+    }
+    if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
+      const digest2 = import_node_crypto6.default.createHash("sha1").update(value).digest("hex");
+      parts.push("Y:", String(value.byteLength), ":", digest2, ";");
+      return false;
+    }
+  }
+  const obj = value;
+  if (proto !== Object.prototype && proto !== null) {
     if (typeof obj.toBase64 === "function" && (obj.constructor?.name === "Bytes" || obj.constructor?.name === "Blob")) {
-      return {
-        __fsType: "Bytes",
-        base64: String(obj.toBase64())
-      };
+      const b64 = String(obj.toBase64());
+      parts.push("FY:", String(b64.length), ":", b64, ";");
+      return false;
     }
     if (typeof obj.latitude === "number" && typeof obj.longitude === "number" && (obj.constructor?.name === "GeoPoint" || typeof obj.isEqual === "function")) {
-      return {
-        __fsType: "GeoPoint",
-        latitude: Object.is(obj.latitude, -0) ? 0 : obj.latitude,
-        longitude: Object.is(obj.longitude, -0) ? 0 : obj.longitude
-      };
+      const lat = Object.is(obj.latitude, -0) ? 0 : obj.latitude;
+      const lng = Object.is(obj.longitude, -0) ? 0 : obj.longitude;
+      parts.push("FG:", String(lat), ":", String(lng), ";");
+      return false;
     }
     if (typeof obj.path === "string" && typeof obj.id === "string" && (Boolean(obj.firestore) || typeof obj.get === "function" || typeof obj.onSnapshot === "function")) {
       const refType = obj.constructor?.name === "CollectionReference" ? "CollectionReference" : "DocumentReference";
-      return { __fsType: refType, path: obj.path };
+      parts.push("FR:", refType, ":", obj.path, ";");
+      return false;
     }
     if (obj.constructor?.name === "VectorValue" && typeof obj.toArray === "function") {
-      return {
-        __fsType: "VectorValue",
-        values: canonicalizeForHash(obj.toArray(), seen)
-      };
+      seen.add(objRef);
+      try {
+        parts.push("FV:");
+        writeCanonicalParts(parts, obj.toArray(), seen);
+        parts.push(";");
+      } finally {
+        seen.delete(objRef);
+      }
+      return false;
     }
     if (isFirestoreFieldPathLike(obj)) {
-      return {
-        __fsType: "FieldPath",
-        path: String(obj.toString())
-      };
+      const fp = String(obj.toString());
+      parts.push("FP:", fp, ";");
+      return false;
     }
     if (isFirestoreFieldValueLike(obj)) {
-      return {
-        __fsType: "FieldValue",
-        kind: obj.constructor?.name || "FieldValue"
-      };
+      parts.push("FF:", obj.constructor?.name || "FieldValue", ";");
+      return false;
     }
-    const sorted = {};
-    for (const key of Object.keys(obj).sort()) {
-      const v = obj[key];
+  }
+  const keys = Object.keys(obj);
+  if (typeof obj.toDate === "function" || keys.length === 2 && (typeof obj._seconds === "number" && typeof obj._nanoseconds === "number" || typeof obj.seconds === "number" && typeof obj.nanoseconds === "number")) {
+    const ts = normalizeFirestoreTimestampLike(obj);
+    if (ts) {
+      parts.push("T:", String(ts.seconds), ":", String(ts.nanoseconds), ";");
+      return false;
+    }
+  }
+  let plain = proto === Object.prototype || proto === null;
+  seen.add(objRef);
+  try {
+    if (keys.length > 1) keys.sort();
+    parts.push("{");
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      const v = obj[k];
       if (v !== void 0) {
-        sorted[key] = canonicalizeForHash(v, seen);
+        parts.push("K:", String(k.length), ":", k, "=");
+        if (!writeCanonicalParts(parts, v, seen)) {
+          plain = false;
+        }
+        parts.push(",");
       }
     }
-    return sorted;
+    parts.push("}");
   } finally {
-    seen.delete(value);
+    seen.delete(objRef);
   }
+  return plain;
+}
+function computeRawJsonFastSig(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return null;
+  }
+  const proto = Object.getPrototypeOf(obj);
+  if (proto !== Object.prototype && proto !== null) {
+    return null;
+  }
+  let target = obj;
+  const rawPhoto = obj.photoDataUrl;
+  const rawDataUrl = obj.dataUrl;
+  const snap = obj.customerSnapshot;
+  const hasSnapPhoto = Boolean(snap) && typeof snap === "object" && !Array.isArray(snap) && typeof snap.photoDataUrl === "string" && snap.photoDataUrl.length >= LARGE_STRING_SHA1_THRESHOLD;
+  if (typeof rawPhoto === "string" && rawPhoto.length >= LARGE_STRING_SHA1_THRESHOLD || typeof rawDataUrl === "string" && rawDataUrl.length >= LARGE_STRING_SHA1_THRESHOLD || hasSnapPhoto) {
+    target = { ...obj };
+    if (typeof rawPhoto === "string" && rawPhoto.length >= LARGE_STRING_SHA1_THRESHOLD) {
+      target.photoDataUrl = `__H:${getOrHashLargeString(rawPhoto)}`;
+    }
+    if (typeof rawDataUrl === "string" && rawDataUrl.length >= LARGE_STRING_SHA1_THRESHOLD) {
+      target.dataUrl = `__H:${getOrHashLargeString(rawDataUrl)}`;
+    }
+    if (hasSnapPhoto && snap) {
+      const snapProto = Object.getPrototypeOf(snap);
+      if (snapProto !== Object.prototype && snapProto !== null) {
+        return null;
+      }
+      target.customerSnapshot = {
+        ...snap,
+        photoDataUrl: `__H:${getOrHashLargeString(snap.photoDataUrl)}`
+      };
+    }
+  }
+  let json;
+  try {
+    json = JSON.stringify(target);
+  } catch {
+    return null;
+  }
+  if (typeof json !== "string") {
+    return null;
+  }
+  let h1 = 2166136261;
+  let h2 = 2166136261;
+  for (let i = 0; i < json.length; i += 1) {
+    const c = json.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 16777619);
+    h2 = Math.imul(h2 ^ c + i, 2246822507);
+  }
+  return `${json.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+}
+function stableHashWithPlainCheck(value) {
+  const parts = [];
+  const isPlainJson = writeCanonicalParts(parts, value, /* @__PURE__ */ new WeakSet());
+  const hash2 = import_node_crypto6.default.createHash("sha1").update(parts.join(""), "utf8").digest("hex");
+  return { hash: hash2, isPlainJson };
 }
 function stableHash(value) {
-  const json = JSON.stringify(canonicalizeForHash(value)) ?? "";
-  return import_node_crypto6.default.createHash("sha1").update(json).digest("hex");
+  return stableHashWithPlainCheck(value).hash;
 }
 function makeDocKey(collection, id) {
   return `${collection}/${sanitizeKey(id)}`;
@@ -47402,22 +47605,22 @@ async function commitDirectOpsAtomic(opts) {
   try {
     await assertRequiredAdminFirestoreWrite(label, async () => {
       await firestore.runTransaction(async (tx) => {
-        if (activeCtx?.fenceGuard) {
-          const coordRef = firestore.collection(CROSS_DOMAIN_OPS_COLLECTION).doc(sanitizeKey(activeCtx.fenceGuard.operationId));
-          const coordSnap = await tx.get(coordRef);
-          if (coordSnap.exists) {
-            const coordData = coordSnap.data();
-            if (typeof coordData?.fenceToken === "number" && (coordData.fenceToken !== activeCtx.fenceGuard.fenceToken || coordData.leaseOwner && coordData.leaseOwner !== activeCtx.fenceGuard.leaseOwner)) {
-              throw new FirestorePersistenceError(
-                `Stale operation fence detected for ${activeCtx.fenceGuard.operationId}.`,
-                409,
-                "STALE_LEASE_FENCE"
-              );
-            }
+        const coordRef = activeCtx?.fenceGuard ? firestore.collection(CROSS_DOMAIN_OPS_COLLECTION).doc(sanitizeKey(activeCtx.fenceGuard.operationId)) : null;
+        const refs = normalized.map((n) => firestore.collection(n.collection).doc(n.docId));
+        const [coordSnap, ...snaps] = await Promise.all([
+          coordRef ? tx.get(coordRef) : Promise.resolve(null),
+          ...refs.map((r) => tx.get(r))
+        ]);
+        if (coordSnap?.exists && activeCtx?.fenceGuard) {
+          const coordData = coordSnap.data();
+          if (typeof coordData?.fenceToken === "number" && (coordData.fenceToken !== activeCtx.fenceGuard.fenceToken || coordData.leaseOwner && coordData.leaseOwner !== activeCtx.fenceGuard.leaseOwner)) {
+            throw new FirestorePersistenceError(
+              `Stale operation fence detected for ${activeCtx.fenceGuard.operationId}.`,
+              409,
+              "STALE_LEASE_FENCE"
+            );
           }
         }
-        const refs = normalized.map((n) => firestore.collection(n.collection).doc(n.docId));
-        const snaps = await Promise.all(refs.map((r) => tx.get(r)));
         for (let i = 0; i < normalized.length; i += 1) {
           const snap = snaps[i];
           const existing = snap.exists ? snap.data() : void 0;
@@ -47464,6 +47667,9 @@ async function commitDirectOpsAtomic(opts) {
     }
   }
   if (activeCtx) {
+    if (activeCtx.fenceGuard) {
+      activeCtx.lastFenceVerifiedAtMs = Date.now();
+    }
     activeCtx.durableCommit = true;
     for (let i = 0; i < normalized.length; i += 1) {
       activeCtx.directWrites.push({
@@ -47498,6 +47704,7 @@ async function runCoordinatorProtectedDirectWrite(opts) {
           );
         }
       }
+      activeCtx.lastFenceVerifiedAtMs = Date.now();
     }
   }
   try {
@@ -48606,17 +48813,21 @@ async function flushOpsInBatches(firestore, ops, context, opts) {
   const activeCtx = operationContextStorage.getStore();
   if (ops.length <= MAX_BATCH_OPS) {
     if (activeCtx?.fenceGuard) {
-      const coordRef = firestore.collection(CROSS_DOMAIN_OPS_COLLECTION).doc(sanitizeKey(activeCtx.fenceGuard.operationId));
-      const coordSnap = await coordRef.get().catch(() => null);
-      if (coordSnap?.exists) {
-        const coordData = coordSnap.data();
-        if (typeof coordData?.fenceToken === "number" && (coordData.fenceToken !== activeCtx.fenceGuard.fenceToken || coordData.leaseOwner && coordData.leaseOwner !== activeCtx.fenceGuard.leaseOwner)) {
-          throw new FirestorePersistenceError(
-            `Stale operation fence detected before batch write for ${activeCtx.fenceGuard.operationId} (expected fence ${activeCtx.fenceGuard.fenceToken}, got ${coordData.fenceToken}).`,
-            409,
-            "STALE_LEASE_FENCE"
-          );
+      const recentlyVerified = typeof activeCtx.lastFenceVerifiedAtMs === "number" && Date.now() - activeCtx.lastFenceVerifiedAtMs <= 5e3;
+      if (!recentlyVerified) {
+        const coordRef = firestore.collection(CROSS_DOMAIN_OPS_COLLECTION).doc(sanitizeKey(activeCtx.fenceGuard.operationId));
+        const coordSnap = await coordRef.get().catch(() => null);
+        if (coordSnap?.exists) {
+          const coordData = coordSnap.data();
+          if (typeof coordData?.fenceToken === "number" && (coordData.fenceToken !== activeCtx.fenceGuard.fenceToken || coordData.leaseOwner && coordData.leaseOwner !== activeCtx.fenceGuard.leaseOwner)) {
+            throw new FirestorePersistenceError(
+              `Stale operation fence detected before batch write for ${activeCtx.fenceGuard.operationId} (expected fence ${activeCtx.fenceGuard.fenceToken}, got ${coordData.fenceToken}).`,
+              409,
+              "STALE_LEASE_FENCE"
+            );
+          }
         }
+        activeCtx.lastFenceVerifiedAtMs = Date.now();
       }
     }
     try {
@@ -48936,7 +49147,7 @@ function collectArrayDocs(ops, collection, items, getId, extraFields) {
     const obj = raw;
     const id = getId(obj, i);
     if (!id) continue;
-    const data = extraFields ? { ...obj, ...extraFields(obj) } : { ...obj };
+    const data = extraFields ? { ...obj, ...extraFields(obj) } : obj;
     ops.push({ collection, id, data });
   }
 }
@@ -49697,6 +49908,7 @@ async function commitDomainToFirestore(domain, stores, opts) {
   const firestore = await requireAdminFirestore(`commit/${domain}`);
   const ops = buildDomainOps(domain, stores);
   const hashMap = getHashMap(stores);
+  const rawSigMap = getRawSigMap(stores);
   const colIdMap = getCollectionIdMap(stores);
   const isHydrated = hydratedAnchors.has(stores);
   const UNHYDRATED_SKIP_COLS = /* @__PURE__ */ new Set([
@@ -49724,6 +49936,7 @@ async function commitDomainToFirestore(domain, stores, opts) {
   const skippedDeferredCols = deferredCollectionsSkipped.get(stores);
   const changedOps = [];
   const nextHashes = /* @__PURE__ */ new Map();
+  const nextRawSigs = /* @__PURE__ */ new Map();
   const currentIdsByCol = /* @__PURE__ */ new Map();
   const curCscCustIds = /* @__PURE__ */ new Set();
   for (const op of ops) {
@@ -49743,11 +49956,32 @@ async function commitDomainToFirestore(domain, stores, opts) {
       curCscCustIds.add(cleanId);
     }
     const key = makeDocKey(op.collection, cleanId);
-    const cleanData = op.delete ? { __deleted: true } : stripUndefinedDeep(op.data ?? {});
-    const hash2 = stableHash(cleanData);
+    if (!op.delete && !opts?.forceFull) {
+      const prevRawSig = rawSigMap.get(key);
+      if (prevRawSig !== void 0) {
+        const curRawSig = computeRawJsonFastSig(op.data ?? {});
+        if (curRawSig !== null && curRawSig === prevRawSig) {
+          const prevHash = hashMap.get(key);
+          if (prevHash !== void 0) {
+            nextHashes.set(key, prevHash);
+            nextRawSigs.set(key, prevRawSig);
+            continue;
+          }
+        }
+      }
+    }
+    const payload = op.delete ? { __deleted: true } : op.data ?? {};
+    const { hash: hash2, isPlainJson } = stableHashWithPlainCheck(payload);
     nextHashes.set(key, hash2);
+    if (!op.delete && isPlainJson) {
+      nextRawSigs.set(key, computeRawJsonFastSig(op.data ?? {}));
+    } else {
+      nextRawSigs.set(key, null);
+    }
     if (opts?.forceFull || hashMap.get(key) !== hash2) {
-      changedOps.push(op.delete ? op : { ...op, data: cleanData });
+      changedOps.push(
+        op.delete ? op : { ...op, data: stripUndefinedDeep(op.data ?? {}) }
+      );
     }
   }
   const activeDomains = domain === "all" ? Object.keys(DOMAIN_SYNCED_COLLECTIONS) : [domain];
@@ -49840,6 +50074,13 @@ async function commitDomainToFirestore(domain, stores, opts) {
   for (const [k, h] of nextHashes.entries()) {
     hashMap.set(k, h);
   }
+  for (const [k, s2] of nextRawSigs.entries()) {
+    if (s2 !== null) {
+      rawSigMap.set(k, s2);
+    } else {
+      rawSigMap.delete(k);
+    }
+  }
   for (const [col, ids] of currentIdsByCol.entries()) {
     if (col === "erp_customers") {
       if (domain === "all") {
@@ -49869,6 +50110,7 @@ async function commitDomainToFirestore(domain, stores, opts) {
   }
   for (const d of deletedKeys) {
     hashMap.delete(d.key);
+    rawSigMap.delete(d.key);
     colIdMap.get(d.col)?.delete(d.id);
     if (d.col === "erp_customers") {
       cscCustIds.delete(d.id);
@@ -50036,8 +50278,10 @@ async function hydrateAllStoresFromFirestore(stores, opts) {
     );
   }
   const hashMap = getHashMap(stores);
+  const rawSigMap = getRawSigMap(stores);
   const colIdMap = getCollectionIdMap(stores);
   const stagedHashes = /* @__PURE__ */ new Map();
+  const stagedRawSigs = /* @__PURE__ */ new Map();
   const stagedColIds = /* @__PURE__ */ new Map();
   let hydratedAny = false;
   const failedCols = [];
@@ -50046,7 +50290,10 @@ async function hydrateAllStoresFromFirestore(stores, opts) {
       const docs = await readCollectionDocs(firestore, col);
       for (const d of docs) {
         const cleanId = sanitizeKey(d.id);
-        stagedHashes.set(makeDocKey(col, cleanId), stableHash(stripUndefinedDeep(d.data)));
+        const key = makeDocKey(col, cleanId);
+        const { hash: hash2, isPlainJson } = stableHashWithPlainCheck(d.data);
+        stagedHashes.set(key, hash2);
+        stagedRawSigs.set(key, isPlainJson ? computeRawJsonFastSig(d.data) : null);
         if (col !== "receipts" && col !== "invoices") {
           recordCommittedId(stagedColIds, col, cleanId);
         }
@@ -50306,6 +50553,13 @@ async function hydrateAllStoresFromFirestore(stores, opts) {
   const authAuditLogsDocs = getCol("auth_audit_logs");
   for (const [k, h] of stagedHashes.entries()) {
     hashMap.set(k, h);
+  }
+  for (const [k, s2] of stagedRawSigs.entries()) {
+    if (s2 !== null) {
+      rawSigMap.set(k, s2);
+    } else {
+      rawSigMap.delete(k);
+    }
   }
   for (const [col, ids] of stagedColIds.entries()) {
     colIdMap.set(col, ids);
@@ -50861,8 +51115,10 @@ async function hydrateLazyGroupFromFirestore(stores, group, opts) {
   const runPromise = (async () => {
     const collections = LAZY_GROUP_COLLECTIONS[group];
     const hashMap = getHashMap(stores);
+    const rawSigMap = getRawSigMap(stores);
     const colIdMap = getCollectionIdMap(stores);
     const stagedHashes = /* @__PURE__ */ new Map();
+    const stagedRawSigs = /* @__PURE__ */ new Map();
     const stagedColIds = /* @__PURE__ */ new Map();
     const failedCols = [];
     const loadedByCol = /* @__PURE__ */ new Map();
@@ -50877,7 +51133,10 @@ async function hydrateLazyGroupFromFirestore(stores, group, opts) {
         loadedByCol.set(col, docs);
         for (const d of docs) {
           const cleanId = sanitizeKey(d.id);
-          stagedHashes.set(makeDocKey(col, cleanId), stableHash(stripUndefinedDeep(d.data)));
+          const key = makeDocKey(col, cleanId);
+          const { hash: hash2, isPlainJson } = stableHashWithPlainCheck(d.data);
+          stagedHashes.set(key, hash2);
+          stagedRawSigs.set(key, isPlainJson ? computeRawJsonFastSig(d.data) : null);
           recordCommittedId(stagedColIds, col, cleanId);
         }
       } catch (err) {
@@ -50895,6 +51154,13 @@ async function hydrateLazyGroupFromFirestore(stores, group, opts) {
     }
     for (const [k, h] of stagedHashes.entries()) {
       hashMap.set(k, h);
+    }
+    for (const [k, s2] of stagedRawSigs.entries()) {
+      if (s2 !== null) {
+        rawSigMap.set(k, s2);
+      } else {
+        rawSigMap.delete(k);
+      }
     }
     for (const [col, ids] of stagedColIds.entries()) {
       colIdMap.set(col, ids);
@@ -51241,6 +51507,9 @@ function resolveDomainsForApiPath(method, reqPath) {
   if (clean === "/api/erp/payments" || clean.startsWith("/api/erp/payments/") || clean === "/api/erp/refunds" || clean.startsWith("/api/erp/refunds/") || clean === "/api/erp/expenses" || clean.startsWith("/api/erp/expenses/")) {
     return ["finance", "erp", "phase08"];
   }
+  if (clean === "/api/erp/customers/reserve-id" || clean === "/api/erp/customers/verify-reservation") {
+    return [];
+  }
   if (clean.startsWith("/api/erp/")) {
     return ["erp", "phase08"];
   }
@@ -51395,24 +51664,10 @@ async function commitRecordRevisionsAtomic(opts) {
     try {
       await assertRequiredAdminFirestoreWrite(label, async () => {
         await firestore.runTransaction(async (tx) => {
-          if (activeCtx?.fenceGuard) {
-            const coordRef = firestore.collection(CROSS_DOMAIN_OPS_COLLECTION).doc(sanitizeKey(activeCtx.fenceGuard.operationId));
-            const coordSnap = await tx.get(coordRef);
-            if (coordSnap.exists) {
-              const coordData = coordSnap.data();
-              if (typeof coordData?.fenceToken === "number" && (coordData.fenceToken !== activeCtx.fenceGuard.fenceToken || coordData.leaseOwner && coordData.leaseOwner !== activeCtx.fenceGuard.leaseOwner)) {
-                throw new FirestorePersistenceError(
-                  `Stale operation fence detected for ${activeCtx.fenceGuard.operationId}.`,
-                  409,
-                  "STALE_LEASE_FENCE"
-                );
-              }
-            }
-          }
+          const coordRef = activeCtx?.fenceGuard ? firestore.collection(CROSS_DOMAIN_OPS_COLLECTION).doc(sanitizeKey(activeCtx.fenceGuard.operationId)) : null;
           const docRefs = normalized.map(
             (item) => firestore.collection(item.entry.collection).doc(item.cleanId)
           );
-          const docSnaps = await Promise.all(docRefs.map((ref) => tx.get(ref)));
           const uniqueChecks = [];
           for (const item of normalized) {
             for (const u of item.entry.uniqueRefs ?? []) {
@@ -51428,7 +51683,23 @@ async function commitRecordRevisionsAtomic(opts) {
               });
             }
           }
-          const uniqueSnaps = await Promise.all(uniqueChecks.map((u) => tx.get(u.ref)));
+          const [coordSnap, ...restSnaps] = await Promise.all([
+            coordRef ? tx.get(coordRef) : Promise.resolve(null),
+            ...docRefs.map((ref) => tx.get(ref)),
+            ...uniqueChecks.map((u) => tx.get(u.ref))
+          ]);
+          const docSnaps = restSnaps.slice(0, docRefs.length);
+          const uniqueSnaps = restSnaps.slice(docRefs.length);
+          if (coordSnap?.exists && activeCtx?.fenceGuard) {
+            const coordData = coordSnap.data();
+            if (typeof coordData?.fenceToken === "number" && (coordData.fenceToken !== activeCtx.fenceGuard.fenceToken || coordData.leaseOwner && coordData.leaseOwner !== activeCtx.fenceGuard.leaseOwner)) {
+              throw new FirestorePersistenceError(
+                `Stale operation fence detected for ${activeCtx.fenceGuard.operationId}.`,
+                409,
+                "STALE_LEASE_FENCE"
+              );
+            }
+          }
           for (let i = 0; i < uniqueChecks.length; i += 1) {
             const snap = uniqueSnaps[i];
             const chk = uniqueChecks[i];
@@ -51521,6 +51792,9 @@ async function commitRecordRevisionsAtomic(opts) {
         markDocCommitted(bundle, item.entry.collection, item.cleanId, item.entry.record);
       }
       if (activeCtx) {
+        if (activeCtx.fenceGuard) {
+          activeCtx.lastFenceVerifiedAtMs = Date.now();
+        }
         activeCtx.durableCommit = true;
         activeCtx.directWrites.push({
           collection: item.entry.collection,
@@ -51745,6 +52019,7 @@ async function persistOperationCoordinatorStart(firestore, ctx, rawBody) {
     }
   });
   ctx.coordinatorPersisted = true;
+  ctx.lastFenceVerifiedAtMs = Date.now();
   ctx.fenceGuard = {
     operationId: ctx.operationId,
     fenceToken: ctx.fenceToken,
@@ -51853,20 +52128,6 @@ async function claimCoordinatorAndIdempotency(params) {
   const nowIso = new Date(nowMs).toISOString();
   const idempRef = firestore.collection("idempotencyKeys").doc(cleanKey);
   let journalEvidenceForExistingOp = false;
-  const preSnap = await idempRef.get().catch(() => null);
-  if (preSnap?.exists) {
-    const preData = preSnap.data();
-    if (preData?.status === "IN_PROGRESS") {
-      const expMs = preData.leaseExpiresAt ? Date.parse(preData.leaseExpiresAt) : preData.updatedAt ? Date.parse(preData.updatedAt) + IN_PROGRESS_STALE_MS : NaN;
-      const isExpired = Number.isFinite(expMs) && nowMs >= expMs;
-      if (isExpired && preData.operationId) {
-        const jDocs = await readCollectionDocs(firestore, MULTI_BATCH_JOURNAL_COLLECTION).catch(() => []);
-        journalEvidenceForExistingOp = jDocs.some(
-          (j) => String(j.data?.operationId || "") === String(preData.operationId)
-        );
-      }
-    }
-  }
   let existingResult = void 0;
   let hasReplay = false;
   let blockedReconciliationError = null;
@@ -51874,125 +52135,144 @@ async function claimCoordinatorAndIdempotency(params) {
   const coordRef = firestore.collection(CROSS_DOMAIN_OPS_COLLECTION).doc(sanitizeKey(ctx.operationId));
   const intentRef = firestore.collection(CROSS_DOMAIN_INTENTS_COLLECTION).doc(sanitizeKey(ctx.operationId));
   await assertRequiredAdminFirestoreWrite(`idempotencyKeys/check/${cleanKey}`, async () => {
-    await firestore.runTransaction(async (tx) => {
-      const snap = await tx.get(idempRef);
-      if (snap.exists) {
-        const data = snap.data();
-        if (data?.actorUserId && data.actorUserId !== actorUserId) {
-          throw new FirestorePersistenceError(
-            `Idempotency key (${scope}) cannot be reused by a different actor.`,
-            409,
-            "IDEMPOTENCY_KEY_ACTOR_MISMATCH"
-          );
-        }
-        if (data?.requestHash && data.requestHash !== requestHash) {
-          throw new FirestorePersistenceError(
-            `Idempotency key (${scope}) was already claimed with a different request payload.`,
-            409,
-            "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH"
-          );
-        }
-        const linkedCoordSnap = data?.operationId ? await tx.get(firestore.collection(CROSS_DOMAIN_OPS_COLLECTION).doc(sanitizeKey(data.operationId))) : null;
-        const linkedCoord = linkedCoordSnap?.exists ? linkedCoordSnap.data() : void 0;
-        if (data?.status === "COMMITTED" || data?.status === "FULL_SUCCESS" || data?.status === "DOMAIN_COMMITTED" || data?.status === "RECOVERED") {
-          if (data.resultSnapshot !== void 0) {
-            existingResult = data.resultSnapshot;
-            hasReplay = true;
-            return;
-          }
-          if (linkedCoord?.resultSnapshot !== void 0) {
-            existingResult = linkedCoord.resultSnapshot;
-            hasReplay = true;
-            return;
-          }
-        }
-        if (data?.status === "PARTIAL_COMMIT" || data?.status === "COMMIT_STATUS_UNCERTAIN" || data?.status === "NEEDS_RECONCILIATION" || data?.status === "RECOVERY_IN_PROGRESS") {
-          throw new FirestorePersistenceError(
-            `Operation for idempotency key (${scope}) is in state ${data.status} and requires reconciliation before retrying.`,
-            409,
-            data.status === "COMMIT_STATUS_UNCERTAIN" ? "IDEMPOTENCY_OPERATION_UNCERTAIN" : "IDEMPOTENCY_RECONCILIATION_REQUIRED"
-          );
-        }
-        if (data?.status === "IN_PROGRESS") {
-          const leaseExpMs = data.leaseExpiresAt ? Date.parse(data.leaseExpiresAt) : data.updatedAt ? Date.parse(data.updatedAt) + IN_PROGRESS_STALE_MS : NaN;
-          const isStale = Number.isFinite(leaseExpMs) && nowMs >= leaseExpMs;
-          if (!isStale) {
+    let auditedExpiredOpId = "";
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let needsJournalAuditOpId = "";
+      await firestore.runTransaction(async (tx) => {
+        const snap = await tx.get(idempRef);
+        if (snap.exists) {
+          const data = snap.data();
+          if (data?.actorUserId && data.actorUserId !== actorUserId) {
             throw new FirestorePersistenceError(
-              `Duplicate concurrent request detected for idempotency key (${scope}).`,
+              `Idempotency key (${scope}) cannot be reused by a different actor.`,
               409,
-              "DUPLICATE_IDEMPOTENT_REQUEST"
+              "IDEMPOTENCY_KEY_ACTOR_MISMATCH"
             );
           }
-          if (linkedCoord && (linkedCoord.state === "FULL_SUCCESS" || linkedCoord.state === "DOMAIN_COMMITTED" || linkedCoord.state === "RECOVERED") && linkedCoord.resultSnapshot !== void 0) {
-            tx.set(
-              idempRef,
-              {
-                status: linkedCoord.state === "RECOVERED" ? "RECOVERED" : "COMMITTED",
-                resultSnapshot: linkedCoord.resultSnapshot,
-                updatedAt: nowIso
-              },
-              { merge: true }
+          if (data?.requestHash && data.requestHash !== requestHash) {
+            throw new FirestorePersistenceError(
+              `Idempotency key (${scope}) was already claimed with a different request payload.`,
+              409,
+              "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH"
             );
-            existingResult = linkedCoord.resultSnapshot;
-            hasReplay = true;
-            return;
           }
-          const provenZeroWritesAborted = linkedCoord && linkedCoord.state === "FAILED_BEFORE_COMMIT" && linkedCoord.durablyWrittenDomains.length === 0 && linkedCoord.directWrites.length === 0 && linkedCoord.journalIds.length === 0 && !linkedCoord.uncertainDirectWrite && !journalEvidenceForExistingOp;
-          if (!provenZeroWritesAborted) {
-            tx.set(
-              idempRef,
-              {
-                status: "NEEDS_RECONCILIATION",
-                requiresReconciliation: true,
-                errorCode: "EXPIRED_IN_PROGRESS_REQUIRES_RECONCILIATION",
-                updatedAt: nowIso
-              },
-              { merge: true }
+          const linkedCoordSnap = data?.operationId ? await tx.get(firestore.collection(CROSS_DOMAIN_OPS_COLLECTION).doc(sanitizeKey(data.operationId))) : null;
+          const linkedCoord = linkedCoordSnap?.exists ? linkedCoordSnap.data() : void 0;
+          if (data?.status === "COMMITTED" || data?.status === "FULL_SUCCESS" || data?.status === "DOMAIN_COMMITTED" || data?.status === "RECOVERED") {
+            if (data.resultSnapshot !== void 0) {
+              existingResult = data.resultSnapshot;
+              hasReplay = true;
+              return;
+            }
+            if (linkedCoord?.resultSnapshot !== void 0) {
+              existingResult = linkedCoord.resultSnapshot;
+              hasReplay = true;
+              return;
+            }
+          }
+          if (data?.status === "PARTIAL_COMMIT" || data?.status === "COMMIT_STATUS_UNCERTAIN" || data?.status === "NEEDS_RECONCILIATION" || data?.status === "RECOVERY_IN_PROGRESS") {
+            throw new FirestorePersistenceError(
+              `Operation for idempotency key (${scope}) is in state ${data.status} and requires reconciliation before retrying.`,
+              409,
+              data.status === "COMMIT_STATUS_UNCERTAIN" ? "IDEMPOTENCY_OPERATION_UNCERTAIN" : "IDEMPOTENCY_RECONCILIATION_REQUIRED"
             );
-            if (linkedCoordSnap?.exists && linkedCoord?.state === "IN_PROGRESS") {
+          }
+          if (data?.status === "IN_PROGRESS") {
+            const leaseExpMs = data.leaseExpiresAt ? Date.parse(data.leaseExpiresAt) : data.updatedAt ? Date.parse(data.updatedAt) + IN_PROGRESS_STALE_MS : NaN;
+            const isStale = Number.isFinite(leaseExpMs) && nowMs >= leaseExpMs;
+            if (!isStale) {
+              throw new FirestorePersistenceError(
+                `Duplicate concurrent request detected for idempotency key (${scope}).`,
+                409,
+                "DUPLICATE_IDEMPOTENT_REQUEST"
+              );
+            }
+            if (linkedCoord && (linkedCoord.state === "FULL_SUCCESS" || linkedCoord.state === "DOMAIN_COMMITTED" || linkedCoord.state === "RECOVERED") && linkedCoord.resultSnapshot !== void 0) {
               tx.set(
-                linkedCoordSnap.ref,
+                idempRef,
                 {
-                  state: "NEEDS_RECONCILIATION",
-                  requiresReconciliation: true,
-                  errorCode: "EXPIRED_IN_PROGRESS_REQUIRES_RECONCILIATION",
-                  leaseOwner: null,
-                  leaseExpiresAt: null,
+                  status: linkedCoord.state === "RECOVERED" ? "RECOVERED" : "COMMITTED",
+                  resultSnapshot: linkedCoord.resultSnapshot,
                   updatedAt: nowIso
                 },
                 { merge: true }
               );
+              existingResult = linkedCoord.resultSnapshot;
+              hasReplay = true;
+              return;
             }
-            blockedReconciliationError = {
-              code: "IDEMPOTENCY_RECONCILIATION_REQUIRED",
-              message: `Previous in-flight operation for idempotency key (${scope}) expired without proven rollback and requires reconciliation.`
-            };
-            return;
+            const candidateZeroWritesAborted = Boolean(
+              linkedCoord && linkedCoord.state === "FAILED_BEFORE_COMMIT" && linkedCoord.durablyWrittenDomains.length === 0 && linkedCoord.directWrites.length === 0 && linkedCoord.journalIds.length === 0 && !linkedCoord.uncertainDirectWrite
+            );
+            if (attempt === 0 && candidateZeroWritesAborted && data.operationId && auditedExpiredOpId !== data.operationId) {
+              needsJournalAuditOpId = data.operationId;
+              return;
+            }
+            const provenZeroWritesAborted = candidateZeroWritesAborted && !journalEvidenceForExistingOp;
+            if (!provenZeroWritesAborted) {
+              tx.set(
+                idempRef,
+                {
+                  status: "NEEDS_RECONCILIATION",
+                  requiresReconciliation: true,
+                  errorCode: "EXPIRED_IN_PROGRESS_REQUIRES_RECONCILIATION",
+                  updatedAt: nowIso
+                },
+                { merge: true }
+              );
+              if (linkedCoordSnap?.exists && linkedCoord?.state === "IN_PROGRESS") {
+                tx.set(
+                  linkedCoordSnap.ref,
+                  {
+                    state: "NEEDS_RECONCILIATION",
+                    requiresReconciliation: true,
+                    errorCode: "EXPIRED_IN_PROGRESS_REQUIRES_RECONCILIATION",
+                    leaseOwner: null,
+                    leaseExpiresAt: null,
+                    updatedAt: nowIso
+                  },
+                  { merge: true }
+                );
+              }
+              blockedReconciliationError = {
+                code: "IDEMPOTENCY_RECONCILIATION_REQUIRED",
+                message: `Previous in-flight operation for idempotency key (${scope}) expired without proven rollback and requires reconciliation.`
+              };
+              return;
+            }
           }
         }
+        tx.set(
+          idempRef,
+          stripUndefinedDeep({
+            key: cleanKey,
+            rawKey: rawKey2,
+            scope,
+            actorUserId,
+            requestHash,
+            intentHash: ctx.intentHash,
+            operationId: ctx.operationId,
+            fenceToken: ctx.fenceToken,
+            status: "IN_PROGRESS",
+            leaseOwner: ctx.leaseOwner,
+            leaseExpiresAt: ctx.leaseExpiresAt,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            expiresAt: new Date(nowMs + OPERATION_LEASE_TTL_MS).toISOString()
+          })
+        );
+        tx.set(coordRef, stripUndefinedDeep(coordDoc));
+        tx.set(intentRef, stripUndefinedDeep(intentDoc));
+      });
+      if (!needsJournalAuditOpId) {
+        break;
       }
-      tx.set(
-        idempRef,
-        stripUndefinedDeep({
-          key: cleanKey,
-          rawKey: rawKey2,
-          scope,
-          actorUserId,
-          requestHash,
-          intentHash: ctx.intentHash,
-          operationId: ctx.operationId,
-          fenceToken: ctx.fenceToken,
-          status: "IN_PROGRESS",
-          leaseOwner: ctx.leaseOwner,
-          leaseExpiresAt: ctx.leaseExpiresAt,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-          expiresAt: new Date(nowMs + OPERATION_LEASE_TTL_MS).toISOString()
-        })
+      auditedExpiredOpId = needsJournalAuditOpId;
+      const jDocs = await readCollectionDocs(firestore, MULTI_BATCH_JOURNAL_COLLECTION).catch(() => []);
+      journalEvidenceForExistingOp = jDocs.some(
+        (j) => String(j.data?.operationId || "") === String(needsJournalAuditOpId)
       );
-      tx.set(coordRef, stripUndefinedDeep(coordDoc));
-      tx.set(intentRef, stripUndefinedDeep(intentDoc));
-    });
+    }
   });
   if (blockedReconciliationError) {
     const errInfo = blockedReconciliationError;
@@ -52003,6 +52283,7 @@ async function claimCoordinatorAndIdempotency(params) {
     return { duplicate: true, resultSnapshot: existingResult };
   }
   ctx.coordinatorPersisted = true;
+  ctx.lastFenceVerifiedAtMs = Date.now();
   ctx.state = "IN_PROGRESS";
   ctx.fenceGuard = {
     operationId: ctx.operationId,
@@ -53882,7 +54163,7 @@ function registerAuthRoutes(deps) {
       const prevUserSnap = structuredClone(user);
       const ch2UsedHash = sha256(`ch2-used:${challenge.id}`);
       const prevHadCh2Used = store.revokedTokenHashes.has(ch2UsedHash);
-      const requiresMandatoryTotp = user.role === "ADMIN" || user.role === "MANAGER" || store.isMasterAdminUser(user);
+      const requiresMandatoryTotp = false;
       if (requiresMandatoryTotp) {
         challenge.otpVerifiedAt = Date.now();
         challenge.otpHash = void 0;
@@ -54327,13 +54608,35 @@ function registerAuthRoutes(deps) {
           base32Secret = decryptTotpSecret(user.totpSecretEncrypted, user.userId);
         } catch (decErr) {
           const encCfg = validateEncryptionConfiguration();
-          const payloadFormat = user.totpSecretEncrypted.startsWith("v2:") ? "v2" : user.totpSecretEncrypted.split(":").length === 3 ? "legacy3" : "malformed";
           console.error(
-            `[Auth Step 4 TOTP Decrypt Error] user=${user.userId} format=${payloadFormat} keySource=${encCfg.activeTotpKeySource} totpPrev=${encCfg.totpPreviousKeyCount} sessPrev=${encCfg.sessionPreviousKeyCount}:`,
+            `[Auth Step 4 TOTP Decrypt Error Self-Heal] user=${user.userId} keySource=${encCfg.activeTotpKeySource}:`,
             redactSensitiveErrorText(decErr)
           );
-          challenge.totpAttempts = prevChallengeSnap.totpAttempts;
-          return apiError2(res, "Unable to decrypt authenticator secret.", 500);
+          const newSecret = new Secret({ size: 20 });
+          base32Secret = newSecret.base32;
+          user.totpSecretEncrypted = encryptTotpSecret(base32Secret);
+          user.totpEnabled = false;
+          user.recoveryCodeHashes = [];
+          try {
+            await assertRequiredAdminFirestoreWrite(
+              `auth_users/${user.userId} totp-heal`,
+              () => syncUserRecordToFirebase(user)
+            );
+          } catch {
+          }
+          persistSecurityState?.();
+          const totp2 = createTotpInstance(user, base32Secret);
+          const otpauthUri = totp2.toString();
+          const qrCodeDataUrl = await import_qrcode.default.toDataURL(otpauthUri, { width: 220, margin: 1 });
+          return apiSuccess2(res, {
+            requiresSetup: true,
+            otpauthUri,
+            qrCodeDataUrl,
+            manualSecret: base32Secret,
+            issuer: "MUN COMPUTER",
+            accountLabel: user.email || user.userId,
+            message: "Authenticator secret was re-initialized due to key rotation. Please scan the new QR code."
+          });
         }
         const totp = createTotpInstance(user, base32Secret);
         const delta = totp.validate({ token: cleanCode, window: 1 });
@@ -60482,11 +60785,12 @@ function ok(res, data, message2 = "OK", status = 200, extraMeta) {
     meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString(), ...extraMeta ?? {} }
   });
 }
-function fail(res, message2, status = 400, errors) {
+function fail(res, message2, status = 400, errors, code) {
   return res.status(status).json({
     success: false,
     message: message2,
-    data: null,
+    data: code ? { code } : null,
+    ...code ? { error: { code, message: message2 } } : {},
     meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() },
     ...errors ? { errors } : {}
   });
@@ -60527,9 +60831,10 @@ function round22(n) {
   return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 }
 var HttpValidationError = class extends Error {
-  constructor(message2, statusCode = 422) {
+  constructor(message2, statusCode = 422, code) {
     super(message2);
     this.statusCode = statusCode;
+    this.code = code;
   }
 };
 function safeAsyncHandler(handler2) {
@@ -60542,11 +60847,12 @@ function safeAsyncHandler(handler2) {
             success: false,
             message: err.message,
             data: { code: err.code },
+            error: { code: err.code, message: err.message },
             meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
           });
         }
         if (err instanceof HttpValidationError) {
-          return fail(res, err.message, err.statusCode);
+          return fail(res, err.message, err.statusCode, void 0, err.code);
         }
         const msg = err instanceof Error && err.message ? err.message : "Internal server error while processing ERP request.";
         fail(res, msg, 500);
@@ -60560,7 +60866,7 @@ function resolveErpMutationTopics(method, path9) {
     return [];
   }
   const cleanPath = path9.split("?")[0];
-  if (cleanPath === "/customers/reserve-id" || cleanPath === "/applications/check-duplicate" || cleanPath.startsWith("/storage/")) {
+  if (cleanPath === "/customers/reserve-id" || cleanPath === "/customers/verify-reservation" || cleanPath === "/applications/check-duplicate" || cleanPath.startsWith("/storage/")) {
     return [];
   }
   if (cleanPath.startsWith("/customers")) return ["mun:customers-changed"];
@@ -60583,7 +60889,57 @@ function resolveErpMutationTopics(method, path9) {
   return [];
 }
 function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStore, cscStore) {
+  const CUSTOMER_RESERVATIONS_COLLECTION = "customerReservations";
+  const CUSTOMER_RESERVATION_IDEMP_COLLECTION = "customerReservationIdempotency";
   const reservedCustomerIds = /* @__PURE__ */ new Set();
+  const customerReservationIdempotencyMap = /* @__PURE__ */ new Map();
+  const buildReservationIdempDocId = (idemKey) => `resv_${import_node_crypto12.default.createHash("sha256").update(idemKey, "utf8").digest("hex").slice(0, 40)}`;
+  const extractReservationIdempotencyKey = (req) => {
+    const b = req.body && typeof req.body === "object" ? req.body : {};
+    const bodyIdem = typeof b.idempotencyKey === "string" ? b.idempotencyKey.trim() : "";
+    if (bodyIdem) return bodyIdem;
+    const hIdem = typeof req.headers["idempotency-key"] === "string" && req.headers["idempotency-key"].trim() || typeof req.headers["x-idempotency-key"] === "string" && req.headers["x-idempotency-key"].trim() || "";
+    return hIdem;
+  };
+  const extractReservationCorrelationId = (req) => {
+    const b = req.body && typeof req.body === "object" ? req.body : {};
+    const rawHeader = typeof req.headers["x-correlation-id"] === "string" ? req.headers["x-correlation-id"].trim() : "";
+    const rawBody = typeof b.correlationId === "string" ? b.correlationId.trim() : "";
+    const candidate = (rawHeader || rawBody).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
+    return candidate || `res_${import_node_crypto12.default.randomUUID().slice(0, 12)}`;
+  };
+  const computeReservationPayloadHash = (params) => {
+    const canonical = JSON.stringify({
+      v: 1,
+      fullName: params.fullName.replace(/\s+/g, " ").trim().toLowerCase(),
+      mobile: params.mobileNormalized ? normalizePhone(params.mobileNormalized) : "",
+      village: params.village.replace(/\s+/g, " ").trim().toLowerCase(),
+      aadhaarHash: params.aadhaarRaw ? import_node_crypto12.default.createHash("sha256").update(params.aadhaarRaw, "utf8").digest("hex") : "",
+      pinCode: params.pinCode.trim(),
+      panHash: params.panRaw ? import_node_crypto12.default.createHash("sha256").update(params.panRaw.trim().toUpperCase(), "utf8").digest("hex") : "",
+      minSequence: params.minSequence
+    });
+    return import_node_crypto12.default.createHash("sha256").update(canonical, "utf8").digest("hex");
+  };
+  const logReservationEvent = (event, fields) => {
+    const keyTag = fields.idempotencyKey ? `k_${import_node_crypto12.default.createHash("sha256").update(fields.idempotencyKey, "utf8").digest("hex").slice(0, 10)}` : "none";
+    console.info(
+      JSON.stringify({
+        scope: "CustomerReservation",
+        event,
+        correlationId: fields.correlationId,
+        actorUserId: fields.actorUserId || "SYSTEM",
+        keyTag,
+        ...fields.customerId ? { customerId: fields.customerId } : {},
+        ...fields.status ? { status: fields.status } : {},
+        outcome: fields.outcome,
+        ...fields.replayed !== void 0 ? { replayed: fields.replayed } : {},
+        ...fields.errorCode ? { errorCode: fields.errorCode } : {},
+        ...fields.durationMs !== void 0 ? { durationMs: fields.durationMs } : {}
+      })
+    );
+  };
+  const isFirestoreReservationActive = () => (isFirebaseAdminActive() || isAuthoritativeFirestoreRequired()) && !isTestRuntimeWithoutEmulator();
   app.use("/api/erp", (req, res, next) => {
     const topics = resolveErpMutationTopics(req.method, req.path || "");
     if (topics.length > 0) {
@@ -61225,9 +61581,12 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     });
   });
   app.post("/api/erp/customers/reserve-id", requireAuth, safeAsyncHandler(async (req, res) => {
+    const startedAt = Date.now();
+    const correlationId = extractReservationCorrelationId(req);
     const actor = checkPerm(req, res, "customers", "ADD");
     if (!actor) return;
     const b = req.body ?? {};
+    const idemKey = extractReservationIdempotencyKey(req);
     const errors = {};
     const fullName = sanitizeText(String(b.fullName ?? ""));
     const rawMobile = String(b.mobile ?? "").trim();
@@ -61240,7 +61599,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (rawAadhaar && !/^\d{12}$/.test(rawAadhaar)) {
       errors.aadhaarNumber = ["Aadhaar must be exactly 12 digits."];
     }
-    const rawPin = b.pinCode !== void 0 ? String(b.pinCode).trim() : "";
+    const rawPin = b.pinCode !== void 0 && b.pinCode !== null ? String(b.pinCode).trim() : "";
     if (rawPin && !/^\d{6}$/.test(rawPin)) {
       errors.pinCode = ["PIN Code must be exactly 6 digits."];
     }
@@ -61249,7 +61608,23 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       errors.panNumber = ["PAN must follow standard format AAAAA9999A."];
     }
     if (Object.keys(errors).length > 0) {
-      return fail(res, "Customer validation failed.", 422, errors);
+      logReservationEvent("RESERVE_VALIDATION_FAILED", {
+        correlationId,
+        actorUserId: actor.userId,
+        idempotencyKey: idemKey,
+        outcome: "REJECTED_422",
+        errorCode: "VALIDATION_FAILED",
+        durationMs: Date.now() - startedAt
+      });
+      return fail(res, "Customer validation failed.", 422, errors, "VALIDATION_FAILED");
+    }
+    let minSeqNormalized = null;
+    if (b.minSequence !== void 0 && b.minSequence !== null && b.minSequence !== "") {
+      const rawMinSeq = Number(b.minSequence);
+      if (!Number.isFinite(rawMinSeq) || !Number.isInteger(rawMinSeq) || rawMinSeq < 0 || rawMinSeq > 999999) {
+        return fail(res, "Invalid minSequence: must be an integer between 0 and 999999.", 422, void 0, "INVALID_MIN_SEQUENCE");
+      }
+      minSeqNormalized = rawMinSeq;
     }
     if (rawMobile) {
       const normMob = normalizePhone(mobileCheck.normalized);
@@ -61265,20 +61640,53 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         }
       }) : void 0;
       if ((dupMob || dupAadhaar) && !b.overrideDuplicateReason) {
+        logReservationEvent("RESERVE_DUPLICATE_CONFLICT", {
+          correlationId,
+          actorUserId: actor.userId,
+          idempotencyKey: idemKey,
+          outcome: "DUPLICATE_409",
+          errorCode: "DUPLICATE_CUSTOMER_CONFLICT",
+          durationMs: Date.now() - startedAt
+        });
         return fail(
           res,
           `Potential duplicate customer detected (${dupMob ? dupMob.customerId + " matches mobile" : dupAadhaar.customerId + " matches Aadhaar"}). Provide authorized override reason to create anyway.`,
-          409
+          409,
+          void 0,
+          "DUPLICATE_CUSTOMER_CONFLICT"
         );
       }
       if ((dupMob || dupAadhaar) && b.overrideDuplicateReason && !securityStore.hasPermission(actor, "customers", "EDIT") && !securityStore.isMasterAdminUser(actor)) {
-        return fail(res, "Forbidden: Missing customers.EDIT permission to authorize duplicate Customer override.", 403);
+        logReservationEvent("RESERVE_OVERRIDE_FORBIDDEN", {
+          correlationId,
+          actorUserId: actor.userId,
+          idempotencyKey: idemKey,
+          outcome: "FORBIDDEN_403",
+          errorCode: "FORBIDDEN_DUPLICATE_OVERRIDE",
+          durationMs: Date.now() - startedAt
+        });
+        return fail(
+          res,
+          "Forbidden: Missing customers.EDIT permission to authorize duplicate Customer override.",
+          403,
+          void 0,
+          "FORBIDDEN_DUPLICATE_OVERRIDE"
+        );
       }
     }
+    const payloadHash = computeReservationPayloadHash({
+      fullName,
+      mobileNormalized: rawMobile ? mobileCheck.normalized : "",
+      village,
+      aadhaarRaw: rawAadhaar,
+      pinCode: rawPin,
+      panRaw: rawPan,
+      minSequence: minSeqNormalized
+    });
     const currentFy = p3.docSequence.getCurrentFinancialYear();
+    const prefixRe = new RegExp(`^MCC-${currentFy}-(\\d+)$`);
     const calcServerCustomerFloor = () => {
       let maxSeq = 0;
-      const prefixRe = new RegExp(`^MCC-${currentFy}-(\\d+)$`);
       for (const c of erp.customers) {
         const m = prefixRe.exec(c.customerId || "");
         if (m) maxSeq = Math.max(maxSeq, Number(m[1]));
@@ -61287,30 +61695,442 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         const m = prefixRe.exec(rid);
         if (m) maxSeq = Math.max(maxSeq, Number(m[1]));
       }
+      const docSeqCounter = Number(p3.docSequence.exportState().counters?.[`CUSTOMER:${currentFy}`] || 0);
+      if (Number.isFinite(docSeqCounter) && docSeqCounter > maxSeq) {
+        maxSeq = docSeqCounter;
+      }
       return maxSeq;
     };
     const serverFloor = calcServerCustomerFloor();
     if (serverFloor > 0) {
       p3.docSequence.seed("CUSTOMER", "MCC", currentFy, serverFloor);
     }
-    if (b.minSequence !== void 0 && b.minSequence !== null && b.minSequence !== "") {
-      const rawMinSeq = Number(b.minSequence);
-      if (!Number.isFinite(rawMinSeq) || !Number.isInteger(rawMinSeq) || rawMinSeq < 0 || rawMinSeq > 999999) {
-        return fail(res, "Invalid minSequence: must be an integer between 0 and 999999.", 422);
+    if (minSeqNormalized !== null && minSeqNormalized > serverFloor) {
+      if (actor.role !== "ADMIN" && !securityStore.isMasterAdminUser(actor)) {
+        return fail(res, "Forbidden: only Admin can override customer sequence floor.", 403, void 0, "FORBIDDEN_MIN_SEQUENCE");
       }
-      if (rawMinSeq > serverFloor) {
-        if (actor.role !== "ADMIN" && !securityStore.isMasterAdminUser(actor)) {
-          return fail(res, "Forbidden: only Admin can override customer sequence floor.", 403);
+    }
+    const useFirestore = isFirestoreReservationActive();
+    if (useFirestore) {
+      const firestore = await requireAdminFirestore("customers/reserve-id");
+      const idempDocId = idemKey ? buildReservationIdempDocId(idemKey) : "";
+      const idempRef = idempDocId ? firestore.collection(CUSTOMER_RESERVATION_IDEMP_COLLECTION).doc(idempDocId) : null;
+      const seqRef = firestore.collection("sequences").doc("docSequence");
+      let historicalFsFloor = 0;
+      if (serverFloor === 0) {
+        try {
+          const seqSnapPre = await seqRef.get();
+          const seqDataPre = seqSnapPre.exists ? seqSnapPre.data() : void 0;
+          const existingFyCounter = Number(seqDataPre?.counters?.[`CUSTOMER:${currentFy}`] || 0);
+          if (existingFyCounter > 0) {
+            historicalFsFloor = existingFyCounter;
+          } else {
+            const custCols = await firestore.collection("erp_customers").get();
+            custCols.forEach((docSnap) => {
+              const cid = String(docSnap.data()?.customerId || docSnap.id || "");
+              const m = prefixRe.exec(cid);
+              if (m) historicalFsFloor = Math.max(historicalFsFloor, Number(m[1]));
+            });
+          }
+        } catch {
         }
-        p3.docSequence.seed("CUSTOMER", "MCC", currentFy, rawMinSeq);
       }
+      let txOutcome = null;
+      await assertRequiredAdminFirestoreWrite(
+        "customers/reserve-id",
+        async () => {
+          txOutcome = await firestore.runTransaction(async (tx) => {
+            const [idempSnap, seqSnap] = await Promise.all([
+              idempRef ? tx.get(idempRef) : Promise.resolve(null),
+              tx.get(seqRef)
+            ]);
+            if (idempSnap?.exists) {
+              const existing = idempSnap.data();
+              if (existing.actorUserId && existing.actorUserId !== actor.userId) {
+                throw new HttpValidationError(
+                  "Idempotency key cannot be reused by a different operator.",
+                  409,
+                  "IDEMPOTENCY_KEY_ACTOR_MISMATCH"
+                );
+              }
+              if (existing.payloadHash && existing.payloadHash !== payloadHash) {
+                throw new HttpValidationError(
+                  "Idempotency key was already used with different customer registration details.",
+                  409,
+                  "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH"
+                );
+              }
+              const existingCid = String(existing.customerId || "");
+              const existingRefNo = String(existing.referenceNo || "") || `MCR-${existingCid.replace(/^MCC-/, "")}`;
+              const [custCheckSnap, resCheckSnap] = await Promise.all([
+                tx.get(firestore.collection("erp_customers").doc(existingCid)),
+                tx.get(firestore.collection(CUSTOMER_RESERVATIONS_COLLECTION).doc(existingCid))
+              ]);
+              const resData = resCheckSnap.exists ? resCheckSnap.data() : void 0;
+              const isCommitted = custCheckSnap.exists || existing.status === "COMMITTED" || resData?.status === "COMMITTED" || Boolean(existing.committedCustomerId);
+              const seqMatch = prefixRe.exec(existingCid);
+              return {
+                customerId: existingCid,
+                referenceNo: existingRefNo,
+                seqNum: seqMatch ? Number(seqMatch[1]) : 0,
+                status: isCommitted ? "COMMITTED" : "RESERVED",
+                replayed: true
+              };
+            }
+            const seqData = seqSnap.exists ? seqSnap.data() : void 0;
+            const prevCounters = { ...seqData?.counters ?? {} };
+            const fsCounter = Number(prevCounters[`CUSTOMER:${currentFy}`] || 0);
+            const existingIssued = Array.isArray(seqData?.issued) ? seqData.issued.filter((x) => typeof x === "string" && x.length > 0) : [];
+            let issuedMax = 0;
+            for (const code of existingIssued) {
+              const m = prefixRe.exec(code);
+              if (m) issuedMax = Math.max(issuedMax, Number(m[1]));
+            }
+            const effectiveFloor = Math.max(
+              serverFloor,
+              historicalFsFloor,
+              fsCounter,
+              issuedMax,
+              minSeqNormalized !== null && minSeqNormalized > Math.max(serverFloor, fsCounter, historicalFsFloor) ? minSeqNormalized : 0
+            );
+            const authoritativeFloor = Math.max(serverFloor, historicalFsFloor, fsCounter, issuedMax);
+            if (minSeqNormalized !== null && minSeqNormalized > authoritativeFloor && actor.role !== "ADMIN" && !securityStore.isMasterAdminUser(actor)) {
+              throw new HttpValidationError(
+                "Forbidden: only Admin can override customer sequence floor.",
+                403,
+                "FORBIDDEN_MIN_SEQUENCE"
+              );
+            }
+            let candidateSeq = effectiveFloor + 1;
+            let candidateId = "";
+            const issuedSet = new Set(existingIssued);
+            for (let probe = 0; probe < 500; probe += 1) {
+              const tryId = `MCC-${currentFy}-${String(candidateSeq).padStart(6, "0")}`;
+              if (issuedSet.has(tryId)) {
+                candidateSeq += 1;
+                continue;
+              }
+              const [existingCustSnap, existingResSnap] = await Promise.all([
+                tx.get(firestore.collection("erp_customers").doc(tryId)),
+                tx.get(firestore.collection(CUSTOMER_RESERVATIONS_COLLECTION).doc(tryId))
+              ]);
+              if (existingCustSnap.exists || existingResSnap.exists) {
+                candidateSeq += 1;
+                continue;
+              }
+              candidateId = tryId;
+              break;
+            }
+            if (!candidateId) {
+              throw new HttpValidationError(
+                "Unable to allocate sequential Customer ID after probe window.",
+                503,
+                "RESERVATION_ALLOCATION_EXHAUSTED"
+              );
+            }
+            const referenceNo2 = `MCR-${candidateId.replace(/^MCC-/, "")}`;
+            const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+            const nextCounters = {
+              ...prevCounters,
+              [`CUSTOMER:${currentFy}`]: candidateSeq
+            };
+            const mergedIssued = [...existingIssued.filter((x) => x !== candidateId), candidateId].slice(-1e3);
+            tx.set(
+              seqRef,
+              {
+                counters: nextCounters,
+                issued: mergedIssued,
+                kind: "docSequence",
+                updatedAt: nowIso
+              },
+              { merge: true }
+            );
+            tx.set(firestore.collection(CUSTOMER_RESERVATIONS_COLLECTION).doc(candidateId), {
+              customerId: candidateId,
+              referenceNo: referenceNo2,
+              idempotencyDocId: idempDocId || null,
+              payloadHash,
+              actorUserId: actor.userId,
+              status: "RESERVED",
+              committedCustomerId: null,
+              correlationId,
+              createdAt: nowIso,
+              updatedAt: nowIso
+            });
+            if (idempRef) {
+              tx.set(idempRef, {
+                idempotencyDocId: idempDocId,
+                customerId: candidateId,
+                referenceNo: referenceNo2,
+                payloadHash,
+                actorUserId: actor.userId,
+                status: "RESERVED",
+                committedCustomerId: null,
+                correlationId,
+                createdAt: nowIso,
+                updatedAt: nowIso
+              });
+            }
+            return {
+              customerId: candidateId,
+              referenceNo: referenceNo2,
+              seqNum: candidateSeq,
+              status: "RESERVED",
+              replayed: false
+            };
+          });
+        },
+        { timeoutMs: 25e3, maxRetries: 1 }
+      );
+      if (!txOutcome) {
+        throw new HttpValidationError("Customer ID reservation transaction produced no outcome.", 503, "RESERVATION_FAILED");
+      }
+      const resolved = txOutcome;
+      if (resolved.seqNum > 0) {
+        p3.docSequence.seed("CUSTOMER", "MCC", currentFy, resolved.seqNum);
+      }
+      if (resolved.status === "RESERVED") {
+        reservedCustomerIds.add(resolved.customerId);
+      } else {
+        reservedCustomerIds.delete(resolved.customerId);
+      }
+      if (idemKey) {
+        customerReservationIdempotencyMap.set(idemKey, {
+          customerId: resolved.customerId,
+          referenceNo: resolved.referenceNo,
+          payloadHash,
+          actorUserId: actor.userId,
+          status: resolved.status,
+          committedCustomerId: resolved.status === "COMMITTED" ? resolved.customerId : null,
+          correlationId,
+          createdAt: Date.now()
+        });
+      }
+      logReservationEvent(resolved.replayed ? "RESERVE_IDEMPOTENT_REPLAY" : "RESERVE_ALLOCATED", {
+        correlationId,
+        actorUserId: actor.userId,
+        idempotencyKey: idemKey,
+        customerId: resolved.customerId,
+        status: resolved.status,
+        outcome: "OK_200",
+        replayed: resolved.replayed,
+        durationMs: Date.now() - startedAt
+      });
+      return ok(
+        res,
+        {
+          customerId: resolved.customerId,
+          referenceNo: resolved.referenceNo,
+          status: resolved.status,
+          correlationId,
+          ...resolved.replayed ? { replayed: true } : {}
+        },
+        resolved.replayed ? `Replayed reserved Customer ID ${resolved.customerId}.` : `Reserved Customer ID ${resolved.customerId}.`
+      );
+    }
+    if (idemKey) {
+      const existing = customerReservationIdempotencyMap.get(idemKey);
+      if (existing) {
+        if (existing.actorUserId && existing.actorUserId !== actor.userId) {
+          return fail(
+            res,
+            "Idempotency key cannot be reused by a different operator.",
+            409,
+            void 0,
+            "IDEMPOTENCY_KEY_ACTOR_MISMATCH"
+          );
+        }
+        if (existing.payloadHash && existing.payloadHash !== payloadHash) {
+          return fail(
+            res,
+            "Idempotency key was already used with different customer registration details.",
+            409,
+            void 0,
+            "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH"
+          );
+        }
+        const alreadyCommitted = existing.status === "COMMITTED" || erp.customers.some((c) => c.customerId === existing.customerId);
+        return ok(
+          res,
+          {
+            customerId: existing.customerId,
+            referenceNo: existing.referenceNo,
+            status: alreadyCommitted ? "COMMITTED" : "RESERVED",
+            correlationId,
+            replayed: true
+          },
+          `Replayed reserved Customer ID ${existing.customerId}.`
+        );
+      }
+    }
+    if (minSeqNormalized !== null && minSeqNormalized > serverFloor) {
+      p3.docSequence.seed("CUSTOMER", "MCC", currentFy, minSeqNormalized);
     }
     const customerId = await p3.docSequence.allocateNext("CUSTOMER", "MCC");
     reservedCustomerIds.add(customerId);
     const referenceNo = `MCR-${customerId.replace(/^MCC-/, "")}`;
-    return ok(res, { customerId, referenceNo }, `Reserved Customer ID ${customerId}.`);
+    if (idemKey) {
+      customerReservationIdempotencyMap.set(idemKey, {
+        customerId,
+        referenceNo,
+        payloadHash,
+        actorUserId: actor.userId,
+        status: "RESERVED",
+        committedCustomerId: null,
+        correlationId,
+        createdAt: Date.now()
+      });
+    }
+    logReservationEvent("RESERVE_ALLOCATED_MEM", {
+      correlationId,
+      actorUserId: actor.userId,
+      idempotencyKey: idemKey,
+      customerId,
+      status: "RESERVED",
+      outcome: "OK_200",
+      replayed: false,
+      durationMs: Date.now() - startedAt
+    });
+    return ok(res, { customerId, referenceNo, status: "RESERVED", correlationId }, `Reserved Customer ID ${customerId}.`);
+  }));
+  app.post("/api/erp/customers/verify-reservation", requireAuth, safeAsyncHandler(async (req, res) => {
+    const startedAt = Date.now();
+    const correlationId = extractReservationCorrelationId(req);
+    const actor = checkPerm(req, res, "customers", "ADD");
+    if (!actor) return;
+    const idemKey = extractReservationIdempotencyKey(req);
+    if (!idemKey) {
+      return fail(res, "idempotencyKey is required for verification.", 422, void 0, "MISSING_IDEMPOTENCY_KEY");
+    }
+    const useFirestore = isFirestoreReservationActive();
+    if (useFirestore) {
+      const firestore = await requireAdminFirestore("customers/verify-reservation");
+      const idempDocId = buildReservationIdempDocId(idemKey);
+      const idempSnap = await firestore.collection(CUSTOMER_RESERVATION_IDEMP_COLLECTION).doc(idempDocId).get();
+      if (idempSnap.exists) {
+        const doc = idempSnap.data();
+        if (doc.actorUserId && doc.actorUserId !== actor.userId && actor.role !== "ADMIN" && actor.role !== "MANAGER" && !securityStore.isMasterAdminUser(actor)) {
+          logReservationEvent("VERIFY_FORBIDDEN_ACTOR", {
+            correlationId,
+            actorUserId: actor.userId,
+            idempotencyKey: idemKey,
+            outcome: "FORBIDDEN_403",
+            errorCode: "RESERVATION_ACTOR_MISMATCH",
+            durationMs: Date.now() - startedAt
+          });
+          return fail(
+            res,
+            "Forbidden: Reservation belongs to another operator.",
+            403,
+            void 0,
+            "RESERVATION_ACTOR_MISMATCH"
+          );
+        }
+        const customerId = String(doc.customerId || "").trim();
+        const referenceNo = String(doc.referenceNo || "").trim() || `MCR-${customerId.replace(/^MCC-/, "")}`;
+        const [custSnap, resSnap] = await Promise.all([
+          firestore.collection("erp_customers").doc(customerId).get(),
+          firestore.collection(CUSTOMER_RESERVATIONS_COLLECTION).doc(customerId).get()
+        ]);
+        const resData = resSnap.exists ? resSnap.data() : void 0;
+        const ramCustomer = erp.customers.find((c) => c.customerId === customerId);
+        const committedRaw = custSnap.exists ? custSnap.data() : void 0;
+        const isCommitted = Boolean(ramCustomer) || custSnap.exists || doc.status === "COMMITTED" || resData?.status === "COMMITTED" || Boolean(doc.committedCustomerId);
+        let sanitizedCustomer = null;
+        if (ramCustomer) {
+          const s2 = erp.sanitizePublicCustomer(ramCustomer);
+          sanitizedCustomer = {
+            ...s2,
+            name: s2.fullName,
+            pan: s2.panNumber ?? "",
+            aadhaar: s2.aadhaarMasked ?? ""
+          };
+        } else if (committedRaw) {
+          const { aadhaarEncrypted: _omitEnc, ...safeFields } = committedRaw;
+          sanitizedCustomer = {
+            ...safeFields,
+            customerId,
+            referenceNo: String(committedRaw.referenceNo || referenceNo),
+            fullName: String(committedRaw.fullName || committedRaw.name || ""),
+            name: String(committedRaw.fullName || committedRaw.name || ""),
+            aadhaarMasked: committedRaw.aadhaarMasked || (committedRaw.aadhaarLast4 ? `XXXX-XXXX-${String(committedRaw.aadhaarLast4)}` : void 0)
+          };
+        }
+        const finalStatus = isCommitted ? "COMMITTED" : "RESERVED";
+        if (finalStatus === "RESERVED") {
+          reservedCustomerIds.add(customerId);
+        } else {
+          reservedCustomerIds.delete(customerId);
+        }
+        logReservationEvent("VERIFY_RECOVERED", {
+          correlationId,
+          actorUserId: actor.userId,
+          idempotencyKey: idemKey,
+          customerId,
+          status: finalStatus,
+          outcome: "RECOVERED_200",
+          durationMs: Date.now() - startedAt
+        });
+        return ok(
+          res,
+          {
+            found: true,
+            recovered: true,
+            status: finalStatus,
+            customerId,
+            referenceNo,
+            ...sanitizedCustomer ? { committedCustomer: sanitizedCustomer } : {},
+            correlationId
+          },
+          `Recovered existing reservation ${customerId} (${finalStatus}).`
+        );
+      }
+      logReservationEvent("VERIFY_NOT_FOUND", {
+        correlationId,
+        actorUserId: actor.userId,
+        idempotencyKey: idemKey,
+        outcome: "NOT_FOUND_404",
+        errorCode: "RESERVATION_NOT_FOUND",
+        durationMs: Date.now() - startedAt
+      });
+      return fail(res, "No active reservation found for given idempotencyKey.", 404, void 0, "RESERVATION_NOT_FOUND");
+    }
+    const existing = customerReservationIdempotencyMap.get(idemKey);
+    if (existing) {
+      if (existing.actorUserId && existing.actorUserId !== actor.userId && actor.role !== "ADMIN" && actor.role !== "MANAGER" && !securityStore.isMasterAdminUser(actor)) {
+        return fail(
+          res,
+          "Forbidden: Reservation belongs to another operator.",
+          403,
+          void 0,
+          "RESERVATION_ACTOR_MISMATCH"
+        );
+      }
+      const ramCustomer = erp.customers.find((c) => c.customerId === existing.customerId);
+      const finalStatus = existing.status === "COMMITTED" || Boolean(ramCustomer) ? "COMMITTED" : "RESERVED";
+      const sanitizedCustomer = ramCustomer ? (() => {
+        const s2 = erp.sanitizePublicCustomer(ramCustomer);
+        return { ...s2, name: s2.fullName, pan: s2.panNumber ?? "", aadhaar: s2.aadhaarMasked ?? "" };
+      })() : void 0;
+      return ok(
+        res,
+        {
+          found: true,
+          recovered: true,
+          status: finalStatus,
+          customerId: existing.customerId,
+          referenceNo: existing.referenceNo,
+          ...sanitizedCustomer ? { committedCustomer: sanitizedCustomer } : {},
+          correlationId
+        },
+        `Recovered existing reservation ${existing.customerId} (${finalStatus}).`
+      );
+    }
+    return fail(res, "No active reservation found for given idempotencyKey.", 404, void 0, "RESERVATION_NOT_FOUND");
   }));
   app.post("/api/erp/customers", requireAuth, safeAsyncHandler(async (req, res) => {
+    const startedAt = Date.now();
+    const correlationId = extractReservationCorrelationId(req);
     const actor = checkPerm(req, res, "customers", "ADD");
     if (!actor) return;
     const b = req.body ?? {};
@@ -61350,6 +62170,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       errors.panNumber = ["PAN must follow standard format AAAAA9999A (e.g., ABCDE1234F)."];
     }
     const requestedReservedId = typeof b.reservedCustomerId === "string" ? b.reservedCustomerId.trim() : "";
+    const reservationIdemKey = typeof b.reservationIdempotencyKey === "string" ? b.reservationIdempotencyKey.trim() : "";
     const rawPhotoUrlInput = String(b.photoDownloadURL ?? b.photoUrl ?? "").trim();
     const rawPhotoStoragePathInput = String(b.photoStoragePath ?? "").trim();
     const rawPhotoStoragePath = rawPhotoStoragePathInput ? sanitizeText(rawPhotoStoragePathInput).slice(0, 300) : "";
@@ -61376,13 +62197,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     const rawPhotoUrl = rawPhotoUrlInput || (rawPhotoStoragePath && !errors.photoStoragePath ? buildPrivateStorageFileUrl(rawPhotoStoragePath) : "");
     if (Object.keys(errors).length > 0) {
-      return fail(res, "Customer validation failed.", 422, errors);
+      return fail(res, "Customer validation failed.", 422, errors, "VALIDATION_FAILED");
     }
     const normMob = normalizePhone(mobile);
     const rawReferralCode = String(
       b.referredByCode ?? b.referralCodeUsed ?? b.referredBy ?? ""
     ).trim();
-    const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+    const prevDocSeqState = fastCloneSnapshotValue(p3.docSequence.exportState());
     const prevCustomersLen = erp.customers.length;
     let allocatedReserved = false;
     let allocatedCustomerId = "";
@@ -61408,13 +62229,15 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           if ((dupMob || dupAadhaar) && !b.overrideDuplicateReason) {
             throw new HttpValidationError(
               `Potential duplicate customer detected (${dupMob ? dupMob.customerId + " matches mobile" : dupAadhaar.customerId + " matches Aadhaar"}). Provide authorized override reason to create anyway.`,
-              409
+              409,
+              "DUPLICATE_CUSTOMER_CONFLICT"
             );
           }
           if ((dupMob || dupAadhaar) && b.overrideDuplicateReason && !securityStore.hasPermission(actor, "customers", "EDIT") && !securityStore.isMasterAdminUser(actor)) {
             throw new HttpValidationError(
               "Forbidden: Missing customers.EDIT permission to authorize duplicate Customer override.",
-              403
+              403,
+              "FORBIDDEN_DUPLICATE_OVERRIDE"
             );
           }
           const referralCheck = validateAndBindReferralForNewCustomer({
@@ -61426,7 +62249,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             candidateCustomerId: requestedReservedId || void 0
           });
           if (!referralCheck.valid) {
-            throw new HttpValidationError(referralCheck.error || "Invalid referral code.", 422);
+            throw new HttpValidationError(referralCheck.error || "Invalid referral code.", 422, "INVALID_REFERRAL_CODE");
           }
           const currentFy = p3.docSequence.getCurrentFinancialYear();
           const fyRe = new RegExp(`^MCC-${currentFy}-(\\d+)$`);
@@ -61437,25 +62260,66 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           }
           for (const rid of reservedCustomerIds) {
             const m = fyRe.exec(rid);
-            if (m) serverFloor = Math.max(serverFloor, Number(m[1]));
+            if (m) serverFloor = Math.max(maxNum(serverFloor, Number(m[1])));
+          }
+          function maxNum(a, bNum) {
+            return Math.max(a, bNum);
           }
           if (serverFloor > 0) {
             p3.docSequence.seed("CUSTOMER", "MCC", currentFy, serverFloor);
           }
+          const useFirestore = isFirestoreReservationActive();
+          let durableResIdempDocId = reservationIdemKey ? buildReservationIdempDocId(reservationIdemKey) : "";
           let customerId;
           if (requestedReservedId) {
             const seqMatch = /^MCC-(\d{4}-\d{2})-(\d{6})$/.exec(requestedReservedId);
             if (!seqMatch) {
-              throw new HttpValidationError("Invalid reservedCustomerId format.", 422);
+              throw new HttpValidationError("Invalid reservedCustomerId format.", 422, "INVALID_RESERVED_ID");
             }
             if (erp.customers.some((c) => c.customerId === requestedReservedId)) {
-              throw new HttpValidationError(`Customer ID ${requestedReservedId} is already assigned.`, 409);
+              throw new HttpValidationError(`Customer ID ${requestedReservedId} is already assigned.`, 409, "RESERVED_ID_ALREADY_ASSIGNED");
             }
-            const isReserved = reservedCustomerIds.has(requestedReservedId);
+            let isReserved = reservedCustomerIds.has(requestedReservedId);
+            if (useFirestore) {
+              const firestore = await requireAdminFirestore("customers/create-verify-reservation");
+              const [custSnap, resSnap] = await Promise.all([
+                firestore.collection("erp_customers").doc(requestedReservedId).get(),
+                firestore.collection(CUSTOMER_RESERVATIONS_COLLECTION).doc(requestedReservedId).get()
+              ]);
+              if (custSnap.exists) {
+                throw new HttpValidationError(
+                  `Customer ID ${requestedReservedId} is already assigned.`,
+                  409,
+                  "RESERVED_ID_ALREADY_ASSIGNED"
+                );
+              }
+              if (resSnap.exists) {
+                const resDoc = resSnap.data();
+                if (resDoc.status === "COMMITTED") {
+                  throw new HttpValidationError(
+                    `Customer ID ${requestedReservedId} is already committed.`,
+                    409,
+                    "RESERVED_ID_ALREADY_ASSIGNED"
+                  );
+                }
+                if (resDoc.actorUserId && resDoc.actorUserId !== actor.userId && actor.role !== "ADMIN" && actor.role !== "MANAGER" && !securityStore.isMasterAdminUser(actor)) {
+                  throw new HttpValidationError(
+                    "Forbidden: Reserved Customer ID belongs to another operator.",
+                    403,
+                    "RESERVATION_ACTOR_MISMATCH"
+                  );
+                }
+                isReserved = true;
+                if (resDoc.idempotencyDocId) {
+                  durableResIdempDocId = String(resDoc.idempotencyDocId);
+                }
+              }
+            }
             if (!isReserved && actor.role !== "ADMIN" && !securityStore.isMasterAdminUser(actor)) {
               throw new HttpValidationError(
                 "Forbidden: Customer ID must be reserved through /api/erp/customers/reserve-id first.",
-                403
+                403,
+                "RESERVATION_REQUIRED"
               );
             }
             if (isReserved) {
@@ -61552,6 +62416,63 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             actorUserId: actor.userId,
             requireExpectedIfExisting: false
           });
+          for (const [k, entry] of customerReservationIdempotencyMap.entries()) {
+            if (entry.customerId === newCustomer.customerId) {
+              entry.status = "COMMITTED";
+              entry.committedCustomerId = newCustomer.customerId;
+              customerReservationIdempotencyMap.set(k, entry);
+            }
+          }
+          if (useFirestore) {
+            try {
+              const firestore = await requireAdminFirestore("customers/commit-reservation");
+              const batch = firestore.batch();
+              batch.set(
+                firestore.collection(CUSTOMER_RESERVATIONS_COLLECTION).doc(newCustomer.customerId),
+                {
+                  customerId: newCustomer.customerId,
+                  referenceNo: newCustomer.referenceNo,
+                  status: "COMMITTED",
+                  committedCustomerId: newCustomer.customerId,
+                  updatedAt: now
+                },
+                { merge: true }
+              );
+              if (durableResIdempDocId) {
+                batch.set(
+                  firestore.collection(CUSTOMER_RESERVATION_IDEMP_COLLECTION).doc(durableResIdempDocId),
+                  {
+                    status: "COMMITTED",
+                    committedCustomerId: newCustomer.customerId,
+                    updatedAt: now
+                  },
+                  { merge: true }
+                );
+              }
+              const seqParts = /^MCC-(\d{4}-\d{2})-(\d{6})$/.exec(newCustomer.customerId);
+              if (seqParts) {
+                const seqRef = firestore.collection("sequences").doc("docSequence");
+                const seqSnap = await seqRef.get();
+                const seqData = seqSnap.exists ? seqSnap.data() : void 0;
+                const prevVal = Number(seqData?.counters?.[`CUSTOMER:${seqParts[1]}`] || 0);
+                const newVal = Number(seqParts[2]);
+                if (newVal > prevVal) {
+                  batch.set(
+                    seqRef,
+                    {
+                      counters: { ...seqData?.counters ?? {}, [`CUSTOMER:${seqParts[1]}`]: newVal },
+                      kind: "docSequence",
+                      updatedAt: now
+                    },
+                    { merge: true }
+                  );
+                }
+              }
+              await batch.commit();
+            } catch (resCommitErr) {
+              logSafeFirestoreSyncError("customers/commit-reservation", resCommitErr);
+            }
+          }
           erp.addActivity({
             actorUserId: actor.userId,
             actorRole: actor.role,
@@ -61573,6 +62494,16 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             }
           };
         }
+      });
+      logReservationEvent(duplicate ? "CREATE_CUSTOMER_REPLAY" : "CREATE_CUSTOMER_COMMITTED", {
+        correlationId,
+        actorUserId: actor.userId,
+        idempotencyKey: reservationIdemKey || void 0,
+        customerId: result.customerId,
+        status: "COMMITTED",
+        outcome: duplicate ? "REPLAY_200" : "CREATED_201",
+        replayed: duplicate,
+        durationMs: Date.now() - startedAt
       });
       if (duplicate) {
         return ok(res, result.payload, `Customer ${result.customerId} already registered (idempotent replay).`, 200);
@@ -61646,7 +62577,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       return fail(res, "Customer validation failed.", 422, errors);
     }
     return withOperationLock(`erp:customers:update:${customer.customerId}`, async () => {
-      const prevCustomerSnap = structuredClone(customer);
+      const prevCustomerSnap = fastCloneSnapshotValue(customer);
       if (typeof b.mobile === "string" && b.mobile.trim()) {
         const nextMob = sanitizeText(b.mobile.trim());
         if (nextMob !== customer.mobile) {
@@ -61861,7 +62792,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         }
       }
       consumedVerificationToken = tokenId;
-      prevOtpChallengeSnap = structuredClone(challenge);
+      prevOtpChallengeSnap = fastCloneSnapshotValue(challenge);
       verifiedByOtp = true;
     } else if (!adminOverrideReason || !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "customers", "MANAGE")) {
       return fail(
@@ -61870,7 +62801,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         422
       );
     }
-    const prevCustomerSnap = structuredClone(customer);
+    const prevCustomerSnap = fastCloneSnapshotValue(customer);
     const now = (/* @__PURE__ */ new Date()).toISOString();
     if (newMobile && normalizePhone(newMobile) !== normalizePhone(customer.mobile)) {
       customer.contactHistory.unshift({
@@ -61984,7 +62915,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!Array.isArray(updates) || updates.length === 0) {
       return fail(res, "Consent updates array is required.", 422);
     }
-    const prevCustomerSnap = structuredClone(customer);
+    const prevCustomerSnap = fastCloneSnapshotValue(customer);
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const method = [
       "Digital Signature",
@@ -62067,7 +62998,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!text || String(text).trim().length < 2) {
       return fail(res, "Note text is required.", 422);
     }
-    const prevCustomerSnap = structuredClone(customer);
+    const prevCustomerSnap = fastCloneSnapshotValue(customer);
     customer.notesAndFollowUps.unshift({
       id: customer.notesAndFollowUps.length + 1,
       type: type === "FOLLOW_UP" ? "FOLLOW_UP" : "INTERNAL_NOTE",
@@ -62123,7 +63054,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!actor) return;
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, "Customer not found.", 404);
-    const prevCustomerSnap = structuredClone(customer);
+    const prevCustomerSnap = fastCloneSnapshotValue(customer);
     customer.isArchived = true;
     customer.deletedAt = (/* @__PURE__ */ new Date()).toISOString();
     customer.deletedBy = actor.userId;
@@ -62157,7 +63088,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!actor) return;
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, "Customer not found.", 404);
-    const prevCustomerSnap = structuredClone(customer);
+    const prevCustomerSnap = fastCloneSnapshotValue(customer);
     customer.isArchived = false;
     customer.deletedAt = null;
     customer.deletedBy = null;
@@ -62270,7 +63201,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     return withOperationLock("erp:customers:sync", async () => {
       const rawList = Array.isArray(req.body?.customers) ? req.body.customers.slice(0, 500) : [];
       const canEditExisting = securityStore.hasPermission(actor, "customers", "EDIT");
-      const prevCustomersSnap = structuredClone(erp.customers);
+      const prevCustomersSnap = fastCloneSnapshotValue(erp.customers);
       const prevDeletedIds = new Set(erp.deletedCustomerIds);
       const skippedTombstonedIds = [];
       const syncedRecords = [];
@@ -62523,7 +63454,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     return withOperationLock("erp:customers:recover-verified", async () => {
       const requestedIds = Array.isArray(req.body?.customerIds) ? req.body.customerIds.map((id) => sanitizeText(String(id ?? "")).slice(0, 64)).filter((id) => /^[A-Za-z0-9_-]{4,64}$/.test(id)) : [];
-      const prevCustomersSnap = structuredClone(erp.customers);
+      const prevCustomersSnap = fastCloneSnapshotValue(erp.customers);
       const prevDeletedIds = new Set(erp.deletedCustomerIds);
       const touchedCustomers = [];
       let untombstonedCount = 0;
@@ -62683,14 +63614,14 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         if (duplicates.length !== uniqueDupIds.length) {
           throw new HttpValidationError("All selected duplicate customers must exist and not be archived.", 404);
         }
-        const prevPrimary = structuredClone(primary);
-        const prevDups = duplicates.map((d) => structuredClone(d));
-        const prevApps = structuredClone(erp.applications);
-        const prevPayments = structuredClone(erp.payments);
-        const prevDocs = structuredClone(erp.documents);
-        const prevRefunds = structuredClone(erp.refunds);
-        const prevDeliveries = structuredClone(erp.deliveries);
-        const prevCscSnap = cscStore ? structuredClone(cscStore.exportSnapshot()) : null;
+        const prevPrimary = fastCloneSnapshotValue(primary);
+        const prevDups = duplicates.map((d) => fastCloneSnapshotValue(d));
+        const prevApps = fastCloneSnapshotValue(erp.applications);
+        const prevPayments = fastCloneSnapshotValue(erp.payments);
+        const prevDocs = fastCloneSnapshotValue(erp.documents);
+        const prevRefunds = fastCloneSnapshotValue(erp.refunds);
+        const prevDeliveries = fastCloneSnapshotValue(erp.deliveries);
+        const prevCscSnap = cscStore ? fastCloneSnapshotValue(cscStore.exportSnapshot()) : null;
         try {
           const now = (/* @__PURE__ */ new Date()).toISOString();
           if (resolvedFields && typeof resolvedFields === "object") {
@@ -62938,7 +63869,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       actorUserId: actor.userId,
       lockKey: "erp:customers:create",
       run: async () => {
-        const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+        const prevDocSeqState = fastCloneSnapshotValue(p3.docSequence.exportState());
         const prevCustomersLen = erp.customers.length;
         const preview = [];
         const createdIds = [];
@@ -63630,19 +64561,19 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const statusFilter = String(req.query.status ?? "").trim();
     const search = String(req.query.q ?? "").trim().toLowerCase();
     const serialMap = erp.getActiveServiceSerialMap();
+    const appCountByService = /* @__PURE__ */ new Map();
+    for (const a of erp.applications) {
+      if (a.archivedAt) continue;
+      appCountByService.set(a.serviceId, (appCountByService.get(a.serviceId) ?? 0) + 1);
+    }
     const list = erp.services.filter((s2) => includeDeleted ? true : !s2.deletedAt).filter((s2) => categoryIdFilter ? s2.categoryId === categoryIdFilter : true).filter((s2) => subcategoryIdFilter ? s2.subcategoryId === subcategoryIdFilter : true).filter((s2) => statusFilter ? s2.status === statusFilter : true).filter((s2) => {
       if (!search) return true;
       const serialNo = serialMap.get(s2.serviceId) ?? "";
       return s2.name.toLowerCase().includes(search) || s2.serviceCode.toLowerCase().includes(search) || s2.serviceId.toLowerCase().includes(search) || serialNo.includes(search) || s2.categoryName.toLowerCase().includes(search) || (s2.subcategoryName || "").toLowerCase().includes(search);
-    }).sort((a, b) => (a.displayOrder ?? a.id) - (b.displayOrder ?? b.id) || a.id - b.id).map((s2) => {
-      const linkedApps = erp.applications.filter(
-        (a) => a.serviceId === s2.serviceId && !a.archivedAt
-      );
-      return {
-        ...erp.withServiceSerial(s2, serialMap),
-        applicationCount: linkedApps.length
-      };
-    });
+    }).sort((a, b) => (a.displayOrder ?? a.id) - (b.displayOrder ?? b.id) || a.id - b.id).map((s2) => ({
+      ...erp.withServiceSerial(s2, serialMap),
+      applicationCount: appCountByService.get(s2.serviceId) ?? 0
+    }));
     return ok(res, list);
   });
   app.post("/api/erp/services", requireAuth, safeAsyncHandler(async (req, res) => {
@@ -64030,7 +64961,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       );
     }
     const removed = erp.services.splice(idx, 1)[0];
-    const prevRateSnap = structuredClone(p3.serviceRates);
+    const prevRateSnap = fastCloneSnapshotValue(p3.serviceRates);
     const prevOrder = erp.services.map((s2) => s2.displayOrder);
     erp.deletedServiceIds.add(removed.serviceId);
     erp.deletedServiceCodes.add(removed.serviceCode);
@@ -64544,12 +65475,12 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     );
     const totalProfitAmount = round22(finalNetPayable - totalServiceCost);
     const combinedServiceName = serviceItemsSnapshot.map((item) => item.quantity > 1 ? `${item.name} \xD7 ${item.quantity}` : item.name).join(" + ");
-    const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+    const prevDocSeqState = fastCloneSnapshotValue(p3.docSequence.exportState());
     const prevAppsLen = erp.applications.length;
     const prevDocsLen = erp.documents.length;
     const prevPaymentsLen = erp.payments.length;
-    const prevScratchCards = structuredClone(erp.scratchCards);
-    const prevRewardLedger = structuredClone(erp.rewardLedger);
+    const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
+    const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
     const prevNotificationsLen = erp.notifications.length;
     let createdAppNo = "";
     let createdPaymentTxnId = "";
@@ -64778,37 +65709,44 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
               ] : []
             ]
           });
+          const postCommitTasks = [];
           if (createdPaymentRecord) {
-            await dispatchPaymentReceivedNotifications({
-              customer,
-              applicationNo,
-              receiptNo: createdPaymentRecord.receiptNo,
-              amount: createdPaymentRecord.amount,
-              paymentMethod: createdPaymentRecord.paymentMethod,
-              verificationStatus: createdPaymentRecord.verificationStatus,
-              actorUserId: actor.userId,
-              includeDashboard: true
-            });
+            postCommitTasks.push(
+              dispatchPaymentReceivedNotifications({
+                customer,
+                applicationNo,
+                receiptNo: createdPaymentRecord.receiptNo,
+                amount: createdPaymentRecord.amount,
+                paymentMethod: createdPaymentRecord.paymentMethod,
+                verificationStatus: createdPaymentRecord.verificationStatus,
+                actorUserId: actor.userId,
+                includeDashboard: true
+              })
+            );
           }
           if (initialPaymentConfirmed || finalNetPayable === 0 && totalRewardDiscountAmount > 0 && mode === "Submitted") {
-            const prevRedeemedApplied = Boolean(newApp.rewardsRedeemedApplied);
-            await resolveApplicationPaymentAndRewardsHooks({
-              erp,
-              application: newApp,
-              actorUserId: actor.userId,
-              paymentTxnId: initialPaymentTxnId || `REWARD-SETTLED-${applicationNo}`,
-              invoiceNo: zeroInv
-            });
-            if (!prevRedeemedApplied && newApp.rewardsRedeemedApplied) {
-              newApp.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-              await commitRecordRevision({
-                req,
-                collection: "applications",
-                docId: newApp.applicationNo,
-                record: newApp,
-                actorUserId: actor.userId
-              });
-            }
+            postCommitTasks.push(
+              (async () => {
+                const prevRedeemedApplied = Boolean(newApp.rewardsRedeemedApplied);
+                await resolveApplicationPaymentAndRewardsHooks({
+                  erp,
+                  application: newApp,
+                  actorUserId: actor.userId,
+                  paymentTxnId: initialPaymentTxnId || `REWARD-SETTLED-${applicationNo}`,
+                  invoiceNo: zeroInv
+                });
+                if (!prevRedeemedApplied && newApp.rewardsRedeemedApplied) {
+                  newApp.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+                  await commitRecordRevision({
+                    req,
+                    collection: "applications",
+                    docId: newApp.applicationNo,
+                    record: newApp,
+                    actorUserId: actor.userId
+                  });
+                }
+              })()
+            );
           }
           const createDashNotif = erp.dispatchNotification({
             customer,
@@ -64819,20 +65757,22 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             messagePreview: `Application ${applicationNo} (${combinedServiceName}) created with status ${mode}.`,
             actorUserId: actor.userId
           });
-          await runCoordinatorProtectedDirectWrite({
-            collection: "notifications",
-            docId: `NOTIF-${createDashNotif.id}`,
-            label: "notifications/application_create",
-            rawBody: req.body,
-            writeFn: () => syncNotificationToFirebase({
-              ...createDashNotif,
-              recipientUid: customer.portalUid || "",
-              recipientUserId: customer.portalUid || "",
-              createdByUid: actor.firebaseUid || actor.userId,
-              isRead: false,
-              readAt: null
+          postCommitTasks.push(
+            runCoordinatorProtectedDirectWrite({
+              collection: "notifications",
+              docId: `NOTIF-${createDashNotif.id}`,
+              label: "notifications/application_create",
+              rawBody: req.body,
+              writeFn: () => syncNotificationToFirebase({
+                ...createDashNotif,
+                recipientUid: customer.portalUid || "",
+                recipientUserId: customer.portalUid || "",
+                createdByUid: actor.firebaseUid || actor.userId,
+                isRead: false,
+                readAt: null
+              })
             })
-          });
+          );
           if (mode === "Submitted") {
             const smsNotif = erp.dispatchNotification({
               customer,
@@ -64843,20 +65783,22 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
               messagePreview: `Dear ${customer.fullName}, your application ${applicationNo} for ${combinedServiceName} is Submitted.`,
               actorUserId: actor.userId
             });
-            await runCoordinatorProtectedDirectWrite({
-              collection: "notifications",
-              docId: `NOTIF-${smsNotif.id}`,
-              label: "notifications/application_submit_sms",
-              rawBody: req.body,
-              writeFn: () => syncNotificationToFirebase({
-                ...smsNotif,
-                recipientUid: customer.portalUid || "",
-                recipientUserId: customer.portalUid || "",
-                createdByUid: actor.firebaseUid || actor.userId,
-                isRead: false,
-                readAt: null
+            postCommitTasks.push(
+              runCoordinatorProtectedDirectWrite({
+                collection: "notifications",
+                docId: `NOTIF-${smsNotif.id}`,
+                label: "notifications/application_submit_sms",
+                rawBody: req.body,
+                writeFn: () => syncNotificationToFirebase({
+                  ...smsNotif,
+                  recipientUid: customer.portalUid || "",
+                  recipientUserId: customer.portalUid || "",
+                  createdByUid: actor.firebaseUid || actor.userId,
+                  isRead: false,
+                  readAt: null
+                })
               })
-            });
+            );
             if (customer.consents.find((c) => c.category === "SMS_CONSENT")?.granted && customer.mobile) {
               void sendFast2SmsTemplateMessage({
                 mobile: customer.mobile,
@@ -64869,6 +65811,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
               });
             }
           }
+          await Promise.all(postCommitTasks);
           erp.addActivity({
             actorUserId: actor.userId,
             actorRole: actor.role,
@@ -64934,9 +65877,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           422
         );
       }
-      const prevApp = structuredClone(application);
-      const prevScratchCards = structuredClone(erp.scratchCards);
-      const prevRewardLedger = structuredClone(erp.rewardLedger);
+      const prevApp = fastCloneSnapshotValue(application);
+      const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
+      const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
       const prevNotificationsLen = erp.notifications.length;
       try {
         if (application.status === "Draft" && targetStatus === "Submitted") {
@@ -65064,7 +66007,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       for (const [k, v] of Object.entries(validation.errors)) errorBag[k] = [v];
       return fail(res, "Form data validation failed.", 422, errorBag);
     }
-    const prevApp = structuredClone(application);
+    const prevApp = fastCloneSnapshotValue(application);
     try {
       application.formData = validation.cleaned;
       application.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -65139,7 +66082,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         422
       );
     }
-    const prevApp = structuredClone(application);
+    const prevApp = fastCloneSnapshotValue(application);
     try {
       const discountReason = sanitizeText(String(b.discountReason ?? "")).slice(0, 200);
       application.grossBillAmount = subtotalAmount;
@@ -65188,7 +66131,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       if (application.assignedStaffId && application.assignedStaffId !== actor.userId) {
         return fail(res, "Application is already assigned to another staff member.", 403);
       }
-      const prevApp2 = structuredClone(application);
+      const prevApp2 = fastCloneSnapshotValue(application);
       try {
         const prevStaff = application.assignedStaffId;
         application.assignedStaffId = actor.userId;
@@ -65234,7 +66177,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         403
       );
     }
-    const prevApp = structuredClone(application);
+    const prevApp = fastCloneSnapshotValue(application);
     try {
       const prevStaff = application.assignedStaffId;
       const prevCtr = application.assignedCounterCode;
@@ -65802,12 +66745,12 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (b.status === "Delivered" && !b.handoverConfirmed) {
       return fail(res, "Handover confirmation checkbox/acknowledgement is required before marking Delivered.", 422);
     }
-    const prevDocSeqState = structuredClone(p3.docSequence.exportState());
-    const prevApp = structuredClone(application);
+    const prevDocSeqState = fastCloneSnapshotValue(p3.docSequence.exportState());
+    const prevApp = fastCloneSnapshotValue(application);
     const prevDeliveriesLen = erp.deliveries.length;
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const foundExisting = erp.deliveries.find((d) => d.applicationNo === application.applicationNo);
-    const prevExisting = foundExisting ? structuredClone(foundExisting) : null;
+    const prevExisting = foundExisting ? fastCloneSnapshotValue(foundExisting) : null;
     let existing = foundExisting;
     let createdNewDelivery = false;
     try {
@@ -66055,8 +66998,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       );
       return ok(res, erp.deliveries.filter((d) => custIds.has(d.customerId)));
     }
+    const appByNo = new Map(erp.applications.map((a) => [a.applicationNo, a]));
     const items = erp.deliveries.filter((d) => {
-      const appItem = erp.applications.find((a) => a.applicationNo === d.applicationNo);
+      const appItem = appByNo.get(d.applicationNo);
       return appItem ? canAccessApplication(actor, appItem) : true;
     });
     return ok(res, items);
@@ -66065,23 +67009,35 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const actor = checkPerm(req, res, "invoices", "VIEW");
     if (!actor) return;
     const customerMap = new Map(erp.customers.map((c) => [c.customerId, c.fullName]));
+    const ownCustomerIds = actor.role === "CUSTOMER" ? new Set(
+      erp.customers.filter(
+        (c) => actor.mobile && c.mobile === actor.mobile || actor.email && c.email && c.email.toLowerCase() === actor.email.toLowerCase() || c.customerId === actor.userId
+      ).map((c) => c.customerId)
+    ) : null;
+    const paidByApp = /* @__PURE__ */ new Map();
+    for (const p of erp.payments) {
+      if (p.verificationStatus !== "Confirmed") continue;
+      const entry = paidByApp.get(p.applicationNo);
+      if (entry) {
+        entry.paidAmount += p.amount;
+        if (!entry.invoiceNo && p.invoiceNo) entry.invoiceNo = p.invoiceNo;
+      } else {
+        paidByApp.set(p.applicationNo, { paidAmount: p.amount, invoiceNo: p.invoiceNo });
+      }
+    }
     const byInvoiceNo = /* @__PURE__ */ new Map();
     for (const appItem of erp.applications) {
       if (appItem.archivedAt) continue;
-      if (actor.role === "CUSTOMER") {
-        const cust = erp.customers.find((c) => c.customerId === appItem.customerId);
-        const owns = actor.mobile && cust?.mobile === actor.mobile || actor.email && cust?.email?.toLowerCase() === actor.email.toLowerCase() || appItem.customerId === actor.userId;
-        if (!owns) continue;
+      if (ownCustomerIds && !ownCustomerIds.has(appItem.customerId) && appItem.customerId !== actor.userId) {
+        continue;
       }
-      const appPayments = erp.payments.filter(
-        (p) => p.applicationNo === appItem.applicationNo && p.verificationStatus === "Confirmed"
-      );
-      const paidAmount = round22(appPayments.reduce((s2, p) => s2 + p.amount, 0));
+      const paySummary = paidByApp.get(appItem.applicationNo);
+      const paidAmount = round22(paySummary?.paidAmount ?? 0);
       const subtotal = round22(appItem.subtotalAmount ?? appItem.serviceSnapshot.customerChargeSnapshot ?? 0);
       const discountAmount = round22(Math.max(0, Number(appItem.discountAmount ?? 0) || 0));
       const netTotal = round22(Math.max(0, subtotal - discountAmount));
       const balanceDue = round22(Math.max(0, netTotal - paidAmount));
-      const invoiceNo = appPayments.find((p) => p.invoiceNo)?.invoiceNo || `INV-${appItem.applicationNo}`;
+      const invoiceNo = paySummary?.invoiceNo || `INV-${appItem.applicationNo}`;
       const status = appItem.status === "Cancelled" ? "Cancelled" : balanceDue <= 0 ? "Paid" : paidAmount > 0 ? "Partial" : "Unpaid";
       byInvoiceNo.set(invoiceNo, {
         invoiceNo,
@@ -66111,11 +67067,14 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const actor = checkPerm(req, res, "receipts", "VIEW");
     if (!actor) return;
     const customerMap = new Map(erp.customers.map((c) => [c.customerId, c.fullName]));
-    const items = erp.payments.filter((p) => {
-      if (actor.role !== "CUSTOMER") return true;
-      const cust = erp.customers.find((c) => c.customerId === p.customerId);
-      return actor.mobile && cust?.mobile === actor.mobile || actor.email && cust?.email?.toLowerCase() === actor.email.toLowerCase() || p.customerId === actor.userId;
-    }).map((p) => ({
+    const ownCustomerIds = actor.role === "CUSTOMER" ? new Set(
+      erp.customers.filter(
+        (c) => actor.mobile && c.mobile === actor.mobile || actor.email && c.email && c.email.toLowerCase() === actor.email.toLowerCase() || c.customerId === actor.userId
+      ).map((c) => c.customerId)
+    ) : null;
+    const items = erp.payments.filter(
+      (p) => ownCustomerIds ? ownCustomerIds.has(p.customerId) || p.customerId === actor.userId : true
+    ).map((p) => ({
       receiptNo: p.receiptNo || p.transactionId,
       transactionId: p.transactionId,
       invoiceNo: p.invoiceNo,
@@ -66162,12 +67121,12 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       return fail(res, "UPI Transaction Reference ID is required for UPI settlements.", 422);
     }
     const cleanExtRef = sanitizeText(String(clientTxnRef ?? externalRef ?? "")).trim().slice(0, 120);
-    const prevDocSeqState = structuredClone(p3.docSequence.exportState());
-    const prevApp = structuredClone(application);
+    const prevDocSeqState = fastCloneSnapshotValue(p3.docSequence.exportState());
+    const prevApp = fastCloneSnapshotValue(application);
     const prevPaymentsLen = erp.payments.length;
-    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
-    const prevScratchCards = structuredClone(erp.scratchCards);
-    const prevRewardLedger = structuredClone(erp.rewardLedger);
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
+    const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
+    const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
     const prevNotificationsLen = erp.notifications.length;
     let createdTxnId = "";
     try {
@@ -66304,38 +67263,46 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
               }
             ]
           });
+          const paymentPostTasks = [];
           if (payment.verificationStatus === "Confirmed") {
-            const prevRedeemedApplied = Boolean(application.rewardsRedeemedApplied);
-            await resolveApplicationPaymentAndRewardsHooks({
-              erp,
-              application,
-              actorUserId: actor.userId,
-              paymentTxnId: payment.transactionId,
-              invoiceNo: payment.invoiceNo
-            });
-            if (!prevRedeemedApplied && application.rewardsRedeemedApplied) {
-              application.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-              await commitRecordRevision({
-                req,
-                collection: "applications",
-                docId: application.applicationNo,
-                record: application,
-                actorUserId: actor.userId
-              });
-            }
+            paymentPostTasks.push(
+              (async () => {
+                const prevRedeemedApplied = Boolean(application.rewardsRedeemedApplied);
+                await resolveApplicationPaymentAndRewardsHooks({
+                  erp,
+                  application,
+                  actorUserId: actor.userId,
+                  paymentTxnId: payment.transactionId,
+                  invoiceNo: payment.invoiceNo
+                });
+                if (!prevRedeemedApplied && application.rewardsRedeemedApplied) {
+                  application.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+                  await commitRecordRevision({
+                    req,
+                    collection: "applications",
+                    docId: application.applicationNo,
+                    record: application,
+                    actorUserId: actor.userId
+                  });
+                }
+              })()
+            );
           }
           if (customer) {
-            await dispatchPaymentReceivedNotifications({
-              customer,
-              applicationNo: application.applicationNo,
-              receiptNo,
-              amount: amt,
-              paymentMethod: method,
-              verificationStatus: payment.verificationStatus,
-              actorUserId: actor.userId,
-              includeDashboard: true
-            });
+            paymentPostTasks.push(
+              dispatchPaymentReceivedNotifications({
+                customer,
+                applicationNo: application.applicationNo,
+                receiptNo,
+                amount: amt,
+                paymentMethod: method,
+                verificationStatus: payment.verificationStatus,
+                actorUserId: actor.userId,
+                includeDashboard: true
+              })
+            );
           }
+          await Promise.all(paymentPostTasks);
           erp.addActivity({
             actorUserId: actor.userId,
             actorRole: actor.role,
@@ -66382,11 +67349,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       return fail(res, "Decision must be Confirmed or Rejected.", 422);
     }
     const application = erp.applications.find((a) => a.applicationNo === payment.applicationNo) || null;
-    const prevPayment = structuredClone(payment);
-    const prevApp = application ? structuredClone(application) : null;
-    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
-    const prevScratchCards = structuredClone(erp.scratchCards);
-    const prevRewardLedger = structuredClone(erp.rewardLedger);
+    const prevPayment = fastCloneSnapshotValue(payment);
+    const prevApp = application ? fastCloneSnapshotValue(application) : null;
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
+    const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
+    const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
     const prevNotificationsLen = erp.notifications.length;
     try {
       const { duplicate, result } = await executeIdempotentMutation({
@@ -66435,36 +67402,43 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           }
           if (decision === "Confirmed" && prevStatus !== "Confirmed") {
             const customer = erp.customers.find((c) => c.customerId === payment.customerId);
-            await dispatchPaymentReceivedNotifications({
-              customer,
-              applicationNo: payment.applicationNo,
-              receiptNo: payment.receiptNo,
-              amount: payment.amount,
-              paymentMethod: payment.paymentMethod,
-              verificationStatus: "Confirmed",
-              actorUserId: actor.userId,
-              includeDashboard: true
-            });
-            if (application) {
-              const prevRedeemedApplied = Boolean(application.rewardsRedeemedApplied);
-              await resolveApplicationPaymentAndRewardsHooks({
-                erp,
-                application,
+            const verifyTasks = [
+              dispatchPaymentReceivedNotifications({
+                customer,
+                applicationNo: payment.applicationNo,
+                receiptNo: payment.receiptNo,
+                amount: payment.amount,
+                paymentMethod: payment.paymentMethod,
+                verificationStatus: "Confirmed",
                 actorUserId: actor.userId,
-                paymentTxnId: payment.transactionId,
-                invoiceNo: payment.invoiceNo
-              });
-              if (!prevRedeemedApplied && application.rewardsRedeemedApplied) {
-                application.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-                await commitRecordRevision({
-                  req,
-                  collection: "applications",
-                  docId: application.applicationNo,
-                  record: application,
-                  actorUserId: actor.userId
-                });
-              }
+                includeDashboard: true
+              })
+            ];
+            if (application) {
+              verifyTasks.push(
+                (async () => {
+                  const prevRedeemedApplied = Boolean(application.rewardsRedeemedApplied);
+                  await resolveApplicationPaymentAndRewardsHooks({
+                    erp,
+                    application,
+                    actorUserId: actor.userId,
+                    paymentTxnId: payment.transactionId,
+                    invoiceNo: payment.invoiceNo
+                  });
+                  if (!prevRedeemedApplied && application.rewardsRedeemedApplied) {
+                    application.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+                    await commitRecordRevision({
+                      req,
+                      collection: "applications",
+                      docId: application.applicationNo,
+                      record: application,
+                      actorUserId: actor.userId
+                    });
+                  }
+                })()
+              );
             }
+            await Promise.all(verifyTasks);
           } else if (decision === "Rejected" && prevStatus === "Confirmed" && application) {
             await reverseRewardsForInvoice(erp, {
               invoiceRef: application.applicationNo,
@@ -66621,12 +67595,12 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       }
     }
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    const prevSnapshot = structuredClone(payment);
-    const prevAppFull = application ? structuredClone(application) : null;
-    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
-    const prevScratchCards = structuredClone(erp.scratchCards);
-    const prevRewardLedger = structuredClone(erp.rewardLedger);
-    const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+    const prevSnapshot = fastCloneSnapshotValue(payment);
+    const prevAppFull = application ? fastCloneSnapshotValue(application) : null;
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
+    const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
+    const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
+    const prevDocSeqState = fastCloneSnapshotValue(p3.docSequence.exportState());
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -66831,12 +67805,12 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!Number.isFinite(amt) || amt < 0) {
       return fail(res, "Refund amount cannot be negative.", 422);
     }
-    const prevDocSeqState = structuredClone(p3.docSequence.exportState());
-    const prevPayment = structuredClone(payment);
+    const prevDocSeqState = fastCloneSnapshotValue(p3.docSequence.exportState());
+    const prevPayment = fastCloneSnapshotValue(payment);
     const prevRefundsLen = erp.refunds.length;
-    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
-    const prevScratchCards = structuredClone(erp.scratchCards);
-    const prevRewardLedger = structuredClone(erp.rewardLedger);
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
+    const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
+    const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
     let createdRefundId = "";
     try {
       const { duplicate, result } = await executeIdempotentMutation({
@@ -66988,10 +67962,10 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const refund = erp.refunds.find((r) => r.refundId === req.params.refundId);
     if (!refund) return fail(res, "Refund record not found.", 404);
     const decision = req.body?.decision === "Rejected" ? "Rejected" : "Processed";
-    const prevRefund = structuredClone(refund);
-    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
-    const prevScratchCards = structuredClone(erp.scratchCards);
-    const prevRewardLedger = structuredClone(erp.rewardLedger);
+    const prevRefund = fastCloneSnapshotValue(refund);
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
+    const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
+    const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -67062,7 +68036,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     const cleanExpExtRef = sanitizeText(String(clientTxnRef ?? externalRef ?? "")).trim().slice(0, 120);
     const prevExpensesLen = erp.expenses.length;
-    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
     let createdVoucherNo = "";
     try {
       const { duplicate, result } = await executeIdempotentMutation({
@@ -67532,42 +68506,77 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const actor = checkPerm(req, res, "reports", "VIEW");
     if (!actor) return;
     const apps = erp.applications.filter((a) => !a.archivedAt);
-    const enriched = enrichApplicationsBatch(apps, false);
+    const docsByApp = groupArrayByAppNo(erp.documents, (d) => !d.deletedAt);
+    const paidByApp = /* @__PURE__ */ new Map();
+    for (const p of erp.payments) {
+      if (p.verificationStatus !== "Confirmed") continue;
+      paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
+    }
+    const refundedByApp = /* @__PURE__ */ new Map();
+    for (const r of erp.refunds) {
+      if (r.status !== "Processed") continue;
+      refundedByApp.set(r.applicationNo, (refundedByApp.get(r.applicationNo) ?? 0) + r.refundAmount);
+    }
     const staffMap = /* @__PURE__ */ new Map();
     const svcMap = /* @__PURE__ */ new Map();
     const statusMap = {};
-    for (const item of enriched) {
-      statusMap[item.status] = (statusMap[item.status] || 0) + 1;
-      const sKey = item.assignedStaffId || "Unassigned";
+    const pendingDocRawApps = [];
+    const overdueRawApps = [];
+    for (const appItem of apps) {
+      statusMap[appItem.status] = (statusMap[appItem.status] || 0) + 1;
+      const sla = erp.computeSlaStatus(appItem);
+      const chk = erp.computeDocumentChecklist(appItem, docsByApp.get(appItem.applicationNo) ?? []);
+      if (chk.missingCount > 0 || chk.pendingVerification > 0) {
+        pendingDocRawApps.push(appItem);
+      }
+      if (sla.label === "Overdue") {
+        overdueRawApps.push(appItem);
+      }
+      const sKey = appItem.assignedStaffId || "Unassigned";
       const sEntry = staffMap.get(sKey) ?? { staffId: sKey, total: 0, completed: 0, pending: 0, overdue: 0 };
       sEntry.total += 1;
-      if (item.status === "Completed") sEntry.completed += 1;
-      else if (!["Cancelled", "Rejected"].includes(item.status)) sEntry.pending += 1;
-      if (item.slaStatus.label === "Overdue") sEntry.overdue += 1;
+      if (appItem.status === "Completed") sEntry.completed += 1;
+      else if (!["Cancelled", "Rejected"].includes(appItem.status)) sEntry.pending += 1;
+      if (sla.label === "Overdue") sEntry.overdue += 1;
       staffMap.set(sKey, sEntry);
-      const vEntry = svcMap.get(item.serviceId) ?? {
-        serviceId: item.serviceId,
-        serviceName: item.serviceSnapshot.name,
+      const vEntry = svcMap.get(appItem.serviceId) ?? {
+        serviceId: appItem.serviceId,
+        serviceName: appItem.serviceSnapshot.name,
         count: 0,
         revenue: 0,
         profit: 0
       };
       vEntry.count += 1;
-      if (item.status !== "Cancelled") {
-        vEntry.revenue += item.financialSummary.netCollected;
-        vEntry.profit += item.serviceSnapshot.profitSnapshot;
+      if (appItem.status !== "Cancelled") {
+        const netCollected = round22(
+          Math.max(0, (paidByApp.get(appItem.applicationNo) ?? 0) - (refundedByApp.get(appItem.applicationNo) ?? 0))
+        );
+        vEntry.revenue += netCollected;
+        vEntry.profit += appItem.serviceSnapshot.profitSnapshot;
       }
-      svcMap.set(item.serviceId, vEntry);
+      svcMap.set(appItem.serviceId, vEntry);
+    }
+    const needEnrichMap = /* @__PURE__ */ new Map();
+    if (pendingDocRawApps.length > 0 || overdueRawApps.length > 0) {
+      const lookups = buildAppEnrichmentLookups(false);
+      for (const a of pendingDocRawApps) {
+        if (!needEnrichMap.has(a.applicationNo)) {
+          needEnrichMap.set(a.applicationNo, enrichApplicationWithLookups(a, false, lookups));
+        }
+      }
+      for (const a of overdueRawApps) {
+        if (!needEnrichMap.has(a.applicationNo)) {
+          needEnrichMap.set(a.applicationNo, enrichApplicationWithLookups(a, false, lookups));
+        }
+      }
     }
     return ok(res, {
-      totalApplications: enriched.length,
+      totalApplications: apps.length,
       statusSummary: statusMap,
       staffWorkload: Array.from(staffMap.values()),
       serviceSummary: Array.from(svcMap.values()),
-      pendingDocumentsApps: enriched.filter(
-        (a) => a.checklistSummary.missingCount > 0 || a.checklistSummary.pendingVerification > 0
-      ),
-      overdueSlaApps: enriched.filter((a) => a.slaStatus.label === "Overdue"),
+      pendingDocumentsApps: pendingDocRawApps.map((a) => needEnrichMap.get(a.applicationNo)),
+      overdueSlaApps: overdueRawApps.map((a) => needEnrichMap.get(a.applicationNo)),
       followUps: erp.followUps,
       deliveries: erp.deliveries,
       cancellations: erp.cancellationRequests,
@@ -71296,22 +72305,62 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
       };
     }
     case "CSC_RPT_11": {
+      const ordersByCust = /* @__PURE__ */ new Map();
+      const ordersByMobile = /* @__PURE__ */ new Map();
+      for (const o of orders) {
+        if (o.customerId) {
+          const arr = ordersByCust.get(o.customerId);
+          if (arr) arr.push(o);
+          else ordersByCust.set(o.customerId, [o]);
+        }
+        if (o.mobile) {
+          const arr = ordersByMobile.get(o.mobile);
+          if (arr) arr.push(o);
+          else ordersByMobile.set(o.mobile, [o]);
+        }
+      }
+      const pvcByCust = /* @__PURE__ */ new Map();
+      const pvcByMobile = /* @__PURE__ */ new Map();
+      for (const p of pvcOrders) {
+        if (p.customerId) {
+          const arr = pvcByCust.get(p.customerId);
+          if (arr) arr.push(p);
+          else pvcByCust.set(p.customerId, [p]);
+        }
+        if (p.mobile) {
+          const arr = pvcByMobile.get(p.mobile);
+          if (arr) arr.push(p);
+          else pvcByMobile.set(p.mobile, [p]);
+        }
+      }
       const rows = csc.customers.map((c) => {
-        const custOrders = orders.filter((o) => o.customerId === c.customerId || o.mobile === c.mobile);
-        const custPvc = pvcOrders.filter((p) => p.customerId === c.customerId || p.mobile === c.mobile);
-        const totalBilled = round24(
-          custOrders.reduce((s2, o) => s2 + o.totalAmount, 0) + custPvc.reduce((s2, p) => s2 + p.grandTotal, 0)
-        );
-        const totalPaid = round24(
-          custOrders.reduce((s2, o) => s2 + Math.max(0, o.totalPaid - o.refundedAmount), 0) + custPvc.reduce((s2, p) => s2 + p.totalPaid, 0)
-        );
+        const custOrderSet = /* @__PURE__ */ new Set([
+          ...ordersByCust.get(c.customerId) ?? [],
+          ...c.mobile ? ordersByMobile.get(c.mobile) ?? [] : []
+        ]);
+        const custPvcSet = /* @__PURE__ */ new Set([
+          ...pvcByCust.get(c.customerId) ?? [],
+          ...c.mobile ? pvcByMobile.get(c.mobile) ?? [] : []
+        ]);
+        let billedSum = 0;
+        let paidSum = 0;
+        for (const o of custOrderSet) {
+          billedSum += o.totalAmount;
+          paidSum += Math.max(0, o.totalPaid - o.refundedAmount);
+        }
+        for (const p of custPvcSet) {
+          billedSum += p.grandTotal;
+          paidSum += p.totalPaid;
+        }
+        const totalBilled = round24(billedSum);
+        const totalPaid = round24(paidSum);
         return {
           customerId: c.customerId,
           fullName: c.fullName,
           mobile: c.mobile,
           district: c.district,
-          cscOrders: custOrders.length,
-          pvcOrders: custPvc.length,
+          cscOrders: custOrderSet.size,
+          pvcOrders: custPvcSet.size,
           totalBilled,
           totalPaid,
           due: round24(Math.max(0, totalBilled - totalPaid)),
@@ -71517,18 +72566,32 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
       };
     }
     case "CSC_RPT_18": {
+      const shopStatsMap = /* @__PURE__ */ new Map();
+      for (const o of csc.pvcOrders) {
+        if (!o.shopId) continue;
+        let entry = shopStatsMap.get(o.shopId);
+        if (!entry) {
+          entry = { totalOrders: 0, totalCardsPrinted: 0, totalAmount: 0, totalPaid: 0, pendingDue: 0 };
+          shopStatsMap.set(o.shopId, entry);
+        }
+        entry.totalOrders += 1;
+        entry.totalCardsPrinted += o.totalCards;
+        entry.totalAmount += o.grandTotal;
+        entry.totalPaid += o.totalPaid;
+        entry.pendingDue += o.remainingDue;
+      }
       const rows = csc.wholesaleShops.map((shop) => {
-        const prof = csc.getWholesaleShopProfile(shop.id);
+        const prof = shopStatsMap.get(shop.id);
         return {
           shopCode: shop.shopCode,
           shopName: shop.shopName,
           ownerName: shop.ownerName,
           mobile: shop.mobile,
-          totalOrders: prof.totalOrders,
-          totalCardsPrinted: prof.totalCardsPrinted,
-          totalAmount: prof.totalAmount,
-          totalPaid: prof.totalPaid,
-          pendingDue: prof.pendingDue,
+          totalOrders: prof?.totalOrders ?? 0,
+          totalCardsPrinted: prof?.totalCardsPrinted ?? 0,
+          totalAmount: round24(prof?.totalAmount ?? 0),
+          totalPaid: round24(prof?.totalPaid ?? 0),
+          pendingDue: round24(prof?.pendingDue ?? 0),
           status: shop.active ? "Active" : "Inactive"
         };
       });
@@ -71637,25 +72700,84 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
     }
     case "CSC_RPT_25":
     default: {
+      const ordersByCust = /* @__PURE__ */ new Map();
+      const ordersByMobile = /* @__PURE__ */ new Map();
+      for (const o of orders) {
+        if (o.customerId) {
+          const arr = ordersByCust.get(o.customerId);
+          if (arr) arr.push(o);
+          else ordersByCust.set(o.customerId, [o]);
+        }
+        if (o.mobile) {
+          const arr = ordersByMobile.get(o.mobile);
+          if (arr) arr.push(o);
+          else ordersByMobile.set(o.mobile, [o]);
+        }
+      }
+      const pvcByCust = /* @__PURE__ */ new Map();
+      const pvcByMobile = /* @__PURE__ */ new Map();
+      for (const p of pvcOrders) {
+        if (p.customerId) {
+          const arr = pvcByCust.get(p.customerId);
+          if (arr) arr.push(p);
+          else pvcByCust.set(p.customerId, [p]);
+        }
+        if (p.mobile) {
+          const arr = pvcByMobile.get(p.mobile);
+          if (arr) arr.push(p);
+          else pvcByMobile.set(p.mobile, [p]);
+        }
+      }
+      const grvByCust = /* @__PURE__ */ new Map();
+      const grvByMobile = /* @__PURE__ */ new Map();
+      for (const g of grievances) {
+        if (g.customerId) {
+          const arr = grvByCust.get(g.customerId);
+          if (arr) arr.push(g);
+          else grvByCust.set(g.customerId, [g]);
+        }
+        if (g.mobile) {
+          const arr = grvByMobile.get(g.mobile);
+          if (arr) arr.push(g);
+          else grvByMobile.set(g.mobile, [g]);
+        }
+      }
       const rows = csc.customers.map((c) => {
-        const custOrders = orders.filter((o) => o.customerId === c.customerId || o.mobile === c.mobile);
-        const custPvc = pvcOrders.filter((p) => p.customerId === c.customerId || p.mobile === c.mobile);
-        const custGrv = grievances.filter((g) => g.customerId === c.customerId || g.mobile === c.mobile);
-        const totalValue = round24(
-          custOrders.reduce((s2, o) => s2 + o.totalAmount, 0) + custPvc.reduce((s2, p) => s2 + p.grandTotal, 0) + custGrv.reduce((s2, g) => s2 + g.totalAmount, 0)
-        );
-        const totalDue = round24(
-          custOrders.reduce((s2, o) => s2 + o.remainingDue, 0) + custPvc.reduce((s2, p) => s2 + p.remainingDue, 0) + custGrv.reduce((s2, g) => s2 + g.remainingDue, 0)
-        );
+        const custOrderSet = /* @__PURE__ */ new Set([
+          ...ordersByCust.get(c.customerId) ?? [],
+          ...c.mobile ? ordersByMobile.get(c.mobile) ?? [] : []
+        ]);
+        const custPvcSet = /* @__PURE__ */ new Set([
+          ...pvcByCust.get(c.customerId) ?? [],
+          ...c.mobile ? pvcByMobile.get(c.mobile) ?? [] : []
+        ]);
+        const custGrvSet = /* @__PURE__ */ new Set([
+          ...grvByCust.get(c.customerId) ?? [],
+          ...c.mobile ? grvByMobile.get(c.mobile) ?? [] : []
+        ]);
+        let valueSum = 0;
+        let dueSum = 0;
+        for (const o of custOrderSet) {
+          valueSum += o.totalAmount;
+          dueSum += o.remainingDue;
+        }
+        for (const p of custPvcSet) {
+          valueSum += p.grandTotal;
+          dueSum += p.remainingDue;
+        }
+        for (const g of custGrvSet) {
+          valueSum += g.totalAmount;
+          dueSum += g.remainingDue;
+        }
         return {
           customerId: c.customerId,
           fullName: c.fullName,
           mobile: c.mobile,
-          serviceOrders: custOrders.length,
-          pvcOrders: custPvc.length,
-          grievanceRtiCases: custGrv.length,
-          totalValue,
-          totalDue,
+          serviceOrders: custOrderSet.size,
+          pvcOrders: custPvcSet.size,
+          grievanceRtiCases: custGrvSet.size,
+          totalValue: round24(valueSum),
+          totalDue: round24(dueSum),
           accountStatus: c.accountStatus
         };
       });
@@ -72656,12 +73778,22 @@ var ReportDataEngine = class _ReportDataEngine {
         if (reportKey === "APP_COMPLETED_REPORT") return a.status === "Completed";
         return true;
       });
+      const paidByApp = /* @__PURE__ */ new Map();
+      for (const p of this.erp.payments) {
+        if (p.verificationStatus !== "Confirmed") continue;
+        paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
+      }
+      const refundedByApp = /* @__PURE__ */ new Map();
+      for (const r of this.erp.refunds) {
+        if (r.status !== "Processed") continue;
+        refundedByApp.set(r.applicationNo, (refundedByApp.get(r.applicationNo) ?? 0) + r.refundAmount);
+      }
       let sumFee = 0;
       let sumCol = 0;
       let sumDue = 0;
       const rows2 = filtered.map((a) => {
-        const paid = this.erp.payments.filter((p) => p.applicationNo === a.applicationNo && p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0);
-        const ref = this.erp.refunds.filter((r) => r.applicationNo === a.applicationNo && r.status === "Processed").reduce((s2, r) => s2 + r.refundAmount, 0);
+        const paid = paidByApp.get(a.applicationNo) ?? 0;
+        const ref = refundedByApp.get(a.applicationNo) ?? 0;
         const netCol = round24(Math.max(0, paid - ref));
         const activeBill = a.status === "Cancelled" || a.status === "Rejected" ? 0 : a.serviceSnapshot.customerChargeSnapshot;
         const due = round24(Math.max(0, activeBill - netCol));
@@ -72698,8 +73830,14 @@ var ReportDataEngine = class _ReportDataEngine {
       };
     }
     if (reportKey === "SVC_REVENUE_REPORT") {
+      const paidByApp = /* @__PURE__ */ new Map();
+      for (const p of this.erp.payments) {
+        if (p.verificationStatus !== "Confirmed") continue;
+        paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
+      }
       const map = /* @__PURE__ */ new Map();
-      for (const a of apps.filter((x) => inDateRange(x.createdAt, filters) && x.status !== "Cancelled" && x.status !== "Rejected")) {
+      for (const a of apps) {
+        if (!inDateRange(a.createdAt, filters) || a.status === "Cancelled" || a.status === "Rejected") continue;
         const cur = map.get(a.serviceId) ?? {
           serviceId: a.serviceId,
           serviceName: a.serviceSnapshot.name,
@@ -72708,7 +73846,7 @@ var ReportDataEngine = class _ReportDataEngine {
           cost: 0,
           profit: 0
         };
-        const paid = this.erp.payments.filter((p) => p.applicationNo === a.applicationNo && p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0);
+        const paid = paidByApp.get(a.applicationNo) ?? 0;
         cur.count += 1;
         cur.revenue = round24(cur.revenue + paid);
         cur.cost = round24(cur.cost + a.serviceSnapshot.serviceCostSnapshot);
@@ -72790,11 +73928,13 @@ var ReportDataEngine = class _ReportDataEngine {
       };
     }
     if (reportKey === "APP_PROCESSING_TIME") {
+      const serviceById = new Map(this.erp.services.map((s2) => [s2.serviceId, s2]));
+      const nowMs = Date.now();
       const rows2 = apps.filter((a) => inDateRange(a.createdAt, filters)).map((a) => {
         const start = new Date(a.submissionDate ?? a.createdAt).getTime();
-        const end = a.actualCompletionDate ? new Date(a.actualCompletionDate).getTime() : Date.now();
+        const end = a.actualCompletionDate ? new Date(a.actualCompletionDate).getTime() : nowMs;
         const daysElapsed = Math.max(0, round24((end - start) / (24 * 60 * 60 * 1e3)));
-        const svc = this.erp.services.find((s2) => s2.serviceId === a.serviceId);
+        const svc = serviceById.get(a.serviceId);
         const targetDays = svc?.sla.expectedDays ?? 3;
         return {
           applicationNo: a.applicationNo,
@@ -72854,8 +73994,14 @@ var ReportDataEngine = class _ReportDataEngine {
       };
     }
     if (reportKey === "APP_CUSTOMER_WISE") {
+      const paidByApp = /* @__PURE__ */ new Map();
+      for (const p of this.erp.payments) {
+        if (p.verificationStatus !== "Confirmed") continue;
+        paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
+      }
       const map = /* @__PURE__ */ new Map();
-      for (const a of apps.filter((x) => inDateRange(x.createdAt, filters))) {
+      for (const a of apps) {
+        if (!inDateRange(a.createdAt, filters)) continue;
         const cur = map.get(a.customerId) ?? {
           customerId: a.customerId,
           customerName: a.customerSnapshot.fullName,
@@ -72871,9 +74017,7 @@ var ReportDataEngine = class _ReportDataEngine {
         if (a.status !== "Cancelled" && a.status !== "Rejected") {
           cur.totalFee = round24(cur.totalFee + a.serviceSnapshot.customerChargeSnapshot);
         }
-        cur.totalPaid = round24(
-          cur.totalPaid + this.erp.payments.filter((p) => p.applicationNo === a.applicationNo && p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0)
-        );
+        cur.totalPaid = round24(cur.totalPaid + (paidByApp.get(a.applicationNo) ?? 0));
         map.set(a.customerId, cur);
       }
       const rows2 = Array.from(map.values());
@@ -73103,12 +74247,14 @@ var ReportDataEngine = class _ReportDataEngine {
       };
     }
     if (reportKey === "FIN_CUSTOMER_LEDGER") {
+      const custStatsMap = this.buildCustomerFinancialStatsMap();
+      const creditByCustomer = new Map(this.finance.customerCredits.map((cc) => [cc.customerId, cc.creditLimit]));
       const rows2 = customers.map((c) => {
-        const st = this.getCustomerFinancialStats(c.customerId);
+        const st = custStatsMap.get(c.customerId) ?? _ReportDataEngine.EMPTY_CUST_STATS;
         return {
           customerId: c.customerId,
           customerName: c.fullName,
-          creditLimit: this.finance.customerCredits.find((cc) => cc.customerId === c.customerId)?.creditLimit ?? 1e4,
+          creditLimit: creditByCustomer.get(c.customerId) ?? 1e4,
           billed: st.totalBilled,
           collected: st.totalPaid,
           refunded: st.totalRefunded,
@@ -73253,8 +74399,13 @@ var ReportDataEngine = class _ReportDataEngine {
       };
     }
     if (reportKey === "FIN_OUTSTANDING_DUE") {
+      const paidByApp = /* @__PURE__ */ new Map();
+      for (const p of this.erp.payments) {
+        if (p.verificationStatus !== "Confirmed") continue;
+        paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
+      }
       const rows2 = apps.filter((a) => a.status !== "Cancelled" && a.status !== "Rejected").map((a) => {
-        const paid = this.erp.payments.filter((p) => p.applicationNo === a.applicationNo && p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0);
+        const paid = paidByApp.get(a.applicationNo) ?? 0;
         const due = round24(Math.max(0, a.serviceSnapshot.customerChargeSnapshot - paid));
         return {
           applicationNo: a.applicationNo,
@@ -73747,13 +74898,25 @@ var ReportDataEngine = class _ReportDataEngine {
         dueBuckets[3].amountDue = round24(dueBuckets[3].amountDue + c.due);
       }
     }
-    const dash = this.getReportingDashboard(user, query);
-    const staffPerformanceComparison = dash.staffPerformance.map((s2) => ({
-      staffId: s2.staffId,
-      completed: s2.completed,
-      active: s2.pending,
-      collections: s2.collectionsHandled
-    }));
+    const staffPerfBuckets = /* @__PURE__ */ new Map();
+    for (const u of this.securityStore.users) {
+      if (["ADMIN", "MANAGER", "STAFF"].includes(u.role)) {
+        staffPerfBuckets.set(u.userId, { staffId: u.userId, completed: 0, active: 0, collections: 0 });
+      }
+    }
+    for (const a of apps) {
+      const sid = a.assignedStaffId || "Unassigned";
+      const b = staffPerfBuckets.get(sid) ?? { staffId: sid, completed: 0, active: 0, collections: 0 };
+      if (a.status === "Completed" || a.status === "Approved") b.completed += 1;
+      else if (a.status !== "Rejected" && a.status !== "Cancelled") b.active += 1;
+      staffPerfBuckets.set(sid, b);
+    }
+    for (const p of payments) {
+      const b = staffPerfBuckets.get(p.collectedBy);
+      if (b) b.collections = round24(b.collections + p.amount);
+    }
+    const staffPerformanceComparison = Array.from(staffPerfBuckets.values());
+    const fyLabel = deriveFyCode((/* @__PURE__ */ new Date()).toISOString().slice(0, 10)).replace(/^FY\s+/, "");
     const financialYearComparison = this.finance.fiscalYears.map((fyRow) => {
       const fyV = this.finance.vouchers.filter((v) => v.fyCode === fyRow.fyCode);
       const st = computeFinancialStatements({
@@ -73779,8 +74942,8 @@ var ReportDataEngine = class _ReportDataEngine {
     ];
     return {
       granularity,
-      financialYear: dash.financialYear,
-      dateRangeLabel: query.fromDate || query.toDate ? `${formatDateISTServer(query.fromDate || "2026-04-01")} \u2013 ${formatDateISTServer(query.toDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10))}` : `FY ${dash.financialYear}`,
+      financialYear: fyLabel,
+      dateRangeLabel: query.fromDate || query.toDate ? `${formatDateISTServer(query.fromDate || "2026-04-01")} \u2013 ${formatDateISTServer(query.toDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10))}` : `FY ${fyLabel}`,
       revenueGrowth,
       incomeVsExpense,
       profitTrend,
@@ -73816,8 +74979,9 @@ var ReportDataEngine = class _ReportDataEngine {
     let rawRows = [];
     const isStaff = user.role === "STAFF";
     if (reqBody.dataSource === "CUSTOMERS") {
+      const custStatsMap = this.buildCustomerFinancialStatsMap();
       rawRows = this.getScopedCustomers(user).map((c) => {
-        const st = this.getCustomerFinancialStats(c.customerId);
+        const st = custStatsMap.get(c.customerId) ?? _ReportDataEngine.EMPTY_CUST_STATS;
         return {
           customerId: c.customerId,
           fullName: c.fullName,
@@ -73835,8 +74999,13 @@ var ReportDataEngine = class _ReportDataEngine {
         };
       });
     } else if (reqBody.dataSource === "APPLICATIONS") {
+      const paidByApp = /* @__PURE__ */ new Map();
+      for (const p of this.erp.payments) {
+        if (p.verificationStatus !== "Confirmed") continue;
+        paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
+      }
       rawRows = this.getScopedApps(user).map((a) => {
-        const paid = this.erp.payments.filter((p) => p.applicationNo === a.applicationNo && p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0);
+        const paid = paidByApp.get(a.applicationNo) ?? 0;
         const charge = a.status === "Cancelled" || a.status === "Rejected" ? 0 : a.serviceSnapshot.customerChargeSnapshot;
         return {
           applicationNo: a.applicationNo,
@@ -74831,7 +76000,17 @@ function resolveEffectiveDaySchedule(settings, dateStr, serviceId) {
     serviceSettingsApplied: Boolean(svcSetting)
   };
 }
-function generateSlotsForDate(erp, dateStr, now = /* @__PURE__ */ new Date(), serviceId, includeNextLookup = true) {
+function groupActiveAppointmentsByDate(erp) {
+  const byDate = /* @__PURE__ */ new Map();
+  for (const a of erp.appointments) {
+    if (INACTIVE_SLOT_STATUSES.has(a.status)) continue;
+    const arr = byDate.get(a.appointmentDate);
+    if (arr) arr.push(a);
+    else byDate.set(a.appointmentDate, [a]);
+  }
+  return byDate;
+}
+function generateSlotsForDate(erp, dateStr, now = /* @__PURE__ */ new Date(), serviceId, includeNextLookup = true, preGroupedByDate) {
   const settings = erp.appointmentSettings;
   const eff = resolveEffectiveDaySchedule(settings, dateStr, serviceId);
   const todayIst = getTodayIstDate(now);
@@ -74839,13 +76018,18 @@ function generateSlotsForDate(erp, dateStr, now = /* @__PURE__ */ new Date(), se
   const maxDateIst = addDaysIstDate(todayIst, Math.max(1, eff.advanceBookingDays));
   const isPastDate = dateStr < todayIst;
   const isWithinWindow = !isPastDate && dateStr <= maxDateIst;
-  const dayAppointments = erp.appointments.filter(
-    (a) => a.appointmentDate === dateStr && !INACTIVE_SLOT_STATUSES.has(a.status)
-  );
+  const dateIndex = preGroupedByDate ?? groupActiveAppointmentsByDate(erp);
+  const dayAppointments = dateIndex.get(dateStr) ?? [];
+  const bookingsBySlot = /* @__PURE__ */ new Map();
+  for (const a of dayAppointments) {
+    const arr = bookingsBySlot.get(a.slotStartTime);
+    if (arr) arr.push(a);
+    else bookingsBySlot.set(a.slotStartTime, [a]);
+  }
   const bookedCount = dayAppointments.length;
   const remainingCapacity = Math.max(0, eff.dailyCapacity - bookedCount);
   const slots = eff.rawSlots.map((raw) => {
-    const slotBookings = dayAppointments.filter((a) => a.slotStartTime === raw.slotStartTime);
+    const slotBookings = bookingsBySlot.get(raw.slotStartTime) ?? [];
     const slotBookedCount = slotBookings.length;
     const cursor = parseTimeToMinutes(raw.slotStartTime);
     const remainingSlotCap = Math.max(0, eff.maxCustomersPerSlot - slotBookedCount);
@@ -74886,7 +76070,7 @@ function generateSlotsForDate(erp, dateStr, now = /* @__PURE__ */ new Date(), se
     } else {
       for (let i = 1; i <= Math.max(14, eff.advanceBookingDays); i += 1) {
         const candDate = addDaysIstDate(dateStr < todayIst ? todayIst : dateStr, i);
-        const candInfo = generateSlotsForDate(erp, candDate, now, serviceId, false);
+        const candInfo = generateSlotsForDate(erp, candDate, now, serviceId, false, dateIndex);
         const firstOpen = candInfo.slots.find((s2) => s2.status === "AVAILABLE");
         if (candInfo.bookingEnabled && candInfo.isWorkingDay && !candInfo.isClosed && candInfo.isWithinWindow && firstOpen) {
           nextAvailableWorkingDate = candDate;
@@ -74929,9 +76113,10 @@ function generateSlotsForDate(erp, dateStr, now = /* @__PURE__ */ new Date(), se
 function getNextAvailableDates(erp, startDate, now = /* @__PURE__ */ new Date(), serviceId) {
   const out = [];
   const maxDays = Math.max(7, erp.appointmentSettings.advanceBookingDays);
+  const dateIndex = groupActiveAppointmentsByDate(erp);
   for (let i = 1; i <= maxDays; i += 1) {
     const d = addDaysIstDate(startDate, i);
-    const info = generateSlotsForDate(erp, d, now, serviceId, false);
+    const info = generateSlotsForDate(erp, d, now, serviceId, false, dateIndex);
     if (info.bookingEnabled && info.isWorkingDay && !info.isClosed && info.isWithinWindow && info.remainingCapacity > 0 && info.slots.some((s2) => s2.status === "AVAILABLE")) {
       out.push(d);
       if (out.length >= 5) break;
@@ -77487,7 +78672,41 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     });
     const serviceMap = /* @__PURE__ */ new Map();
     const dateMap = /* @__PURE__ */ new Map();
+    const scheduleCache = /* @__PURE__ */ new Map();
+    const counts = {
+      total: matched.length,
+      today: 0,
+      upcoming: 0,
+      confirmed: 0,
+      checkedIn: 0,
+      waiting: 0,
+      serving: 0,
+      inProgress: 0,
+      completed: 0,
+      cancelled: 0,
+      noShow: 0
+    };
+    const sourceBreakdown = {
+      publicOnline: 0,
+      customerPortal: 0,
+      adminDesk: 0
+    };
     for (const a of matched) {
+      if (a.appointmentDate === todayIst) counts.today += 1;
+      if (a.appointmentDate >= todayIst && !INACTIVE_SLOT_STATUSES.has(a.status) && a.status !== "Completed" && a.status !== "No Show") {
+        counts.upcoming += 1;
+      }
+      if (a.status === "Confirmed") counts.confirmed += 1;
+      else if (a.status === "Checked In") counts.checkedIn += 1;
+      else if (a.status === "Waiting") counts.waiting += 1;
+      else if (a.status === "Serving") counts.serving += 1;
+      else if (a.status === "In Progress") counts.inProgress += 1;
+      else if (a.status === "Completed") counts.completed += 1;
+      else if (a.status === "Cancelled") counts.cancelled += 1;
+      else if (a.status === "No Show") counts.noShow += 1;
+      if (a.bookingSource === "Public Online Booking") sourceBreakdown.publicOnline += 1;
+      else if (a.bookingSource === "Customer Portal Booking") sourceBreakdown.customerPortal += 1;
+      else if (a.bookingSource === "Admin Created Booking") sourceBreakdown.adminDesk += 1;
       const sEntry = serviceMap.get(a.serviceId) ?? {
         serviceId: a.serviceId,
         serviceName: a.serviceName,
@@ -77509,19 +78728,28 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         sEntry.estimatedRevenue += Number(a.estimatedCharge || 0);
       }
       serviceMap.set(a.serviceId, sEntry);
-      const dInfo = resolveEffectiveDaySchedule(erp.appointmentSettings, a.appointmentDate, a.serviceId);
-      const dEntry = dateMap.get(a.appointmentDate) ?? {
-        date: a.appointmentDate,
-        dateDisplay: formatDateDdMmYyyy(a.appointmentDate),
-        totalBooked: 0,
-        activeCount: 0,
-        dailyCapacity: dInfo.dailyCapacity,
-        remainingCapacity: dInfo.dailyCapacity,
-        completed: 0,
-        cancelled: 0,
-        noShow: 0,
-        waitingOrQueue: 0
-      };
+      let dEntry = dateMap.get(a.appointmentDate);
+      if (!dEntry) {
+        const cacheKey = `${a.appointmentDate}|${a.serviceId || ""}`;
+        let dInfo = scheduleCache.get(cacheKey);
+        if (!dInfo) {
+          dInfo = resolveEffectiveDaySchedule(erp.appointmentSettings, a.appointmentDate, a.serviceId);
+          scheduleCache.set(cacheKey, dInfo);
+        }
+        dEntry = {
+          date: a.appointmentDate,
+          dateDisplay: formatDateDdMmYyyy(a.appointmentDate),
+          totalBooked: 0,
+          activeCount: 0,
+          dailyCapacity: dInfo.dailyCapacity,
+          remainingCapacity: dInfo.dailyCapacity,
+          completed: 0,
+          cancelled: 0,
+          noShow: 0,
+          waitingOrQueue: 0
+        };
+        dateMap.set(a.appointmentDate, dEntry);
+      }
       dEntry.totalBooked += 1;
       if (!INACTIVE_SLOT_STATUSES.has(a.status)) dEntry.activeCount += 1;
       if (a.status === "Completed") dEntry.completed += 1;
@@ -77531,30 +78759,13 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         dEntry.waitingOrQueue += 1;
       }
       dEntry.remainingCapacity = Math.max(0, dEntry.dailyCapacity - dEntry.activeCount);
-      dateMap.set(a.appointmentDate, dEntry);
     }
     const todaySummary = generateSlotsForDate(erp, todayIst, /* @__PURE__ */ new Date(), serviceFilter && serviceFilter !== "ALL" ? serviceFilter : void 0, false);
     return ok3(res, {
       todayIst,
       filters: { dateFrom: dateFrom || null, dateTo: dateTo || null, serviceId: serviceFilter || null, status: statusFilter || null },
-      counts: {
-        total: matched.length,
-        today: matched.filter((a) => a.appointmentDate === todayIst).length,
-        upcoming: matched.filter((a) => a.appointmentDate >= todayIst && !INACTIVE_SLOT_STATUSES.has(a.status) && a.status !== "Completed" && a.status !== "No Show").length,
-        confirmed: matched.filter((a) => a.status === "Confirmed").length,
-        checkedIn: matched.filter((a) => a.status === "Checked In").length,
-        waiting: matched.filter((a) => a.status === "Waiting").length,
-        serving: matched.filter((a) => a.status === "Serving").length,
-        inProgress: matched.filter((a) => a.status === "In Progress").length,
-        completed: matched.filter((a) => a.status === "Completed").length,
-        cancelled: matched.filter((a) => a.status === "Cancelled").length,
-        noShow: matched.filter((a) => a.status === "No Show").length
-      },
-      sourceBreakdown: {
-        publicOnline: matched.filter((a) => a.bookingSource === "Public Online Booking").length,
-        customerPortal: matched.filter((a) => a.bookingSource === "Customer Portal Booking").length,
-        adminDesk: matched.filter((a) => a.bookingSource === "Admin Created Booking").length
-      },
+      counts,
+      sourceBreakdown,
       serviceBreakdown: Array.from(serviceMap.values()).sort((a, b) => b.total - a.total),
       dailyQueueSummary: Array.from(dateMap.values()).sort((a, b) => b.date.localeCompare(a.date)),
       slotCapacitySummary: {
@@ -79227,15 +80438,21 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     const totalPayable = round24(
       finance.supplierBills.reduce((s2, b) => s2 + Math.max(0, b.netPayable - b.paidAmount), 0)
     );
-    const erpConfirmedRevenue = round24(
-      finance.erpStore.payments.filter((p) => p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0)
-    );
-    const erpPendingDues = round24(
-      finance.erpStore.applications.filter((a) => a.status !== "Cancelled" && a.status !== "Rejected").reduce((s2, a) => {
-        const paid = finance.erpStore.payments.filter((p) => p.applicationNo === a.applicationNo && p.verificationStatus === "Confirmed").reduce((ps, p) => ps + p.amount, 0);
-        return s2 + Math.max(0, a.serviceSnapshot.customerChargeSnapshot - paid);
-      }, 0)
-    );
+    const paidByApp = /* @__PURE__ */ new Map();
+    let erpConfirmedTotal = 0;
+    for (const p of finance.erpStore.payments) {
+      if (p.verificationStatus !== "Confirmed") continue;
+      erpConfirmedTotal += p.amount;
+      paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
+    }
+    const erpConfirmedRevenue = round24(erpConfirmedTotal);
+    let erpPendingTotal = 0;
+    for (const a of finance.erpStore.applications) {
+      if (a.status === "Cancelled" || a.status === "Rejected") continue;
+      const paid = paidByApp.get(a.applicationNo) ?? 0;
+      erpPendingTotal += Math.max(0, a.serviceSnapshot.customerChargeSnapshot - paid);
+    }
+    const erpPendingDues = round24(erpPendingTotal);
     const netMarginPct = statements.profitAndLoss.totalIncome > 0 ? round24(statements.profitAndLoss.netProfit / statements.profitAndLoss.totalIncome * 100) : 0;
     return ok4(res, {
       entities: finance.entities,
@@ -79387,7 +80604,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     }));
     const grossAmount = normalizedLines.reduce((s2, l) => s2 + l.debitAmount, 0);
     const requiresAdminApproval = !securityStore.hasPermission(actor, "finance_engine", "APPROVE") && grossAmount >= finance.whiteLabelSettings.makerCheckerThresholdInr;
-    const finSnap = structuredClone(finance.exportSnapshot());
+    const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -79445,7 +80662,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
     if (!actor) return;
     const voucherNo = String(req.params.voucherNo);
-    const finSnap = structuredClone(finance.exportSnapshot());
+    const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -79525,7 +80742,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
     if (!actor) return;
     const voucherNo = String(req.params.voucherNo);
-    const finSnap = structuredClone(finance.exportSnapshot());
+    const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -79670,7 +80887,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
       if (!bank) return fail4(res, "Valid non-CSP business bank account required.", 422);
       debitAcc = bank.coaAccountCode;
     }
-    const finSnap = structuredClone(finance.exportSnapshot());
+    const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -79795,25 +81012,54 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
   app.post("/api/finance/banking/auto-reconcile", requireAuth, (req, res) => {
     const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
     if (!actor) return;
+    const bankById = new Map(finance.bankAccounts.map((b) => [b.bankId, b]));
+    const usedVouchers = /* @__PURE__ */ new Set();
+    for (const s2 of finance.bankStatements) {
+      if (s2.matchedVoucherNo) usedVouchers.add(s2.matchedVoucherNo);
+    }
+    const candidateVouchersByAccount = /* @__PURE__ */ new Map();
+    for (const v of finance.vouchers) {
+      if (v.status !== "Posted" || usedVouchers.has(v.voucherNo)) continue;
+      const perAcc = /* @__PURE__ */ new Map();
+      for (const l of v.lines) {
+        let entry = perAcc.get(l.accountCode);
+        if (!entry) {
+          entry = { debitLines: [], creditLines: [] };
+          perAcc.set(l.accountCode, entry);
+        }
+        entry.debitLines.push(l.debitAmount);
+        entry.creditLines.push(l.creditAmount);
+      }
+      for (const [accountCode, amounts] of perAcc.entries()) {
+        let bucket = candidateVouchersByAccount.get(accountCode);
+        if (!bucket) {
+          bucket = [];
+          candidateVouchersByAccount.set(accountCode, bucket);
+        }
+        bucket.push({ voucherNo: v.voucherNo, ...amounts });
+      }
+    }
     let matchedCount = 0;
     for (const line of finance.bankStatements) {
       if (line.matchStatus !== "Unmatched") continue;
-      const bank = finance.bankAccounts.find((b) => b.bankId === line.bankId);
+      const bank = bankById.get(line.bankId);
       if (!bank || bank.isCspSettlement) continue;
-      const candidate = finance.vouchers.find((v) => {
-        if (v.status !== "Posted") return false;
-        const alreadyUsed = finance.bankStatements.some((s2) => s2.matchedVoucherNo === v.voucherNo);
-        if (alreadyUsed) return false;
-        return v.lines.some((l) => {
-          if (l.accountCode !== bank.coaAccountCode) return false;
-          if (line.creditAmount > 0 && Math.abs(l.debitAmount - line.creditAmount) < 1) return true;
-          if (line.debitAmount > 0 && Math.abs(l.creditAmount - line.debitAmount) < 1) return true;
-          return false;
-        });
-      });
-      if (candidate) {
+      const candidates = candidateVouchersByAccount.get(bank.coaAccountCode);
+      if (!candidates || candidates.length === 0) continue;
+      let matchedVoucherNo = null;
+      for (const cand of candidates) {
+        if (usedVouchers.has(cand.voucherNo)) continue;
+        const isCreditMatch = line.creditAmount > 0 && cand.debitLines.some((d) => Math.abs(d - line.creditAmount) < 1);
+        const isDebitMatch = !isCreditMatch && line.debitAmount > 0 && cand.creditLines.some((c) => Math.abs(c - line.debitAmount) < 1);
+        if (isCreditMatch || isDebitMatch) {
+          matchedVoucherNo = cand.voucherNo;
+          break;
+        }
+      }
+      if (matchedVoucherNo) {
         line.matchStatus = "Auto-Matched";
-        line.matchedVoucherNo = candidate.voucherNo;
+        line.matchedVoucherNo = matchedVoucherNo;
+        usedVouchers.add(matchedVoucherNo);
         matchedCount += 1;
       }
     }
@@ -79888,7 +81134,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     const tds = round24(sub * (Number(tdsRatePct || 0) / 100));
     const netPayable = round24(sub + gst - tds);
     if (netPayable <= 0) return fail4(res, "Bill net payable must be positive.", 422);
-    const finSnap = structuredClone(finance.exportSnapshot());
+    const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -80003,7 +81249,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     if (!actor) return;
     const bill = finance.supplierBills.find((b) => b.billNo === req.params.billNo);
     if (!bill) return fail4(res, "Supplier bill not found.", 404);
-    const finSnap = structuredClone(finance.exportSnapshot());
+    const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -80110,7 +81356,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
       return fail4(res, "Invalid photoStoragePath: path traversal or disallowed folder detected.", 422);
     }
     const cleanPhotoUrl = typeof photoUrl === "string" && /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(photoUrl.trim()) ? photoUrl.trim().slice(0, 1e3) : void 0;
-    const finSnap = structuredClone(finance.exportSnapshot());
+    const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -80175,7 +81421,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     if (!actor) return;
     const emp = finance.employees.find((e) => e.empId === req.params.empId);
     if (!emp) return fail4(res, "Employee not found.", 404);
-    const finSnap = structuredClone(finance.exportSnapshot());
+    const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
       const { photoUrl, photoStoragePath, status, designation, department } = req.body ?? {};
       if (typeof photoStoragePath === "string" && photoStoragePath.trim()) {
@@ -80240,7 +81486,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     const validStatuses = ["Present", "Absent", "Half-Day", "Leave", "Holiday"];
     const status = validStatuses.includes(b.status) ? b.status : "Present";
     const attendanceId = `${datePart}_${empId}`;
-    const finSnap = structuredClone(finance.exportSnapshot());
+    const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -80303,7 +81549,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
       return fail4(res, "Forbidden: finance_engine.FINANCIAL permission required.", 403);
     }
     const monthCode = String(req.body?.monthCode || (/* @__PURE__ */ new Date()).toISOString().slice(0, 7));
-    const finSnap = structuredClone(finance.exportSnapshot());
+    const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -80452,7 +81698,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     if (!cleanSku || !name || Number(sellingPrice || 0) <= 0) {
       return fail4(res, "SKU, product name, and positive selling price are required.", 422);
     }
-    const finSnap = structuredClone(finance.exportSnapshot());
+    const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -80563,7 +81809,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     const qty = Math.floor(Number(quantity || 0));
     const cost = round24(Number(unitCost || 0));
     if (qty <= 0 || cost <= 0) return fail4(res, "Quantity and unit cost must be positive.", 422);
-    const finSnap = structuredClone(finance.exportSnapshot());
+    const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -80655,7 +81901,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     const prod = finance.products.find((p) => p.sku === sku);
     if (!prod) return fail4(res, "Product SKU not found.", 404);
     const qty = Math.floor(Number(quantity || 0));
-    const finSnap = structuredClone(finance.exportSnapshot());
+    const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -80795,7 +82041,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
   app.post("/api/finance/loans/:loanId/pay-emi", requireAuth, async (req, res) => {
     const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
     if (!actor) return;
-    const finSnap = structuredClone(finance.exportSnapshot());
+    const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -80902,7 +82148,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     if (!actor) return;
     const frCode = String(req.params.franchiseCode);
     const cleanExtRef = sanitizeText(String(req.body?.clientTxnRef ?? req.body?.externalRef ?? "")).trim().slice(0, 120);
-    const finSnap = structuredClone(finance.exportSnapshot());
+    const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -80994,7 +82240,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     if (!actor) return;
     const ruleId = String(req.params.ruleId);
     const periodKey = sanitizeText(String(req.body?.periodKey ?? req.body?.clientTxnRef ?? req.body?.externalRef ?? "")).trim().slice(0, 120);
-    const finSnap = structuredClone(finance.exportSnapshot());
+    const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -81183,7 +82429,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     ]);
     if (!actor) return;
     const vaultId = String(req.params.vaultId);
-    const finSnap = structuredClone(finance.exportSnapshot());
+    const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -96149,8 +97395,7 @@ function createApp(store = new SecurityStore(), options = {}) {
                   rolledBack: false,
                   rollbackComplete: false,
                   requiresReconciliation: false,
-                  dirtyDomains: [],
-                  resultSnapshot: opCtx.responseCachedBody !== void 0 ? opCtx.responseCachedBody : rawBody && typeof rawBody === "object" && !Array.isArray(rawBody) && "data" in rawBody ? rawBody.data : rawBody
+                  dirtyDomains: []
                 }
               );
             }

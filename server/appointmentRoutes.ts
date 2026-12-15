@@ -55,6 +55,8 @@ import {
   type RateLimitBackend,
 } from './rateLimiter.js';
 import { assertValidPdfBuffer } from './reports/pdfExportService.js';
+import { reconcileUnifiedCatalog } from './unifiedCatalogSync.js';
+import type { CscStore } from './cscStore.js';
 import {
   AppointmentHolidayRecord,
   DEFAULT_LUNCH_END_TIME,
@@ -1129,7 +1131,30 @@ export function registerAppointmentRoutes(
   // PUBLIC ONLINE APPOINTMENT BOOKING & TRACKING ROUTES
   // =========================================================================
 
-  app.get('/api/public/appointments/config', (_req, res) => {
+  const buildServicePriceSnapshot = (service: (typeof erp.services)[number], capturedAt: string) => {
+    const price = Number(service.totalCustomerCharge ?? service.customerCharge ?? 0);
+    return {
+      price,
+      serviceCharge: Number(service.serviceCharge ?? 0),
+      govtFee: Number(service.govtFee ?? 0),
+      additionalCharges: Number(service.additionalCharges ?? 0),
+      customerCharge: price,
+      slaDays: Math.max(1, Number(service.sla?.expectedDays ?? 1)),
+      capturedAt,
+    };
+  };
+
+  app.get('/api/public/appointments/config', (req, res) => {
+    const bundle = req.app?.locals?.storeBundle as
+      | { cscStore?: CscStore; phase03Store?: Phase03Store }
+      | undefined;
+    if (bundle?.cscStore) {
+      reconcileUnifiedCatalog({
+        erpStore: erp,
+        cscStore: bundle.cscStore,
+        phase03Store: bundle.phase03Store ?? p3,
+      });
+    }
     const cp = p3.companyProfile;
     const settings = erp.appointmentSettings;
     const perSvc = settings.perServiceSettings || {};
@@ -1138,6 +1163,11 @@ export function registerAppointmentRoutes(
       .sort((a, b) => (a.displayOrder ?? 9999) - (b.displayOrder ?? 9999))
       .map((s) => {
         const override = perSvc[s.serviceId];
+        const livePrice = Number(s.totalCustomerCharge ?? s.customerCharge ?? 0);
+        const slaDays =
+          s.sla?.processingMode === 'RANGE'
+            ? Math.max(1, Number(s.sla?.maxDays || s.sla?.expectedDays || 1))
+            : Math.max(1, Number(s.sla?.expectedDays ?? 1));
         return {
           serviceId: s.serviceId,
           serviceCode: s.serviceCode,
@@ -1145,8 +1175,13 @@ export function registerAppointmentRoutes(
           categoryName: s.categoryName,
           subcategoryName: s.subcategoryName ?? null,
           description: s.description || '',
-          customerCharge: Number(s.totalCustomerCharge ?? s.customerCharge ?? 0),
-          estimatedTimeHours: (s.sla?.expectedDays ?? 1) * 24,
+          price: livePrice,
+          serviceCharge: Number(s.serviceCharge ?? 0),
+          govtFee: Number(s.govtFee ?? 0),
+          additionalCharges: Number(s.additionalCharges ?? 0),
+          customerCharge: livePrice,
+          slaDays,
+          estimatedTimeHours: slaDays * 24,
           appointmentBookingEnabled: override ? override.bookingEnabled : true,
           appointmentSettings: override ?? null,
         };
@@ -1600,7 +1635,7 @@ export function registerAppointmentRoutes(
     );
   });
 
-  app.get('/api/public/appointments/slots', (req, res) => {
+  const handlePublicOrUnifiedSlots = (req: Request, res: Response) => {
     const requestedDate =
       typeof req.query.date === 'string' && req.query.date.trim()
         ? req.query.date.trim()
@@ -1620,7 +1655,10 @@ export function registerAppointmentRoutes(
       publicBookingEnabled: erp.appointmentSettings.publicBookingEnabled,
       timezone: erp.appointmentSettings.timezone,
     });
-  });
+  };
+
+  app.get('/api/public/appointments/slots', handlePublicOrUnifiedSlots);
+  app.get('/api/slots', handlePublicOrUnifiedSlots);
 
   app.post('/api/public/appointments/book', async (req, res) => {
     pruneEphemMaps();
@@ -1844,6 +1882,7 @@ export function registerAppointmentRoutes(
         serviceName: service.name,
         categoryName: service.categoryName,
         estimatedCharge: Number(service.totalCustomerCharge ?? service.customerCharge ?? 0),
+        priceSnapshot: buildServicePriceSnapshot(service, nowIso),
         appointmentDate,
         slotStartTime: requestedSlot.slotStartTime,
         slotEndTime: requestedSlot.slotEndTime,
@@ -3041,6 +3080,7 @@ export function registerAppointmentRoutes(
         serviceName: service.name,
         categoryName: service.categoryName,
         estimatedCharge: Number(service.totalCustomerCharge ?? service.customerCharge ?? 0),
+        priceSnapshot: buildServicePriceSnapshot(service, nowIso),
         appointmentDate,
         slotStartTime,
         slotEndTime,
@@ -3365,6 +3405,7 @@ export function registerAppointmentRoutes(
       }
 
       const nowIso = new Date().toISOString();
+      const serviceChanged = nextService.serviceId !== record.serviceId;
       record.customerName = nextCustomerName;
       record.fatherOrHusbandName = nextFatherOrHusband;
       record.mobile = nextMobileCheck.mobile;
@@ -3374,7 +3415,10 @@ export function registerAppointmentRoutes(
       record.serviceCode = nextService.serviceCode;
       record.serviceName = nextService.name;
       record.categoryName = nextService.categoryName;
-      record.estimatedCharge = Number(nextService.totalCustomerCharge ?? nextService.customerCharge ?? 0);
+      if (serviceChanged || !record.priceSnapshot) {
+        record.estimatedCharge = Number(nextService.totalCustomerCharge ?? nextService.customerCharge ?? 0);
+        record.priceSnapshot = buildServicePriceSnapshot(nextService, nowIso);
+      }
       record.appointmentDate = nextDate;
       record.slotStartTime = nextSlotStart;
       record.slotEndTime = resolvedSlotEnd;
@@ -4261,6 +4305,7 @@ export function registerAppointmentRoutes(
         serviceName: service.name,
         categoryName: service.categoryName,
         estimatedCharge: Number(service.totalCustomerCharge ?? service.customerCharge ?? 0),
+        priceSnapshot: buildServicePriceSnapshot(service, nowIso),
         appointmentDate,
         slotStartTime: requestedSlot.slotStartTime,
         slotEndTime: requestedSlot.slotEndTime,

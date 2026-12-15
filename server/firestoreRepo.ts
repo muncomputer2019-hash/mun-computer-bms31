@@ -6577,8 +6577,8 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
   if (clean.startsWith('/api/erp/rewards') || clean.startsWith('/api/rewards')) {
     return ['rewards', 'erp', 'phase08'];
   }
-  if (clean.startsWith('/api/erp/services')) {
-    return ['erp', 'phase03', 'phase08'];
+  if (clean.startsWith('/api/erp/service') || clean.startsWith('/api/csc/categories') || clean.startsWith('/api/csc/services')) {
+    return ['erp', 'csc', 'phase03', 'appointments', 'phase08'];
   }
   if (
     clean === '/api/erp/payments' ||
@@ -6631,6 +6631,9 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
   if (clean.startsWith('/api/qa/') || clean.startsWith('/api/v1/qa/')) {
     return ['qa', 'phase08'];
   }
+  if (clean === '/api/service-rates' || clean.startsWith('/api/service-rates/')) {
+    return ['phase03', 'erp', 'csc', 'appointments', 'phase08'];
+  }
   if (
     [
       '/api/master-settings',
@@ -6655,9 +6658,32 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
 
 export function resolveSseTopicsForDomains(domains: RepoDomain[]): string[] {
   const topics = new Set<string>();
+  const addAllFrontendTopics = () => {
+    [
+      'mun:customers-changed',
+      'mun:applications-changed',
+      'mun:payments-changed',
+      'mun:expenses-changed',
+      'mun:refunds-changed',
+      'mun:daily-cash-changed',
+      'mun:invoices-changed',
+      'mun:receipts-changed',
+      'mun:services-changed',
+      'mun:master-settings-changed',
+      'mun:service-rates-changed',
+      'mun:appointments-changed',
+      'mun:csc-changed',
+      'mun:reports-changed',
+      'mun:finance-changed',
+      'mun:rewards-changed',
+      'mun:users-changed',
+      'runtime_updated',
+    ].forEach((t) => topics.add(t));
+  };
+
   for (const d of domains) {
     if (d === 'all') {
-      return [
+      [
         'security',
         'users',
         'master-settings',
@@ -6670,11 +6696,53 @@ export function resolveSseTopicsForDomains(domains: RepoDomain[]): string[] {
         'reports',
         'phase08',
         'qa',
-      ];
+      ].forEach((t) => topics.add(t));
+      addAllFrontendTopics();
+      return Array.from(topics);
     }
-    if (d === 'security') topics.add('users').add('security');
-    else if (d === 'phase03') topics.add('master-settings');
-    else topics.add(d);
+    if (d === 'security') {
+      topics.add('users').add('security').add('mun:users-changed');
+    } else if (d === 'phase03') {
+      topics
+        .add('master-settings')
+        .add('mun:master-settings-changed')
+        .add('mun:service-rates-changed')
+        .add('mun:services-changed');
+    } else if (d === 'erp') {
+      topics
+        .add('erp')
+        .add('mun:services-changed')
+        .add('mun:customers-changed')
+        .add('mun:applications-changed')
+        .add('mun:payments-changed')
+        .add('mun:reports-changed');
+    } else if (d === 'csc') {
+      topics
+        .add('csc')
+        .add('mun:csc-changed')
+        .add('mun:services-changed')
+        .add('mun:service-rates-changed')
+        .add('mun:reports-changed');
+    } else if (d === 'appointments') {
+      topics.add('appointments').add('mun:appointments-changed').add('mun:services-changed');
+    } else if (d === 'finance') {
+      topics
+        .add('finance')
+        .add('mun:finance-changed')
+        .add('mun:payments-changed')
+        .add('mun:expenses-changed')
+        .add('mun:refunds-changed')
+        .add('mun:daily-cash-changed')
+        .add('mun:reports-changed');
+    } else if (d === 'reports') {
+      topics.add('reports').add('mun:reports-changed');
+    } else if (d === 'rewards') {
+      topics.add('rewards').add('mun:rewards-changed');
+    } else if (d === 'annapurna') {
+      topics.add('annapurna').add('mun:annapurna-changed');
+    } else {
+      topics.add(d);
+    }
   }
   return Array.from(topics);
 }

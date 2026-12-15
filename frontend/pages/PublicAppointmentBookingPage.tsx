@@ -28,6 +28,7 @@ import { ShopLogoContainer } from '../components/PrintLayout';
 import {
   formatAppointmentDateDDMMYYYY,
   formatINR,
+  formatSlotRangeIST,
   formatTimeIST,
   getTodayIsoIST,
 } from '../services/formatters';
@@ -1092,7 +1093,7 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
                     !slotsData.isClosed &&
                     slotsData.bookingEnabled !== false &&
                     slotsData.remainingCapacity > 0 && (
-                      <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-2">
+                      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
                         {slotsData.slots.map((slot) => {
                           const isSelected = selectedSlotStart === slot.slotStartTime;
                           const isAvailable = slot.status === 'AVAILABLE';
@@ -1102,7 +1103,7 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
                               type="button"
                               disabled={!isAvailable}
                               onClick={() => setSelectedSlotStart(slot.slotStartTime)}
-                              className={`px-2.5 py-2 rounded-md border text-xs font-mono tabular-nums transition-colors ${
+                              className={`px-2.5 py-2 rounded-md border text-xs font-mono tabular-nums whitespace-nowrap transition-colors ${
                                 isSelected
                                   ? 'bg-blue-800 text-white border-blue-900 font-bold'
                                   : isAvailable
@@ -1114,10 +1115,10 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
                                   ? 'Past time in IST'
                                   : slot.status === 'BOOKED'
                                     ? 'Already booked'
-                                    : `${formatTimeIST(slot.slotStartTime)} (${slot.label})`
+                                    : formatSlotRangeIST(slot.slotStartTime, slot.slotEndTime)
                               }
                             >
-                              {formatTimeIST(slot.slotStartTime)}
+                              {formatSlotRangeIST(slot.slotStartTime, slot.slotEndTime)}
                             </button>
                           );
                         })}

@@ -59,6 +59,7 @@ import { PrintDocumentHeader } from '../../components/PrintLayout';
 import {
   formatAppointmentDateDDMMYYYY,
   formatINR,
+  formatSlotRangeIST,
   formatTimeIST,
   getTodayIsoIST,
 } from '../../services/formatters';
@@ -1127,7 +1128,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
                 {slotsData.bookedCount}/{slotsData.dailyCapacity} Occupied
               </span>
             </div>
-            <div className="grid grid-cols-4 sm:grid-cols-8 md:grid-cols-10 lg:grid-cols-12 gap-1.5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-1.5">
               {slotsData.slots.map((s) => {
                 const open = s.status === 'AVAILABLE';
                 return (
@@ -1143,16 +1144,16 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
                         if (match) setInspectTarget(match);
                       }
                     }}
-                    className={`px-2 py-1.5 rounded border text-[11px] font-mono tabular-nums text-center transition-colors ${
+                    className={`px-2 py-1.5 rounded border text-[11px] font-mono tabular-nums text-center whitespace-nowrap transition-colors ${
                       open && canAdd
                         ? 'bg-white dark:bg-neutral-950 border-neutral-300 dark:border-neutral-700 hover:border-blue-700 text-neutral-900 dark:text-neutral-100'
                         : s.status === 'BOOKED'
                           ? 'bg-blue-50 dark:bg-blue-950/50 border-blue-200 dark:border-blue-800 text-blue-900 dark:text-blue-200 font-semibold'
                           : 'bg-neutral-100 dark:bg-neutral-900 border-neutral-200 dark:border-neutral-800 text-neutral-400 cursor-not-allowed'
                     }`}
-                    title={s.appointmentId ? `Booked: ${s.appointmentId}` : `${formatTimeIST(s.slotStartTime)} (${s.status})`}
+                    title={s.appointmentId ? `Booked: ${s.appointmentId}` : `${formatSlotRangeIST(s.slotStartTime, s.slotEndTime)} (${s.status})`}
                   >
-                    {formatTimeIST(s.slotStartTime)}
+                    {formatSlotRangeIST(s.slotStartTime, s.slotEndTime)}
                   </button>
                 );
               })}
@@ -1872,7 +1873,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
                     .filter((s) => s.status === 'AVAILABLE' && s.slotStartTime !== editTarget.slotStartTime)
                     .map((s) => (
                       <option key={s.slotStartTime} value={s.slotStartTime}>
-                        {formatTimeIST(s.slotStartTime)} ({s.label})
+                        {s.label}
                       </option>
                     ))}
                 </select>
@@ -2161,7 +2162,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
           <div className="p-3 rounded bg-amber-50 border border-amber-200 text-amber-900 flex items-start gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
             <span>
-              Cancelling frees the {cancelTarget?.slotStartTime} slot and restores daily capacity while retaining full audit history.
+              Cancelling frees the {formatTimeIST(cancelTarget?.slotStartTime)} slot and restores daily capacity while retaining full audit history.
             </span>
           </div>
           <div>

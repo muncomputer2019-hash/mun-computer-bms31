@@ -1469,6 +1469,14 @@ export interface AppointmentRecord {
   serviceName: string;
   categoryName: string;
   estimatedCharge: number;
+  priceSnapshot?: {
+    serviceCharge: number;
+    govtFee: number;
+    additionalCharges: number;
+    totalCustomerCharge: number;
+    slaDays: number;
+    capturedAt: string;
+  };
   appointmentDate: string;
   slotStartTime: string;
   slotEndTime: string;

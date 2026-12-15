@@ -829,6 +829,15 @@ export interface AppointmentRecord {
   serviceName: string;
   categoryName: string;
   estimatedCharge: number;
+  priceSnapshot?: {
+    price: number;
+    serviceCharge: number;
+    govtFee: number;
+    additionalCharges: number;
+    customerCharge: number;
+    slaDays: number;
+    capturedAt: string;
+  };
   appointmentDate: string; // YYYY-MM-DD (IST)
   slotStartTime: string; // HH:mm (IST)
   slotEndTime: string; // HH:mm (IST)

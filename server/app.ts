@@ -147,6 +147,12 @@ import { registerCscRoutes } from './cscRoutes.js';
 import { AnnapurnaStore } from './annapurnaStore.js';
 import { registerAnnapurnaRoutes } from './annapurnaRoutes.js';
 import {
+  getUnifiedCatalogSnapshot,
+  getUnifiedCatalogStats,
+  getUnifiedDashboardOrderStats,
+  reconcileUnifiedCatalog,
+} from './unifiedCatalogSync.js';
+import {
   applyRuntimeSnapshotToStores,
   exportRuntimeStoresSnapshot,
   hydratePasswordHistoryIntoPhase08Store,
@@ -325,6 +331,7 @@ export function createApp(
       qaStore: options.qaStore ? undefined : qaStore,
     }
   );
+  reconcileUnifiedCatalog({ erpStore, cscStore, phase03Store });
   let wasHydratedOnBoot = Boolean(hydratedDiskOk);
   let runtimeWarm = Boolean(hydratedDiskOk);
   let runtimeRevision = hydratedDiskOk
@@ -420,6 +427,7 @@ export function createApp(
             const hydrated = await hydrateAllStoresFromFirestore(storeBundle, {
               includeDeferredArchives: false,
             });
+            reconcileUnifiedCatalog({ erpStore, cscStore, phase03Store });
             syncAllHydratedPasswordHistories();
             firebaseRuntimeHydrationAttempted = true;
             coldHydrationStatus = 'ready';
@@ -2265,6 +2273,18 @@ export function createApp(
     string,
     { res: Response; userId: string; role: RoleName }
   >();
+  const publicCatalogSseClients = new Map<string, Response>();
+  const CATALOG_PUBLIC_TOPICS = new Set([
+    'erp',
+    'csc',
+    'appointments',
+    'master-settings',
+    'mun:services-changed',
+    'mun:csc-changed',
+    'mun:service-rates-changed',
+    'mun:appointments-changed',
+    'runtime_updated',
+  ]);
   const emitServerEvent = (
     topic: string,
     payload: Record<string, unknown> = {},
@@ -2285,8 +2305,127 @@ export function createApp(
         sseClients.delete(clientId);
       }
     }
+    if ((!targetUserIds || targetUserIds.length === 0) && CATALOG_PUBLIC_TOPICS.has(topic)) {
+      for (const [clientId, clientRes] of publicCatalogSseClients.entries()) {
+        try {
+          clientRes.write(`event: catalog_updated\ndata: ${serialized}\n\n`);
+        } catch {
+          publicCatalogSseClients.delete(clientId);
+        }
+      }
+    }
   };
   app.locals.emitServerEvent = emitServerEvent;
+
+  app.get('/api/public/catalog-stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof res.flushHeaders === 'function') {
+      res.flushHeaders();
+    }
+    const clientId = crypto.randomUUID();
+    publicCatalogSseClients.set(clientId, res);
+    res.write(
+      `event: connected\ndata: ${JSON.stringify({ timestamp: new Date().toISOString() })}\n\n`
+    );
+    const keepalive = setInterval(() => {
+      try {
+        res.write(`: ping ${Date.now()}\n\n`);
+      } catch {
+        clearInterval(keepalive);
+        publicCatalogSseClients.delete(clientId);
+      }
+    }, 25_000);
+    if (typeof keepalive.unref === 'function') {
+      keepalive.unref();
+    }
+    req.on('close', () => {
+      clearInterval(keepalive);
+      publicCatalogSseClients.delete(clientId);
+    });
+  });
+
+  // ==========================================================================
+  // UNIFIED SINGLE-SOURCE-OF-TRUTH SERVICES & STATS API
+  // ==========================================================================
+  app.get('/api/services', (req, res) => {
+    const snap = getUnifiedCatalogSnapshot({ erpStore, cscStore, phase03Store });
+    const categoryIdParam = typeof req.query.categoryId === 'string' ? req.query.categoryId.trim() : '';
+    const subcategoryIdParam = typeof req.query.subcategoryId === 'string' ? req.query.subcategoryId.trim() : '';
+    const activeOnly = req.query.activeOnly === 'true';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+
+    let services = snap.services;
+    if (categoryIdParam && categoryIdParam !== 'ALL') {
+      services = services.filter(
+        (s) =>
+          String(s.categoryId) === categoryIdParam ||
+          s.categoryCode.toUpperCase() === categoryIdParam.toUpperCase()
+      );
+    }
+    if (subcategoryIdParam && subcategoryIdParam !== 'ALL') {
+      services = services.filter(
+        (s) =>
+          String(s.subcategoryId ?? '') === subcategoryIdParam ||
+          (s.subcategoryCode || '').toUpperCase() === subcategoryIdParam.toUpperCase()
+      );
+    }
+    if (activeOnly) {
+      services = services.filter((s) => s.active && s.availability === 'Available');
+    }
+    if (q) {
+      services = services.filter(
+        (s) =>
+          s.name.toLowerCase().includes(q) ||
+          s.serviceCode.toLowerCase().includes(q) ||
+          s.serviceId.toLowerCase().includes(q) ||
+          s.categoryName.toLowerCase().includes(q) ||
+          (s.subcategoryName || '').toLowerCase().includes(q)
+      );
+    }
+
+    return apiSuccess(res, {
+      categories: snap.categories,
+      subcategories: snap.subcategories,
+      services,
+      stats: snap.stats,
+    });
+  });
+
+  app.get('/api/services/:id', (req, res) => {
+    const rawId = decodeURIComponent(String(req.params.id || '')).trim();
+    if (!rawId) {
+      return apiError(res, 'Service ID is required.', 400);
+    }
+    const snap = getUnifiedCatalogSnapshot({ erpStore, cscStore, phase03Store });
+    const upper = rawId.toUpperCase();
+    const matched = snap.services.find(
+      (s) =>
+        s.serviceId === rawId ||
+        s.serviceCode.toUpperCase() === upper ||
+        s.cscServiceId === rawId ||
+        String(s.id) === rawId
+    );
+    if (!matched) {
+      return apiError(res, 'Service not found.', 404);
+    }
+    return apiSuccess(res, matched);
+  });
+
+  app.get('/api/stats', (req, res) => {
+    const fromDate = typeof req.query.fromDate === 'string' ? req.query.fromDate : undefined;
+    const toDate = typeof req.query.toDate === 'string' ? req.query.toDate : undefined;
+    const catalogStats = getUnifiedCatalogStats({ erpStore, cscStore, phase03Store });
+    const orderStats = getUnifiedDashboardOrderStats({ erpStore, cscStore, phase03Store }, { fromDate, toDate });
+    return apiSuccess(res, {
+      ...catalogStats,
+      ...orderStats,
+      catalogStats,
+      orderStats,
+    });
+  });
 
   app.get(
     '/api/events/stream',
@@ -2421,6 +2560,7 @@ export function createApp(
     if (!applied) {
       return apiError(res, 'Failed to apply runtime snapshot to server stores.', 400);
     }
+    reconcileUnifiedCatalog({ erpStore, cscStore, phase03Store });
 
     wasHydratedOnBoot = true;
     const requestedRev = Math.max(

@@ -13,8 +13,8 @@ function inDateRangeCsc(dateStr: string | null | undefined, filters?: ReportFilt
 }
 
 export const CSC_REPORT_CATALOG_ITEMS: Omit<ReportCatalogItem, 'enabled'>[] = [
-  { reportKey: 'CSC_RPT_01', title: '1. Category-wise Service Report', titleBn: 'ক্যাটাগরি-ভিত্তিক পরিষেবা রিপোর্ট', category: 'CSC_OPERATIONS', description: 'Orders, quantities, service charges, govt fees, and revenue grouped by the 21 service categories.', financialRestricted: false },
-  { reportKey: 'CSC_RPT_02', title: '2. Sub-service-wise Order Report', titleBn: 'সাব-সার্ভিস অর্ডার রিপোর্ট', category: 'CSC_OPERATIONS', description: 'Line-item breakdown of all 550+ sub-services ordered with unit snapshots.', financialRestricted: false },
+  { reportKey: 'CSC_RPT_01', title: '1. Category-wise Service Report', titleBn: 'ক্যাটাগরি-ভিত্তিক পরিষেবা রিপোর্ট', category: 'CSC_OPERATIONS', description: 'Orders, quantities, service charges, govt fees, and revenue grouped across all live service categories.', financialRestricted: false },
+  { reportKey: 'CSC_RPT_02', title: '2. Sub-service-wise Order Report', titleBn: 'সাব-সার্ভিস অর্ডার রিপোর্ট', category: 'CSC_OPERATIONS', description: 'Line-item breakdown of all catalog services ordered with unit price snapshots.', financialRestricted: false },
   { reportKey: 'CSC_RPT_03', title: '3. Daily Sales Report', titleBn: 'দৈনিক বিক্রয় রিপোর্ট', category: 'CSC_OPERATIONS', description: 'Date-wise daily CSC orders, PVC orders, total billing, collection, and dues.', financialRestricted: false },
   { reportKey: 'CSC_RPT_04', title: '4. Monthly Sales Report', titleBn: 'মাসিক বিক্রয় রিপোর্ট', category: 'CSC_OPERATIONS', description: 'Month-by-month aggregated sales, collections, and pending dues.', financialRestricted: true },
   { reportKey: 'CSC_RPT_05', title: '5. Date-wise Revenue Report', titleBn: 'তারিখ-ভিত্তিক রাজস্ব রিপোর্ট', category: 'CSC_OPERATIONS', description: 'Chronological revenue breakdown combining Service Charge vs Govt Fee vs PVC sales.', financialRestricted: true },
