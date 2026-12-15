@@ -12,6 +12,7 @@ import {
   REASONS_REQUIRED_STATUSES,
 } from './erpStore.js';
 import { normalizeServiceName } from '../shared/serviceDedupe.js';
+import { normalizeTimeTo24h } from '../shared/appointmentHelpers.js';
 import {
   ApplicationDeliveryRecord,
   ApplicationDocumentRecord,
@@ -7462,13 +7463,18 @@ export function registerErpRoutes(
     if (!followUpDate || !reason) {
       return fail(res, 'Follow-up date and reason are required.', 422);
     }
+    const rawFollowUpTime = sanitizeText(String(followUpTime || '11:00')).trim();
+    const normalizedFollowUpTime = normalizeTimeTo24h(rawFollowUpTime);
+    if (!normalizedFollowUpTime) {
+      return fail(res, 'Valid follow-up time (12-hour AM/PM IST) is required.', 422);
+    }
 
     const now = new Date().toISOString();
     const item = {
       id: erp.nextNumericId('followUp'),
       applicationNo: application.applicationNo,
       followUpDate: sanitizeText(String(followUpDate)),
-      followUpTime: sanitizeText(String(followUpTime || '11:00')),
+      followUpTime: normalizedFollowUpTime,
       reason: sanitizeText(String(reason)),
       assignedStaffId: sanitizeText(String(assignedStaffId || application.assignedStaffId || actor.userId)),
       status: 'Pending' as const,

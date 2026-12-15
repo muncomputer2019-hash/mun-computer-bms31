@@ -15,7 +15,7 @@ import {
 import { Button } from '../components/Button';
 import { DataTable, TableColumn } from '../components/DataTable';
 import { formatCurrency, paginateArray } from '../services/apiClient';
-import { formatDateIST, getCurrentFyLabelIST, getTodayIsoIST } from '../services/formatters';
+import { formatDateIST, formatTimeIST, getCurrentFyLabelIST, getTodayIsoIST } from '../services/formatters';
 import { erpApi } from '../services/erpApi';
 import { financeApi, FinanceOverviewPayload } from '../services/financeApi';
 import { useCompanyBranding } from '../services/companyBranding';
@@ -476,7 +476,9 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
             col2: f.reason,
             col3: f.assignedStaffId,
             col4: f.status,
-            amount: f.followUpDate,
+            amount: f.followUpTime
+              ? `${formatDateIST(f.followUpDate)} · ${formatTimeIST(f.followUpTime)}`
+              : formatDateIST(f.followUpDate),
           })),
           summaryTotal: `${list.filter((f) => f.status === 'Pending').length} pending`,
         };

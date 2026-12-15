@@ -1192,7 +1192,7 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
                 ) : selectedDate && selectedSlotStart ? (
                   <span className="inline-flex items-center gap-1.5 text-emerald-800 font-medium">
                     <Clock className="h-4 w-4 text-emerald-600 shrink-0" />
-                    Selected: {formatAppointmentDateDDMMYYYY(selectedDate)} · {formatTimeIST(selectedSlotStart)} IST
+                    Selected: {formatAppointmentDateDDMMYYYY(selectedDate)} · {formatTimeIST(selectedSlotStart)}
                   </span>
                 ) : (
                   <span>Select a service, date, and available time slot to confirm.</span>

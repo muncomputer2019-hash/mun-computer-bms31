@@ -22,7 +22,7 @@ import {
   RationCardFieldMode,
   maskRationCardNumber,
 } from '../shared/annapurnaTypes.js';
-import { formatSlotRange12h, formatTime12h, parseTimeToMinutes } from '../shared/appointmentHelpers.js';
+import { formatSlotRange12h, formatTime12h, normalizeTimeTo24h, parseTimeToMinutes } from '../shared/appointmentHelpers.js';
 import { AnnapurnaCalendarEngine } from './annapurnaCalendar.js';
 import { AnnapurnaStore, getCurrentFinancialYearIst } from './annapurnaStore.js';
 import { getClientIp } from './clientIp.js';
@@ -2500,10 +2500,10 @@ export function registerAnnapurnaRoutes(
         const dow = Number(k);
         if (!Number.isInteger(dow) || dow < 0 || dow > 6 || !v || typeof v !== 'object') continue;
         const rule = v as Record<string, unknown>;
-        const startTime = String(rule.startTime || '09:00');
-        const endTime = String(rule.endTime || '13:00');
-        if (!Number.isFinite(parseTimeToMinutes(startTime)) || !Number.isFinite(parseTimeToMinutes(endTime))) {
-          return fail(res, 'Invalid half-day start or end time (expected HH:mm).', 422);
+        const startTime = normalizeTimeTo24h(String(rule.startTime || '09:00')) || '';
+        const endTime = normalizeTimeTo24h(String(rule.endTime || '13:00')) || '';
+        if (!startTime || !endTime || !Number.isFinite(parseTimeToMinutes(startTime)) || !Number.isFinite(parseTimeToMinutes(endTime))) {
+          return fail(res, 'Invalid half-day start or end time (expected 12-hour AM/PM IST or HH:mm).', 422);
         }
         nextHalf[dow] = {
           enabled: Boolean(rule.enabled),
@@ -2711,25 +2711,29 @@ export function registerAnnapurnaRoutes(
             calendar: annapurnaStore.settings.calendar,
             existingAppointments: erpStore.appointments,
           });
+          const targetSlotTime24 = normalizeTimeTo24h(move.newSlotStartTime) || move.newSlotStartTime;
           const targetSlot = slotsInfo.slots.find(
-            (s) => s.slotStartTime === move.newSlotStartTime && s.status === 'AVAILABLE'
+            (s) => s.slotStartTime === targetSlotTime24 && s.status === 'AVAILABLE'
           );
           if (!targetSlot) {
-            throw new Error(`Target slot ${move.newDate} ${move.newSlotStartTime} is unavailable.`);
+            throw new Error(`Target slot ${move.newDate} ${formatTime12h(targetSlotTime24)} IST is unavailable.`);
           }
           appt.rescheduledFromDate = appt.appointmentDate;
           appt.rescheduledFromSlot = appt.slotStartTime;
           appt.appointmentDate = move.newDate;
           appt.slotStartTime = targetSlot.slotStartTime;
           appt.slotEndTime = targetSlot.slotEndTime;
+          appt.slotStartTimeDisplay = formatTime12h(targetSlot.slotStartTime);
+          appt.slotEndTimeDisplay = formatTime12h(targetSlot.slotEndTime);
+          appt.slotLabelDisplay = formatSlotRange12h(targetSlot.slotStartTime, targetSlot.slotEndTime);
           appt.updatedAt = now;
           appt.auditHistory.push({
             at: now,
             actorUserId: actor.userId,
             actorRole: actor.role,
             action: 'RESCHEDULED',
-            previousValue: `${appt.rescheduledFromDate} ${appt.rescheduledFromSlot}`,
-            newValue: `${move.newDate} ${targetSlot.slotStartTime}`,
+            previousValue: `${appt.rescheduledFromDate} ${formatTime12h(appt.rescheduledFromSlot)} IST`,
+            newValue: `${move.newDate} ${formatTime12h(targetSlot.slotStartTime)} IST`,
             reason: 'Holiday/Closure reschedule',
           });
           rescheduledBookings.push(appt);
@@ -2787,7 +2791,8 @@ export function registerAnnapurnaRoutes(
 
     const body = (req.body ?? {}) as Record<string, unknown>;
     const appointmentDate = sanitizeText(String(body.appointmentDate || '')).trim();
-    const slotStartTime = sanitizeText(String(body.slotStartTime || '')).trim();
+    const rawSlotStart = sanitizeText(String(body.slotStartTime || '')).trim();
+    const slotStartTime = normalizeTimeTo24h(rawSlotStart) || '';
     const smsConsent = body.smsConsent !== undefined ? Boolean(body.smsConsent) : Boolean(targetCase.smsConsentGranted);
     const whatsappConsent =
       body.whatsappConsent !== undefined ? Boolean(body.whatsappConsent) : Boolean(targetCase.whatsappConsentGranted);
@@ -2795,8 +2800,8 @@ export function registerAnnapurnaRoutes(
     if (!/^\d{4}-\d{2}-\d{2}$/.test(appointmentDate)) {
       return fail(res, 'Valid appointmentDate (YYYY-MM-DD) is required.', 422);
     }
-    if (!/^\d{2}:\d{2}$/.test(slotStartTime)) {
-      return fail(res, 'Valid slotStartTime (HH:mm) is required.', 422);
+    if (!slotStartTime) {
+      return fail(res, 'Valid appointment time (12-hour AM/PM IST) is required.', 422);
     }
     if (body.notifyCustomer && !smsConsent && !whatsappConsent) {
       return fail(res, 'Customer SMS or WhatsApp consent is required to send appointment notifications.', 422);
@@ -2919,7 +2924,7 @@ export function registerAnnapurnaRoutes(
               actorUserId: actor.userId,
               actorRole: actor.role,
               action: 'BOOKED',
-              newValue: `${appointmentDate} ${matchedSlot.slotStartTime} (${tokenAlloc.tokenNumber})`,
+              newValue: `${appointmentDate} ${formatTime12h(matchedSlot.slotStartTime)} IST (${tokenAlloc.tokenNumber})`,
               notes: `Optional appointment booked from Annapurna Case ${targetCase.caseId}`,
             },
           ],

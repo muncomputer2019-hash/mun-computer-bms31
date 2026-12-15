@@ -19,6 +19,7 @@ import {
 import { Button } from '../../components/Button';
 import { MobileNumberInput } from '../../components/MobileNumberInput';
 import { StatusText } from '../../components/StatusText';
+import { AmPmTimePicker } from '../../components/annapurna/AmPmTimePicker';
 import { formatINR, formatDateIST, getTodayIsoIST } from '../../services/formatters';
 import { securityRequest } from '../../services/securityApi';
 import { appointmentApi } from '../../services/appointmentApi';
@@ -940,23 +941,19 @@ export const GlobalLocalizationPanel: React.FC<{
 
                 <div>
                   <label className={labelCls}>Desk Start Time (IST)</label>
-                  <input
-                    type="time"
+                  <AmPmTimePicker
                     disabled={!isAdmin}
-                    value={aptSettings.startTime}
-                    onChange={(e) => setAptSettings({ ...aptSettings, startTime: e.target.value })}
-                    className={`${inputCls} font-mono`}
+                    value24={aptSettings.startTime}
+                    onChange24={(next) => setAptSettings({ ...aptSettings, startTime: next })}
                   />
                 </div>
 
                 <div>
                   <label className={labelCls}>Desk End Time (IST)</label>
-                  <input
-                    type="time"
+                  <AmPmTimePicker
                     disabled={!isAdmin}
-                    value={aptSettings.endTime}
-                    onChange={(e) => setAptSettings({ ...aptSettings, endTime: e.target.value })}
-                    className={`${inputCls} font-mono`}
+                    value24={aptSettings.endTime}
+                    onChange24={(next) => setAptSettings({ ...aptSettings, endTime: next })}
                   />
                 </div>
 

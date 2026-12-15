@@ -42,13 +42,47 @@ export const DEFAULT_SLOT_DURATION_MINUTES = 15;
 export const DEFAULT_MIN_ADVANCE_MINUTES = 30;
 export const DEFAULT_MAX_CUSTOMERS_PER_SLOT = 1;
 
-export function parseTimeToMinutes(hhmm: string): number {
-  const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || '').trim());
-  if (!m) return NaN;
+export function parse12hTimeTo24h(input: string): string | null {
+  const clean = String(input || '').trim().replace(/\s*IST$/i, '').trim();
+  const m = /^(\d{1,2}):(\d{2})\s*(AM|PM)$/i.exec(clean);
+  if (!m) return null;
+  const hh12 = Number(m[1]);
+  const mm = Number(m[2]);
+  const meridiem = m[3].toUpperCase() as 'AM' | 'PM';
+  if (!Number.isInteger(hh12) || hh12 < 1 || hh12 > 12) return null;
+  if (!Number.isInteger(mm) || mm < 0 || mm > 59) return null;
+
+  let hh24 = hh12;
+  if (meridiem === 'AM') {
+    hh24 = hh12 === 12 ? 0 : hh12;
+  } else {
+    hh24 = hh12 === 12 ? 12 : hh12 + 12;
+  }
+  return `${String(hh24).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+export function isValid12hTime(input: string): boolean {
+  return parse12hTimeTo24h(input) !== null;
+}
+
+export function normalizeTimeTo24h(input: string): string | null {
+  const clean = String(input || '').trim().replace(/\s*IST$/i, '').trim();
+  if (!clean) return null;
+  if (/\b(AM|PM)\b/i.test(clean)) {
+    return parse12hTimeTo24h(clean);
+  }
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(clean);
+  if (!m) return null;
   const hh = Number(m[1]);
   const mm = Number(m[2]);
-  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return NaN;
-  return hh * 60 + mm;
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+export function parseTimeToMinutes(hhmm: string): number {
+  const normalized = normalizeTimeTo24h(hhmm);
+  if (!normalized) return NaN;
+  const [hhStr, mmStr] = normalized.split(':');
+  return Number(hhStr) * 60 + Number(mmStr);
 }
 
 export function formatMinutesToHHMM(totalMinutes: number): string {
@@ -69,6 +103,41 @@ export function formatTime12h(hhmm: string): string {
 
 export function formatSlotRange12h(startHHMM: string, endHHMM: string): string {
   return `${formatTime12h(startHHMM)} - ${formatTime12h(endHHMM)}`;
+}
+
+export function formatDateTime12hIST(input: string | Date | null | undefined): string {
+  if (!input) return '—';
+  const date = typeof input === 'string' ? new Date(input) : input;
+  if (Number.isNaN(date.getTime())) return String(input);
+
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(date);
+    const day = parts.find((p) => p.type === 'day')?.value ?? '01';
+    const month = parts.find((p) => p.type === 'month')?.value ?? '01';
+    const year = parts.find((p) => p.type === 'year')?.value ?? '2026';
+    let hh = Number(parts.find((p) => p.type === 'hour')?.value ?? 0);
+    const mm = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);
+    if (hh === 24) hh = 0;
+    const time12 = formatTime12h(`${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`);
+    return `${day}/${month}/${year} ${time12} IST`;
+  } catch {
+    const ist = new Date(date.getTime() + 330 * 60 * 1000);
+    const day = String(ist.getUTCDate()).padStart(2, '0');
+    const month = String(ist.getUTCMonth() + 1).padStart(2, '0');
+    const year = ist.getUTCFullYear();
+    const time12 = formatTime12h(
+      `${String(ist.getUTCHours()).padStart(2, '0')}:${String(ist.getUTCMinutes()).padStart(2, '0')}`
+    );
+    return `${day}/${month}/${year} ${time12} IST`;
+  }
 }
 
 export function createSeededWbOfficialHolidays(actor = 'SYSTEM'): AppointmentHolidayRecord[] {

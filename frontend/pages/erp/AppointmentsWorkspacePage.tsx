@@ -56,8 +56,10 @@ import {
 import { Button } from '../../components/Button';
 import { Modal } from '../../components/Modal';
 import { PrintDocumentHeader } from '../../components/PrintLayout';
+import { AmPmTimePicker } from '../../components/annapurna/AmPmTimePicker';
 import {
   formatAppointmentDateDDMMYYYY,
+  formatDateTimeIST,
   formatINR,
   formatTimeIST,
   getTodayIsoIST,
@@ -946,7 +948,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
       onShowToast(
         'success',
         'Appointment Rescheduled',
-        `${res.data.appointment.appointmentId} moved to ${rescheduleDate} (${res.data.appointment.tokenNumber})`
+        `${res.data.appointment.appointmentId} moved to ${formatAppointmentDateDDMMYYYY(rescheduleDate)} · ${formatTimeIST(res.data.appointment.slotStartTime)} (${res.data.appointment.tokenNumber})`
       );
       setRescheduleTarget(null);
       void loadWorkspace();
@@ -1685,14 +1687,12 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
               />
             </div>
             <div>
-              <label className="block font-semibold mb-1">Slot Start Time (HH:mm IST) *</label>
+              <label className="block font-semibold mb-1">Slot Start Time (IST) *</label>
               {createForm.capacityOverride ? (
-                <input
-                  type="time"
-                  required
-                  value={createForm.slotStartTime}
-                  onChange={(e) => setCreateForm({ ...createForm, slotStartTime: e.target.value })}
-                  className="w-full h-9 px-3 font-mono bg-white dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 rounded-md"
+                <AmPmTimePicker
+                  value24={createForm.slotStartTime || '09:30'}
+                  onChange24={(next) => setCreateForm({ ...createForm, slotStartTime: next })}
+                  showPreview={false}
                 />
               ) : (
                 <select
@@ -1763,7 +1763,14 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
                   type="checkbox"
                   checked={createForm.capacityOverride}
                   onChange={(e) =>
-                    setCreateForm({ ...createForm, capacityOverride: e.target.checked })
+                    setCreateForm({
+                      ...createForm,
+                      capacityOverride: e.target.checked,
+                      slotStartTime:
+                        e.target.checked && !createForm.slotStartTime
+                          ? '09:30'
+                          : createForm.slotStartTime,
+                    })
                   }
                 />
                 <ShieldAlert className="h-4 w-4" />
@@ -1960,7 +1967,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
                 />
               </div>
               <div>
-                <label className="block font-semibold mb-1">Appointment Time (HH:MM IST) *</label>
+                <label className="block font-semibold mb-1">Appointment Time (IST) *</label>
                 <select
                   required
                   value={editForm.slotStartTime}
@@ -2138,14 +2145,12 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
             />
           </div>
           <div>
-            <label className="block font-semibold mb-1">New Slot Start Time *</label>
+            <label className="block font-semibold mb-1">New Slot Start Time (IST) *</label>
             {rescheduleOverride ? (
-              <input
-                type="time"
-                required
-                value={rescheduleSlot}
-                onChange={(e) => setRescheduleSlot(e.target.value)}
-                className="w-full h-9 px-3 font-mono bg-white dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 rounded-md"
+              <AmPmTimePicker
+                value24={rescheduleSlot || '09:30'}
+                onChange24={(next) => setRescheduleSlot(next)}
+                showPreview={false}
               />
             ) : (
               <select
@@ -2181,7 +2186,13 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
               <input
                 type="checkbox"
                 checked={rescheduleOverride}
-                onChange={(e) => setRescheduleOverride(e.target.checked)}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setRescheduleOverride(checked);
+                  if (checked && !rescheduleSlot) {
+                    setRescheduleSlot(rescheduleTarget?.slotStartTime || '09:30');
+                  }
+                }}
               />
               Admin Capacity Override
             </label>
@@ -2266,7 +2277,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
           <div className="p-3 rounded bg-amber-50 border border-amber-200 text-amber-900 flex items-start gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
             <span>
-              Cancelling frees the {cancelTarget?.slotStartTime} slot and restores daily capacity while retaining full audit history.
+              Cancelling frees the {formatTimeIST(cancelTarget?.slotStartTime)} slot and restores daily capacity while retaining full audit history.
             </span>
           </div>
           <div>
@@ -2361,7 +2372,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
                       {ev.notes && <div className="text-neutral-500">{ev.notes}</div>}
                     </div>
                     <div className="text-[11px] font-mono text-neutral-500 shrink-0">
-                      {new Date(ev.at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}
+                      {formatDateTimeIST(ev.at)}
                     </div>
                   </div>
                 ))}

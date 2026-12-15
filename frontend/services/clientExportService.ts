@@ -2,6 +2,7 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import type { ReportDataset } from './reportApi';
 import type { TamperAuditEntry } from './phase08Api';
+import { formatDateTimeIST } from './formatters';
 import type {
   QaBackupDrillRecord,
   QaBrowserCompatibilityRecord,
@@ -149,7 +150,7 @@ export async function exportDatasetPdf(
         doc.setFontSize(7.5);
         doc.setTextColor(120);
         doc.text(
-          `Generated ${new Date(dataset.generatedAt).toLocaleString('en-IN')} IST  ·  Page ${hookData.pageNumber}`,
+          `Generated ${formatDateTimeIST(dataset.generatedAt)}  ·  Page ${hookData.pageNumber}`,
           36,
           pageH - 18
         );
@@ -390,7 +391,7 @@ export function exportQaPdfReport(payload: QaFullExportPayload, language: 'en' |
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(80);
   doc.text(
-    `Generated: ${new Date().toLocaleString('en-IN')} IST  |  Release Status: ${overview.totals.releaseReadinessStatus}  |  Pass Rate: ${overview.totals.passPercentage}% (${overview.totals.passedCases}/${overview.totals.totalTestCases})`,
+    `Generated: ${formatDateTimeIST(new Date())}  |  Release Status: ${overview.totals.releaseReadinessStatus}  |  Pass Rate: ${overview.totals.passPercentage}% (${overview.totals.passedCases}/${overview.totals.totalTestCases})`,
     36,
     52
   );

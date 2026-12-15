@@ -727,7 +727,7 @@ test('Appointments: Complete Section 4 (Edit, Customer REF NO linking, Daily Tok
     assert.equal(apt1.existingCustomerId, seededCust.customerId);
     assert.equal(apt1.referenceNumber, expectedRefNo);
     assert.match(slip1.appointmentDateDisplay, /^\d{2}-\d{2}-\d{4}$/);
-    assert.match(slip1.appointmentTimeDisplay, /^\d{2}:\d{2} IST$/);
+    assert.match(slip1.appointmentTimeDisplay, /^\d{2}:\d{2} (AM|PM) IST$/);
 
     // 2. Duplicate prevention: same mobile + serviceId + date rejected with 409
     const dupRes = await apiReq(

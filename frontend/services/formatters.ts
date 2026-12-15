@@ -1,3 +1,5 @@
+import { formatDateTime12hIST, formatTime12h } from '../../shared/appointmentHelpers';
+
 export {
   DEFAULT_COUNTRY,
   formatIndianMobile,
@@ -37,19 +39,7 @@ export function formatDateIST(input: string | Date | null | undefined): string {
 }
 
 export function formatDateTimeIST(input: string | Date | null | undefined): string {
-  if (!input) return '—';
-  const date = typeof input === 'string' ? new Date(input) : input;
-  if (Number.isNaN(date.getTime())) return String(input);
-
-  const dateStr = formatDateIST(date);
-  const timeStr = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Kolkata',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).format(date);
-
-  return `${dateStr} ${timeStr} IST`;
+  return formatDateTime12hIST(input);
 }
 
 export function formatAppointmentDateDDMMYYYY(input: string | Date | null | undefined): string {
@@ -68,8 +58,12 @@ export function formatAppointmentDateDDMMYYYY(input: string | Date | null | unde
 
 export function formatTimeIST(hhmm: string | null | undefined): string {
   if (!hhmm) return '—';
-  const clean = String(hhmm).trim();
-  if (/ist$/i.test(clean)) return clean;
+  const clean = String(hhmm).trim().replace(/\s*IST$/i, '').trim();
+  if (!clean) return '—';
+  const converted = formatTime12h(clean);
+  if (converted !== clean || /\b(AM|PM)\b/i.test(converted)) {
+    return `${converted.replace(/\b(am|pm)\b/i, (m) => m.toUpperCase())} IST`;
+  }
   return `${clean} IST`;
 }
 

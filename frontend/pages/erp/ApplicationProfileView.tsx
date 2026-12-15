@@ -45,8 +45,9 @@ import { PrintDocumentFooter, PrintDocumentHeader, ShopLogoContainer } from '../
 import { PaymentQrBox } from '../../components/PaymentQrBox';
 import { Button } from '../../components/Button';
 import { Modal } from '../../components/Modal';
+import { AmPmTimePicker } from '../../components/annapurna/AmPmTimePicker';
 import { formatCurrency } from '../../services/apiClient';
-import { formatAmountInWordsINR, formatDateIST, formatIndianMobile } from '../../services/formatters';
+import { formatAmountInWordsINR, formatDateIST, formatIndianMobile, formatTimeIST } from '../../services/formatters';
 
 interface ApplicationProfileViewProps {
   applicationNo: string;
@@ -111,6 +112,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
   const [noteType, setNoteType] = useState<'INTERNAL' | 'CUSTOMER_REMARK'>('CUSTOMER_REMARK');
   const [noteContent, setNoteContent] = useState('');
   const [fuDate, setFuDate] = useState('');
+  const [fuTime, setFuTime] = useState('11:00');
   const [fuReason, setFuReason] = useState('');
 
   // Payment, Discount & Refund
@@ -1389,18 +1391,23 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
             {/* Follow-up Scheduler */}
             <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-3">
               <div className="font-semibold text-sm">Follow-up Schedule &amp; Reminders</div>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-start">
                 <input
                   type="date"
                   value={fuDate}
                   onChange={(e) => setFuDate(e.target.value)}
-                  className="h-8 px-2 border rounded bg-white dark:bg-neutral-950"
+                  className="h-9 px-2 border rounded bg-white dark:bg-neutral-950"
+                />
+                <AmPmTimePicker
+                  value24={fuTime}
+                  onChange24={(next) => setFuTime(next)}
+                  showPreview={false}
                 />
                 <input
                   value={fuReason}
                   onChange={(e) => setFuReason(e.target.value)}
                   placeholder="Follow-up action reason"
-                  className="h-8 px-2 border rounded bg-white dark:bg-neutral-950"
+                  className="h-9 px-2 border rounded bg-white dark:bg-neutral-950"
                 />
               </div>
               <Button
@@ -1415,6 +1422,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                     try {
                       await erpApi.addFollowUp(app.applicationNo, {
                         followUpDate: fuDate,
+                        followUpTime: fuTime,
                         reason: fuReason,
                       });
                     } catch (err) {
@@ -1429,7 +1437,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                           id: Date.now(),
                           applicationNo: prev.applicationNo,
                           followUpDate: fuDate,
-                          followUpTime: '11:00',
+                          followUpTime: fuTime || '11:00',
                           reason: fuReason,
                           assignedStaffId: prev.assignedStaffId || currentUser.userId,
                           status: 'Pending',
@@ -1441,6 +1449,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                       updatedAt: nowIso,
                     }));
                     setFuDate('');
+                    setFuTime('11:00');
                     setFuReason('');
                     onShowToast('success', 'Follow-up Scheduled & Saved');
                   } catch (err) {
@@ -1458,7 +1467,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                     <div>
                       <div className="font-semibold">{f.reason}</div>
                       <div className="text-neutral-500 font-mono">
-                        Due: {f.followUpDate} · {f.status} ({f.assignedStaffId})
+                        Due: {formatDateIST(f.followUpDate)} · {formatTimeIST(f.followUpTime || '11:00')} · {f.status} ({f.assignedStaffId})
                       </div>
                     </div>
                     {f.status === 'Pending' && (

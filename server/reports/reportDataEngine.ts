@@ -8,6 +8,7 @@ import { sanitizeText } from '../crypto.js';
 import { ServerUser } from '../types.js';
 import { buildCscReportDataset, CSC_REPORT_CATALOG_ITEMS } from './cscReportBuilders.js';
 import { ReportStore } from './reportStore.js';
+import { formatDateTime12hIST } from '../../shared/appointmentHelpers.js';
 import {
   AnalyticsDashboardPayload,
   AnalyticsQueryInput,
@@ -52,17 +53,7 @@ export function formatDateISTServer(input?: string | Date | null): string {
 }
 
 export function formatDateTimeISTServer(input?: string | Date | null): string {
-  if (!input) return '—';
-  const d = typeof input === 'string' ? new Date(input) : input;
-  if (Number.isNaN(d.getTime())) return String(input);
-  const datePart = formatDateISTServer(d);
-  const timePart = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Kolkata',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).format(d);
-  return `${datePart} ${timePart} IST`;
+  return formatDateTime12hIST(input);
 }
 
 /** Converts DD/MM/YYYY or ISO string to YYYY-MM-DD in IST for reliable range filtering */
