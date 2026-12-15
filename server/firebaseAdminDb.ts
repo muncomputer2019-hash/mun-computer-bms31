@@ -840,7 +840,7 @@ export function trackFirestoreSync(context: string, promise: Promise<unknown>): 
   });
 }
 
-const FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS = 8000;
+const FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS = 20000;
 
 export async function assertRequiredAdminFirestoreWrite(
   context: string,
