@@ -4115,6 +4115,7 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
           exportLogs: erp.exportLogs,
           deletedCategoryCodes: Array.from(erp.deletedCategoryCodes),
           deletedSubcategoryCodes: Array.from(erp.deletedSubcategoryCodes),
+          deletedServiceNames: Array.from(erp.deletedServiceNames),
           deletedApplicationNos: Array.from(erp.deletedApplicationNos),
         },
         anchor: stores,
@@ -4794,9 +4795,10 @@ export async function commitErpCustomerRecord(
 
 export async function persistServiceDeletionTombstones(
   serviceId: string,
-  serviceCode: string
+  serviceCode: string,
+  serviceName?: string
 ): Promise<void> {
-  await syncDeletedServiceToFirebase(serviceId, serviceCode);
+  await syncDeletedServiceToFirebase(serviceId, serviceCode, serviceName);
 }
 
 export async function removeServiceDeletionTombstones(
@@ -5663,10 +5665,21 @@ export async function hydrateAllStoresFromFirestore(
 
   const deletedServiceIds = new Set<string>(Array.from(stores.erpStore.deletedServiceIds));
   const deletedServiceCodes = new Set<string>(Array.from(stores.erpStore.deletedServiceCodes));
+  const deletedServiceNames = new Set<string>(Array.from(stores.erpStore.deletedServiceNames));
   for (const ds of deletedServicesDocs) {
     if (typeof ds.data.serviceId === 'string') deletedServiceIds.add(ds.data.serviceId);
     if (typeof ds.data.serviceCode === 'string') deletedServiceCodes.add(ds.data.serviceCode);
+    if (typeof ds.data.serviceName === 'string') {
+      const norm = ds.data.serviceName.trim().replace(/\s+/g, ' ').toLowerCase();
+      if (norm) deletedServiceNames.add(norm);
+    }
     if (ds.id) deletedServiceIds.add(ds.id);
+  }
+  if (Array.isArray(erpAux.deletedServiceNames)) {
+    for (const n of erpAux.deletedServiceNames) {
+      const norm = String(n || '').trim().replace(/\s+/g, ' ').toLowerCase();
+      if (norm) deletedServiceNames.add(norm);
+    }
   }
 
   stores.erpStore.hydrateSnapshot({
@@ -5681,6 +5694,7 @@ export async function hydrateAllStoresFromFirestore(
     ...(servicesDocs.length > 0 ? { services: servicesDocs.map((d) => d.data as never) } : {}),
     deletedServiceIds: Array.from(deletedServiceIds),
     deletedServiceCodes: Array.from(deletedServiceCodes),
+    deletedServiceNames: Array.from(deletedServiceNames),
     ...(applicationsDocs.length > 0
       ? { applications: applicationsDocs.map((d) => d.data as never) }
       : {}),

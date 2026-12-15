@@ -24,6 +24,7 @@ export interface CatalogSeedMeta {
   seeded: boolean;
   deletedServiceIds: string[];
   deletedServiceCodes: string[];
+  deletedServiceNames?: string[];
   deletedCategoryCodes: string[];
   deletedSubcategoryCodes: string[];
   updatedAtIso?: string;
@@ -42,6 +43,9 @@ export function parseCatalogSeedMeta(raw: unknown): CatalogSeedMeta | null {
       : [],
     deletedServiceCodes: Array.isArray(meta.deletedServiceCodes)
       ? meta.deletedServiceCodes.map((v) => String(v))
+      : [],
+    deletedServiceNames: Array.isArray(meta.deletedServiceNames)
+      ? meta.deletedServiceNames.map((v) => String(v))
       : [],
     deletedCategoryCodes: Array.isArray(meta.deletedCategoryCodes)
       ? meta.deletedCategoryCodes.map((v) => String(v))
@@ -266,6 +270,7 @@ export async function getCatalogSeedMetaFromFirestore(): Promise<CatalogSeedMeta
       seeded: true,
       deletedServiceIds: res.data?.deletedServiceIds ?? [],
       deletedServiceCodes: res.data?.deletedServiceCodes ?? [],
+      deletedServiceNames: res.data?.deletedServiceNames ?? [],
       deletedCategoryCodes: res.data?.deletedCategoryCodes ?? [],
       deletedSubcategoryCodes: res.data?.deletedSubcategoryCodes ?? [],
       updatedAtIso: new Date().toISOString(),

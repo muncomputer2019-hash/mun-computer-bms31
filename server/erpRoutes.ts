@@ -4370,7 +4370,13 @@ export function registerErpRoutes(
     const actor = checkPerm(req, res, 'services', 'EDIT');
     if (!actor) return;
     const restoreDeleted = Boolean(req.body?.restoreDeleted);
+    const prevServiceIds = new Set(erp.services.map((s) => s.serviceId));
     erp.syncCatalog675(actor.userId, { restoreDeleted });
+    for (const svc of erp.services) {
+      if (!svc.deletedAt && !prevServiceIds.has(svc.serviceId)) {
+        req.app?.locals?.unifiedServicesStore?.syncFromErpService?.(svc, actor.userId);
+      }
+    }
     if (restoreDeleted) {
       const firestore = getFirebaseAdminFirestore();
       if (firestore) {
@@ -5045,6 +5051,9 @@ export function registerErpRoutes(
     };
 
     erp.services.push(created);
+    if (normNewName) {
+      erp.deletedServiceNames.delete(normNewName);
+    }
     erp.reindexServiceDisplayOrder();
 
     // Keep Phase 03 Service Rate catalog synchronized
@@ -5366,23 +5375,29 @@ export function registerErpRoutes(
     }
 
     const removed = erp.services.splice(idx, 1)[0];
+    const removedNormName = normalizeServiceName(removed.name);
+    const hadDeletedNormName = removedNormName ? erp.deletedServiceNames.has(removedNormName) : false;
     const prevRateSnap = fastCloneSnapshotValue(p3.serviceRates);
     const prevOrder = erp.services.map((s) => s.displayOrder);
     erp.deletedServiceIds.add(removed.serviceId);
     erp.deletedServiceCodes.add(removed.serviceCode);
+    if (removedNormName) erp.deletedServiceNames.add(removedNormName);
     try {
       await runCoordinatorProtectedDirectWrite({
         collection: 'deleted_services',
         docId: removed.serviceId,
         label: 'deleted_services/create',
         rawBody: req.body,
-        writeFn: () => syncDeletedServiceToFirebase(removed.serviceId, removed.serviceCode),
+        writeFn: () => syncDeletedServiceToFirebase(removed.serviceId, removed.serviceCode, removed.name),
       });
     } catch (err) {
       if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
         erp.services.splice(idx, 0, removed);
         erp.deletedServiceIds.delete(removed.serviceId);
         erp.deletedServiceCodes.delete(removed.serviceCode);
+        if (removedNormName && !hadDeletedNormName) {
+          erp.deletedServiceNames.delete(removedNormName);
+        }
         p3.serviceRates = prevRateSnap;
         erp.services.forEach((s, i) => {
           if (prevOrder[i] !== undefined) s.displayOrder = prevOrder[i];

@@ -311,7 +311,10 @@ export function reconcileUnifiedCatalog(
   // ---------------------------------------------------------------------------
   // Remove tombstoned or deleted services from CSC first
   cscStore.services = cscStore.services.filter(
-    (s) => !erpStore.deletedServiceIds.has(s.id) && !erpStore.deletedServiceCodes.has(s.code)
+    (s) =>
+      !erpStore.deletedServiceIds.has(s.id) &&
+      !erpStore.deletedServiceCodes.has(s.code) &&
+      !erpStore.deletedServiceNames.has(normalizeServiceName(s.name))
   );
 
   // Deduplicate CSC services by normalized name (preserving configured rates and oldest/primary IDs)

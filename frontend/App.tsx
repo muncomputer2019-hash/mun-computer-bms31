@@ -54,6 +54,11 @@ import {
   writeServiceAuditLogToFirestore,
 } from './services/servicesFirestore';
 import {
+  ADDITIVE_PAN_TAX_SERVICE_NAMES,
+  BUSINESS_TAX_CATEGORY_CODE,
+  normalizeServiceName,
+} from '../shared/serviceDedupe';
+import {
   initCloudSyncMonitor,
   markPasswordChangedInFirestore,
   useCloudSync,
@@ -1027,7 +1032,7 @@ export function MunComputerApp() {
       return;
     }
     let cancelled = false;
-    const syncKey = `mun_agri_cat22_fs_sync_v1_${activeSessionUid}`;
+    const syncKey = `mun_catalog_additive_fs_sync_v2_${activeSessionUid}`;
     try {
       if (typeof window !== 'undefined' && window.sessionStorage.getItem(syncKey) === 'done') {
         return;
@@ -1038,16 +1043,38 @@ export function MunComputerApp() {
 
     (async () => {
       try {
-        const [cRes, subRes, sRes] = await Promise.all([
+        const [cRes, subRes, sRes, tombRes] = await Promise.all([
           erpApi.listServiceCategories(),
           erpApi.listServiceSubcategories(),
           erpApi.listServices(),
+          erpApi.getTombstones().catch(() => null),
         ]);
         if (cancelled) return;
+        const deletedCategoryCodes = new Set(tombRes?.data?.deletedCategoryCodes ?? []);
+        const deletedServiceNames = new Set(
+          (tombRes?.data?.deletedServiceNames ?? [])
+            .map((name) => normalizeServiceName(name))
+            .filter(Boolean)
+        );
+        const activeNormalizedServiceNames = new Set(
+          sRes.data
+            .filter((s) => !s.deletedAt)
+            .map((s) => normalizeServiceName(s.name))
+            .filter(Boolean)
+        );
+        const missingAgri =
+          !deletedCategoryCodes.has('CAT-22') && !cRes.data.some((c) => c.code === 'CAT-22');
+        const missingPanTax =
+          !deletedCategoryCodes.has(BUSINESS_TAX_CATEGORY_CODE) &&
+          ADDITIVE_PAN_TAX_SERVICE_NAMES.some((name) => {
+            const norm = normalizeServiceName(name);
+            return norm && !activeNormalizedServiceNames.has(norm) && !deletedServiceNames.has(norm);
+          });
         const needsCatalogSync =
           cRes.data.length === 0 ||
           sRes.data.length === 0 ||
-          !cRes.data.some((c) => c.code === 'CAT-22');
+          missingAgri ||
+          missingPanTax;
         if (!needsCatalogSync) {
           try {
             if (typeof window !== 'undefined') window.sessionStorage.setItem(syncKey, 'done');
@@ -1077,7 +1104,7 @@ export function MunComputerApp() {
           void writeServiceAuditLogToFirestore({
             actorUserId: currentUser.userId,
             eventType: 'SERVICE_CATALOG_SYNCED',
-            summary: `Auto-synced Agriculture & Farmer Services to Firestore (+${fsRes.createdCategories} categories, +${fsRes.createdSubcategories} subcategories, +${fsRes.createdServices} services, ${fsRes.rehomedServices} re-homed).`,
+            summary: `Auto-synced Services Catalog updates to Firestore (+${fsRes.createdCategories} categories, +${fsRes.createdSubcategories} subcategories, +${fsRes.createdServices} services, ${fsRes.rehomedServices} re-homed).`,
           }).catch((auditErr) => {
             console.warn('[CatalogSync] Service audit log warning:', auditErr);
           });

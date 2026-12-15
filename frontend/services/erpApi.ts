@@ -32,6 +32,7 @@ export type { ErpCustomerItem };
 export interface ErpTombstonesPayload {
   deletedServiceIds: string[];
   deletedServiceCodes: string[];
+  deletedServiceNames?: string[];
   deletedCategoryCodes: string[];
   deletedSubcategoryCodes: string[];
   deletedCustomerIds: string[];

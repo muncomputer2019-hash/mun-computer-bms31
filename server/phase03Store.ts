@@ -61,6 +61,24 @@ export class DocumentSequenceGenerator {
     }
   }
 
+  public allocateNextSync(
+    docType: DocumentType,
+    prefix: string,
+    date = new Date()
+  ): string {
+    const fy = this.getCurrentFinancialYear(date);
+    const key = `${docType}:${fy}`;
+    let next = (this.counters.get(key) ?? 0) + 1;
+    let code = `${prefix}-${fy}-${String(next).padStart(6, '0')}`;
+    while (this.issued.has(code)) {
+      next += 1;
+      code = `${prefix}-${fy}-${String(next).padStart(6, '0')}`;
+    }
+    this.counters.set(key, next);
+    this.issued.add(code);
+    return code;
+  }
+
   public async allocateNext(
     docType: DocumentType,
     prefix: string,
@@ -74,17 +92,7 @@ export class DocumentSequenceGenerator {
     await wait;
 
     try {
-      const fy = this.getCurrentFinancialYear(date);
-      const key = `${docType}:${fy}`;
-      let next = (this.counters.get(key) ?? 0) + 1;
-      let code = `${prefix}-${fy}-${String(next).padStart(6, '0')}`;
-      while (this.issued.has(code)) {
-        next += 1;
-        code = `${prefix}-${fy}-${String(next).padStart(6, '0')}`;
-      }
-      this.counters.set(key, next);
-      this.issued.add(code);
-      return code;
+      return this.allocateNextSync(docType, prefix, date);
     } finally {
       release();
     }

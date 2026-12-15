@@ -165,3 +165,10 @@ export function dedupeServicesByNormalizedName<T extends DedupeCandidateLike>(
     groups,
   };
 }
+
+export const BUSINESS_TAX_CATEGORY_CODE = 'CAT-11';
+export const GST_INCOME_TAX_SUBCATEGORY_NAME = 'GST & Income Tax Services';
+export const ADDITIVE_PAN_TAX_SERVICE_NAMES = [
+  'PAN Card Reprint',
+  'PAN Card Find',
+] as const;

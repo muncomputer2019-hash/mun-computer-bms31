@@ -1,7 +1,12 @@
 import { RAW_CSC_CATALOG, RAW_PMJAY_SERVICES, INITIAL_PVC_CARD_TYPE_NAMES } from './cscCatalogSeed.js';
 import { GRIEVANCE_SERVICE_TYPES } from './cscTypes.js';
 
-import { normalizeServiceName } from './serviceDedupe.js';
+import {
+  ADDITIVE_PAN_TAX_SERVICE_NAMES,
+  BUSINESS_TAX_CATEGORY_CODE,
+  GST_INCOME_TAX_SUBCATEGORY_NAME,
+  normalizeServiceName,
+} from './serviceDedupe.js';
 
 export interface SeedCategoryDef {
   id: number;
@@ -721,6 +726,11 @@ const RAW_21_CATEGORIES: RawCategoryBuildInput[] = [
 ];
 
 export const AGRICULTURE_CATEGORY_CODE = 'CAT-22';
+export {
+  ADDITIVE_PAN_TAX_SERVICE_NAMES,
+  BUSINESS_TAX_CATEGORY_CODE,
+  GST_INCOME_TAX_SUBCATEGORY_NAME,
+};
 
 export const CATALOG_CATEGORIES_21: SeedCategoryDef[] = [];
 export const CATALOG_SUBCATEGORIES: SeedSubcategoryDef[] = [];
@@ -1065,5 +1075,54 @@ export const CATALOG_SERVICES_675: SeedServiceDef[] = [];
       formFields: spec.formFields,
       serviceInstructions: agriInstructions,
     });
+  }
+
+  const businessTaxCat = CATALOG_CATEGORIES_21.find(
+    (c) => c.code === BUSINESS_TAX_CATEGORY_CODE
+  );
+  const gstTaxSub = businessTaxCat
+    ? CATALOG_SUBCATEGORIES.find(
+        (sc) =>
+          sc.categoryId === businessTaxCat.id &&
+          sc.name === GST_INCOME_TAX_SUBCATEGORY_NAME
+      )
+    : undefined;
+
+  if (businessTaxCat && gstTaxSub) {
+    for (const panServiceName of ADDITIVE_PAN_TAX_SERVICE_NAMES) {
+      const normKey = normalizeServiceName(panServiceName);
+      if (!normKey || seenNormalizedNames.has(normKey)) {
+        continue;
+      }
+      seenNormalizedNames.add(normKey);
+      const orderNum = srvSeq++;
+      const serviceId = `MCS-2026-27-${String(orderNum).padStart(6, '0')}`;
+      const serviceCode = `MC2627SRV-${String(orderNum).padStart(3, '0')}`;
+      CATALOG_SERVICES_675.push({
+        id: orderNum,
+        serviceId,
+        serviceCode,
+        name: panServiceName,
+        categoryId: businessTaxCat.id,
+        categoryCode: businessTaxCat.code,
+        categoryName: businessTaxCat.name,
+        subcategoryId: gstTaxSub.id,
+        subcategoryCode: gstTaxSub.code,
+        subcategoryName: gstTaxSub.name,
+        description: `${businessTaxCat.name} · ${gstTaxSub.name} — ${panServiceName}`,
+        displayOrder: orderNum,
+        expectedDays: 5,
+        requiredDocuments: [
+          {
+            docKey: 'applicant_id_proof',
+            label: 'Applicant ID Proof (Masked Aadhaar / Voter ID / PAN)',
+            category: 'Identity Proof',
+            required: true,
+          },
+        ],
+        serviceInstructions:
+          'Verify applicant identity, masked Aadhaar / existing PAN details, and consent before submitting PAN card assistance.',
+      });
+    }
   }
 })();

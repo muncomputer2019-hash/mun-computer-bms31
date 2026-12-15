@@ -2712,3 +2712,198 @@ test('Verified Customer Protection, Untombstoning, Recovery API & Verified Filte
     server.close();
   }
 });
+
+test('PAN Card Reprint & PAN Card Find: Business & Tax catalog placement, collision-safe sync, deduplication & deletion lock', async () => {
+  const { server, securityStore, erpStore } = startTestServer();
+  await new Promise<void>((resolve) => server.listen(0, resolve));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    const adminCookies = await loginAs(baseUrl, securityStore, 'MC2627110001', '8101352105');
+
+    // 1. Default seeded catalog places both under Business & Tax Services -> GST & Income Tax Services alongside PAN Application
+    const [catsRes, subsRes, svcsRes] = await Promise.all([
+      requestApi(baseUrl, 'GET', '/api/erp/service-categories', undefined, adminCookies),
+      requestApi(baseUrl, 'GET', '/api/erp/service-subcategories', undefined, adminCookies),
+      requestApi(baseUrl, 'GET', '/api/erp/services', undefined, adminCookies),
+    ]);
+    assert.equal(catsRes.status, 200);
+    assert.equal(subsRes.status, 200);
+    assert.equal(svcsRes.status, 200);
+
+    const bizTaxCat = catsRes.body.data.find((c: any) => c.name === 'Business & Tax Services');
+    assert.ok(bizTaxCat);
+    assert.equal(bizTaxCat.code, 'CAT-11');
+
+    const gstTaxSub = subsRes.body.data.find(
+      (sc: any) => sc.categoryId === bizTaxCat.id && sc.name === 'GST & Income Tax Services'
+    );
+    assert.ok(gstTaxSub);
+
+    const panApp = svcsRes.body.data.find((s: any) => s.name === 'PAN Application');
+    const panReprint = svcsRes.body.data.find((s: any) => s.name === 'PAN Card Reprint');
+    const panFind = svcsRes.body.data.find((s: any) => s.name === 'PAN Card Find');
+    assert.ok(panApp);
+    assert.ok(panReprint);
+    assert.ok(panFind);
+    assert.equal(panApp.subcategoryId, gstTaxSub.id);
+    assert.equal(panReprint.categoryId, bizTaxCat.id);
+    assert.equal(panReprint.categoryName, 'Business & Tax Services');
+    assert.equal(panReprint.subcategoryId, gstTaxSub.id);
+    assert.equal(panReprint.subcategoryName, 'GST & Income Tax Services');
+    assert.equal(panReprint.status, 'Active');
+    assert.equal(panReprint.availability, 'Available');
+    assert.match(panReprint.serviceId, /^MCS-2026-27-\d{6}$/);
+    assert.match(panReprint.serviceCode, /^MC2627SRV-\d{3}$/);
+
+    assert.equal(panFind.categoryId, bizTaxCat.id);
+    assert.equal(panFind.categoryName, 'Business & Tax Services');
+    assert.equal(panFind.subcategoryId, gstTaxSub.id);
+    assert.equal(panFind.subcategoryName, 'GST & Income Tax Services');
+    assert.equal(panFind.status, 'Active');
+    assert.equal(panFind.availability, 'Available');
+    assert.match(panFind.serviceId, /^MCS-2026-27-\d{6}$/);
+    assert.match(panFind.serviceCode, /^MC2627SRV-\d{3}$/);
+
+    // Verify continuous S.No 001..BASE_CATALOG_COUNT
+    svcsRes.body.data.forEach((svc: any, idx: number) => {
+      assert.equal(svc.serialNumber, String(idx + 1).padStart(3, '0'));
+    });
+
+    // 2. Clean Up Duplicates & Sync Catalog (Keep Deletions) do NOT remove or duplicate either service
+    const cleanupRes = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/erp/services/cleanup-duplicates',
+      {},
+      adminCookies
+    );
+    assert.equal(cleanupRes.status, 200);
+    assert.equal(cleanupRes.body.data.removedCount, 0);
+
+    const syncKeepRes = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/erp/services/sync-catalog',
+      { restoreDeleted: false },
+      adminCookies
+    );
+    assert.equal(syncKeepRes.status, 200);
+    assert.equal(syncKeepRes.body.data.servicesCount, BASE_CATALOG_COUNT);
+
+    const afterOpsRes = await requestApi(baseUrl, 'GET', '/api/erp/services', undefined, adminCookies);
+    assert.equal(
+      afterOpsRes.body.data.filter((s: any) => s.name === 'PAN Card Reprint').length,
+      1
+    );
+    assert.equal(
+      afterOpsRes.body.data.filter((s: any) => s.name === 'PAN Card Find').length,
+      1
+    );
+
+    // 3. Existing DB collision check: simulate older 675 catalog + 2 custom services at slots 676 & 677
+    erpStore.services = erpStore.services.filter(
+      (s) => s.name !== 'PAN Card Reprint' && s.name !== 'PAN Card Find'
+    );
+    const custom676 = {
+      ...erpStore.services[0],
+      id: 676,
+      serviceId: panReprint.serviceId,
+      serviceCode: panReprint.serviceCode,
+      name: 'Legacy Custom Slot 676 Service',
+      displayOrder: 676,
+    };
+    const custom677 = {
+      ...erpStore.services[0],
+      id: 677,
+      serviceId: panFind.serviceId,
+      serviceCode: panFind.serviceCode,
+      name: 'Legacy Custom Slot 677 Service',
+      displayOrder: 677,
+    };
+    erpStore.services.push(custom676, custom677);
+    erpStore.reindexServiceDisplayOrder();
+
+    const collisionSyncRes = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/erp/services/sync-catalog',
+      { restoreDeleted: false },
+      adminCookies
+    );
+    assert.equal(collisionSyncRes.status, 200);
+    assert.equal(collisionSyncRes.body.data.servicesCount, BASE_CATALOG_COUNT + 2);
+
+    const afterCollisionSvcs = (
+      await requestApi(baseUrl, 'GET', '/api/erp/services', undefined, adminCookies)
+    ).body.data;
+    const keptCustom676 = afterCollisionSvcs.find(
+      (s: any) => s.serviceId === panReprint.serviceId
+    );
+    const allocatedReprint = afterCollisionSvcs.find((s: any) => s.name === 'PAN Card Reprint');
+    const allocatedFind = afterCollisionSvcs.find((s: any) => s.name === 'PAN Card Find');
+    assert.equal(keptCustom676.name, 'Legacy Custom Slot 676 Service');
+    assert.ok(allocatedReprint);
+    assert.ok(allocatedFind);
+    assert.notEqual(allocatedReprint.serviceId, panReprint.serviceId);
+    assert.notEqual(allocatedReprint.serviceCode, panReprint.serviceCode);
+    assert.notEqual(allocatedFind.serviceId, panFind.serviceId);
+    assert.notEqual(allocatedFind.serviceCode, panFind.serviceCode);
+    assert.notEqual(allocatedReprint.serviceId, allocatedFind.serviceId);
+    assert.equal(allocatedReprint.status, 'Active');
+    assert.equal(allocatedReprint.availability, 'Available');
+    assert.equal(allocatedFind.status, 'Active');
+    assert.equal(allocatedFind.availability, 'Available');
+    afterCollisionSvcs.forEach((svc: any, idx: number) => {
+      assert.equal(svc.serialNumber, String(idx + 1).padStart(3, '0'));
+    });
+
+    // 4. Deleting dynamically-allocated PAN Card Find keeps it deleted on Sync Catalog (Keep Deletions)
+    const delFindRes = await requestApi(
+      baseUrl,
+      'DELETE',
+      `/api/erp/services/${allocatedFind.serviceId}`,
+      undefined,
+      adminCookies
+    );
+    assert.equal(delFindRes.status, 200);
+
+    const tombRes = await requestApi(baseUrl, 'GET', '/api/erp/tombstones', undefined, adminCookies);
+    assert.equal(tombRes.status, 200);
+    assert.ok(tombRes.body.data.deletedServiceNames.includes('pan card find'));
+
+    const syncKeepDeletedRes = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/erp/services/sync-catalog',
+      { restoreDeleted: false },
+      adminCookies
+    );
+    assert.equal(syncKeepDeletedRes.status, 200);
+    assert.equal(syncKeepDeletedRes.body.data.servicesCount, BASE_CATALOG_COUNT + 1);
+
+    const afterKeepDeleteSvcs = (
+      await requestApi(baseUrl, 'GET', '/api/erp/services', undefined, adminCookies)
+    ).body.data;
+    assert.equal(
+      afterKeepDeleteSvcs.some((s: any) => s.name === 'PAN Card Find'),
+      false
+    );
+    assert.equal(
+      afterKeepDeleteSvcs.some((s: any) => s.name === 'PAN Card Reprint'),
+      true
+    );
+
+    // Explicit restoreDeleted: true restores PAN Card Find cleanly
+    const restoreRes = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/erp/services/sync-catalog',
+      { restoreDeleted: true },
+      adminCookies
+    );
+    assert.equal(restoreRes.status, 200);
+    assert.equal(restoreRes.body.data.servicesCount, BASE_CATALOG_COUNT + 2);
+  } finally {
+    server.close();
+  }
+});

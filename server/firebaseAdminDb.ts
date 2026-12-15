@@ -4051,14 +4051,20 @@ export async function hydratePhase03IntegrationsFromFirebase(
   return promise;
 }
 
-export async function syncDeletedServiceToFirebase(serviceId: string, serviceCode: string): Promise<void> {
+export async function syncDeletedServiceToFirebase(
+  serviceId: string,
+  serviceCode: string,
+  serviceName?: string
+): Promise<void> {
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore('deleted_services write');
   const safeId = sanitizeKey(serviceId || serviceCode);
+  const cleanName = typeof serviceName === 'string' ? serviceName.trim() : '';
   try {
     await firestore.collection('deleted_services').doc(safeId).set({
       serviceId,
       serviceCode,
+      ...(cleanName ? { serviceName: cleanName } : {}),
       deletedAt: new Date().toISOString(),
     });
   } catch (err) {
@@ -4080,6 +4086,7 @@ export async function deleteDeletedServiceFromFirebase(serviceId: string, servic
 export async function hydrateDeletedServicesFromFirebase(target: {
   deletedServiceIds: Set<string>;
   deletedServiceCodes: Set<string>;
+  deletedServiceNames?: Set<string>;
 }): Promise<void> {
   if (isTestRuntimeWithoutEmulator()) return;
   await preloadFirebaseAdminModules();
@@ -4088,9 +4095,13 @@ export async function hydrateDeletedServicesFromFirebase(target: {
   try {
     const snap = await firestore.collection('deleted_services').get();
     snap.forEach((d) => {
-      const data = d.data() as { serviceId?: string; serviceCode?: string };
+      const data = d.data() as { serviceId?: string; serviceCode?: string; serviceName?: string };
       if (data?.serviceId) target.deletedServiceIds.add(data.serviceId);
       if (data?.serviceCode) target.deletedServiceCodes.add(data.serviceCode);
+      if (data?.serviceName && target.deletedServiceNames) {
+        const norm = data.serviceName.trim().replace(/\s+/g, ' ').toLowerCase();
+        if (norm) target.deletedServiceNames.add(norm);
+      }
       if (d.id) target.deletedServiceIds.add(d.id);
     });
   } catch (err) {

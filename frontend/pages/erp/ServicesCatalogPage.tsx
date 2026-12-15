@@ -31,6 +31,8 @@ import {
   UserProfile,
 } from '../../modules/types';
 import {
+  ADDITIVE_PAN_TAX_SERVICE_NAMES,
+  BUSINESS_TAX_CATEGORY_CODE,
   dedupeServicesByNormalizedName,
   normalizeServiceName,
 } from '../../../shared/serviceDedupe';
@@ -211,6 +213,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
   const [backendTombstones, setBackendTombstones] = useState<ErpTombstonesPayload | null>(null);
   const [localDeletedServiceIds, setLocalDeletedServiceIds] = useState<string[]>([]);
   const [localDeletedServiceCodes, setLocalDeletedServiceCodes] = useState<string[]>([]);
+  const [localDeletedServiceNames, setLocalDeletedServiceNames] = useState<string[]>([]);
   const [localDeletedCategoryCodes, setLocalDeletedCategoryCodes] = useState<string[]>([]);
   const [localDeletedSubcategoryCodes, setLocalDeletedSubcategoryCodes] = useState<string[]>([]);
 
@@ -250,16 +253,27 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       ...(fsCatalogMeta?.deletedServiceCodes ?? []),
       ...localDeletedServiceCodes,
     ]);
+    const deletedServiceNames = new Set<string>(
+      [
+        ...(backendTombstones?.deletedServiceNames ?? []),
+        ...(fsCatalogMeta?.deletedServiceNames ?? []),
+        ...localDeletedServiceNames,
+      ]
+        .map((n) => normalizeServiceName(n))
+        .filter(Boolean)
+    );
     return {
       deletedCategoryCodes,
       deletedSubcategoryCodes,
       deletedServiceIds,
       deletedServiceCodes,
+      deletedServiceNames,
       hasAny:
         deletedCategoryCodes.size > 0 ||
         deletedSubcategoryCodes.size > 0 ||
         deletedServiceIds.size > 0 ||
-        deletedServiceCodes.size > 0,
+        deletedServiceCodes.size > 0 ||
+        deletedServiceNames.size > 0,
     };
   }, [
     backendTombstones,
@@ -268,6 +282,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
     localDeletedSubcategoryCodes,
     localDeletedServiceIds,
     localDeletedServiceCodes,
+    localDeletedServiceNames,
   ]);
 
   const firestoreAuthoritative = Boolean(
@@ -723,6 +738,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
         fetchedTombstones &&
           (fetchedTombstones.deletedServiceIds.length > 0 ||
             fetchedTombstones.deletedServiceCodes.length > 0 ||
+            (fetchedTombstones.deletedServiceNames?.length ?? 0) > 0 ||
             fetchedTombstones.deletedCategoryCodes.length > 0 ||
             fetchedTombstones.deletedSubcategoryCodes.length > 0)
       );
@@ -796,8 +812,27 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
         const fsMatch = fsServices.find((fs) => fs.serviceId === apiSvc.serviceId);
         return !fsMatch || fsMatch.categoryId === 1;
       });
+    const apiActiveNormNames = new Set(
+      apiServices
+        .filter((s) => !s.deletedAt)
+        .map((s) => normalizeServiceName(s.name))
+        .filter(Boolean)
+    );
+    const fsActiveNormNames = new Set(
+      fsServices
+        .filter((s) => !s.deletedAt)
+        .map((s) => normalizeServiceName(s.name))
+        .filter(Boolean)
+    );
+    const needsPanTaxServices =
+      !tombstones.deletedCategoryCodes.has(BUSINESS_TAX_CATEGORY_CODE) &&
+      ADDITIVE_PAN_TAX_SERVICE_NAMES.some((name) => {
+        const norm = normalizeServiceName(name);
+        if (!norm || tombstones.deletedServiceNames.has(norm)) return false;
+        return !apiActiveNormNames.has(norm) || !fsActiveNormNames.has(norm);
+      });
 
-    if (!needsAgriCat && !needsAgriServicesOrRehome) {
+    if (!needsAgriCat && !needsAgriServicesOrRehome && !needsPanTaxServices) {
       autoCloudAdditiveSyncUidRef.current = activeSessionUid;
       return;
     }
@@ -819,8 +854,9 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
           void writeServiceAuditLogToFirestore({
             actorUserId: currentUser.userId,
             eventType: 'SERVICE_CATALOG_SYNCED',
-            summary: `Auto-synced Agriculture & Farmer Services to Firestore (+${fsRes.createdCategories} categories, +${fsRes.createdSubcategories} subcategories, +${fsRes.createdServices} services, ${fsRes.rehomedServices} re-homed).`,
+            summary: `Auto-synced Services Catalog updates to Firestore (+${fsRes.createdCategories} categories, +${fsRes.createdSubcategories} subcategories, +${fsRes.createdServices} services, ${fsRes.rehomedServices} re-homed).`,
           }).catch(() => {});
+          void loadAll();
         }
       })
       .catch((syncErr) => {
@@ -839,7 +875,9 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
     tombstones.deletedCategoryCodes,
     tombstones.deletedServiceIds,
     tombstones.deletedServiceCodes,
+    tombstones.deletedServiceNames,
     currentUser.userId,
+    loadAll,
   ]);
 
   const applyPersistedServiceState = useCallback(
@@ -911,6 +949,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       if (restoreDeleted) {
         setLocalDeletedServiceIds([]);
         setLocalDeletedServiceCodes([]);
+        setLocalDeletedServiceNames([]);
         setLocalDeletedCategoryCodes([]);
         setLocalDeletedSubcategoryCodes([]);
       }
@@ -974,6 +1013,10 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       setLocalDeletedServiceIds((prev) => Array.from(new Set([...prev, target.serviceId])));
       if (target.serviceCode) {
         setLocalDeletedServiceCodes((prev) => Array.from(new Set([...prev, target.serviceCode])));
+      }
+      const normTargetName = normalizeServiceName(target.name);
+      if (normTargetName) {
+        setLocalDeletedServiceNames((prev) => Array.from(new Set([...prev, normTargetName])));
       }
 
       const remainingOrdered = computeContinuousServiceSerials(

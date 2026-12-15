@@ -42,6 +42,7 @@ import { SecurityStore } from './securityStore.js';
 import { compareCustomerFreshness } from './customerIntegrity.js';
 import { fastCloneSnapshotValue } from './snapshotClone.js';
 import {
+  ADDITIVE_PAN_TAX_SERVICE_NAMES,
   CATALOG_CATEGORIES_21,
   CATALOG_SERVICES_675,
   CATALOG_SUBCATEGORIES,
@@ -237,6 +238,7 @@ export interface ErpSnapshot {
   issuedServiceCodes: string[];
   deletedServiceIds?: string[];
   deletedServiceCodes?: string[];
+  deletedServiceNames?: string[];
   deletedCategoryCodes?: string[];
   deletedSubcategoryCodes?: string[];
   deletedCustomerIds?: string[];
@@ -343,6 +345,7 @@ export class ErpStore {
 
   public deletedServiceIds: Set<string> = new Set();
   public deletedServiceCodes: Set<string> = new Set();
+  public deletedServiceNames: Set<string> = new Set();
   public deletedCategoryCodes: Set<string> = new Set();
   public deletedSubcategoryCodes: Set<string> = new Set();
   public deletedCustomerIds: Set<string> = new Set();
@@ -474,6 +477,28 @@ export class ErpStore {
     }
   }
 
+  public allocateNextServiceCodeSync(
+    fyCodeOverride?: string
+  ): { serviceCode: string; fyCode: string; seqNumber: number } {
+    const fyCode =
+      fyCodeOverride && /^\d{4}$/.test(fyCodeOverride)
+        ? fyCodeOverride
+        : this.getIndianFinancialYearCode();
+    let nextSeq = (this.serviceCodeSequences[fyCode] ?? 0) + 1;
+    let candidate = `MC${fyCode}SRV-${String(nextSeq).padStart(3, '0')}`;
+    while (
+      this.issuedServiceCodes.has(candidate) ||
+      this.deletedServiceCodes.has(candidate) ||
+      this.services.some((s) => s.serviceCode === candidate)
+    ) {
+      nextSeq += 1;
+      candidate = `MC${fyCode}SRV-${String(nextSeq).padStart(3, '0')}`;
+    }
+    this.serviceCodeSequences[fyCode] = nextSeq;
+    this.issuedServiceCodes.add(candidate);
+    return { serviceCode: candidate, fyCode, seqNumber: nextSeq };
+  }
+
   public async allocateNextServiceCode(
     fyCodeOverride?: string
   ): Promise<{ serviceCode: string; fyCode: string; seqNumber: number }> {
@@ -484,22 +509,7 @@ export class ErpStore {
     });
     await prev;
     try {
-      const fyCode =
-        fyCodeOverride && /^\d{4}$/.test(fyCodeOverride)
-          ? fyCodeOverride
-          : this.getIndianFinancialYearCode();
-      let nextSeq = (this.serviceCodeSequences[fyCode] ?? 0) + 1;
-      let candidate = `MC${fyCode}SRV-${String(nextSeq).padStart(3, '0')}`;
-      while (
-        this.issuedServiceCodes.has(candidate) ||
-        this.services.some((s) => s.serviceCode === candidate)
-      ) {
-        nextSeq += 1;
-        candidate = `MC${fyCode}SRV-${String(nextSeq).padStart(3, '0')}`;
-      }
-      this.serviceCodeSequences[fyCode] = nextSeq;
-      this.issuedServiceCodes.add(candidate);
-      return { serviceCode: candidate, fyCode, seqNumber: nextSeq };
+      return this.allocateNextServiceCodeSync(fyCodeOverride);
     } finally {
       release();
     }
@@ -682,6 +692,7 @@ export class ErpStore {
     return {
       deletedServiceIds: Array.from(this.deletedServiceIds),
       deletedServiceCodes: Array.from(this.deletedServiceCodes),
+      deletedServiceNames: Array.from(this.deletedServiceNames),
       deletedCategoryCodes: Array.from(this.deletedCategoryCodes),
       deletedSubcategoryCodes: Array.from(this.deletedSubcategoryCodes),
       deletedCustomerIds: Array.from(this.deletedCustomerIds),
@@ -795,6 +806,7 @@ export class ErpStore {
       issuedServiceCodes: Array.from(this.issuedServiceCodes.values()),
       deletedServiceIds: Array.from(this.deletedServiceIds),
       deletedServiceCodes: Array.from(this.deletedServiceCodes),
+      deletedServiceNames: Array.from(this.deletedServiceNames),
       deletedCategoryCodes: Array.from(this.deletedCategoryCodes),
       deletedSubcategoryCodes: Array.from(this.deletedSubcategoryCodes),
       deletedCustomerIds: Array.from(this.deletedCustomerIds),
@@ -825,6 +837,11 @@ export class ErpStore {
       this.deletedServiceCodes = new Set(
         Array.isArray(snapshot.deletedServiceCodes) ? snapshot.deletedServiceCodes.filter(Boolean) : []
       );
+      this.deletedServiceNames = new Set(
+        Array.isArray(snapshot.deletedServiceNames)
+          ? snapshot.deletedServiceNames.map((n) => normalizeServiceName(n)).filter(Boolean)
+          : []
+      );
       this.deletedCategoryCodes = new Set(
         Array.isArray(snapshot.deletedCategoryCodes) ? snapshot.deletedCategoryCodes.filter(Boolean) : []
       );
@@ -847,6 +864,10 @@ export class ErpStore {
       }
       for (const code of Array.isArray(snapshot.deletedServiceCodes) ? snapshot.deletedServiceCodes : []) {
         if (code) this.deletedServiceCodes.add(code);
+      }
+      for (const name of Array.isArray(snapshot.deletedServiceNames) ? snapshot.deletedServiceNames : []) {
+        const norm = normalizeServiceName(name);
+        if (norm) this.deletedServiceNames.add(norm);
       }
       for (const code of Array.isArray(snapshot.deletedCategoryCodes) ? snapshot.deletedCategoryCodes : []) {
         if (code) this.deletedCategoryCodes.add(code);
@@ -1678,6 +1699,7 @@ export class ErpStore {
       this.deletedSubcategoryCodes.clear();
       this.deletedServiceIds.clear();
       this.deletedServiceCodes.clear();
+      this.deletedServiceNames.clear();
     }
 
     const now = new Date().toISOString();
@@ -1726,28 +1748,36 @@ export class ErpStore {
     }
 
     this.deduplicateServicesByName();
+    this.syncSequencesFromCollections();
     const existingNormalizedNames = new Set(
       this.services
         .filter((s) => !s.deletedAt)
         .map((s) => normalizeServiceName(s.name))
         .filter(Boolean)
     );
+    const additiveAllocatableNames = new Set(
+      ADDITIVE_PAN_TAX_SERVICE_NAMES.map((name) => normalizeServiceName(name))
+    );
 
     for (const def of CATALOG_SERVICES_675) {
+      const normName = normalizeServiceName(def.name);
+      const isAdditiveAllocatable = additiveAllocatableNames.has(normName);
       if (
         !restoreDeleted &&
         (this.deletedServiceIds.has(def.serviceId) ||
           this.deletedServiceCodes.has(def.serviceCode) ||
+          (normName && this.deletedServiceNames.has(normName)) ||
           !activeCatIds.has(def.categoryId))
       ) {
         continue;
       }
+
       const existingMatch = this.services.find(
         (s) => s.serviceId === def.serviceId || s.serviceCode === def.serviceCode
       );
-      if (existingMatch) {
-        // Safely re-home legacy CAT-01 agriculture seed services to CAT-22 without overwriting rates, forms, SLA, docs, or IDs
+      if (normName && existingNormalizedNames.has(normName)) {
         if (
+          existingMatch &&
           !existingMatch.deletedAt &&
           def.categoryCode === 'CAT-22' &&
           existingMatch.categoryId === 1
@@ -1761,33 +1791,67 @@ export class ErpStore {
         }
         continue;
       }
-      const normName = normalizeServiceName(def.name);
-      if (!normName || !existingNormalizedNames.has(normName)) {
-        if (normName) existingNormalizedNames.add(normName);
-        const numId = Math.max(this.nextNumericId('service'), def.id);
-        this.issuedServiceCodes.add(def.serviceCode);
-        this.services.push({
-          id: numId,
-          serviceId: def.serviceId,
-          serviceCode: def.serviceCode,
-          name: def.name,
-          categoryId: def.categoryId,
-          categoryName: def.categoryName,
-          subcategoryId: def.subcategoryId,
-          subcategoryName: def.subcategoryName,
-          description: def.description,
-          serviceCharge: 0,
-          serviceCost: 0,
-          govtFee: 0,
-          additionalCharges: 0,
-          totalCustomerCharge: 0,
-          customerCharge: 0,
-          profitAmount: 0,
-          status: 'Active',
-          availability: 'Available',
-          serviceInstructions: def.serviceInstructions,
-          termsAndConditions: def.serviceInstructions,
-          displayOrder: def.displayOrder,
+
+      let targetServiceId = def.serviceId;
+      let targetServiceCode = def.serviceCode;
+      let targetDisplayOrder = def.displayOrder;
+
+      if (existingMatch) {
+        if (!isAdditiveAllocatable) {
+          // Safely re-home legacy CAT-01 agriculture seed services to CAT-22 without overwriting rates, forms, SLA, docs, or IDs
+          if (
+            !existingMatch.deletedAt &&
+            def.categoryCode === 'CAT-22' &&
+            existingMatch.categoryId === 1
+          ) {
+            existingMatch.categoryId = def.categoryId;
+            existingMatch.categoryName = def.categoryName;
+            existingMatch.subcategoryId = def.subcategoryId;
+            existingMatch.subcategoryName = def.subcategoryName;
+            existingMatch.updatedBy = actorUserId;
+            existingMatch.updatedAt = now;
+          }
+          continue;
+        }
+
+        // Collision on an existing custom service at this slot: preserve custom service untouched and allocate next free sequential ID/code
+        let nextIdCandidate = this.phase03Store.docSequence.allocateNextSync('SERVICE', 'MCS');
+        while (
+          this.deletedServiceIds.has(nextIdCandidate) ||
+          this.services.some((s) => s.serviceId === nextIdCandidate)
+        ) {
+          nextIdCandidate = this.phase03Store.docSequence.allocateNextSync('SERVICE', 'MCS');
+        }
+        targetServiceId = nextIdCandidate;
+        targetServiceCode = this.allocateNextServiceCodeSync().serviceCode;
+        targetDisplayOrder = this.services.filter((s) => !s.deletedAt).length + 1;
+      }
+
+      if (normName) existingNormalizedNames.add(normName);
+      const numId = Math.max(this.nextNumericId('service'), def.id);
+      this.issuedServiceCodes.add(targetServiceCode);
+      this.services.push({
+        id: numId,
+        serviceId: targetServiceId,
+        serviceCode: targetServiceCode,
+        name: def.name,
+        categoryId: def.categoryId,
+        categoryName: def.categoryName,
+        subcategoryId: def.subcategoryId,
+        subcategoryName: def.subcategoryName,
+        description: def.description,
+        serviceCharge: 0,
+        serviceCost: 0,
+        govtFee: 0,
+        additionalCharges: 0,
+        totalCustomerCharge: 0,
+        customerCharge: 0,
+        profitAmount: 0,
+        status: 'Active',
+        availability: 'Available',
+        serviceInstructions: def.serviceInstructions,
+        termsAndConditions: def.serviceInstructions,
+        displayOrder: targetDisplayOrder,
           sla: {
             processingMode: 'FIXED',
             expectedDays: def.expectedDays,
@@ -1846,13 +1910,12 @@ export class ErpStore {
             },
           ],
           processingTimeHistory: [],
-          deletedAt: null,
-          createdBy: actorUserId,
-          updatedBy: actorUserId,
-          createdAt: now,
-          updatedAt: now,
-        });
-      }
+        deletedAt: null,
+        createdBy: actorUserId,
+        updatedBy: actorUserId,
+        createdAt: now,
+        updatedAt: now,
+      });
     }
     this.serviceCodeSequences['2627'] = Math.max(
       this.serviceCodeSequences['2627'] ?? 0,
