@@ -177,6 +177,7 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
 
   const [retryingPhotoUpload, setRetryingPhotoUpload] = useState(false);
   const createdCustomerIdRef = useRef<string | null>(null);
+  const idempotencyKeyRef = useRef<string>(crypto.randomUUID());
   const [registrationSuccess, setRegistrationSuccess] = useState<{
     customer: ErpCustomerItem;
     customerId: string;
@@ -1043,6 +1044,7 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                 pinCode: cleanPin,
                 panNumber: cleanPan,
                 overrideDuplicateReason: form.overrideDuplicateReason.trim() || undefined,
+                idempotencyKey: idempotencyKeyRef.current,
               })
             ).data;
 

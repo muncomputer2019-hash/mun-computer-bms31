@@ -264,6 +264,7 @@ export function registerErpRoutes(
   cscStore?: CscStore
 ) {
   const reservedCustomerIds = new Set<string>();
+  const customerReservationIdempotencyMap = new Map<string, { customerId: string; referenceNo: string; createdAt: number }>();
 
   app.use('/api/erp', (req: Request, res: Response, next: () => void) => {
     const topics = resolveErpMutationTopics(req.method, req.path || '');
@@ -1174,6 +1175,14 @@ export function registerErpRoutes(
       }
     }
 
+    const idemKey = (typeof b.idempotencyKey === 'string' && b.idempotencyKey.trim()) || (typeof req.headers['x-idempotency-key'] === 'string' && req.headers['x-idempotency-key'].trim()) || '';
+    if (idemKey) {
+      const existing = customerReservationIdempotencyMap.get(idemKey);
+      if (existing) {
+        return ok(res, { customerId: existing.customerId, referenceNo: existing.referenceNo, replayed: true }, `Replayed reserved Customer ID ${existing.customerId}.`);
+      }
+    }
+
     const currentFy = p3.docSequence.getCurrentFinancialYear();
     const calcServerCustomerFloor = () => {
       let maxSeq = 0;
@@ -1209,7 +1218,25 @@ export function registerErpRoutes(
     const customerId = await p3.docSequence.allocateNext('CUSTOMER', 'MCC');
     reservedCustomerIds.add(customerId);
     const referenceNo = `MCR-${customerId.replace(/^MCC-/, '')}`;
+    if (idemKey) {
+      customerReservationIdempotencyMap.set(idemKey, { customerId, referenceNo, createdAt: Date.now() });
+    }
     return ok(res, { customerId, referenceNo }, `Reserved Customer ID ${customerId}.`);
+  }));
+
+  app.post('/api/erp/customers/verify-reservation', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'customers', 'ADD');
+    if (!actor) return;
+    const b = req.body ?? {};
+    const idemKey = (typeof b.idempotencyKey === 'string' && b.idempotencyKey.trim()) || (typeof req.headers['x-idempotency-key'] === 'string' && req.headers['x-idempotency-key'].trim()) || '';
+    if (!idemKey) {
+      return fail(res, 'idempotencyKey is required for verification.', 422);
+    }
+    const existing = customerReservationIdempotencyMap.get(idemKey);
+    if (existing) {
+      return ok(res, { customerId: existing.customerId, referenceNo: existing.referenceNo, recovered: true }, `Recovered existing reservation ${existing.customerId}.`);
+    }
+    return fail(res, 'No active reservation found for given idempotencyKey.', 404);
   }));
 
   app.post('/api/erp/customers', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
