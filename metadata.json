@@ -1,6 +1,6 @@
 {
   "name": "mun-computer-bms32",
-  "description": "Imported from GitHub",
+  "description": "Access MUN COMPUTER (muncomputer.org) — business management system and admin portal for customer applications, CSC services, billing, and security controls.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

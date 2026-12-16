@@ -5,7 +5,6 @@ import { AddressInfo } from 'node:net';
 import { createApp } from '../server/app';
 import { SecurityStore } from '../server/securityStore';
 import { Phase03Store } from '../server/phase03Store';
-import { ErpStore } from '../server/erpStore';
 import { CscStore } from '../server/cscStore';
 import { performFourLayerLogin, createTestUser } from './testAuthHelper';
 import {
@@ -90,39 +89,16 @@ async function loginAs(
 function startCscTestServer() {
   const securityStore = new SecurityStore();
   const phase03Store = new Phase03Store();
-  const erpStore = new ErpStore(securityStore, phase03Store);
   const cscStore = new CscStore();
   const reportStore = new ReportStore();
   const app = createApp(securityStore, {
     enableRateLimit: false,
     phase03Store,
-    erpStore,
     cscStore,
     reportStore,
   });
   const server = http.createServer(app);
-  return { server, securityStore, cscStore, erpStore };
-}
-
-function buildRequiredFormDataForService(
-  svc: { currentFormVersion: number; formVersions: Array<{ versionNo: number; fields: Array<{ fieldKey: string; fieldType: string; required: boolean; options?: string[] }> }> },
-  customerName: string,
-  mobile: string
-): Record<string, string> {
-  const activeVersion =
-    svc.formVersions.find((v) => v.versionNo === svc.currentFormVersion) ??
-    svc.formVersions[svc.formVersions.length - 1];
-  const formData: Record<string, string> = {};
-  for (const f of activeVersion?.fields ?? []) {
-    if (!f.required) continue;
-    if (f.fieldType === 'aadhaar') formData[f.fieldKey] = '112233445566';
-    else if (f.fieldType === 'pan') formData[f.fieldKey] = 'ABCDE1234F';
-    else if (f.fieldType === 'mobile') formData[f.fieldKey] = mobile;
-    else if (f.fieldKey.includes('name')) formData[f.fieldKey] = customerName;
-    else if (f.options && f.options.length > 0) formData[f.fieldKey] = f.options[0];
-    else formData[f.fieldKey] = 'Test Value';
-  }
-  return formData;
+  return { server, securityStore, cscStore };
 }
 
 const SAMPLE_DOC_B64 = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF').toString('base64');
@@ -250,7 +226,7 @@ test('CSC Parts 1-4: 21 Categories, 550+ Services + 30 PM-JAY initialize with BL
 });
 
 test('CSC Part 5: PVC Individual slabs preloaded vs Wholesale slabs start EMPTY + overlap guard + shop profile + due collection', async () => {
-  const { server, securityStore, cscStore, erpStore } = startCscTestServer();
+  const { server, securityStore } = startCscTestServer();
   await new Promise<void>((resolve) => server.listen(0, resolve));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
@@ -301,7 +277,7 @@ test('CSC Part 5: PVC Individual slabs preloaded vs Wholesale slabs start EMPTY 
     assert.equal(indQuote.body.data.appliedRatePerCard, 75);
     assert.equal(indQuote.body.data.grandTotal, 450);
 
-    // Register Wholesale Shop + Active ERP Customer
+    // Register Wholesale Shop
     const shopRes = await requestApi(
       baseUrl,
       'POST',
@@ -317,55 +293,19 @@ test('CSC Part 5: PVC Individual slabs preloaded vs Wholesale slabs start EMPTY 
     assert.equal(shopRes.status, 201);
     const shopId = shopRes.body.data.id;
 
-    const custRes = await requestApi(
-      baseUrl,
-      'POST',
-      '/api/erp/customers',
-      {
-        fullName: 'Subrata Roy',
-        mobile: '9732112233',
-        village: 'Habra Station Road',
-        pinCode: '743263',
-      },
-      adminCookies
-    );
-    assert.equal(custRes.status, 201);
-    const erpCustomerId = custRes.body.data.customerId as string;
-
-    const pvcSvcA = erpStore.services.find((s) => !s.deletedAt && s.pvcCardTypeId === cardA);
-    assert.ok(pvcSvcA, 'ERP service mapped to cardA must exist');
-
-    // Direct standalone POST /api/csc/pvc/orders without parentApplicationId is disabled (422)
-    const directBlockedRes = await requestApi(
+    // Wholesale order blocked before Admin configures wholesale slab
+    const blockedWhOrder = await requestApi(
       baseUrl,
       'POST',
       '/api/csc/pvc/orders',
       {
         orderMode: 'WHOLESALE',
-        customerId: erpCustomerId,
         shopId,
         items: [{ cardTypeId: cardA, quantity: 25 }],
       },
       adminCookies
     );
-    assert.equal(directBlockedRes.status, 422);
-
-    // Wholesale order blocked before Admin configures wholesale slab
-    const blockedWhApp = await requestApi(
-      baseUrl,
-      'POST',
-      '/api/erp/applications',
-      {
-        customerId: erpCustomerId,
-        serviceId: pvcSvcA.serviceId,
-        serviceItems: [{ serviceId: pvcSvcA.serviceId, quantity: 25 }],
-        wholesaleShopId: shopId,
-        submitMode: 'Submitted',
-        formData: buildRequiredFormDataForService(pvcSvcA, 'Subrata Roy', '9732112233'),
-      },
-      adminCookies
-    );
-    assert.equal(blockedWhApp.status, 422);
+    assert.equal(blockedWhOrder.status, 422);
 
     // Admin adds wholesale slab 20..50 -> ₹55/card
     const whSlab1 = await requestApi(
@@ -387,51 +327,35 @@ test('CSC Part 5: PVC Individual slabs preloaded vs Wholesale slabs start EMPTY 
     );
     assert.equal(overlapRes.status, 422);
 
-    // Create Wholesale PVC order via ERP Service Application: 25 cards * 55 = 1375; advance 500 -> due 875
-    const whAppRes = await requestApi(
+    // Create Wholesale PVC order: 25 cards * 55 = 1375; advance 500 -> due 875
+    const whOrder = await requestApi(
       baseUrl,
       'POST',
-      '/api/erp/applications',
+      '/api/csc/pvc/orders',
       {
-        customerId: erpCustomerId,
-        serviceId: pvcSvcA.serviceId,
-        serviceItems: [{ serviceId: pvcSvcA.serviceId, quantity: 25 }],
-        wholesaleShopId: shopId,
-        submitMode: 'Submitted',
-        formData: buildRequiredFormDataForService(pvcSvcA, 'Subrata Roy', '9732112233'),
-        initialPayment: { amount: 500, paymentMethod: 'Bank Transfer' },
+        orderMode: 'WHOLESALE',
+        shopId,
+        items: [{ cardTypeId: cardA, quantity: 25 }],
+        advancePayment: 500,
+        paymentMethod: 'Bank Transfer',
       },
       adminCookies
     );
-    assert.equal(whAppRes.status, 201);
-    const parentAppNo = whAppRes.body.data.applicationNo as string;
-    const whPvcOrder = cscStore.pvcOrders.find((o) => o.parentApplicationNo === parentAppNo);
-    assert.ok(whPvcOrder, 'Linked PVC order must be created automatically for ERP application');
-    assert.equal(whPvcOrder.grandTotal, 1375);
-    assert.equal(whPvcOrder.remainingDue, 875);
+    assert.equal(whOrder.status, 201);
+    assert.equal(whOrder.body.data.grandTotal, 1375);
+    assert.equal(whOrder.body.data.remainingDue, 875);
 
-    // Direct PVC payment on app-linked PVC order is blocked (must collect via parent ERP application)
-    const directPayBlocked = await requestApi(
-      baseUrl,
-      'POST',
-      `/api/csc/pvc/orders/${whPvcOrder.orderId}/payments`,
-      { amount: 875, paymentMethod: 'Card' },
-      adminCookies
-    );
-    assert.equal(directPayBlocked.status, 422);
-
-    // Collect remaining due 875 via parent ERP Application -> mirrors to PVC order -> Paid
+    // Collect remaining due 875 -> Paid
     const payRes = await requestApi(
       baseUrl,
       'POST',
-      '/api/erp/payments',
-      { applicationNo: parentAppNo, amount: 875, paymentMethod: 'Card' },
+      `/api/csc/pvc/orders/${whOrder.body.data.orderId}/payments`,
+      { amount: 875, paymentMethod: 'UPI' },
       adminCookies
     );
     assert.equal(payRes.status, 201);
-    const updatedWhPvcOrder = cscStore.pvcOrders.find((o) => o.parentApplicationNo === parentAppNo)!;
-    assert.equal(updatedWhPvcOrder.remainingDue, 0);
-    assert.equal(updatedWhPvcOrder.paymentStatus, 'Paid');
+    assert.equal(payRes.body.data.order.remainingDue, 0);
+    assert.equal(payRes.body.data.order.paymentStatus, 'Paid');
 
     // Verify Wholesale Shop Profile metrics
     const profileRes = await requestApi(
@@ -786,7 +710,7 @@ test('CSC Parts 7, 13, 14, 15: Operator RBAC, Customer Portal isolation, 24 KPIs
 });
 
 test('CSC PVC Complete Workflow: Shop Custom Rates, Rate History, Discounts, Zero-Advance A4 Invoice, Customer Profiles, All 8 PVC Reports & Service Dedupe', async () => {
-  const { server, securityStore, cscStore, erpStore } = startCscTestServer();
+  const { server, securityStore, cscStore } = startCscTestServer();
   await new Promise<void>((resolve) => server.listen(0, resolve));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
@@ -847,65 +771,24 @@ test('CSC PVC Complete Workflow: Shop Custom Rates, Rate History, Discounts, Zer
     assert.equal(histRes.status, 200);
     assert.ok(histRes.body.data.some((h: any) => h.targetId === shopId && h.newRate === 45));
 
-    // Register active ERP customers for Wholesale Shop rep & Individual walk-in
-    const whCustRes = await requestApi(
-      baseUrl,
-      'POST',
-      '/api/erp/customers',
-      {
-        fullName: 'Imran Hossain',
-        mobile: '9830112200',
-        village: 'Domkal Bazar, Murshidabad',
-        country: 'India',
-        pinCode: '742303',
-      },
-      adminCookies
-    );
-    assert.equal(whCustRes.status, 201);
-    const whCustId = whCustRes.body.data.customerId as string;
-
-    const indCustRes = await requestApi(
-      baseUrl,
-      'POST',
-      '/api/erp/customers',
-      {
-        fullName: 'Ananya Sarkar',
-        mobile: '9830998877',
-        village: 'Ranaghat',
-        country: 'India',
-        pinCode: '741201',
-      },
-      adminCookies
-    );
-    assert.equal(indCustRes.status, 201);
-    const indCustId = indCustRes.body.data.customerId as string;
-
-    // 4. Create 0-advance Wholesale PVC Order via ERP Application with custom rate & discount -> verify A4 Invoice works with 0 advance
+    // 4. Create 0-advance Wholesale PVC Order with custom rate & discount -> verify A4 Invoice works with 0 advance
     const cards = (await requestApi(baseUrl, 'GET', '/api/csc/pvc/card-types', undefined, adminCookies)).body.data;
-    const pvcSvc0 = erpStore.services.find((s) => !s.deletedAt && s.pvcCardTypeId === cards[0].id);
-    assert.ok(pvcSvc0, 'ERP service mapped to card 0 must exist');
-
-    const whAppRes = await requestApi(
+    const whOrderRes = await requestApi(
       baseUrl,
       'POST',
-      '/api/erp/applications',
+      '/api/csc/pvc/orders',
       {
-        customerId: whCustId,
-        serviceId: pvcSvc0.serviceId,
-        serviceItems: [{ serviceId: pvcSvc0.serviceId, quantity: 10 }],
-        wholesaleShopId: shopId,
-        submitMode: 'Submitted',
-        formData: buildRequiredFormDataForService(pvcSvc0, 'Imran Hossain', '9830112200'),
-        discountType: 'FLAT',
-        discountValue: 50,
+        orderMode: 'WHOLESALE',
+        shopId,
+        items: [{ cardTypeId: cards[0].id, quantity: 10 }],
         discountAmount: 50,
         discountReason: 'Bulk loyalty discount',
+        advancePayment: 0,
       },
       adminCookies
     );
-    assert.equal(whAppRes.status, 201);
-    const whOrder = cscStore.pvcOrders.find((o) => o.parentApplicationNo === whAppRes.body.data.applicationNo)!;
-    assert.ok(whOrder);
+    assert.equal(whOrderRes.status, 201);
+    const whOrder = whOrderRes.body.data;
     assert.equal(whOrder.subtotalAmount, 450);
     assert.equal(whOrder.discountAmount, 50);
     assert.equal(whOrder.grandTotal, 400);
@@ -921,31 +804,30 @@ test('CSC PVC Complete Workflow: Shop Custom Rates, Rate History, Discounts, Zer
       adminCookies
     );
     assert.equal(invoiceRes.status, 200);
-    assert.equal(invoiceRes.body.data.parentApplicationNo, whAppRes.body.data.applicationNo);
     assert.equal(invoiceRes.body.data.orderSummary.totalAmount, 400);
     assert.equal(invoiceRes.body.data.orderSummary.discountAmount, 50);
     assert.equal(invoiceRes.body.data.orderSummary.pinCode, '742303');
     assert.equal(invoiceRes.body.data.receipt.amount, 0);
 
-    // 5. Individual PVC order via ERP Application + profiles + All 8 PVC Reports
-    const indAppRes = await requestApi(
+    // 5. Individual PVC order + profiles + All 8 PVC Reports
+    const indOrdRes = await requestApi(
       baseUrl,
       'POST',
-      '/api/erp/applications',
+      '/api/csc/pvc/orders',
       {
-        customerId: indCustId,
-        serviceId: pvcSvc0.serviceId,
-        serviceItems: [{ serviceId: pvcSvc0.serviceId, quantity: 3 }],
-        submitMode: 'Submitted',
-        formData: buildRequiredFormDataForService(pvcSvc0, 'Ananya Sarkar', '9830998877'),
-        initialPayment: { amount: 232.5, paymentMethod: 'Cash' },
+        orderMode: 'INDIVIDUAL',
+        customerName: 'Ananya Sarkar',
+        mobile: '9830998877',
+        address: 'Ranaghat',
+        country: 'India',
+        pinCode: '741201',
+        items: [{ cardTypeId: cards[0].id, quantity: 3 }],
+        advancePayment: 232.5,
       },
       adminCookies
     );
-    assert.equal(indAppRes.status, 201);
-    const indOrder = cscStore.pvcOrders.find((o) => o.parentApplicationNo === indAppRes.body.data.applicationNo)!;
-    assert.ok(indOrder);
-    assert.equal(indOrder.grandTotal, 232.5);
+    assert.equal(indOrdRes.status, 201);
+    assert.equal(indOrdRes.body.data.grandTotal, 232.5);
 
     const profilesRes = await requestApi(baseUrl, 'GET', '/api/csc/pvc/customers/profiles', undefined, adminCookies);
     assert.equal(profilesRes.status, 200);
@@ -1058,15 +940,13 @@ test('Billing Discount Engine: FLAT & PERCENT calculation, clamping [0, subtotal
 });
 
 test('CscStore PVC PERCENT/FLAT discounts, maxDiscountPercent guardrail, and relinkCustomer across PVC, Orders, Grievances & Documents', async () => {
-  const { server, securityStore, cscStore, erpStore } = startCscTestServer();
+  const { server, securityStore, cscStore } = startCscTestServer();
   await new Promise<void>((resolve) => server.listen(0, resolve));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   try {
     const adminCookies = await loginAs(baseUrl, securityStore, 'MC2627110001', '8101352105');
     const cardId = cscStore.pvcCardTypes[0].id;
-    const pvcSvc0 = erpStore.services.find((s) => !s.deletedAt && s.pvcCardTypeId === cardId);
-    assert.ok(pvcSvc0, 'ERP service mapped to card 0 must exist');
 
     // Direct store quote: 2 cards * ₹77.5 = ₹155, 10% discount => ₹15.50 off => ₹139.50 net
     const pctQuote = cscStore.quotePvcOrder({
@@ -1095,62 +975,35 @@ test('CscStore PVC PERCENT/FLAT discounts, maxDiscountPercent guardrail, and rel
       /exceeds maximum allowed cap/
     );
 
-    // Register active ERP customers & create Individual PVC order via ERP application with percentage discount
-    const linkedCustRes = await requestApi(
-      baseUrl,
-      'POST',
-      '/api/erp/customers',
-      {
-        fullName: 'Surviving Customer',
-        mobile: '9830777889',
-        village: 'Habra, WB',
-        pinCode: '743263',
-      },
-      adminCookies
-    );
-    assert.equal(linkedCustRes.status, 201);
-    const linkedCustId = linkedCustRes.body.data.customerId as string;
+    // API Individual PVC order with linked customerId & percentage discount
+    const linkedCustId = 'MCC-2026-27-000501';
+    const dupCustId = 'MCC-2026-27-000502';
 
-    const dupCustRes = await requestApi(
+    const pvcApiRes = await requestApi(
       baseUrl,
       'POST',
-      '/api/erp/customers',
+      '/api/csc/pvc/orders',
       {
-        fullName: 'Dup Customer Name',
-        mobile: '9830777888',
-        village: 'Habra, WB',
-        pinCode: '743263',
-      },
-      adminCookies
-    );
-    assert.equal(dupCustRes.status, 201);
-    const dupCustId = dupCustRes.body.data.customerId as string;
-
-    const pvcAppRes = await requestApi(
-      baseUrl,
-      'POST',
-      '/api/erp/applications',
-      {
+        orderMode: 'INDIVIDUAL',
         customerId: dupCustId,
-        serviceId: pvcSvc0.serviceId,
-        serviceItems: [{ serviceId: pvcSvc0.serviceId, quantity: 2 }],
-        submitMode: 'Submitted',
-        formData: buildRequiredFormDataForService(pvcSvc0, 'Dup Customer Name', '9830777888'),
+        customerName: 'Dup Customer Name',
+        mobile: '9830777888',
+        address: 'Habra, WB',
+        pinCode: '743263',
+        items: [{ cardTypeId: cardId, quantity: 2 }],
         discountType: 'PERCENT',
         discountValue: 10,
         discountReason: 'Festival Offer',
-        initialPayment: { amount: 100, paymentMethod: 'Cash' },
+        advancePayment: 100,
       },
       adminCookies
     );
-    assert.equal(pvcAppRes.status, 201);
-    const pvcCreated = cscStore.pvcOrders.find((o) => o.parentApplicationNo === pvcAppRes.body.data.applicationNo)!;
-    assert.ok(pvcCreated);
-    assert.equal(pvcCreated.customerId, dupCustId);
-    assert.equal(pvcCreated.subtotalAmount, 155);
-    assert.equal(pvcCreated.discountAmount, 15.5);
-    assert.equal(pvcCreated.grandTotal, 139.5);
-    assert.equal(pvcCreated.remainingDue, 39.5);
+    assert.equal(pvcApiRes.status, 201);
+    assert.equal(pvcApiRes.body.data.customerId, dupCustId);
+    assert.equal(pvcApiRes.body.data.subtotalAmount, 155);
+    assert.equal(pvcApiRes.body.data.discountAmount, 15.5);
+    assert.equal(pvcApiRes.body.data.grandTotal, 139.5);
+    assert.equal(pvcApiRes.body.data.remainingDue, 39.5);
 
     // Register dupCustId in CSC customer directory so createCscOrder attaches directly to dupCustId
     cscStore.upsertCustomer({

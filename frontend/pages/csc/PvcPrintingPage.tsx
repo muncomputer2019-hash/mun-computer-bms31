@@ -2168,7 +2168,6 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
                           >
                             <option value="Approved">Approved</option>
                             <option value="Pending">Pending</option>
-                            <option value="Rejected">Rejected</option>
                             <option value="Suspended">Suspended</option>
                           </select>
                         </td>

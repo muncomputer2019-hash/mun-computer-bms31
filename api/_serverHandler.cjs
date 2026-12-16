@@ -36934,6 +36934,16 @@ function buildInitialPvcCardTypes(nowIso = (/* @__PURE__ */ new Date()).toISOStr
     updatedAt: nowIso
   }));
 }
+function normalizePvcCardTypeName(name) {
+  return String(name ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+function buildInitialPvcCardTypeNameMap() {
+  const map = /* @__PURE__ */ new Map();
+  INITIAL_PVC_CARD_TYPE_NAMES.forEach((name, idx) => {
+    map.set(normalizePvcCardTypeName(name), `PVC-TYPE-${String(idx + 1).padStart(2, "0")}`);
+  });
+  return map;
+}
 function buildInitialIndividualPvcSlabs(nowIso = (/* @__PURE__ */ new Date()).toISOString()) {
   const samples = [
     [1, 1, 80],
@@ -37796,6 +37806,8 @@ var CATALOG_SERVICES_675 = [];
         const orderNum = srvSeq++;
         const serviceId = `MCS-2026-27-${String(orderNum).padStart(6, "0")}`;
         const serviceCode = `MC2627SRV-${String(orderNum).padStart(3, "0")}`;
+        const pvcTypeMap = subcategoryCode === "SUB-08-03" ? buildInitialPvcCardTypeNameMap() : null;
+        const pvcCardTypeId = pvcTypeMap?.get(normalizePvcCardTypeName(serviceName));
         CATALOG_SERVICES_675.push({
           id: orderNum,
           serviceId,
@@ -37810,6 +37822,7 @@ var CATALOG_SERVICES_675 = [];
           description: `${rawCat.name} \xB7 ${rawSub.name} \u2014 ${serviceName}`,
           displayOrder: orderNum,
           expectedDays: rawCat.expectedDays ?? 3,
+          ...pvcCardTypeId ? { pvcCardTypeId } : {},
           requiredDocuments: [
             {
               docKey: "applicant_id_proof",
@@ -38814,6 +38827,138 @@ var ErpStore = class {
       svc.serialNumber = String(idx + 1).padStart(3, "0");
     });
   }
+  backfillPvcServiceMappings() {
+    const pvcNameMap = buildInitialPvcCardTypeNameMap();
+    const pvcSub = this.serviceSubcategories.find(
+      (sc) => sc.code === "SUB-08-03" || normalizePvcCardTypeName(sc.name) === "pvc card types"
+    );
+    for (const s2 of this.services) {
+      if (s2.deletedAt) continue;
+      if (s2.pvcCardTypeId) continue;
+      const inPvcSub = pvcSub && s2.subcategoryId === pvcSub.id || normalizePvcCardTypeName(s2.subcategoryName || "") === "pvc card types";
+      if (!inPvcSub) continue;
+      const mappedId = pvcNameMap.get(normalizePvcCardTypeName(s2.name));
+      if (mappedId) {
+        s2.pvcCardTypeId = mappedId;
+      }
+    }
+  }
+  syncCustomPvcCardTypeService(params) {
+    const { pvcCardType } = params;
+    const actorUserId = params.actorUserId || "MC2627110001";
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const normCardName = normalizePvcCardTypeName(pvcCardType.name);
+    const cat = this.serviceCategories.find((c) => c.code === "CAT-08") ?? this.serviceCategories.find((c) => /pvc/i.test(c.name)) ?? this.serviceCategories.find((c) => c.id === 8);
+    const sub = this.serviceSubcategories.find((sc) => sc.code === "SUB-08-03") ?? this.serviceSubcategories.find((sc) => normalizePvcCardTypeName(sc.name) === "pvc card types");
+    const categoryId = cat?.id ?? sub?.categoryId ?? 8;
+    const categoryName = cat?.name ?? sub?.categoryName ?? "PVC Card Printing & Photo";
+    const subcategoryId = sub?.id ?? 33;
+    const subcategoryName = sub?.name ?? "PVC Card Types";
+    const existing = this.services.find((s2) => !s2.deletedAt && s2.pvcCardTypeId === pvcCardType.id) ?? this.services.find(
+      (s2) => !s2.deletedAt && (s2.subcategoryId === subcategoryId || normalizePvcCardTypeName(s2.subcategoryName || "") === "pvc card types") && normalizePvcCardTypeName(s2.name) === normCardName
+    );
+    if (existing) {
+      existing.pvcCardTypeId = pvcCardType.id;
+      existing.name = sanitizeText(pvcCardType.name);
+      existing.status = pvcCardType.active ? "Active" : "Inactive";
+      existing.availability = pvcCardType.active ? "Available" : "Unavailable";
+      existing.updatedBy = actorUserId;
+      existing.updatedAt = now;
+      return { service: existing, created: false };
+    }
+    this.serviceCodeSequences["2627"] = Math.max(
+      this.serviceCodeSequences["2627"] ?? 0,
+      MAX_SEEDED_SERVICE_NUM
+    );
+    this.phase03Store.docSequence.seed("SERVICE", "MCS", "2026-27", MAX_SEEDED_SERVICE_NUM);
+    const { serviceCode, seqNumber } = this.allocateNextServiceCodeSync("2627");
+    let nextServiceId = this.phase03Store.docSequence.allocateNextSync("SERVICE", "MCS");
+    while (this.deletedServiceIds.has(nextServiceId) || this.services.some((s2) => s2.serviceId === nextServiceId)) {
+      nextServiceId = this.phase03Store.docSequence.allocateNextSync("SERVICE", "MCS");
+    }
+    const minServiceIdFromSeq = `MCS-2026-27-${String(seqNumber).padStart(6, "0")}`;
+    if (nextServiceId < minServiceIdFromSeq && !this.deletedServiceIds.has(minServiceIdFromSeq) && !this.services.some((s2) => s2.serviceId === minServiceIdFromSeq)) {
+      nextServiceId = minServiceIdFromSeq;
+    }
+    const numId = this.nextNumericId("service");
+    const created = {
+      id: numId,
+      serviceId: nextServiceId,
+      serviceCode,
+      name: sanitizeText(pvcCardType.name),
+      categoryId,
+      categoryName,
+      subcategoryId,
+      subcategoryName,
+      pvcCardTypeId: pvcCardType.id,
+      description: sanitizeText(
+        pvcCardType.description || `${categoryName} \xB7 ${subcategoryName} \u2014 ${pvcCardType.name}`
+      ),
+      serviceCharge: 0,
+      serviceCost: 0,
+      govtFee: 0,
+      additionalCharges: 0,
+      totalCustomerCharge: 0,
+      customerCharge: 0,
+      profitAmount: 0,
+      status: pvcCardType.active ? "Active" : "Inactive",
+      availability: pvcCardType.active ? "Available" : "Unavailable",
+      serviceInstructions: "PVC rates apply automatically by combined card order quantity slab.",
+      termsAndConditions: "PVC card printing follows active shop/slab pricing rules.",
+      displayOrder: this.services.filter((s2) => !s2.deletedAt).length + 1,
+      sla: {
+        processingMode: "FIXED",
+        expectedDays: 1,
+        minDays: 1,
+        maxDays: 2,
+        dayType: "WORKING",
+        excludeHolidays: true,
+        startEvent: "ON_SUBMIT",
+        pauseOnStatuses: ["Pending Customer", "Pending Office", "On Hold"],
+        warningThresholdPct: 75,
+        breachThresholdHours: 48,
+        escalateToManagerAtWarning: true,
+        escalateToAdminAtBreach: true
+      },
+      requiredDocuments: [
+        {
+          docKey: "applicant_id_proof",
+          label: "Applicant ID Proof / Print Reference Document",
+          category: "Identity Proof",
+          required: false,
+          allowMultiple: false,
+          allowedFormats: ["PDF", "JPG", "JPEG", "PNG"],
+          maxSizeMb: 10,
+          instructions: "Optional document or reference PDF/image for PVC printing.",
+          enabled: true
+        }
+      ],
+      currentFormVersion: 1,
+      formVersions: [
+        {
+          versionNo: 1,
+          publishedAt: now,
+          publishedBy: actorUserId,
+          status: "published",
+          fields: [
+            { fieldKey: "applicant_name", label: "Applicant Full Name", fieldType: "short_text", required: true, displayOrder: 1, enabled: true },
+            { fieldKey: "applicant_mobile", label: "Mobile Number", fieldType: "mobile", required: true, displayOrder: 2, enabled: true },
+            { fieldKey: "service_notes", label: "PVC Print Notes / Card Details", fieldType: "long_text", required: false, displayOrder: 3, enabled: true }
+          ]
+        }
+      ],
+      automationRules: [],
+      processingTimeHistory: [],
+      deletedAt: null,
+      createdBy: actorUserId,
+      updatedBy: actorUserId,
+      createdAt: now,
+      updatedAt: now
+    };
+    this.services.push(created);
+    this.reindexServiceDisplayOrder();
+    return { service: created, created: true };
+  }
   deduplicateServicesByName() {
     const { masters, duplicates, deletedPreserved, groups } = dedupeServicesByNormalizedName(this.services);
     if (duplicates.length === 0) {
@@ -39148,6 +39293,7 @@ var ErpStore = class {
       this.services = snapshot.services.filter(
         (s2) => s2 && !this.deletedServiceIds.has(s2.serviceId) && !this.deletedServiceCodes.has(s2.serviceCode)
       );
+      this.backfillPvcServiceMappings();
     }
     if (Array.isArray(snapshot.referenceFields)) {
       this.referenceFields = snapshot.referenceFields;
@@ -39698,6 +39844,7 @@ var ErpStore = class {
         categoryName: def.categoryName,
         subcategoryId: subIdByCode.get(def.subcategoryCode) ?? def.subcategoryId,
         subcategoryName: def.subcategoryName,
+        ...def.pvcCardTypeId ? { pvcCardTypeId: def.pvcCardTypeId } : {},
         description: def.description,
         serviceCharge: 0,
         serviceCost: 0,
@@ -39922,6 +40069,7 @@ var ErpStore = class {
         categoryName: def.categoryName,
         subcategoryId: def.subcategoryId,
         subcategoryName: def.subcategoryName,
+        ...def.pvcCardTypeId ? { pvcCardTypeId: def.pvcCardTypeId } : {},
         description: def.description,
         serviceCharge: 0,
         serviceCost: 0,
@@ -40005,6 +40153,7 @@ var ErpStore = class {
       MAX_SEEDED_SERVICE_NUM
     );
     this.phase03Store.docSequence.seed("SERVICE", "MCS", "2026-27", MAX_SEEDED_SERVICE_NUM);
+    this.backfillPvcServiceMappings();
     this.reindexServiceDisplayOrder();
     this.syncSequencesFromCollections();
   }
@@ -60210,7 +60359,15 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
         const linked = paymentById.get(c.linkedTransactionId);
         return linked && linked.paymentMethod === "Cash" && normalizeCashCounter(linked.counterCode) === "COUNTER-2" && normalizeDateYmd(c.approvedAt || c.createdAt) === dateYmd;
       }).reduce((s2, c) => s2 + Number(c.amount || 0), 0);
-      const cashPayments = round2Cash(cashPaymentsBase + corrIncrease);
+      const erpReceiptSet = new Set(
+        (erpStore?.payments ?? []).map((p) => p.receiptNo).filter(Boolean)
+      );
+      const directPvcCashPayments = round2Cash(
+        (extraDeps?.cscStore?.pvcOrders ?? []).filter((o) => !o.parentApplicationId && o.deliveryStatus !== "Cancelled").flatMap((o) => o.payments).filter(
+          (pay) => !pay.isMirrored && !erpReceiptSet.has(pay.receiptNumber) && pay.paymentMethod === "Cash" && normalizeDateYmd(pay.paymentDate || pay.createdAt) === dateYmd
+        ).reduce((s2, pay) => s2 + Number(pay.amount || 0), 0)
+      );
+      const cashPayments = round2Cash(cashPaymentsBase + corrIncrease + directPvcCashPayments);
       const cashIncome = round2Cash(
         (erpStore?.incomeVouchers ?? []).filter(
           (i) => i.status !== "Pending" && i.paymentMethod === "Cash" && normalizeCashCounter(i.counterCode) === "COUNTER-2" && normalizeDateYmd(i.incomeDate) === dateYmd
@@ -67371,7 +67528,21 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       if (a.archivedAt) continue;
       appCountByService.set(a.serviceId, (appCountByService.get(a.serviceId) ?? 0) + 1);
     }
-    const list = erp.services.filter((s2) => includeDeleted ? true : !s2.deletedAt).filter((s2) => categoryIdFilter ? s2.categoryId === categoryIdFilter : true).filter((s2) => subcategoryIdFilter ? s2.subcategoryId === subcategoryIdFilter : true).filter((s2) => statusFilter ? s2.status === statusFilter : true).filter((s2) => {
+    const list = erp.services.filter((s2) => includeDeleted ? true : !s2.deletedAt).map((s2) => {
+      const linkedCard = cscStore ? cscStore.resolvePvcCardTypeForService(s2) : void 0;
+      if (linkedCard && !linkedCard.active) {
+        return {
+          ...s2,
+          pvcCardTypeId: s2.pvcCardTypeId || linkedCard.id,
+          status: "Inactive",
+          availability: "Unavailable"
+        };
+      }
+      if (linkedCard && !s2.pvcCardTypeId) {
+        return { ...s2, pvcCardTypeId: linkedCard.id };
+      }
+      return s2;
+    }).filter((s2) => categoryIdFilter ? s2.categoryId === categoryIdFilter : true).filter((s2) => subcategoryIdFilter ? s2.subcategoryId === subcategoryIdFilter : true).filter((s2) => statusFilter ? s2.status === statusFilter : true).filter((s2) => {
       if (!search) return true;
       const serialNo = serialMap.get(s2.serviceId) ?? "";
       return s2.name.toLowerCase().includes(search) || s2.serviceCode.toLowerCase().includes(search) || s2.serviceId.toLowerCase().includes(search) || serialNo.includes(search) || s2.categoryName.toLowerCase().includes(search) || (s2.subcategoryName || "").toLowerCase().includes(search);
@@ -68134,9 +68305,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       return fail(res, "Forbidden: you are not assigned to this application.", 403);
     }
     const customer = erp.customers.find((c) => c.customerId === application.customerId) || null;
+    const linkedPvcOrders = cscStore ? cscStore.pvcOrders.filter(
+      (p) => String(p.parentApplicationId || "") === String(application.id) || p.parentApplicationNo === application.applicationNo
+    ) : [];
     return ok(res, {
       application: enrichApplication(application, true),
-      customer: customer ? erp.sanitizePublicCustomer(customer) : null
+      customer: customer ? erp.sanitizePublicCustomer(customer) : null,
+      linkedPvcOrders
     });
   });
   app.post("/api/erp/applications", requireAuth, safeAsyncHandler(async (req, res) => {
@@ -68174,15 +68349,31 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       return fail(res, "At least one valid active Service is required.", 422);
     }
     const resolvedItems = [];
+    const validRawLines = [];
     for (const rawItem of requestedRaw) {
       const sid = String(rawItem?.serviceId ?? "").trim();
       if (!sid) continue;
-      const qty = Math.max(1, Math.min(99, Math.round(Number(rawItem?.quantity ?? 1) || 1)));
       const svc = erp.services.find((s2) => s2.serviceId === sid && !s2.deletedAt);
       if (!svc) return fail(res, `Valid active Service "${sid}" is required.`, 422);
       if (svc.status !== "Active" || svc.availability !== "Available") {
         return fail(res, `Service "${svc.name}" is currently ${svc.status} / ${svc.availability}.`, 422);
       }
+      const linkedCardType = cscStore?.resolvePvcCardTypeForService(svc);
+      if (linkedCardType && !linkedCardType.active) {
+        return fail(res, `PVC Card Type "${linkedCardType.name}" is inactive and hidden from ordering.`, 422);
+      }
+      const isPvc = Boolean(linkedCardType || svc.pvcCardTypeId);
+      if (isPvc && linkedCardType && !svc.pvcCardTypeId) {
+        svc.pvcCardTypeId = linkedCardType.id;
+      }
+      const rawNumQty = Number(rawItem?.quantity ?? 1);
+      if (isPvc) {
+        const roundedQty = Math.round(rawNumQty);
+        if (!Number.isFinite(rawNumQty) || roundedQty < 1 || roundedQty > 9999) {
+          return fail(res, `Invalid quantity (${rawItem?.quantity}) for PVC service "${svc.name}". Must be between 1 and 9999.`, 422);
+        }
+      }
+      const qty = isPvc ? Math.max(1, Math.min(9999, Math.round(rawNumQty || 1))) : Math.max(1, Math.min(99, Math.round(rawNumQty || 1)));
       const svcPerm = securityStore.canExecuteServiceOrder(actor, svc.serviceId, "EXECUTE");
       if (!svcPerm.allowed) {
         securityStore.addSecurityLog({
@@ -68195,23 +68386,78 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         });
         return fail(res, `Forbidden: ${svcPerm.reason}`, 403);
       }
-      const unifiedMatch = req.app?.locals?.unifiedServicesStore?.getServiceById?.(svc.serviceId);
-      const baseCharge = unifiedMatch && Number(svc.customerCharge || 0) === 0 && Number(unifiedMatch.price || 0) > 0 ? Number(unifiedMatch.price) : Number(svc.customerCharge || 0);
-      let effectiveUnitCharge = round23(baseCharge);
-      if (rawItem?.unitCharge !== void 0 && rawItem?.unitCharge !== null && !Number.isNaN(Number(rawItem.unitCharge))) {
-        const overrideCharge = Number(rawItem.unitCharge);
-        if (!Number.isFinite(overrideCharge) || overrideCharge < 0) {
-          return fail(res, "Unit charge override must be a valid non-negative number.", 422);
-        }
-        effectiveUnitCharge = round23(overrideCharge);
+      validRawLines.push({ service: svc, rawItem, isPvc, quantity: qty });
+    }
+    if (validRawLines.length === 0) {
+      return fail(res, "Valid active Service is required.", 422);
+    }
+    const hasPvcSelected = validRawLines.some((l) => l.isPvc);
+    const requestedShopId = typeof b.wholesaleShopId === "string" && b.wholesaleShopId.trim() ? sanitizeText(b.wholesaleShopId.trim()) : void 0;
+    let pvcQuote = null;
+    if (hasPvcSelected) {
+      if (!cscStore) {
+        return fail(res, "PVC pricing engine is unavailable.", 503);
       }
+      try {
+        pvcQuote = cscStore.quotePvcLinesForApplication({
+          erpServices: erp.services,
+          customerId: customer.customerId,
+          lines: validRawLines.filter((l) => l.isPvc).map((l) => ({ serviceId: l.service.serviceId, quantity: l.quantity })),
+          shopId: requestedShopId,
+          maxDiscountPercent: p3.globalConfig?.maxDiscountPercent
+        });
+      } catch (err) {
+        return fail(
+          res,
+          err instanceof Error ? err.message : "Unable to quote PVC lines from configured slabs.",
+          422
+        );
+      }
+    }
+    const quotedPvcQueue = [...pvcQuote?.lines ?? []];
+    for (const candidate of validRawLines) {
+      const { service: svc, rawItem, isPvc, quantity: qty } = candidate;
       const formVer = svc.formVersions.find((v) => v.versionNo === svc.currentFormVersion) ?? svc.formVersions[svc.formVersions.length - 1];
-      resolvedItems.push({
-        service: svc,
-        quantity: qty,
-        unitCharge: effectiveUnitCharge,
-        formVersion: formVer
-      });
+      if (isPvc) {
+        const quotedLine = quotedPvcQueue.find((q) => q.serviceId === svc.serviceId);
+        if (!quotedLine) {
+          return fail(res, `Missing PVC pricing quote for service "${svc.name}".`, 422);
+        }
+        const idxToRemove = quotedPvcQueue.indexOf(quotedLine);
+        if (idxToRemove >= 0) quotedPvcQueue.splice(idxToRemove, 1);
+        resolvedItems.push({
+          service: svc,
+          quantity: qty,
+          unitCharge: quotedLine.unitCharge,
+          formVersion: formVer,
+          isPvc: true,
+          pvcCardTypeId: quotedLine.cardTypeId,
+          pvcMode: quotedLine.pvcMode,
+          slabId: quotedLine.slabId,
+          slabRange: quotedLine.slabRange,
+          appliedRate: quotedLine.unitCharge,
+          rateSource: quotedLine.rateSource,
+          quotedAt: pvcQuote?.quotedAt
+        });
+      } else {
+        const unifiedMatch = req.app?.locals?.unifiedServicesStore?.getServiceById?.(svc.serviceId);
+        const baseCharge = unifiedMatch && Number(svc.customerCharge || 0) === 0 && Number(unifiedMatch.price || 0) > 0 ? Number(unifiedMatch.price) : Number(svc.customerCharge || 0);
+        let effectiveUnitCharge = round23(baseCharge);
+        if (rawItem?.unitCharge !== void 0 && rawItem?.unitCharge !== null && !Number.isNaN(Number(rawItem.unitCharge))) {
+          const overrideCharge = Number(rawItem.unitCharge);
+          if (!Number.isFinite(overrideCharge) || overrideCharge < 0) {
+            return fail(res, "Unit charge override must be a valid non-negative number.", 422);
+          }
+          effectiveUnitCharge = round23(overrideCharge);
+        }
+        resolvedItems.push({
+          service: svc,
+          quantity: qty,
+          unitCharge: effectiveUnitCharge,
+          formVersion: formVer,
+          isPvc: false
+        });
+      }
     }
     if (resolvedItems.length === 0) {
       return fail(res, "Valid active Service is required.", 422);
@@ -68285,7 +68531,16 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       unitCharge: item.unitCharge,
       lineTotal: round23(item.unitCharge * item.quantity),
       unitCost: item.service.serviceCost,
-      unitProfit: round23(item.unitCharge - item.service.serviceCost)
+      unitProfit: round23(item.unitCharge - item.service.serviceCost),
+      ...item.isPvc ? {
+        pvcCardTypeId: item.pvcCardTypeId,
+        pvcMode: item.pvcMode,
+        slabId: item.slabId,
+        slabRange: item.slabRange ?? null,
+        appliedRate: item.appliedRate,
+        rateSource: item.rateSource,
+        quotedAt: item.quotedAt
+      } : {}
     }));
     const totalCustomerCharge = round23(
       serviceItemsSnapshot.reduce((sum, item) => sum + item.lineTotal, 0)
@@ -68343,6 +68598,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
     const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
     const prevNotificationsLen = erp.notifications.length;
+    const prevCscSnap = cscStore ? fastCloneSnapshotValue(cscStore.exportSnapshot()) : null;
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
+    const prevCorrectionsLen = erp.paymentCorrections.length;
     let createdAppNo = "";
     let createdPaymentTxnId = "";
     try {
@@ -68394,7 +68652,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
               serviceCostSnapshot: totalServiceCost,
               profitSnapshot: totalProfitAmount,
               termsSnapshot: service.termsAndConditions,
-              serviceItems: serviceItemsSnapshot
+              serviceItems: serviceItemsSnapshot,
+              ...pvcQuote?.wholesaleShop ? {
+                wholesaleShopId: pvcQuote.wholesaleShop.id,
+                wholesaleShopName: pvcQuote.wholesaleShop.shopName
+              } : {}
             },
             subtotalAmount: grossBillAmount,
             govtFeeAmount,
@@ -68528,6 +68790,59 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             }
           }
           const zeroInv = (initialPaymentConfirmed || finalNetPayable === 0 && totalRewardDiscountAmount > 0 && mode === "Submitted") && !initialPaymentInvoiceNo && finalNetPayable === 0 ? await p3.docSequence.allocateNext("INVOICE", p3.globalConfig.prefixes.INVOICE) : initialPaymentInvoiceNo;
+          let createdPvcOrder = null;
+          if (hasPvcSelected && cscStore && pvcQuote?.hasPvcLines) {
+            const pvcShareRatio = grossBillAmount > 0 ? pvcQuote.subtotalAmount >= grossBillAmount - 0.01 ? 1 : Math.max(0, Math.min(1, pvcQuote.subtotalAmount / grossBillAmount)) : 0;
+            const allocatedDiscount = pvcShareRatio === 1 ? combinedDiscountAmount : round23(combinedDiscountAmount * pvcShareRatio);
+            const pvcGrandTotal = round23(Math.max(0, pvcQuote.subtotalAmount - allocatedDiscount));
+            const pvcAdvance = initialPaymentConfirmed && createdPaymentRecord ? round23(
+              Math.min(
+                pvcGrandTotal,
+                pvcShareRatio === 1 ? createdPaymentRecord.amount : round23(createdPaymentRecord.amount * pvcShareRatio)
+              )
+            ) : 0;
+            createdPvcOrder = cscStore.createPvcOrder(
+              {
+                orderMode: pvcQuote.mode,
+                customerId: customer.customerId,
+                customerName: customer.fullName,
+                mobile: customer.mobile,
+                address: customer.presentAddress || customer.village,
+                country: customer.country || "India",
+                pinCode: customer.pinCode,
+                shopId: pvcQuote.wholesaleShop?.id,
+                parentApplicationId: String(newApp.id),
+                parentApplicationNo: newApp.applicationNo,
+                items: pvcQuote.lines.map((l) => ({
+                  cardTypeId: l.cardTypeId,
+                  quantity: l.quantity
+                })),
+                discountType: "FLAT",
+                discountValue: allocatedDiscount,
+                discountAmount: allocatedDiscount,
+                discountReason: newApp.discountReason,
+                maxDiscountPercent: p3.globalConfig?.maxDiscountPercent,
+                advancePayment: pvcAdvance,
+                paymentMethod: createdPaymentRecord?.paymentMethod,
+                paymentReference: createdPaymentRecord?.upiReference,
+                initialReceiptNumber: pvcAdvance > 0 && createdPaymentRecord ? createdPaymentRecord.receiptNo : void 0,
+                initialPaymentMirrored: true,
+                orderDate: now.slice(0, 10),
+                remarks: `Linked to ${newApp.applicationNo}`
+              },
+              {
+                userId: actor.userId,
+                fullName: actor.fullName || actor.userId
+              }
+            );
+          }
+          let createdGlVoucher = null;
+          if (financeStore && createdPaymentRecord && initialPaymentConfirmed) {
+            createdGlVoucher = financeStore.syncErpPaymentToGl(
+              createdPaymentRecord.transactionId,
+              actor.userId
+            );
+          }
           erp.runAutomationsForEvent({
             trigger: mode === "Submitted" ? "APPLICATION_SUBMITTED" : "APPLICATION_CREATED",
             app: newApp,
@@ -68566,6 +68881,22 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
                       }
                     ] : []
                   ]
+                }
+              ] : [],
+              ...createdPvcOrder ? [
+                {
+                  collection: "pvcOrders",
+                  docId: createdPvcOrder.orderId || String(createdPvcOrder.id),
+                  record: createdPvcOrder,
+                  requireExpectedIfExisting: false
+                }
+              ] : [],
+              ...createdGlVoucher ? [
+                {
+                  collection: "vouchers",
+                  docId: createdGlVoucher.voucherNo,
+                  record: createdGlVoucher,
+                  requireExpectedIfExisting: false
                 }
               ] : []
             ]
@@ -69996,6 +70327,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const prevApp = fastCloneSnapshotValue(application);
     const prevPaymentsLen = erp.payments.length;
     const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
+    const prevCscSnap = cscStore ? fastCloneSnapshotValue(cscStore.exportSnapshot()) : null;
     const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
     const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
     const prevNotificationsLen = erp.notifications.length;
@@ -70074,15 +70406,42 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           };
           createdTxnId = payment.transactionId;
           erp.payments.unshift(payment);
+          let createdGlVoucher = null;
           if (financeStore && payment.verificationStatus === "Confirmed") {
             try {
-              financeStore.syncErpPaymentToGl(payment.transactionId, actor.userId);
+              createdGlVoucher = financeStore.syncErpPaymentToGl(payment.transactionId, actor.userId);
             } catch (err) {
               throw new HttpValidationError(
                 err instanceof Error ? err.message : "GL Period Lock blocked payment posting.",
                 422
               );
             }
+          }
+          let mirroredPvc = null;
+          if (cscStore && payment.verificationStatus === "Confirmed") {
+            const items = application.serviceSnapshot?.serviceItems ?? [];
+            const pvcSub = round23(
+              items.filter((it) => Boolean(it.pvcCardTypeId)).reduce((s2, it) => s2 + Number(it.lineTotal || 0), 0)
+            );
+            const appGross = round23(
+              Number(
+                application.grossBillAmount ?? application.subtotalAmount ?? application.serviceSnapshot?.customerChargeSnapshot ?? 0
+              )
+            );
+            const allocateRatio = pvcSub > 0 && appGross > 0 ? pvcSub >= appGross - 0.01 ? 1 : Math.max(0, Math.min(1, pvcSub / appGross)) : 1;
+            mirroredPvc = cscStore.mirrorApplicationPaymentToPvcOrder({
+              parentApplicationId: String(application.id),
+              parentApplicationNo: application.applicationNo,
+              receiptNumber: payment.receiptNo,
+              amount: payment.amount,
+              paymentMethod: payment.paymentMethod,
+              paymentType: payment.paymentType,
+              paymentReference: payment.upiReference,
+              paymentDate: payment.recordedAt.slice(0, 10),
+              operatorId: actor.userId,
+              operatorName: actor.fullName || actor.userId,
+              allocateRatio
+            });
           }
           application.updatedAt = now;
           await commitRecordRevisionsAtomic({
@@ -70127,7 +70486,23 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
                     }
                   ] : []
                 ]
-              }
+              },
+              ...mirroredPvc ? [
+                {
+                  collection: "pvcOrders",
+                  docId: mirroredPvc.order.orderId || String(mirroredPvc.order.id),
+                  record: mirroredPvc.order,
+                  requireExpectedIfExisting: false
+                }
+              ] : [],
+              ...createdGlVoucher ? [
+                {
+                  collection: "vouchers",
+                  docId: createdGlVoucher.voucherNo,
+                  record: createdGlVoucher,
+                  requireExpectedIfExisting: false
+                }
+              ] : []
             ]
           });
           const paymentPostTasks = [];
@@ -70219,6 +70594,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const prevPayment = fastCloneSnapshotValue(payment);
     const prevApp = application ? fastCloneSnapshotValue(application) : null;
     const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
+    const prevCscSnap = cscStore ? fastCloneSnapshotValue(cscStore.exportSnapshot()) : null;
     const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
     const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
     const prevNotificationsLen = erp.notifications.length;
@@ -70237,8 +70613,47 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           payment.verificationStatus = decision;
           payment.verifiedBy = actor.userId;
           payment.verifiedAt = (/* @__PURE__ */ new Date()).toISOString();
-          if (financeStore) {
-            financeStore.resyncErpPaymentToGl(payment.transactionId, actor.userId);
+          const glVoucher = financeStore ? financeStore.resyncErpPaymentToGl(payment.transactionId, actor.userId) : null;
+          let updatedPvcOrder = null;
+          if (cscStore && application) {
+            if (decision === "Confirmed") {
+              const items = application.serviceSnapshot?.serviceItems ?? [];
+              const pvcSub = round23(
+                items.filter((it) => Boolean(it.pvcCardTypeId)).reduce((s2, it) => s2 + Number(it.lineTotal || 0), 0)
+              );
+              const appGross = round23(
+                Number(
+                  application.grossBillAmount ?? application.subtotalAmount ?? application.serviceSnapshot?.customerChargeSnapshot ?? 0
+                )
+              );
+              const allocateRatio = pvcSub > 0 && appGross > 0 ? pvcSub >= appGross - 0.01 ? 1 : Math.max(0, Math.min(1, pvcSub / appGross)) : 1;
+              const mirrored = cscStore.mirrorApplicationPaymentToPvcOrder({
+                parentApplicationId: String(application.id),
+                parentApplicationNo: application.applicationNo,
+                receiptNumber: payment.receiptNo,
+                amount: payment.amount,
+                paymentMethod: payment.paymentMethod,
+                paymentType: payment.paymentType,
+                paymentReference: payment.upiReference,
+                paymentDate: payment.recordedAt.slice(0, 10),
+                operatorId: actor.userId,
+                operatorName: actor.fullName || actor.userId,
+                allocateRatio
+              });
+              updatedPvcOrder = mirrored?.order ?? null;
+            } else {
+              const linked = cscStore.pvcOrders.find(
+                (o) => (String(o.parentApplicationId || "") === String(application.id) || o.parentApplicationNo === application.applicationNo) && o.payments.some((p) => p.receiptNumber === payment.receiptNo)
+              );
+              if (linked) {
+                linked.payments = linked.payments.filter(
+                  (p) => p.receiptNumber !== payment.receiptNo
+                );
+                cscStore.recomputePvcOrderFinancials(linked);
+                linked.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+                updatedPvcOrder = linked;
+              }
+            }
           }
           if (application) {
             application.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -70255,7 +70670,23 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
                   collection: "applications",
                   docId: application.applicationNo,
                   record: application
-                }
+                },
+                ...updatedPvcOrder ? [
+                  {
+                    collection: "pvcOrders",
+                    docId: updatedPvcOrder.orderId || String(updatedPvcOrder.id),
+                    record: updatedPvcOrder,
+                    requireExpectedIfExisting: false
+                  }
+                ] : [],
+                ...glVoucher ? [
+                  {
+                    collection: "vouchers",
+                    docId: glVoucher.voucherNo,
+                    record: glVoucher,
+                    requireExpectedIfExisting: false
+                  }
+                ] : []
               ]
             });
           } else {
@@ -70536,6 +70967,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const prevPayment = fastCloneSnapshotValue(payment);
     const prevRefundsLen = erp.refunds.length;
     const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
+    const prevCscSnap = cscStore ? fastCloneSnapshotValue(cscStore.exportSnapshot()) : null;
     const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
     const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
     let createdRefundId = "";
@@ -70953,6 +71385,20 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
               });
             }
           }
+          let updatedPvcOrder = null;
+          if (status === "Approved" && correctionType === "VOID" && cscStore) {
+            const linked = cscStore.pvcOrders.find(
+              (o) => (String(o.parentApplicationId || "") === String(application.id) || o.parentApplicationNo === application.applicationNo) && o.payments.some((p) => p.receiptNumber === payment.receiptNo)
+            );
+            if (linked) {
+              linked.payments = linked.payments.filter(
+                (p) => p.receiptNumber !== payment.receiptNo
+              );
+              cscStore.recomputePvcOrderFinancials(linked);
+              linked.updatedAt = now;
+              updatedPvcOrder = linked;
+            }
+          }
           payment.updatedAt = now;
           application.updatedAt = now;
           await commitRecordRevisionsAtomic({
@@ -70974,7 +71420,15 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
                 docId: `paymentCorrection:${correction.correctionId}`,
                 record: correction,
                 requireExpectedIfExisting: false
-              }
+              },
+              ...updatedPvcOrder ? [
+                {
+                  collection: "pvcOrders",
+                  docId: updatedPvcOrder.orderId || String(updatedPvcOrder.id),
+                  record: updatedPvcOrder,
+                  requireExpectedIfExisting: false
+                }
+              ] : []
             ]
           });
           erp.addActivity({
@@ -71175,6 +71629,20 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             correction.rejectionReason = rejectionReason || "Rejected by Admin";
             correction.updatedAt = now;
           }
+          let updatedPvcOrder = null;
+          if (decision === "Approved" && correction.correctionType === "VOID" && cscStore) {
+            const linked = cscStore.pvcOrders.find(
+              (o) => (String(o.parentApplicationId || "") === String(application.id) || o.parentApplicationNo === application.applicationNo) && o.payments.some((p) => p.receiptNumber === payment.receiptNo)
+            );
+            if (linked) {
+              linked.payments = linked.payments.filter(
+                (p) => p.receiptNumber !== payment.receiptNo
+              );
+              cscStore.recomputePvcOrderFinancials(linked);
+              linked.updatedAt = now;
+              updatedPvcOrder = linked;
+            }
+          }
           payment.updatedAt = now;
           application.updatedAt = now;
           await commitRecordRevisionsAtomic({
@@ -71195,7 +71663,15 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
                 collection: "masterSettings",
                 docId: `paymentCorrection:${correction.correctionId}`,
                 record: correction
-              }
+              },
+              ...updatedPvcOrder ? [
+                {
+                  collection: "pvcOrders",
+                  docId: updatedPvcOrder.orderId || String(updatedPvcOrder.id),
+                  record: updatedPvcOrder,
+                  requireExpectedIfExisting: false
+                }
+              ] : []
             ]
           });
           erp.addActivity({
@@ -73074,6 +73550,7 @@ var CscStore = class _CscStore {
     this.deletedServiceIds = /* @__PURE__ */ new Set();
     this.orderSeq = 1;
     this.pvcOrderSeq = 1;
+    this.pvcOrderYearSeq = {};
     this.grievanceSeq = 1;
     this.receiptSeq = 1;
     this.docSeq = 1;
@@ -73090,10 +73567,30 @@ var CscStore = class _CscStore {
     const yr = (/* @__PURE__ */ new Date()).getFullYear();
     return `CSC-ORD-${yr}-${String(this.orderSeq++).padStart(4, "0")}`;
   }
-  nextPvcOrderId(mode) {
-    const yr = (/* @__PURE__ */ new Date()).getFullYear();
-    const tag2 = mode === "WHOLESALE" ? "WHL" : "IND";
-    return `PVC-${tag2}-${yr}-${String(this.pvcOrderSeq++).padStart(4, "0")}`;
+  syncPvcYearSequencesFromOrders() {
+    for (const ord of this.pvcOrders) {
+      const m = /^PVC-(\d{4})-(\d{6})$/.exec(String(ord?.orderId || "").trim());
+      if (m) {
+        const yr = m[1];
+        const serial = Number(m[2]);
+        if (Number.isFinite(serial) && serial > (this.pvcOrderYearSeq[yr] ?? 0)) {
+          this.pvcOrderYearSeq[yr] = serial;
+        }
+      }
+    }
+  }
+  nextPvcOrderId(_mode) {
+    const yr = String((/* @__PURE__ */ new Date()).getFullYear());
+    this.syncPvcYearSequencesFromOrders();
+    let nextSerial = (this.pvcOrderYearSeq[yr] ?? 0) + 1;
+    let candidate = `PVC-${yr}-${String(nextSerial).padStart(6, "0")}`;
+    while (this.pvcOrders.some((o) => o.orderId === candidate || o.id === candidate)) {
+      nextSerial += 1;
+      candidate = `PVC-${yr}-${String(nextSerial).padStart(6, "0")}`;
+    }
+    this.pvcOrderYearSeq[yr] = nextSerial;
+    this.pvcOrderSeq = Math.max(this.pvcOrderSeq + 1, nextSerial + 1);
+    return candidate;
   }
   nextGrievanceId() {
     const yr = (/* @__PURE__ */ new Date()).getFullYear();
@@ -73662,23 +74159,35 @@ var CscStore = class _CscStore {
       throw new Error("At least one PVC card item is required.");
     }
     let shop;
-    if (mode === "WHOLESALE" && input.shopId) {
+    if (mode === "WHOLESALE" || input.shopId) {
+      if (!input.shopId) {
+        throw new Error("Wholesale shop selection is required for Wholesale PVC orders.");
+      }
       shop = this.wholesaleShops.find((s2) => s2.id === input.shopId);
       if (!shop) throw new Error("Selected Wholesale Shop not found.");
-      if (shop.approvalStatus === "Suspended" || !shop.active) {
-        throw new Error(`Wholesale Shop '${shop.shopName}' is suspended or inactive.`);
+      const approvalStatus = shop.approvalStatus || "Approved";
+      if (!shop.active || approvalStatus !== "Approved") {
+        throw new Error(
+          `Wholesale Shop '${shop.shopName}' is ${!shop.active ? "inactive" : approvalStatus} and cannot be selected.`
+        );
       }
     }
     const useShopCustomRate = mode === "WHOLESALE" && shop && shop.customRatePerCard !== void 0 && shop.customRatePerCard !== null && shop.customRatePerCard >= 0;
     const normalizedLines = input.items.map((line, idx) => {
       const cardType = this.pvcCardTypes.find((c) => c.id === line.cardTypeId);
+      if (!cardType) {
+        throw new Error(`PVC Card Type '${line.cardTypeId}' was not found.`);
+      }
+      if (!cardType.active) {
+        throw new Error(`PVC Card Type '${cardType.name}' is currently inactive.`);
+      }
       const qty = Number(line.quantity);
       if (!Number.isInteger(qty) || qty < 1) {
         throw new Error(`Invalid card quantity at line ${idx + 1}.`);
       }
       return {
         cardTypeId: line.cardTypeId,
-        cardTypeName: cardType?.name || line.cardTypeId,
+        cardTypeName: cardType.name,
         qty
       };
     });
@@ -73723,6 +74232,15 @@ var CscStore = class _CscStore {
         ratePerCard: matchedSlab.ratePerCard
       } : null,
       appliedSlabRange: matchedSlab ? `${matchedSlab.minQty}-${matchedSlab.maxQty}` : null,
+      rateSource: useShopCustomRate ? "SHOP_CUSTOM" : "SLAB",
+      wholesaleShop: shop ? {
+        id: shop.id,
+        shopCode: shop.shopCode,
+        shopName: shop.shopName,
+        ownerName: shop.ownerName,
+        customRatePerCard: shop.customRatePerCard ?? null,
+        approvalStatus: shop.approvalStatus || "Approved"
+      } : null,
       items: quotedLines,
       totalCards,
       subtotalAmount,
@@ -73734,10 +74252,108 @@ var CscStore = class _CscStore {
       grandTotal
     };
   }
+  resolvePvcCardTypeForService(service) {
+    if (service.pvcCardTypeId) {
+      return this.pvcCardTypes.find((c) => c.id === service.pvcCardTypeId) ?? null;
+    }
+    const isPvcSub = normalizePvcCardTypeName(service.subcategoryName || "") === "pvc card types" || service.subcategoryId === 33;
+    if (!isPvcSub) return null;
+    const normName = normalizePvcCardTypeName(service.name || "");
+    return this.pvcCardTypes.find((c) => normalizePvcCardTypeName(c.name) === normName) ?? null;
+  }
+  quotePvcLinesForApplication(input) {
+    const cleanShopId = String(input.shopId || "").trim() || void 0;
+    const mode = cleanShopId ? "WHOLESALE" : "INDIVIDUAL";
+    const byServiceId = new Map(input.erpServices.map((s2) => [s2.serviceId, s2]));
+    const pvcRequests = [];
+    for (const line of input.lines) {
+      const svc = byServiceId.get(String(line.serviceId || "").trim());
+      if (!svc) continue;
+      const cardType = this.resolvePvcCardTypeForService(svc);
+      if (!cardType) continue;
+      if (!cardType.active) {
+        throw new Error(`PVC Card Type '${cardType.name}' is inactive and cannot be billed.`);
+      }
+      const qty = Math.round(Number(line.quantity || 1));
+      if (!Number.isInteger(qty) || qty < 1 || qty > 9999) {
+        throw new Error(
+          `Invalid quantity (${line.quantity}) for PVC service '${svc.name}'. Must be between 1 and 9999.`
+        );
+      }
+      pvcRequests.push({
+        serviceId: svc.serviceId,
+        serviceName: svc.name,
+        cardTypeId: cardType.id,
+        quantity: qty
+      });
+    }
+    if (pvcRequests.length === 0) {
+      return {
+        hasPvcLines: false,
+        mode,
+        totalCards: 0,
+        appliedRateType: null,
+        appliedRatePerCard: 0,
+        appliedSlab: null,
+        appliedSlabRange: null,
+        rateSource: "SLAB",
+        wholesaleShop: null,
+        quotedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        lines: [],
+        subtotalAmount: 0
+      };
+    }
+    const quoted = this.quotePvcOrder({
+      mode,
+      items: pvcRequests.map((r) => ({ cardTypeId: r.cardTypeId, quantity: r.quantity })),
+      shopId: cleanShopId,
+      discountType: input.discountType,
+      discountValue: input.discountValue,
+      discountAmount: input.discountAmount,
+      maxDiscountPercent: input.maxDiscountPercent
+    });
+    const quotedAt = (/* @__PURE__ */ new Date()).toISOString();
+    return {
+      hasPvcLines: true,
+      mode,
+      totalCards: quoted.totalCards,
+      appliedRateType: quoted.appliedRateType,
+      appliedRatePerCard: quoted.appliedRatePerCard,
+      appliedSlab: quoted.appliedSlab,
+      appliedSlabRange: quoted.appliedSlabRange,
+      rateSource: quoted.rateSource,
+      wholesaleShop: quoted.wholesaleShop,
+      quotedAt,
+      subtotalAmount: quoted.subtotalAmount,
+      lines: quoted.items.map((item, idx) => ({
+        serviceId: pvcRequests[idx].serviceId,
+        cardTypeId: item.cardTypeId,
+        cardTypeName: item.cardTypeName,
+        quantity: item.quantity,
+        unitCharge: item.ratePerCard,
+        lineTotal: item.lineTotal,
+        slabId: item.slabId,
+        slabRange: quoted.appliedSlabRange,
+        pvcMode: mode,
+        rateSource: quoted.rateSource
+      }))
+    };
+  }
   createPvcOrder(input, actor) {
     assertNoForbiddenSensitiveFields(input);
     if (!Array.isArray(input.items) || input.items.length === 0) {
       throw new Error("At least one PVC card item is required.");
+    }
+    const customerId = sanitizeText(input.customerId || "").trim();
+    const parentApplicationId = sanitizeText(input.parentApplicationId || "").trim();
+    const parentApplicationNo = sanitizeText(input.parentApplicationNo || "").trim();
+    if (!customerId) {
+      throw new Error("Existing customerId is mandatory to create a PVC order.");
+    }
+    if (!parentApplicationId || !parentApplicationNo) {
+      throw new Error(
+        "PVC orders must be created from an ERP Service Application (parentApplicationId is required)."
+      );
     }
     let shop;
     let customerName = sanitizeText(input.customerName || "");
@@ -73749,16 +74365,19 @@ var CscStore = class _CscStore {
       if (!input.shopId) throw new Error("Wholesale shop selection is required for Wholesale PVC orders.");
       shop = this.wholesaleShops.find((s2) => s2.id === input.shopId);
       if (!shop) throw new Error("Selected Wholesale Shop not found.");
-      if (shop.approvalStatus === "Suspended" || !shop.active) {
-        throw new Error(`Wholesale Shop '${shop.shopName}' is currently suspended or inactive.`);
+      const approvalStatus = shop.approvalStatus || "Approved";
+      if (!shop.active || approvalStatus !== "Approved") {
+        throw new Error(
+          `Wholesale Shop '${shop.shopName}' is ${!shop.active ? "inactive" : approvalStatus} and cannot place orders.`
+        );
       }
       customerName = customerName || shop.shopName;
       mobile = mobile || shop.mobile;
       address = address || shop.address;
       country = sanitizeText(input.country || shop.country || "India") || "India";
       pinCode = pinCode || shop.pinCode || "";
-    } else if (input.customerId) {
-      const cust = this.customers.find((c) => c.customerId === input.customerId);
+    } else if (customerId) {
+      const cust = this.customers.find((c) => c.customerId === customerId);
       if (cust) {
         customerName = customerName || cust.fullName;
         mobile = mobile || cust.mobile;
@@ -73788,24 +74407,26 @@ var CscStore = class _CscStore {
     const discountAmount = quoted.discountAmount;
     const grandTotal = quoted.grandTotal;
     const advancePayment = round2(Math.max(0, Number(input.advancePayment ?? 0)));
-    if (advancePayment > grandTotal) {
+    if (advancePayment > grandTotal + 0.01) {
       throw new Error("Advance payment cannot exceed Grand Total.");
     }
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const orderId = this.nextPvcOrderId(input.orderMode);
+    const invoiceNo = `INV-${orderId}`;
     const orderDate = input.orderDate ? sanitizeText(input.orderDate) : now.slice(0, 10);
-    const remainingDue = round2(Math.max(0, grandTotal - advancePayment));
+    const cappedAdvance = round2(Math.min(grandTotal, advancePayment));
+    const remainingDue = round2(Math.max(0, grandTotal - cappedAdvance));
     const payments = [];
-    if (advancePayment > 0) {
+    if (cappedAdvance > 0) {
       payments.push({
-        receiptNumber: this.nextReceiptNo(),
+        receiptNumber: sanitizeText(input.initialReceiptNumber || "") || this.nextReceiptNo(),
         orderId,
         orderType: "PVC_ORDER",
-        customerId: input.customerId,
+        customerId,
         customerName,
         mobile,
-        amount: advancePayment,
-        paymentType: advancePayment >= grandTotal ? "Full" : "Advance",
+        amount: cappedAdvance,
+        paymentType: cappedAdvance >= grandTotal ? "Full" : "Advance",
         paymentMethod: sanitizeText(input.paymentMethod || "Cash"),
         paymentReference: input.paymentReference ? sanitizeText(input.paymentReference) : void 0,
         paymentDate: orderDate,
@@ -73813,14 +74434,18 @@ var CscStore = class _CscStore {
         operatorName: actor.fullName,
         remarks: sanitizeText(input.remarks || "Initial PVC Order Payment"),
         reprintCount: 0,
+        isMirrored: input.initialPaymentMirrored ?? true,
         createdAt: now
       });
     }
     const order = {
       id: orderId,
       orderId,
+      invoiceNo,
+      parentApplicationId,
+      parentApplicationNo,
       orderMode: input.orderMode,
-      customerId: input.customerId,
+      customerId,
       customerName,
       mobile,
       shopId: shop?.id,
@@ -73837,12 +74462,13 @@ var CscStore = class _CscStore {
       discountAmount,
       discountReason: discountAmount > 0 ? sanitizeText(input.discountReason || "Counter Discount") : void 0,
       appliedRateType: quoted.appliedRateType,
+      appliedSlabRange: quoted.appliedSlabRange ?? null,
       grandTotal,
-      advancePayment,
+      advancePayment: cappedAdvance,
       additionalPayments: 0,
-      totalPaid: advancePayment,
+      totalPaid: cappedAdvance,
       remainingDue,
-      paymentStatus: computePaymentStatus(grandTotal, advancePayment),
+      paymentStatus: computePaymentStatus(grandTotal, cappedAdvance),
       deliveryStatus: "Pending",
       orderDate,
       operatorId: actor.userId,
@@ -73854,6 +74480,63 @@ var CscStore = class _CscStore {
     };
     this.pvcOrders.unshift(order);
     return order;
+  }
+  recomputePvcOrderFinancials(order) {
+    const confirmedSum = round2(
+      order.payments.reduce((sum, p) => sum + Math.max(0, Number(p.amount || 0)), 0)
+    );
+    const totalPaid = round2(Math.min(order.grandTotal, confirmedSum));
+    const advancePayment = round2(Math.min(totalPaid, Number(order.payments[0]?.amount || 0)));
+    order.advancePayment = advancePayment;
+    order.additionalPayments = round2(Math.max(0, totalPaid - advancePayment));
+    order.totalPaid = totalPaid;
+    order.remainingDue = round2(Math.max(0, order.grandTotal - totalPaid));
+    order.paymentStatus = computePaymentStatus(order.grandTotal, totalPaid);
+    return order;
+  }
+  mirrorApplicationPaymentToPvcOrder(input) {
+    const order = this.pvcOrders.find(
+      (o) => input.parentApplicationId && o.parentApplicationId === input.parentApplicationId || input.parentApplicationNo && o.parentApplicationNo === input.parentApplicationNo
+    );
+    if (!order) return null;
+    const cleanReceipt = sanitizeText(input.receiptNumber || "").trim();
+    if (!cleanReceipt) return null;
+    const existing = order.payments.find((p) => p.receiptNumber === cleanReceipt);
+    if (existing) {
+      return { order, receipt: existing, duplicated: true };
+    }
+    const ratio = typeof input.allocateRatio === "number" && Number.isFinite(input.allocateRatio) ? Math.max(0, Math.min(1, input.allocateRatio)) : 1;
+    const rawAllocated = round2(Math.max(0, Number(input.amount || 0)) * ratio);
+    const cappedAmount = round2(Math.min(order.remainingDue, rawAllocated));
+    if (cappedAmount <= 0) {
+      return null;
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const isFirstPayment = order.payments.length === 0;
+    const resolvedType = cappedAmount >= order.grandTotal && isFirstPayment ? "Full" : isFirstPayment ? "Advance" : input.paymentType || "Due Collection";
+    const receipt = {
+      receiptNumber: cleanReceipt,
+      orderId: order.orderId,
+      orderType: "PVC_ORDER",
+      customerId: order.customerId,
+      customerName: order.customerName,
+      mobile: order.mobile,
+      amount: cappedAmount,
+      paymentType: resolvedType,
+      paymentMethod: sanitizeText(input.paymentMethod || "Cash"),
+      paymentReference: input.paymentReference ? sanitizeText(input.paymentReference) : void 0,
+      paymentDate: input.paymentDate ? sanitizeText(input.paymentDate).slice(0, 10) : now.slice(0, 10),
+      operatorId: input.operatorId,
+      operatorName: input.operatorName,
+      remarks: sanitizeText(input.remarks || `Mirrored from ${order.parentApplicationNo || "Parent Application"}`),
+      reprintCount: 0,
+      isMirrored: true,
+      createdAt: now
+    };
+    order.payments.push(receipt);
+    this.recomputePvcOrderFinancials(order);
+    order.updatedAt = now;
+    return { order, receipt, duplicated: false };
   }
   getPvcCustomerProfiles() {
     const map = /* @__PURE__ */ new Map();
@@ -74144,6 +74827,11 @@ var CscStore = class _CscStore {
     assertNoForbiddenSensitiveFields(input);
     const order = this.pvcOrders.find((o) => o.orderId === orderId || o.id === orderId);
     if (!order) throw new Error("PVC Order not found.");
+    if (order.parentApplicationId) {
+      throw new Error(
+        `Application-linked PVC order (${order.parentApplicationNo || order.parentApplicationId}) must collect payments through the parent application.`
+      );
+    }
     const amount = round2(Number(input.amount));
     if (!Number.isFinite(amount) || amount <= 0) {
       throw new Error("Payment amount must be greater than zero.");
@@ -74885,10 +75573,14 @@ var CscStore = class _CscStore {
     throw new Error(`Receipt '${receiptNumber}' not found.`);
   }
   buildPvcInvoiceOrReceiptPayload(pvc, payment) {
+    if (!pvc.invoiceNo) {
+      pvc.invoiceNo = `INV-${pvc.orderId}`;
+    }
+    const invoiceNo = pvc.invoiceNo;
     const shop = pvc.shopId ? this.wholesaleShops.find((s2) => s2.id === pvc.shopId) : void 0;
     const customerLabel = pvc.shopName ? `${pvc.shopName} (${pvc.customerName})` : pvc.customerName;
     const receipt = payment ?? {
-      receiptNumber: `INV-${pvc.orderId}`,
+      receiptNumber: invoiceNo,
       orderId: pvc.orderId,
       orderType: "PVC_ORDER",
       customerId: pvc.customerId,
@@ -74906,9 +75598,14 @@ var CscStore = class _CscStore {
     };
     return {
       receipt,
+      invoiceNo,
+      parentApplicationId: pvc.parentApplicationId,
+      parentApplicationNo: pvc.parentApplicationNo,
       center: _CscStore.DEFAULT_CENTER,
       orderSummary: {
         orderId: pvc.orderId,
+        invoiceNo,
+        parentApplicationNo: pvc.parentApplicationNo,
         customerName: customerLabel,
         mobile: pvc.mobile,
         address: pvc.address,
@@ -74954,6 +75651,9 @@ var CscStore = class _CscStore {
   getPvcInvoicePayload(orderId) {
     const pvc = this.pvcOrders.find((o) => o.orderId === orderId || o.id === orderId);
     if (!pvc) throw new Error(`PVC Order '${orderId}' not found.`);
+    if (!pvc.invoiceNo) {
+      pvc.invoiceNo = `INV-${pvc.orderId}`;
+    }
     const latestPayment = pvc.payments[pvc.payments.length - 1];
     return this.buildPvcInvoiceOrReceiptPayload(pvc, latestPayment);
   }
@@ -75129,6 +75829,7 @@ var CscStore = class _CscStore {
       sequences: {
         orderSeq: this.orderSeq,
         pvcOrderSeq: this.pvcOrderSeq,
+        pvcOrderYearSeq: { ...this.pvcOrderYearSeq },
         grievanceSeq: this.grievanceSeq,
         receiptSeq: this.receiptSeq,
         docSeq: this.docSeq,
@@ -75207,6 +75908,14 @@ var CscStore = class _CscStore {
       const s2 = snapshot.sequences;
       if (typeof s2.orderSeq === "number") this.orderSeq = exact ? s2.orderSeq : Math.max(this.orderSeq, s2.orderSeq);
       if (typeof s2.pvcOrderSeq === "number") this.pvcOrderSeq = exact ? s2.pvcOrderSeq : Math.max(this.pvcOrderSeq, s2.pvcOrderSeq);
+      if (s2.pvcOrderYearSeq && typeof s2.pvcOrderYearSeq === "object") {
+        if (exact) this.pvcOrderYearSeq = {};
+        for (const [yr, val] of Object.entries(s2.pvcOrderYearSeq)) {
+          if (typeof val === "number" && Number.isFinite(val)) {
+            this.pvcOrderYearSeq[yr] = exact ? val : Math.max(this.pvcOrderYearSeq[yr] ?? 0, val);
+          }
+        }
+      }
       if (typeof s2.grievanceSeq === "number") this.grievanceSeq = exact ? s2.grievanceSeq : Math.max(this.grievanceSeq, s2.grievanceSeq);
       if (typeof s2.receiptSeq === "number") this.receiptSeq = exact ? s2.receiptSeq : Math.max(this.receiptSeq, s2.receiptSeq);
       if (typeof s2.docSeq === "number") this.docSeq = exact ? s2.docSeq : Math.max(this.docSeq, s2.docSeq);
@@ -75214,6 +75923,7 @@ var CscStore = class _CscStore {
       if (typeof s2.shopSeq === "number") this.shopSeq = exact ? s2.shopSeq : Math.max(this.shopSeq, s2.shopSeq);
       if (typeof s2.custSeq === "number") this.custSeq = exact ? s2.custSeq : Math.max(this.custSeq, s2.custSeq);
     }
+    this.syncPvcYearSequencesFromOrders();
     if (!exact) {
       this.deduplicateServicesByName();
     }
@@ -82701,7 +83411,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
 
 // server/finance/financeStore.ts
 var FinanceStore = class {
-  constructor(securityStore, phase03Store, erpStore) {
+  constructor(securityStore, phase03Store, erpStore, cscStore) {
     this.securityStore = securityStore;
     this.phase03Store = phase03Store;
     this.erpStore = erpStore;
@@ -82804,7 +83514,11 @@ var FinanceStore = class {
     this.aiQueryHistory = [];
     this.voucherCounter = 1;
     this.seqCounters = {};
+    this.cscStore = cscStore;
     this.seedInitialFinancialEngine();
+  }
+  setCscStore(cscStore) {
+    this.cscStore = cscStore;
   }
   nextCode(prefix) {
     this.seqCounters[prefix] = (this.seqCounters[prefix] ?? 0) + 1;
@@ -82884,10 +83598,101 @@ var FinanceStore = class {
     }
     return voucher;
   }
+  buildErpRevenueCreditLines(applicationNo, customerId, amount, baseDescription) {
+    const cleanAmt = round2(Math.max(0, Number(amount || 0)));
+    const app = this.erpStore.applications.find((a) => a.applicationNo === applicationNo);
+    const items = app?.serviceSnapshot?.serviceItems;
+    const isPvcServiceItem = (it) => {
+      if (it.pvcCardTypeId || it.pvcMode) return true;
+      const svc = this.erpStore.services.find((s2) => s2.serviceId === it.serviceId);
+      if (!svc) return false;
+      if (svc.pvcCardTypeId) return true;
+      return Boolean(this.cscStore?.resolvePvcCardTypeForService(svc));
+    };
+    if (Array.isArray(items) && items.length > 0) {
+      let totalLineSum = 0;
+      let pvcLineSum = 0;
+      for (const it of items) {
+        const lt = round2(Math.max(0, Number(it.lineTotal ?? Number(it.unitCharge || 0) * Number(it.quantity || 1))));
+        totalLineSum = round2(totalLineSum + lt);
+        if (isPvcServiceItem(it)) {
+          pvcLineSum = round2(pvcLineSum + lt);
+        }
+      }
+      if (totalLineSum > 0 && pvcLineSum > 0) {
+        if (pvcLineSum >= totalLineSum) {
+          return [
+            {
+              accountCode: "4002",
+              partyType: "CUSTOMER",
+              partyId: customerId,
+              debitAmount: 0,
+              creditAmount: cleanAmt,
+              description: `PVC card printing revenue for ${applicationNo}`
+            }
+          ];
+        }
+        const pvcShare = round2(cleanAmt * pvcLineSum / totalLineSum);
+        const nonPvcShare = round2(cleanAmt - pvcShare);
+        const creditLines = [];
+        if (pvcShare > 0) {
+          creditLines.push({
+            accountCode: "4002",
+            partyType: "CUSTOMER",
+            partyId: customerId,
+            debitAmount: 0,
+            creditAmount: pvcShare,
+            description: `PVC card printing revenue for ${applicationNo}`
+          });
+        }
+        if (nonPvcShare > 0) {
+          creditLines.push({
+            accountCode: "4001",
+            partyType: "CUSTOMER",
+            partyId: customerId,
+            debitAmount: 0,
+            creditAmount: nonPvcShare,
+            description: baseDescription
+          });
+        }
+        if (creditLines.length > 0) return creditLines;
+      }
+    } else if (app?.serviceSnapshot?.serviceId) {
+      const svc = this.erpStore.services.find((s2) => s2.serviceId === app.serviceSnapshot.serviceId);
+      if (svc && (svc.pvcCardTypeId || this.cscStore?.resolvePvcCardTypeForService(svc))) {
+        return [
+          {
+            accountCode: "4002",
+            partyType: "CUSTOMER",
+            partyId: customerId,
+            debitAmount: 0,
+            creditAmount: cleanAmt,
+            description: `PVC card printing revenue for ${applicationNo}`
+          }
+        ];
+      }
+    }
+    return [
+      {
+        accountCode: "4001",
+        partyType: "CUSTOMER",
+        partyId: customerId,
+        debitAmount: 0,
+        creditAmount: cleanAmt,
+        description: baseDescription
+      }
+    ];
+  }
   syncErpPaymentToGl(paymentId, actorUserId) {
     const payment = this.erpStore.payments.find((p) => p.transactionId === paymentId);
     if (!payment || payment.verificationStatus !== "Confirmed" || payment.isVoided) return null;
     const targetAccount = payment.paymentMethod === "Cash" ? "1001" : "1010";
+    const creditLines = this.buildErpRevenueCreditLines(
+      payment.applicationNo,
+      payment.customerId,
+      payment.amount,
+      `Service revenue for ${payment.applicationNo}`
+    );
     const voucher = this.postSystemVoucher({
       idempotencyKey: `erp-payment:${payment.transactionId}`,
       entityCode: "ENT-MAIN",
@@ -82908,18 +83713,149 @@ var FinanceStore = class {
           creditAmount: 0,
           description: `Collection received via ${payment.paymentMethod}`
         },
-        {
-          accountCode: "4001",
-          partyType: "CUSTOMER",
-          partyId: payment.customerId,
-          debitAmount: 0,
-          creditAmount: payment.amount,
-          description: `Service revenue for ${payment.applicationNo}`
-        }
+        ...creditLines
       ]
     });
     this.recomputeCounterBalances();
     return voucher;
+  }
+  syncPvcPaymentToGl(orderId, receiptNumber, actorUserId, options) {
+    if (!this.cscStore) return null;
+    const order = this.cscStore.pvcOrders.find((o) => o.orderId === orderId || o.id === orderId);
+    if (!order || order.deliveryStatus === "Cancelled") return null;
+    const payment = order.payments.find((p) => p.receiptNumber === receiptNumber);
+    if (!payment || payment.amount <= 0) return null;
+    if (payment.isMirrored || this.erpStore.payments.some((ep) => ep.receiptNo === payment.receiptNumber)) {
+      return null;
+    }
+    const targetAccount = payment.paymentMethod === "Cash" ? "1001" : "1010";
+    const rawDate = String(payment.paymentDate || payment.createdAt || "").slice(0, 10);
+    const voucherDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+    const voucher = this.postSystemVoucher({
+      idempotencyKey: `pvc-payment:${payment.receiptNumber}`,
+      entityCode: "ENT-MAIN",
+      costCenter: "FRONT_DESK",
+      voucherDate,
+      voucherType: "Receipt",
+      referenceType: "PVC_DIRECT_PAYMENT",
+      referenceId: payment.receiptNumber,
+      narration: `${payment.receiptNumber} \xB7 PVC Order ${order.orderId} (${order.customerName}) via ${payment.paymentMethod}`,
+      createdBy: actorUserId,
+      approvedBy: actorUserId,
+      allowClosedPeriodOverride: options?.allowClosedPeriodOverride,
+      lines: [
+        {
+          accountCode: targetAccount,
+          partyType: "CUSTOMER",
+          partyId: order.customerId || order.shopId,
+          debitAmount: round2(Number(payment.amount)),
+          creditAmount: 0,
+          description: `PVC collection received via ${payment.paymentMethod}`
+        },
+        {
+          accountCode: "4002",
+          partyType: "CUSTOMER",
+          partyId: order.customerId || order.shopId,
+          debitAmount: 0,
+          creditAmount: round2(Number(payment.amount)),
+          description: `PVC card printing income for ${order.orderId}`
+        }
+      ]
+    });
+    payment.glVoucherNo = voucher.voucherNo;
+    this.recomputeCounterBalances();
+    return voucher;
+  }
+  reversePvcOrderGl(orderId, reason, actorUserId) {
+    if (!this.cscStore) return [];
+    const order = this.cscStore.pvcOrders.find((o) => o.orderId === orderId || o.id === orderId);
+    if (!order || order.parentApplicationId) {
+      return [];
+    }
+    const reversals = [];
+    for (const p of order.payments) {
+      if (p.isMirrored) continue;
+      const revKey = `pvc-payment-reversal:${p.receiptNumber}`;
+      const existingRev = this.vouchers.find((v) => v.idempotencyKey === revKey);
+      if (existingRev) {
+        reversals.push(existingRev);
+        continue;
+      }
+      const orig = this.vouchers.find(
+        (v) => (v.idempotencyKey === `pvc-payment:${p.receiptNumber}` || p.glVoucherNo && v.voucherNo === p.glVoucherNo) && v.status === "Posted"
+      );
+      if (!orig) continue;
+      const reversalLines = orig.lines.map((l) => ({
+        accountCode: l.accountCode,
+        partyType: l.partyType,
+        partyId: l.partyId,
+        debitAmount: round2(Number(l.creditAmount || 0)),
+        creditAmount: round2(Number(l.debitAmount || 0)),
+        description: `Reversal (${sanitizeText(reason)}): ${l.description}`
+      }));
+      const reversal = this.postSystemVoucher({
+        idempotencyKey: revKey,
+        entityCode: orig.entityCode || "ENT-MAIN",
+        costCenter: orig.costCenter || "FRONT_DESK",
+        voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+        voucherType: "Reversal",
+        referenceType: "PVC_ORDER_REVERSAL",
+        referenceId: p.receiptNumber,
+        narration: `Reversal of PVC ${order.orderId} receipt ${p.receiptNumber} (${orig.voucherNo}): ${sanitizeText(reason)}`,
+        createdBy: actorUserId,
+        approvedBy: actorUserId,
+        lines: reversalLines
+      });
+      orig.status = "Reversed";
+      orig.reversedVoucherNo = reversal.voucherNo;
+      reversals.push(reversal);
+    }
+    if (reversals.length > 0) {
+      this.recomputeCounterBalances();
+    }
+    return reversals;
+  }
+  backfillPvcPaymentsToGl(actorUserId = "SYSTEM_BACKFILL", options) {
+    if (!this.cscStore) {
+      return { candidatesCount: 0, postedCount: 0, skippedCount: 0, vouchers: [] };
+    }
+    const candidates = [];
+    for (const order of this.cscStore.pvcOrders) {
+      if (order.deliveryStatus === "Cancelled") continue;
+      for (const p of order.payments) {
+        if (!p || p.amount <= 0) continue;
+        if (p.isMirrored) continue;
+        if (this.erpStore.payments.some((ep) => ep.receiptNo === p.receiptNumber)) continue;
+        const key = `pvc-payment:${p.receiptNumber}`;
+        if (this.vouchers.some((v) => v.idempotencyKey === key)) continue;
+        candidates.push({ orderId: order.orderId, receiptNumber: p.receiptNumber });
+      }
+    }
+    console.info(
+      `[Finance Backfill] Candidate direct PVC receipts to post to GL: ${candidates.length}`
+    );
+    const posted = [];
+    let skippedCount = 0;
+    for (const cand of candidates) {
+      try {
+        const v = this.syncPvcPaymentToGl(cand.orderId, cand.receiptNumber, actorUserId, {
+          allowClosedPeriodOverride: options?.allowClosedPeriodOverride ?? true
+        });
+        if (v) {
+          posted.push(v);
+        } else {
+          skippedCount += 1;
+        }
+      } catch {
+        skippedCount += 1;
+      }
+    }
+    return {
+      candidatesCount: candidates.length,
+      postedCount: posted.length,
+      skippedCount,
+      vouchers: posted
+    };
   }
   reverseErpExpenseGl(voucherNo, reason, actorUserId) {
     const revKey = `erp-expense-reversal:${voucherNo}`;
@@ -83026,6 +83962,12 @@ var FinanceStore = class {
     }
     const existing = this.vouchers[existingIdx];
     const targetAccount = payment.paymentMethod === "Cash" ? "1001" : "1010";
+    const creditLines = this.buildErpRevenueCreditLines(
+      payment.applicationNo,
+      payment.customerId,
+      payment.amount,
+      `Service revenue for ${payment.applicationNo}`
+    );
     const validated = validateAndBuildVoucher({
       voucherNo: existing.voucherNo,
       idempotencyKey: key,
@@ -83051,14 +83993,7 @@ var FinanceStore = class {
           creditAmount: 0,
           description: `Collection received via ${payment.paymentMethod}`
         },
-        {
-          accountCode: "4001",
-          partyType: "CUSTOMER",
-          partyId: payment.customerId,
-          debitAmount: 0,
-          creditAmount: payment.amount,
-          description: `Service revenue for ${payment.applicationNo}`
-        }
+        ...creditLines
       ],
       accounts: this.chartOfAccounts,
       periods: this.fiscalPeriods
@@ -83509,6 +84444,7 @@ var FinanceStore = class {
       { accountCode: "3010", accountName: "Owner Drawings Account", accountType: "Equity", subType: "Drawings", parentCode: "3000", normalBalance: "Credit", isGroup: false, isSystemLocked: false, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
       { accountCode: "4000", accountName: "Revenue & Income (Root Group)", accountType: "Income", subType: "Group", parentCode: null, normalBalance: "Credit", isGroup: true, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
       { accountCode: "4001", accountName: "CSC & Cyber Cafe Service Fees", accountType: "Income", subType: "Operating Revenue", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: true, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "4002", accountName: "PVC Card Printing Income", accountType: "Income", subType: "Operating Revenue", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: true, openingBalance: 0, openingSide: "Credit", status: "active" },
       { accountCode: "4010", accountName: "Hardware & POS Product Sales", accountType: "Income", subType: "Sales Revenue", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: true, openingBalance: 0, openingSide: "Credit", status: "active" },
       { accountCode: "4105", accountName: "PNB CSP Verified Commission Income", accountType: "Income", subType: "CSP Commission", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
       { accountCode: "4120", accountName: "Subscription & AMC Revenue", accountType: "Income", subType: "Recurring Revenue", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: false, entityScope: "ALL", gstApplicable: true, openingBalance: 0, openingSide: "Credit", status: "active" },
@@ -83889,7 +84825,33 @@ var FinanceStore = class {
         }
       }
     }
+    this.ensureSystemCoaAccounts();
     this.recomputeCounterBalances();
+  }
+  ensureSystemCoaAccounts() {
+    if (!this.chartOfAccounts.some((a) => a.accountCode === "4002")) {
+      const idx4001 = this.chartOfAccounts.findIndex((a) => a.accountCode === "4001");
+      const pvcAcc = {
+        accountCode: "4002",
+        accountName: "PVC Card Printing Income",
+        accountType: "Income",
+        subType: "Operating Revenue",
+        parentCode: "4000",
+        normalBalance: "Credit",
+        isGroup: false,
+        isSystemLocked: true,
+        entityScope: "ALL",
+        gstApplicable: true,
+        openingBalance: 0,
+        openingSide: "Credit",
+        status: "active"
+      };
+      if (idx4001 !== -1) {
+        this.chartOfAccounts.splice(idx4001 + 1, 0, pvcAcc);
+      } else {
+        this.chartOfAccounts.push(pvcAcc);
+      }
+    }
   }
   purgeDemoData(demoOnly = false) {
     if (!demoOnly) {
@@ -86307,6 +87269,56 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
         provider: "Provider Call Failed",
         answer: `AI provider request failed safely without altering ledger data: ${err instanceof Error ? err.message : "Unknown error"}`
       });
+    }
+  });
+  app.post("/api/finance/vouchers/backfill-pvc", requireAuth, async (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
+    if (!actor) return;
+    if (actor.role !== "ADMIN") {
+      return fail4(res, "Forbidden: Admin role required to run GL PVC backfill.", 403);
+    }
+    const prevFinSnap = fastCloneSnapshotValue(finance.exportSnapshot());
+    try {
+      const result = finance.backfillPvcPaymentsToGl(actor.userId, {
+        allowClosedPeriodOverride: Boolean(req.body?.allowClosedPeriodOverride ?? true)
+      });
+      if (result.vouchers.length > 0) {
+        await commitRecordRevisionsAtomic({
+          req,
+          actorUserId: actor.userId,
+          entries: result.vouchers.map((v) => ({
+            collection: "vouchers",
+            docId: v.voucherNo,
+            record: v
+          }))
+        });
+      }
+      finance.securityStore.addAuditLog({
+        actorUserId: actor.userId,
+        action: "BACKFILL_PVC_GL_VOUCHERS",
+        targetType: "finance_vouchers",
+        targetId: "4002",
+        details: `PVC GL backfill checked ${result.candidatesCount} candidate receipt(s); posted ${result.postedCount}, skipped ${result.skippedCount}.`,
+        ipAddress: req.socket?.remoteAddress || "127.0.0.1"
+      });
+      return ok4(
+        res,
+        {
+          candidatesCount: result.candidatesCount,
+          postedCount: result.postedCount,
+          skippedCount: result.skippedCount,
+          voucherNos: result.vouchers.map((v) => v.voucherNo)
+        },
+        `Backfilled ${result.postedCount} direct PVC receipt(s) into GL (candidates=${result.candidatesCount}, skipped=${result.skippedCount}).`
+      );
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        finance.hydrateSnapshot(prevFinSnap, { exactRestore: true });
+      }
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "PVC backfill failed.", 422);
     }
   });
   app.post("/api/finance/audit/run-verification", requireAuth, (req, res) => {
@@ -97992,7 +99004,7 @@ function fail7(res, message2, status = 400) {
     meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
   });
 }
-function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSecurityState, phase03Store, erpStore, onPersistRuntime) {
+function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSecurityState, phase03Store, erpStore, onPersistRuntime, financeStore) {
   const resolveCustomerForPortal = (actor) => cscStore.customers.find(
     (c) => c.portalUid === actor.userId || actor.mobile && c.mobile === actor.mobile
   );
@@ -98360,23 +99372,56 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   app.get("/api/csc/pvc/card-types", requireAuth, (_req, res) => {
     return ok7(res, cscStore.pvcCardTypes);
   });
-  app.post("/api/csc/pvc/card-types", requireAuth, (req, res) => {
+  app.post("/api/csc/pvc/card-types", requireAuth, async (req, res) => {
     if (!securityStore.hasPermission(req.authUser, "services", "ADD")) {
       return fail7(res, "Forbidden: Missing services.ADD permission to add card types.", 403);
     }
     try {
       const created = cscStore.createPvcCardType(req.body?.name, req.body?.description);
-      return ok7(res, created, "PVC Card Type added.", 201);
+      let syncedService = null;
+      if (erpStore) {
+        const synced = erpStore.syncCustomPvcCardTypeService({
+          pvcCardType: created,
+          actorUserId: req.authUser.userId
+        });
+        syncedService = synced.service;
+        await commitRecordRevision({
+          req,
+          collection: "services",
+          docId: synced.service.serviceId,
+          record: synced.service,
+          actorUserId: req.authUser.userId,
+          requireExpectedIfExisting: false
+        });
+      }
+      onPersistRuntime?.();
+      return ok7(res, { ...created, syncedService }, "PVC Card Type added.", 201);
     } catch (err) {
       return fail7(res, err instanceof Error ? err.message : "Unable to add card type.", 422);
     }
   });
-  app.put("/api/csc/pvc/card-types/:id", requireAuth, (req, res) => {
+  app.put("/api/csc/pvc/card-types/:id", requireAuth, async (req, res) => {
     if (!securityStore.hasPermission(req.authUser, "services", "EDIT")) {
       return fail7(res, "Forbidden: Missing services.EDIT permission to update card types.", 403);
     }
     try {
-      return ok7(res, cscStore.updatePvcCardType(req.params.id, req.body ?? {}));
+      const updated = cscStore.updatePvcCardType(req.params.id, req.body ?? {});
+      if (erpStore) {
+        const synced = erpStore.syncCustomPvcCardTypeService({
+          pvcCardType: updated,
+          actorUserId: req.authUser.userId
+        });
+        await commitRecordRevision({
+          req,
+          collection: "services",
+          docId: synced.service.serviceId,
+          record: synced.service,
+          actorUserId: req.authUser.userId,
+          requireExpectedIfExisting: false
+        });
+      }
+      onPersistRuntime?.();
+      return ok7(res, updated);
     } catch (err) {
       return fail7(res, err instanceof Error ? err.message : "Unable to update card type.", 422);
     }
@@ -98454,6 +99499,42 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     } catch (err) {
       return fail7(res, err instanceof Error ? err.message : "Unable to quote PVC order.", 422);
     }
+  });
+  app.post("/api/csc/pvc/quote-lines", requireAuth, (req, res) => {
+    const actor = req.authUser;
+    if (actor.role === "CUSTOMER" || !securityStore.hasPermission(actor, "applications", "ADD") && !securityStore.hasPermission(actor, "applications", "VIEW") && !hasOperatorPerm(actor, "csc.pvcOrderEntry") && !canEditRates(actor)) {
+      return fail7(res, "Forbidden: missing application or PVC quote permission.", 403);
+    }
+    try {
+      const rawLines = Array.isArray(req.body?.lines) ? req.body.lines : [];
+      const lines = rawLines.map((line) => ({
+        serviceId: String(line?.serviceId || "").trim(),
+        quantity: Number(line?.quantity ?? 1)
+      })).filter((line) => Boolean(line.serviceId));
+      const quote = cscStore.quotePvcLinesForApplication({
+        erpServices: erpStore?.services ?? [],
+        customerId: typeof req.body?.customerId === "string" ? req.body.customerId : void 0,
+        lines,
+        shopId: typeof req.body?.shopId === "string" ? req.body.shopId : void 0,
+        discountType: req.body?.discountType === "PERCENT" ? "PERCENT" : "FLAT",
+        discountValue: req.body?.discountValue !== void 0 ? Number(req.body.discountValue) : void 0,
+        discountAmount: req.body?.discountAmount !== void 0 ? Number(req.body.discountAmount) : void 0,
+        maxDiscountPercent: phase03Store?.globalConfig?.maxDiscountPercent
+      });
+      return ok7(res, quote);
+    } catch (err) {
+      return fail7(res, err instanceof Error ? err.message : "Unable to quote PVC lines.", 422);
+    }
+  });
+  app.get("/api/csc/pvc/approved-shops", requireAuth, (req, res) => {
+    const actor = req.authUser;
+    if (actor.role === "CUSTOMER" || !securityStore.hasPermission(actor, "applications", "ADD") && !securityStore.hasPermission(actor, "applications", "VIEW") && !hasOperatorPerm(actor, "csc.pvcOrderEntry") && !canEditRates(actor) && !hasOperatorPerm(actor, "csc.reportView")) {
+      return fail7(res, "Forbidden: missing wholesale shop view permission.", 403);
+    }
+    const approvedShops = cscStore.wholesaleShops.filter(
+      (s2) => s2.active && (s2.approvalStatus || "Approved") === "Approved"
+    );
+    return ok7(res, approvedShops);
   });
   app.get("/api/csc/pvc/shops", requireAuth, (req, res) => {
     const actor = req.authUser;
@@ -98553,7 +99634,60 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     if (!hasOperatorPerm(actor, "csc.pvcOrderEntry")) {
       return fail7(res, "Forbidden: missing csc.pvcOrderEntry permission.", 403);
     }
-    const prevCscSnap = structuredClone(cscStore.exportSnapshot());
+    const body = req.body ?? {};
+    const requestedCustomerId = sanitizeText(String(body.customerId || "")).trim();
+    const requestedParentRef = sanitizeText(
+      String(body.parentApplicationId || body.parentApplicationNo || "")
+    ).trim();
+    if (!requestedCustomerId) {
+      return fail7(res, "Existing active customerId is required to create a PVC order.", 422);
+    }
+    if (!requestedParentRef) {
+      return fail7(
+        res,
+        "Direct PVC order creation is disabled. PVC orders must be linked to an ERP Service Application (parentApplicationId is required).",
+        422
+      );
+    }
+    let resolvedCustomerName = sanitizeText(String(body.customerName || ""));
+    let resolvedMobile = sanitizeText(String(body.mobile || ""));
+    let resolvedAddress = sanitizeText(String(body.address || ""));
+    let resolvedParentAppId = requestedParentRef;
+    let resolvedParentAppNo = sanitizeText(String(body.parentApplicationNo || "")).trim();
+    if (erpStore) {
+      const cust = erpStore.customers.find(
+        (c) => !c.deletedAt && !c.isArchived && c.customerId === requestedCustomerId
+      );
+      if (!cust) {
+        return fail7(res, `Customer "${requestedCustomerId}" not found or inactive.`, 422);
+      }
+      const parentApp = erpStore.applications.find(
+        (a) => !a.archivedAt && (a.applicationNo === requestedParentRef || String(a.id) === requestedParentRef)
+      );
+      if (!parentApp) {
+        return fail7(res, `Parent ERP application "${requestedParentRef}" not found.`, 422);
+      }
+      if (parentApp.customerId !== cust.customerId) {
+        return fail7(
+          res,
+          `Parent ERP application ${parentApp.applicationNo} belongs to customer ${parentApp.customerId}, not ${cust.customerId}.`,
+          422
+        );
+      }
+      if (parentApp.status === "Cancelled" || parentApp.status === "Rejected") {
+        return fail7(
+          res,
+          `Cannot link PVC order to ${parentApp.status} application ${parentApp.applicationNo}.`,
+          422
+        );
+      }
+      resolvedParentAppId = String(parentApp.id);
+      resolvedParentAppNo = parentApp.applicationNo;
+      resolvedCustomerName = resolvedCustomerName || cust.fullName;
+      resolvedMobile = resolvedMobile || cust.mobile;
+      resolvedAddress = resolvedAddress || cust.presentAddress || cust.village;
+    }
+    const prevCscSnap = fastCloneSnapshotValue(cscStore.exportSnapshot());
     try {
       const { duplicate, result: order } = await executeIdempotentMutation({
         req,
@@ -98564,7 +99698,13 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
         run: async () => {
           const created = cscStore.createPvcOrder(
             {
-              ...req.body ?? {},
+              ...body,
+              customerId: requestedCustomerId,
+              customerName: resolvedCustomerName,
+              mobile: resolvedMobile,
+              address: resolvedAddress,
+              parentApplicationId: resolvedParentAppId,
+              parentApplicationNo: resolvedParentAppNo || resolvedParentAppId,
               maxDiscountPercent: phase03Store?.globalConfig?.maxDiscountPercent
             },
             actor
@@ -98617,7 +99757,8 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     if (!hasOperatorPerm(actor, "csc.paymentEntry")) {
       return fail7(res, "Forbidden: missing csc.paymentEntry permission.", 403);
     }
-    const prevCscSnap = structuredClone(cscStore.exportSnapshot());
+    const prevCscSnap = fastCloneSnapshotValue(cscStore.exportSnapshot());
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -98627,12 +99768,29 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
         lockKey: `csc:pvc:orders:payment:${req.params.id}`,
         run: async () => {
           const collected = cscStore.collectPvcPayment(req.params.id, req.body ?? {}, actor);
-          await commitRecordRevision({
+          const glVoucher = financeStore ? financeStore.syncPvcPaymentToGl(
+            collected.order.orderId,
+            collected.receipt.receiptNumber,
+            actor.userId
+          ) : null;
+          await commitRecordRevisionsAtomic({
             req,
-            collection: "pvcOrders",
-            docId: collected.order.orderId || String(collected.order.id),
-            record: collected.order,
-            actorUserId: actor.userId
+            actorUserId: actor.userId,
+            entries: [
+              {
+                collection: "pvcOrders",
+                docId: collected.order.orderId || String(collected.order.id),
+                record: collected.order
+              },
+              ...glVoucher ? [
+                {
+                  collection: "vouchers",
+                  docId: glVoucher.voucherNo,
+                  record: glVoucher,
+                  requireExpectedIfExisting: false
+                }
+              ] : []
+            ]
           });
           return collected;
         }
@@ -98645,6 +99803,9 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     } catch (err) {
       if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
         cscStore.hydrateSnapshot(prevCscSnap);
+        if (financeStore && prevFinSnap) {
+          financeStore.hydrateSnapshot(prevFinSnap);
+        }
       }
       if (err instanceof FirestorePersistenceError) {
         return fail7(res, err.message, err.statusCode);
@@ -98652,17 +99813,46 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
       return fail7(res, err instanceof Error ? err.message : "Payment error.", 422);
     }
   });
-  app.patch("/api/csc/pvc/orders/:id/delivery", requireAuth, (req, res) => {
+  app.patch("/api/csc/pvc/orders/:id/delivery", requireAuth, async (req, res) => {
     const actor = req.authUser;
     if (!hasOperatorPerm(actor, "csc.statusUpdate")) {
       return fail7(res, "Forbidden: missing csc.statusUpdate permission.", 403);
     }
+    const prevCscSnap = fastCloneSnapshotValue(cscStore.exportSnapshot());
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
     try {
-      return ok7(
-        res,
-        cscStore.updatePvcDeliveryStatus(req.params.id, req.body?.deliveryStatus)
-      );
+      const updated = cscStore.updatePvcDeliveryStatus(req.params.id, req.body?.deliveryStatus);
+      const reversedVouchers = updated.deliveryStatus === "Cancelled" && financeStore ? financeStore.reversePvcOrderGl(
+        updated.orderId,
+        sanitizeText(String(req.body?.reason || "PVC Order Cancelled")),
+        actor.userId
+      ) : [];
+      await commitRecordRevisionsAtomic({
+        req,
+        actorUserId: actor.userId,
+        entries: [
+          {
+            collection: "pvcOrders",
+            docId: updated.orderId || String(updated.id),
+            record: updated
+          },
+          ...reversedVouchers.map((rv) => ({
+            collection: "vouchers",
+            docId: rv.voucherNo,
+            record: rv,
+            requireExpectedIfExisting: false
+          }))
+        ]
+      });
+      onPersistRuntime?.();
+      return ok7(res, updated);
     } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        cscStore.hydrateSnapshot(prevCscSnap);
+        if (financeStore && prevFinSnap) {
+          financeStore.hydrateSnapshot(prevFinSnap);
+        }
+      }
       return fail7(res, err instanceof Error ? err.message : "Unable to update delivery.", 422);
     }
   });
@@ -103803,6 +104993,7 @@ function createApp(store = new SecurityStore(), options = {}) {
   const financeStore = options.financeStore ?? new FinanceStore(store, phase03Store, erpStore);
   const reportStore = options.reportStore ?? new ReportStore();
   const cscStore = options.cscStore ?? new CscStore();
+  financeStore.setCscStore(cscStore);
   const annapurnaStore = options.annapurnaStore ?? new AnnapurnaStore();
   const reportDataEngine = new ReportDataEngine(
     store,
@@ -103850,6 +105041,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     actorUserId: "SYSTEM_MIGRATION"
   });
   financeStore.backfillIncomeVouchersToGl("SYSTEM_BACKFILL");
+  financeStore.backfillPvcPaymentsToGl("SYSTEM_BACKFILL");
   let wasHydratedOnBoot = Boolean(hydratedDiskOk);
   let runtimeWarm = Boolean(hydratedDiskOk);
   let runtimeRevision = hydratedDiskOk ? Math.max(1, Number(diskSnapshot?.revision || 1)) : 0;
@@ -103949,6 +105141,8 @@ function createApp(store = new SecurityStore(), options = {}) {
               actorUserId: "SYSTEM_MIGRATION"
             });
             financeStore.backfillIncomeVouchersToGl("SYSTEM_BACKFILL");
+            financeStore.backfillPvcPaymentsToGl("SYSTEM_BACKFILL");
+            financeStore.backfillPvcPaymentsToGl("SYSTEM_BACKFILL");
             firebaseRuntimeHydrationAttempted = true;
             coldHydrationStatus = "ready";
             if (hydrated) {
@@ -107810,7 +109004,8 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     persistSecurityState,
     phase03Store,
     erpStore,
-    () => persistRuntimeState()
+    () => persistRuntimeState(),
+    financeStore
   );
   registerAnnapurnaRoutes(app, store, annapurnaStore, requireAuth, {
     erpStore,

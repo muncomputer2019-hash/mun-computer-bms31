@@ -466,39 +466,42 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
 
       {/* Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
-        <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
-          <div className="text-neutral-500 flex items-center justify-between">
+        <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-xl p-4 shadow-sm">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 flex items-center justify-between">
             <span>Confirmed Collections &amp; Income</span>
             <CreditCard className="h-4 w-4 text-emerald-600" />
           </div>
-          <div className="mt-2 text-lg font-bold font-mono">{formatCurrency(totalCollected)}</div>
+          <div className="mt-2 text-xl font-bold font-mono tracking-tight text-neutral-950 dark:text-white">{formatCurrency(totalCollected)}</div>
           <div className="mt-1 text-[11px] text-neutral-500">
             {incomeVouchers.length} income voucher(s) · {cloudInvoices.length} invoice(s)
             {totalInvoiceDiscounts > 0 ? ` · Discounts: ${formatCurrency(totalInvoiceDiscounts)}` : ''}
           </div>
         </div>
-        <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
-          <div className="text-neutral-500 flex items-center justify-between">
+        <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-xl p-4 shadow-sm">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 flex items-center justify-between">
             <span>Processed Refunds</span>
             <Receipt className="h-4 w-4 text-amber-600" />
           </div>
-          <div className="mt-2 text-lg font-bold font-mono">{formatCurrency(totalRefunded)}</div>
+          <div className="mt-2 text-xl font-bold font-mono tracking-tight text-neutral-950 dark:text-white">{formatCurrency(totalRefunded)}</div>
           <div className="mt-1 text-[11px] text-neutral-500">{cloudReceipts.length} cloud receipt(s)</div>
         </div>
-        <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
-          <div className="text-neutral-500 flex items-center justify-between">
+        <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-xl p-4 shadow-sm">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 flex items-center justify-between">
             <span>Operating Expenses (Approved)</span>
             <Wallet className="h-4 w-4 text-neutral-500" />
           </div>
-          <div className="mt-2 text-lg font-bold font-mono">{formatCurrency(totalExpenses)}</div>
+          <div className="mt-2 text-xl font-bold font-mono tracking-tight text-neutral-950 dark:text-white">{formatCurrency(totalExpenses)}</div>
           <div className="mt-1 text-[11px] text-neutral-500">
             {approvedExpensesCount} approved{pendingExpensesCount > 0 ? ` · ${pendingExpensesCount} pending` : ''}
           </div>
         </div>
-        <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
-          <div className="text-neutral-500">Net Ledger Balance</div>
-          <div className="mt-2 text-lg font-bold font-mono text-neutral-950 dark:text-white">
+        <div className="bg-neutral-950 text-white dark:bg-black border border-neutral-900 dark:border-neutral-800 rounded-xl p-4 shadow-sm">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">Net Ledger Balance</div>
+          <div className="mt-2 text-xl font-bold font-mono tracking-tight text-white">
             {formatCurrency(netCashbook)}
+          </div>
+          <div className="mt-1 text-[11px] text-neutral-400">
+            Collections − Refunds − Approved Expenses
           </div>
         </div>
       </div>
@@ -1121,6 +1124,7 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
             void loadFinance();
           }}
           onShowToast={onShowToast}
+          onNavigate={onNavigate}
         />
       )}
 

@@ -1080,8 +1080,6 @@ test('CRM All Customers (Active & Inactive), Duplicate Detection, Photo NIC Veri
         customerId: dup1Id,
         customerName: 'Tapas K Mondal',
         mobile: '9831110002',
-        parentApplicationId: 'APP-SEED-001',
-        parentApplicationNo: 'MCA-SEED-001',
         items: [{ cardTypeId: cardId, quantity: 1 }],
       },
       { userId: 'MC2627110001', fullName: 'Admin' }
