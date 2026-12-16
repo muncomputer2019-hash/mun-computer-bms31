@@ -11,7 +11,6 @@ import {
   UnifiedService,
   UnifiedSubcategory,
 } from '../shared/unifiedServicesTypes.js';
-import { computeApplicationPaymentState } from '../shared/paymentLedger.js';
 import { round2 } from './finance/accountingEngine.js';
 
 export interface UnifiedServicesFilter {
@@ -383,6 +382,20 @@ export class UnifiedServicesStore {
     const cscKpis = this.csc.getDashboardKpis({ fromDate, toDate });
 
     // Include live ERP applications + confirmed payments so all center order modules roll into KPIs cleanly
+    const paidByApp = new Map<string, number>();
+    for (const p of this.erp.payments) {
+      if (p.verificationStatus !== 'Confirmed') continue;
+      paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + Number(p.amount || 0));
+    }
+    const refundedByApp = new Map<string, number>();
+    for (const r of this.erp.refunds) {
+      if (r.status !== 'Processed') continue;
+      refundedByApp.set(
+        r.applicationNo,
+        (refundedByApp.get(r.applicationNo) ?? 0) + Number(r.refundAmount || 0)
+      );
+    }
+
     const activeErpApps = this.erp.applications.filter(
       (a) => !a.archivedAt && inRange(a.submissionDate || a.createdAt)
     );
@@ -393,19 +406,26 @@ export class UnifiedServicesStore {
     let erpMonthlySales = 0;
 
     for (const appItem of activeErpApps) {
-      const st = computeApplicationPaymentState({
-        application: appItem,
-        payments: this.erp.payments.filter((p) => p.applicationNo === appItem.applicationNo),
-        refunds: this.erp.refunds.filter((r) => r.applicationNo === appItem.applicationNo),
-        corrections: this.erp.paymentCorrections.filter((c) => c.applicationNo === appItem.applicationNo),
-      });
-      if (st.isCancelledOrRejected) continue;
-      const netBill = st.netPayable;
-      const netPaid = st.netCollected;
+      if (appItem.status === 'Cancelled') continue;
+      const gross =
+        appItem.grossBillAmount !== undefined
+          ? Number(appItem.grossBillAmount)
+          : Number(appItem.serviceSnapshot?.customerChargeSnapshot ?? 0) +
+            Number(appItem.govtFeeAmount ?? 0) +
+            Number(appItem.otherChargesAmount ?? 0);
+      const disc = Number(appItem.discountAmount ?? 0);
+      const netBill = round2(Math.max(0, gross - disc));
+      const netPaid = round2(
+        Math.max(
+          0,
+          (paidByApp.get(appItem.applicationNo) ?? 0) -
+            (refundedByApp.get(appItem.applicationNo) ?? 0)
+        )
+      );
       const appDate = String(appItem.submissionDate || appItem.createdAt || '').slice(0, 10);
       erpSales = round2(erpSales + netBill);
       erpCollection = round2(erpCollection + netPaid);
-      erpDue = round2(erpDue + st.balanceDue);
+      erpDue = round2(erpDue + Math.max(0, netBill - netPaid));
       if (appDate === todayIso) erpTodaysSales = round2(erpTodaysSales + netBill);
       if (appDate.startsWith(monthPrefix)) erpMonthlySales = round2(erpMonthlySales + netBill);
     }

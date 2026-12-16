@@ -10,11 +10,6 @@ import { buildCscReportDataset, CSC_REPORT_CATALOG_ITEMS } from './cscReportBuil
 import { ReportStore } from './reportStore.js';
 import { formatDateTime12hIST } from '../../shared/appointmentHelpers.js';
 import {
-  computeApplicationPaymentState,
-  computeCustomerBalanceSummary,
-  isPaymentVoided,
-} from '../../shared/paymentLedger.js';
-import {
   AnalyticsDashboardPayload,
   AnalyticsQueryInput,
   BuilderDataSourceKey,
@@ -455,11 +450,8 @@ export class ReportDataEngine {
   }
 
   private getScopedPayments(user: ServerUser) {
-    // Never treat Rejected or Voided payments as active collections
-    const approvedCorr = this.erp.paymentCorrections.filter((c) => c.status === 'Approved');
-    const valid = this.erp.payments.filter(
-      (p) => p.verificationStatus !== 'Rejected' && !isPaymentVoided(p, approvedCorr)
-    );
+    // Never treat Rejected payments as valid collections
+    const valid = this.erp.payments.filter((p) => p.verificationStatus !== 'Rejected');
     if (user.role === 'STAFF') {
       const myApps = new Set(this.getScopedApps(user).map((a) => a.applicationNo));
       return valid.filter((p) => myApps.has(p.applicationNo) || p.collectedBy === user.userId);
@@ -467,68 +459,53 @@ export class ReportDataEngine {
     return valid;
   }
 
-  private getAppPaymentState(app: (typeof this.erp.applications)[number]) {
-    return computeApplicationPaymentState({
-      application: app,
-      payments: this.erp.payments.filter((p) => p.applicationNo === app.applicationNo),
-      refunds: this.erp.refunds.filter((r) => r.applicationNo === app.applicationNo),
-      corrections: this.erp.paymentCorrections.filter((c) => c.applicationNo === app.applicationNo),
-    });
-  }
-
   private buildCustomerFinancialStatsMap(): Map<
     string,
     { appCount: number; totalBilled: number; totalPaid: number; totalRefunded: number; netCollected: number; due: number }
   > {
-    const appsByCustomer = new Map<string, typeof this.erp.applications>();
+    const raw = new Map<
+      string,
+      { appCount: number; totalBilled: number; totalPaid: number; totalRefunded: number }
+    >();
+    const ensure = (cid: string) => {
+      let entry = raw.get(cid);
+      if (!entry) {
+        entry = { appCount: 0, totalBilled: 0, totalPaid: 0, totalRefunded: 0 };
+        raw.set(cid, entry);
+      }
+      return entry;
+    };
     for (const a of this.erp.applications) {
-      if (a.archivedAt) continue;
-      const list = appsByCustomer.get(a.customerId);
-      if (list) list.push(a);
-      else appsByCustomer.set(a.customerId, [a]);
+      if (a.archivedAt || a.status === 'Cancelled' || a.status === 'Rejected') continue;
+      const entry = ensure(a.customerId);
+      entry.appCount += 1;
+      entry.totalBilled += a.serviceSnapshot.customerChargeSnapshot;
     }
-    const paymentsByCustomer = new Map<string, typeof this.erp.payments>();
     for (const p of this.erp.payments) {
-      const list = paymentsByCustomer.get(p.customerId);
-      if (list) list.push(p);
-      else paymentsByCustomer.set(p.customerId, [p]);
+      if (p.verificationStatus !== 'Confirmed') continue;
+      ensure(p.customerId).totalPaid += p.amount;
     }
-    const refundsByCustomer = new Map<string, typeof this.erp.refunds>();
     for (const r of this.erp.refunds) {
-      const list = refundsByCustomer.get(r.customerId);
-      if (list) list.push(r);
-      else refundsByCustomer.set(r.customerId, [r]);
+      if (r.status !== 'Processed') continue;
+      ensure(r.customerId).totalRefunded += r.refundAmount;
     }
-    const correctionsByCustomer = new Map<string, typeof this.erp.paymentCorrections>();
-    for (const c of this.erp.paymentCorrections) {
-      const list = correctionsByCustomer.get(c.customerId);
-      if (list) list.push(c);
-      else correctionsByCustomer.set(c.customerId, [c]);
-    }
-
     const out = new Map<
       string,
       { appCount: number; totalBilled: number; totalPaid: number; totalRefunded: number; netCollected: number; due: number }
     >();
-    const allCustomerIds = new Set<string>([
-      ...appsByCustomer.keys(),
-      ...paymentsByCustomer.keys(),
-      ...refundsByCustomer.keys(),
-    ]);
-    for (const cid of allCustomerIds) {
-      const summary = computeCustomerBalanceSummary({
-        applications: appsByCustomer.get(cid) ?? [],
-        payments: paymentsByCustomer.get(cid) ?? [],
-        refunds: refundsByCustomer.get(cid) ?? [],
-        corrections: correctionsByCustomer.get(cid) ?? [],
-      });
+    for (const [cid, v] of raw.entries()) {
+      const totalBilled = round2(v.totalBilled);
+      const totalPaid = round2(v.totalPaid);
+      const totalRefunded = round2(v.totalRefunded);
+      const netCollected = round2(Math.max(0, totalPaid - totalRefunded));
+      const due = round2(Math.max(0, totalBilled - netCollected));
       out.set(cid, {
-        appCount: summary.activeApplications,
-        totalBilled: summary.totalBilled,
-        totalPaid: summary.totalPaid,
-        totalRefunded: summary.totalRefunded,
-        netCollected: summary.netCollected,
-        due: summary.balanceDue,
+        appCount: v.appCount,
+        totalBilled,
+        totalPaid,
+        totalRefunded,
+        netCollected,
+        due,
       });
     }
     return out;
@@ -545,25 +522,20 @@ export class ReportDataEngine {
 
   private getCustomerFinancialStats(customerId: string) {
     const apps = this.erp.applications.filter(
-      (a) => !a.archivedAt && a.customerId === customerId
+      (a) => !a.archivedAt && a.customerId === customerId && a.status !== 'Cancelled' && a.status !== 'Rejected'
     );
-    const payments = this.erp.payments.filter((p) => p.customerId === customerId);
-    const refunds = this.erp.refunds.filter((r) => r.customerId === customerId);
-    const corrections = this.erp.paymentCorrections.filter((c) => c.customerId === customerId);
-    const summary = computeCustomerBalanceSummary({
-      applications: apps,
-      payments,
-      refunds,
-      corrections,
-    });
-    return {
-      appCount: summary.activeApplications,
-      totalBilled: summary.totalBilled,
-      totalPaid: summary.totalPaid,
-      totalRefunded: summary.totalRefunded,
-      netCollected: summary.netCollected,
-      due: summary.balanceDue,
-    };
+    const payments = this.erp.payments.filter(
+      (p) => p.customerId === customerId && p.verificationStatus === 'Confirmed'
+    );
+    const refunds = this.erp.refunds.filter(
+      (r) => r.customerId === customerId && r.status === 'Processed'
+    );
+    const totalBilled = round2(apps.reduce((s, a) => s + a.serviceSnapshot.customerChargeSnapshot, 0));
+    const totalPaid = round2(payments.reduce((s, p) => s + p.amount, 0));
+    const totalRefunded = round2(refunds.reduce((s, r) => s + r.refundAmount, 0));
+    const netCollected = round2(Math.max(0, totalPaid - totalRefunded));
+    const due = round2(Math.max(0, totalBilled - netCollected));
+    return { appCount: apps.length, totalBilled, totalPaid, totalRefunded, netCollected, due };
   }
 
   private getPostedVouchers(filters?: ReportFilterInput) {
@@ -615,21 +587,8 @@ export class ReportDataEngine {
       eliminateIntercompany: true,
     });
 
-    const approvedAdjustmentsAndRefunds = this.erp.paymentCorrections.filter(
-      (c) => c.status === 'Approved' && inDateRange(c.approvedAt ?? c.createdAt, filters)
-    );
-    const adjustmentDelta = round2(
-      approvedAdjustmentsAndRefunds
-        .filter((c) => c.correctionType === 'ADJUSTMENT')
-        .reduce((s, c) => s + (c.adjustmentDirection === 'INCREASE' ? c.amount : -c.amount), 0)
-    );
-    const correctionRefundAmt = round2(
-      approvedAdjustmentsAndRefunds
-        .filter((c) => c.correctionType === 'REFUND')
-        .reduce((s, c) => s + c.amount, 0)
-    );
-    const grossCollections = round2(Math.max(0, payments.reduce((s, p) => s + p.amount, 0) + adjustmentDelta));
-    const refundedAmt = round2(refunds.reduce((s, r) => s + r.refundAmount, 0) + correctionRefundAmt);
+    const grossCollections = round2(payments.reduce((s, p) => s + p.amount, 0));
+    const refundedAmt = round2(refunds.reduce((s, r) => s + r.refundAmount, 0));
     const totalCollections = round2(Math.max(0, grossCollections - refundedAmt));
 
     const cashCol = round2(payments.filter((p) => p.paymentMethod === 'Cash').reduce((s, p) => s + p.amount, 0));
@@ -638,9 +597,24 @@ export class ReportDataEngine {
       payments.filter((p) => p.paymentMethod !== 'Cash' && p.paymentMethod !== 'UPI').reduce((s, p) => s + p.amount, 0)
     );
 
+    const confirmedPaidByApp = new Map<string, number>();
+    for (const p of this.erp.payments) {
+      if (p.verificationStatus !== 'Confirmed') continue;
+      confirmedPaidByApp.set(p.applicationNo, (confirmedPaidByApp.get(p.applicationNo) ?? 0) + p.amount);
+    }
+    const processedRefundByApp = new Map<string, number>();
+    for (const r of this.erp.refunds) {
+      if (r.status !== 'Processed') continue;
+      processedRefundByApp.set(r.applicationNo, (processedRefundByApp.get(r.applicationNo) ?? 0) + r.refundAmount);
+    }
     let outstandingCustomerDues = 0;
     for (const app of apps) {
-      outstandingCustomerDues = round2(outstandingCustomerDues + this.getAppPaymentState(app).balanceDue);
+      if (app.status === 'Cancelled' || app.status === 'Rejected') continue;
+      const appPaid = confirmedPaidByApp.get(app.applicationNo) ?? 0;
+      const appRef = processedRefundByApp.get(app.applicationNo) ?? 0;
+      outstandingCustomerDues = round2(
+        outstandingCustomerDues + Math.max(0, app.serviceSnapshot.customerChargeSnapshot - Math.max(0, appPaid - appRef))
+      );
     }
 
     // Staff Performance
@@ -990,21 +964,18 @@ export class ReportDataEngine {
           { key: 'serviceCharge', label: 'Fee (₹)', type: 'currency', align: 'right' },
           { key: 'submittedDate', label: 'Submitted (IST)', type: 'date' },
         ],
-        rows: list.map((a) => {
-          const st = this.getAppPaymentState(a);
-          return {
-            customerId: a.customerId,
-            customerName: a.customerSnapshot.fullName,
-            applicationNo: a.applicationNo,
-            serviceName: a.serviceSnapshot.name,
-            status: a.status,
-            serviceCharge: st.netPayable,
-            submittedDate: formatDateISTServer(a.submissionDate ?? a.createdAt),
-          };
-        }),
+        rows: list.map((a) => ({
+          customerId: a.customerId,
+          customerName: a.customerSnapshot.fullName,
+          applicationNo: a.applicationNo,
+          serviceName: a.serviceSnapshot.name,
+          status: a.status,
+          serviceCharge: a.serviceSnapshot.customerChargeSnapshot,
+          submittedDate: formatDateISTServer(a.submissionDate ?? a.createdAt),
+        })),
         totals: {
           applicationCount: list.length,
-          totalCharges: round2(list.reduce((s, a) => s + this.getAppPaymentState(a).netPayable, 0)),
+          totalCharges: round2(list.reduce((s, a) => s + a.serviceSnapshot.customerChargeSnapshot, 0)),
         },
       };
     }
@@ -1166,15 +1137,29 @@ export class ReportDataEngine {
         return true;
       });
 
+      const paidByApp = new Map<string, number>();
+      for (const p of this.erp.payments) {
+        if (p.verificationStatus !== 'Confirmed') continue;
+        paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
+      }
+      const refundedByApp = new Map<string, number>();
+      for (const r of this.erp.refunds) {
+        if (r.status !== 'Processed') continue;
+        refundedByApp.set(r.applicationNo, (refundedByApp.get(r.applicationNo) ?? 0) + r.refundAmount);
+      }
+
       let sumFee = 0;
       let sumCol = 0;
       let sumDue = 0;
       const rows = filtered.map((a) => {
-        const st = this.getAppPaymentState(a);
-        const activeBill = st.isCancelledOrRejected ? 0 : st.netPayable;
+        const paid = paidByApp.get(a.applicationNo) ?? 0;
+        const ref = refundedByApp.get(a.applicationNo) ?? 0;
+        const netCol = round2(Math.max(0, paid - ref));
+        const activeBill = a.status === 'Cancelled' || a.status === 'Rejected' ? 0 : a.serviceSnapshot.customerChargeSnapshot;
+        const due = round2(Math.max(0, activeBill - netCol));
         sumFee += activeBill;
-        sumCol += st.netCollected;
-        sumDue += st.balanceDue;
+        sumCol += netCol;
+        sumDue += due;
         return {
           applicationNo: a.applicationNo,
           customerName: a.customerSnapshot.fullName,
@@ -1182,8 +1167,8 @@ export class ReportDataEngine {
           assignedStaffId: a.assignedStaffId || 'Unassigned',
           status: a.status,
           serviceCharge: activeBill,
-          netCollected: st.netCollected,
-          balanceDue: st.balanceDue,
+          netCollected: netCol,
+          balanceDue: due,
           createdDate: formatDateISTServer(a.submissionDate ?? a.createdAt),
         };
       });
@@ -1207,10 +1192,14 @@ export class ReportDataEngine {
     }
 
     if (reportKey === 'SVC_REVENUE_REPORT') {
+      const paidByApp = new Map<string, number>();
+      for (const p of this.erp.payments) {
+        if (p.verificationStatus !== 'Confirmed') continue;
+        paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
+      }
       const map = new Map<string, { serviceId: string; serviceName: string; count: number; revenue: number; cost: number; profit: number }>();
       for (const a of apps) {
         if (!inDateRange(a.createdAt, filters) || a.status === 'Cancelled' || a.status === 'Rejected') continue;
-        const st = this.getAppPaymentState(a);
         const cur = map.get(a.serviceId) ?? {
           serviceId: a.serviceId,
           serviceName: a.serviceSnapshot.name,
@@ -1219,8 +1208,9 @@ export class ReportDataEngine {
           cost: 0,
           profit: 0,
         };
+        const paid = paidByApp.get(a.applicationNo) ?? 0;
         cur.count += 1;
-        cur.revenue = round2(cur.revenue + st.netCollected);
+        cur.revenue = round2(cur.revenue + paid);
         cur.cost = round2(cur.cost + a.serviceSnapshot.serviceCostSnapshot);
         cur.profit = round2(cur.revenue - cur.cost);
         map.set(a.serviceId, cur);
@@ -1373,10 +1363,14 @@ export class ReportDataEngine {
     }
 
     if (reportKey === 'APP_CUSTOMER_WISE') {
+      const paidByApp = new Map<string, number>();
+      for (const p of this.erp.payments) {
+        if (p.verificationStatus !== 'Confirmed') continue;
+        paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
+      }
       const map = new Map<string, { customerId: string; customerName: string; totalApps: number; completed: number; active: number; totalFee: number; totalPaid: number }>();
       for (const a of apps) {
         if (!inDateRange(a.createdAt, filters)) continue;
-        const st = this.getAppPaymentState(a);
         const cur = map.get(a.customerId) ?? {
           customerId: a.customerId,
           customerName: a.customerSnapshot.fullName,
@@ -1389,10 +1383,10 @@ export class ReportDataEngine {
         cur.totalApps += 1;
         if (a.status === 'Completed') cur.completed += 1;
         else if (!['Cancelled', 'Rejected'].includes(a.status)) cur.active += 1;
-        if (!st.isCancelledOrRejected) {
-          cur.totalFee = round2(cur.totalFee + st.netPayable);
+        if (a.status !== 'Cancelled' && a.status !== 'Rejected') {
+          cur.totalFee = round2(cur.totalFee + a.serviceSnapshot.customerChargeSnapshot);
         }
-        cur.totalPaid = round2(cur.totalPaid + st.netCollected);
+        cur.totalPaid = round2(cur.totalPaid + (paidByApp.get(a.applicationNo) ?? 0));
         map.set(a.customerId, cur);
       }
       const rows = Array.from(map.values());
@@ -1791,18 +1785,24 @@ export class ReportDataEngine {
     }
 
     if (reportKey === 'FIN_OUTSTANDING_DUE') {
+      const paidByApp = new Map<string, number>();
+      for (const p of this.erp.payments) {
+        if (p.verificationStatus !== 'Confirmed') continue;
+        paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
+      }
       const rows = apps
         .filter((a) => a.status !== 'Cancelled' && a.status !== 'Rejected')
         .map((a) => {
-          const st = this.getAppPaymentState(a);
+          const paid = paidByApp.get(a.applicationNo) ?? 0;
+          const due = round2(Math.max(0, a.serviceSnapshot.customerChargeSnapshot - paid));
           return {
             applicationNo: a.applicationNo,
             customerId: a.customerId,
             customerName: a.customerSnapshot.fullName,
             serviceName: a.serviceSnapshot.name,
-            totalFee: st.netPayable,
-            confirmedPaid: st.netCollected,
-            dueAmount: st.balanceDue,
+            totalFee: a.serviceSnapshot.customerChargeSnapshot,
+            confirmedPaid: round2(paid),
+            dueAmount: due,
             status: a.status,
           };
         })
@@ -1878,14 +1878,8 @@ export class ReportDataEngine {
           eliminateIntercompany: true,
         });
         const fyApps = this.erp.applications.filter((a) => !a.archivedAt && a.financialYear === fyCodeShort);
-        const approvedCorr = this.erp.paymentCorrections.filter((c) => c.status === 'Approved');
         const fyCollections = this.erp.payments
-          .filter(
-            (p) =>
-              p.verificationStatus === 'Confirmed' &&
-              !isPaymentVoided(p, approvedCorr) &&
-              getFyFromIsoDate(p.recordedAt) === fyCodeShort
-          )
+          .filter((p) => p.verificationStatus === 'Confirmed' && getFyFromIsoDate(p.recordedAt) === fyCodeShort)
           .reduce((s, p) => s + p.amount, 0);
         return {
           fyCode: fyRow.fyCode,
@@ -2270,10 +2264,14 @@ export class ReportDataEngine {
       pct: round2((count / totalAppsCount) * 100),
     }));
 
+    // Service-wise revenue & Top 10 Services
+    const paidByAppMap = new Map<string, number>();
+    for (const p of payments) {
+      paidByAppMap.set(p.applicationNo, (paidByAppMap.get(p.applicationNo) ?? 0) + p.amount);
+    }
     const svcAgg = new Map<string, { serviceId: string; serviceName: string; revenue: number; profit: number; count: number }>();
     for (const a of apps) {
       if (a.status === 'Cancelled' || a.status === 'Rejected') continue;
-      const st = this.getAppPaymentState(a);
       const s = svcAgg.get(a.serviceId) ?? {
         serviceId: a.serviceId,
         serviceName: a.serviceSnapshot.name,
@@ -2281,9 +2279,10 @@ export class ReportDataEngine {
         profit: 0,
         count: 0,
       };
+      const paid = paidByAppMap.get(a.applicationNo) ?? 0;
       s.count += 1;
-      s.revenue = round2(s.revenue + st.netCollected);
-      s.profit = round2(s.profit + Math.max(0, st.netCollected - st.serviceCost));
+      s.revenue = round2(s.revenue + paid);
+      s.profit = round2(s.profit + Math.max(0, paid - a.serviceSnapshot.serviceCostSnapshot));
       svcAgg.set(a.serviceId, s);
     }
     const serviceWiseRevenue = Array.from(svcAgg.values()).sort((a, b) => b.revenue - a.revenue);
@@ -2449,9 +2448,14 @@ export class ReportDataEngine {
         };
       });
     } else if (reqBody.dataSource === 'APPLICATIONS') {
+      const paidByApp = new Map<string, number>();
+      for (const p of this.erp.payments) {
+        if (p.verificationStatus !== 'Confirmed') continue;
+        paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
+      }
       rawRows = this.getScopedApps(user).map((a) => {
-        const st = this.getAppPaymentState(a);
-        const charge = st.isCancelledOrRejected ? 0 : st.netPayable;
+        const paid = paidByApp.get(a.applicationNo) ?? 0;
+        const charge = a.status === 'Cancelled' || a.status === 'Rejected' ? 0 : a.serviceSnapshot.customerChargeSnapshot;
         return {
           applicationNo: a.applicationNo,
           financialYear: a.financialYear,
@@ -2462,9 +2466,9 @@ export class ReportDataEngine {
           counterCode: a.assignedCounterCode ?? 'CTR-01',
           status: a.status,
           serviceCharge: charge,
-          serviceCost: isStaff ? 0 : st.serviceCost,
-          netCollected: st.netCollected,
-          balanceDue: st.balanceDue,
+          serviceCost: isStaff ? 0 : a.serviceSnapshot.serviceCostSnapshot,
+          netCollected: round2(paid),
+          balanceDue: round2(Math.max(0, charge - paid)),
           createdAt: normalizeToIsoDate(a.createdAt),
         };
       });

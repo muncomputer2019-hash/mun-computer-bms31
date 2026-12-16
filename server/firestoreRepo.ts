@@ -4070,8 +4070,7 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
               customerId: p.customerId,
               amount: p.amount,
               method: p.paymentMethod,
-              status: p.isVoided ? 'Voided' : p.verificationStatus,
-              isVoided: Boolean(p.isVoided),
+              status: p.verificationStatus,
               date: p.recordedAt,
               createdBy: p.collectedBy,
             },
@@ -4112,9 +4111,13 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
           followUps: erp.followUps,
           notes: erp.notes,
           cancellationRequests: erp.cancellationRequests,
-          paymentCorrections: erp.paymentCorrections,
           activities: erp.activities,
           exportLogs: erp.exportLogs,
+          paymentCorrections: erp.paymentCorrections,
+          customerPromises: erp.customerPromises,
+          recoveryFollowUps: erp.recoveryFollowUps,
+          reminderEvents: erp.reminderEvents,
+          paymentAuditLogs: erp.paymentAuditLogs,
           deletedCategoryCodes: Array.from(erp.deletedCategoryCodes),
           deletedSubcategoryCodes: Array.from(erp.deletedSubcategoryCodes),
           deletedServiceNames: Array.from(erp.deletedServiceNames),
@@ -4122,14 +4125,6 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
         },
         anchor: stores,
       });
-      for (const corr of erp.paymentCorrections) {
-        if (!corr || !corr.correctionId) continue;
-        ops.push({
-          collection: 'masterSettings',
-          id: `paymentCorrection:${corr.correctionId}`,
-          data: { ...(corr as unknown as Record<string, unknown>) },
-        });
-      }
       ops.push({
         collection: 'sequences',
         id: 'erpSequences',
@@ -5758,40 +5753,23 @@ export async function hydrateAllStoresFromFirestore(
     ...(Array.isArray(erpAux.cancellationRequests)
       ? { cancellationRequests: erpAux.cancellationRequests as never }
       : {}),
-    ...(() => {
-      const mergedCorrections = new Map<string, Record<string, unknown>>();
-      const auxList = Array.isArray(erpAux.paymentCorrections) ? erpAux.paymentCorrections : [];
-      for (const item of auxList) {
-        if (item && typeof item === 'object' && typeof (item as { correctionId?: unknown }).correctionId === 'string') {
-          mergedCorrections.set((item as { correctionId: string }).correctionId, item as Record<string, unknown>);
-        }
-      }
-      for (const d of masterSettingsDocs) {
-        if (!d.id.startsWith('paymentCorrection:')) continue;
-        const cid = typeof d.data?.correctionId === 'string'
-          ? d.data.correctionId
-          : d.id.replace(/^paymentCorrection:/, '');
-        if (!cid) continue;
-        const prev = mergedCorrections.get(cid);
-        if (!prev) {
-          mergedCorrections.set(cid, d.data);
-          continue;
-        }
-        const prevRev = Number(prev._rev ?? 0);
-        const nextRev = Number(d.data?._rev ?? 0);
-        const prevUpd = String(prev.updatedAt ?? '');
-        const nextUpd = String(d.data?.updatedAt ?? '');
-        if (nextRev > prevRev || (nextRev === prevRev && nextUpd >= prevUpd)) {
-          mergedCorrections.set(cid, d.data);
-        }
-      }
-      const list = Array.from(mergedCorrections.values()).sort((a, b) =>
-        String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? ''))
-      );
-      return list.length > 0 ? { paymentCorrections: list as never } : {};
-    })(),
     ...(Array.isArray(erpAux.activities) ? { activities: erpAux.activities as never } : {}),
     ...(Array.isArray(erpAux.exportLogs) ? { exportLogs: erpAux.exportLogs as never } : {}),
+    ...(Array.isArray(erpAux.paymentCorrections)
+      ? { paymentCorrections: erpAux.paymentCorrections as never }
+      : {}),
+    ...(Array.isArray(erpAux.customerPromises)
+      ? { customerPromises: erpAux.customerPromises as never }
+      : {}),
+    ...(Array.isArray(erpAux.recoveryFollowUps)
+      ? { recoveryFollowUps: erpAux.recoveryFollowUps as never }
+      : {}),
+    ...(Array.isArray(erpAux.reminderEvents)
+      ? { reminderEvents: erpAux.reminderEvents as never }
+      : {}),
+    ...(Array.isArray(erpAux.paymentAuditLogs)
+      ? { paymentAuditLogs: erpAux.paymentAuditLogs as never }
+      : {}),
     ...(Array.isArray(erpAux.deletedCategoryCodes)
       ? { deletedCategoryCodes: erpAux.deletedCategoryCodes as never }
       : {}),
@@ -6671,7 +6649,8 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
     clean === '/api/erp/refunds' ||
     clean.startsWith('/api/erp/refunds/') ||
     clean === '/api/erp/expenses' ||
-    clean.startsWith('/api/erp/expenses/')
+    clean.startsWith('/api/erp/expenses/') ||
+    clean.startsWith('/api/erp/recovery/')
   ) {
     return ['finance', 'erp', 'phase08'];
   }

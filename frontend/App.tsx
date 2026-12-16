@@ -15,7 +15,6 @@ import {
   TransactionRecord,
   UserProfile,
 } from './modules/types';
-import { computeApplicationPaymentState } from '../shared/paymentLedger';
 import { SIDEBAR_NAV_ITEMS } from './modules/navigation';
 import {
   cacheUiPrefs,
@@ -1382,14 +1381,8 @@ export function MunComputerApp() {
     const todayPrefix = new Date().toISOString().slice(0, 10);
     let totalCollection = 0;
     let todayCollection = 0;
-    const paymentsByApp = new Map<string, typeof fsRawPayments>();
     for (const p of fsRawPayments) {
-      if (p.applicationNo) {
-        const list = paymentsByApp.get(p.applicationNo);
-        if (list) list.push(p);
-        else paymentsByApp.set(p.applicationNo, [p]);
-      }
-      if (p.verificationStatus !== 'Confirmed' || p.isVoided) continue;
+      if (p.verificationStatus !== 'Confirmed') continue;
       const amt = Number(p.amount || 0);
       totalCollection += amt;
       if (String(p.recordedAt || '').startsWith(todayPrefix)) {
@@ -1406,7 +1399,6 @@ export function MunComputerApp() {
     let completedApplications = 0;
     let rejectedOrCancelled = 0;
     let unassignedApplications = 0;
-    let totalOutstanding = 0;
     for (const a of fsRawApps) {
       breakdown[a.status] = (breakdown[a.status] || 0) + 1;
       if (a.status === 'Completed') {
@@ -1422,26 +1414,7 @@ export function MunComputerApp() {
       if (!a.assignedStaffId) {
         unassignedApplications += 1;
       }
-      const appPays = paymentsByApp.get(a.applicationNo) ?? a.payments ?? [];
-      const appRefs = a.refunds ?? [];
-      const appCorrs = a.paymentCorrections ?? [];
-      const hasEmbeddedFinancialSummary =
-        typeof a.financialSummary?.balanceDue === 'number' &&
-        appPays.length === (a.payments?.length ?? 0) &&
-        appCorrs.length === 0;
-      const computedDue = hasEmbeddedFinancialSummary
-        ? a.status === 'Cancelled' || a.status === 'Rejected'
-          ? 0
-          : Math.max(0, Number(a.financialSummary.balanceDue || 0))
-        : computeApplicationPaymentState({
-            application: a,
-            payments: appPays,
-            refunds: appRefs,
-            corrections: appCorrs,
-          }).balanceDue;
-      totalOutstanding += computedDue;
     }
-    totalOutstanding = Math.round((totalOutstanding + Number.EPSILON) * 100) / 100;
     const recentApplications = fsRawApps.slice(0, 10);
     const recentPayments = fsRawPayments.slice(0, 10);
     setErpSummary((prev) => {
@@ -1451,10 +1424,6 @@ export function MunComputerApp() {
       const nextTotalApps = fsSyncLoadedRef.current.apps
         ? fsRawApps.length
         : Math.max(fsRawApps.length, prev?.kpis.totalApplications ?? 0);
-      const nextTotalOutstanding =
-        fsSyncLoadedRef.current.apps && fsRawApps.length > 0
-          ? totalOutstanding
-          : prev?.kpis.totalOutstanding ?? totalOutstanding;
       const nextNetCash = totalCollection - totalExpenses;
       if (
         prev &&
@@ -1466,7 +1435,6 @@ export function MunComputerApp() {
         prev.kpis.rejectedOrCancelled === rejectedOrCancelled &&
         prev.kpis.todayCollection === todayCollection &&
         prev.kpis.totalCollection === totalCollection &&
-        prev.kpis.totalOutstanding === nextTotalOutstanding &&
         prev.kpis.totalExpenses === totalExpenses &&
         prev.kpis.netCashBalance === nextNetCash &&
         prev.recentApplications.length === recentApplications.length &&
@@ -1486,7 +1454,6 @@ export function MunComputerApp() {
           rejectedOrCancelled,
           todayCollection,
           totalCollection,
-          totalOutstanding: nextTotalOutstanding,
           totalExpenses,
           netCashBalance: nextNetCash,
         },

@@ -4,6 +4,13 @@ import {
   isSafeCustomerPhotoUrl,
   isSafeStorageRelativePath,
 } from '../shared/photoPolicy.js';
+import type {
+  CustomerPromiseRecord,
+  PaymentAuditLogRecord,
+  PaymentCorrectionRecord,
+  PaymentFollowUpRecord,
+  ReminderEventRecord,
+} from '../shared/paymentRecovery.js';
 import {
   ApplicationAssignmentEvent,
   ApplicationDeliveryRecord,
@@ -29,7 +36,6 @@ import {
   ErpPaymentRecord,
   ErpRefundRecord,
   ErpService,
-  PaymentCorrectionRecord,
   ReassignmentRequest,
   ReferenceFieldDefinition,
   RoleName,
@@ -227,7 +233,6 @@ export interface ErpSnapshot {
   deliveries: ApplicationDeliveryRecord[];
   cancellationRequests: CancellationRequestRecord[];
   payments: ErpPaymentRecord[];
-  paymentCorrections?: PaymentCorrectionRecord[];
   refunds: ErpRefundRecord[];
   expenses: ErpExpenseRecord[];
   incomeVouchers?: ErpIncomeRecord[];
@@ -253,6 +258,11 @@ export interface ErpSnapshot {
   rewardLedger?: RewardLedgerEntry[];
   referralEarnings?: ReferralEarningRecord[];
   campaignAuditLogs?: CampaignRateAuditRecord[];
+  paymentCorrections?: PaymentCorrectionRecord[];
+  customerPromises?: CustomerPromiseRecord[];
+  recoveryFollowUps?: PaymentFollowUpRecord[];
+  reminderEvents?: ReminderEventRecord[];
+  paymentAuditLogs?: PaymentAuditLogRecord[];
 }
 
 export function createDefaultRewardCampaignSettings(actor = 'MC2627110001'): RewardCampaignSettings {
@@ -301,7 +311,6 @@ export class ErpStore {
   public deliveries: ApplicationDeliveryRecord[] = [];
   public cancellationRequests: CancellationRequestRecord[] = [];
   public payments: ErpPaymentRecord[] = [];
-  public paymentCorrections: PaymentCorrectionRecord[] = [];
   public refunds: ErpRefundRecord[] = [];
   public expenses: ErpExpenseRecord[] = [];
   public incomeVouchers: ErpIncomeRecord[] = [];
@@ -309,6 +318,11 @@ export class ErpStore {
   public notifications: ErpNotificationDispatch[] = [];
   public activities: ErpActivityEntry[] = [];
   public exportLogs: ErpExportLog[] = [];
+  public paymentCorrections: PaymentCorrectionRecord[] = [];
+  public customerPromises: CustomerPromiseRecord[] = [];
+  public recoveryFollowUps: PaymentFollowUpRecord[] = [];
+  public reminderEvents: ReminderEventRecord[] = [];
+  public paymentAuditLogs: PaymentAuditLogRecord[] = [];
   public appointments: AppointmentRecord[] = [];
   public appointmentSettings: AppointmentSettings = {
     publicBookingEnabled: true,
@@ -371,7 +385,6 @@ export class ErpStore {
     delivery: 1,
     cancelReq: 1,
     payment: 1,
-    paymentCorrection: 1,
     refund: 1,
     expense: 1,
     income: 1,
@@ -798,7 +811,6 @@ export class ErpStore {
       deliveries: this.deliveries,
       cancellationRequests: this.cancellationRequests,
       payments: this.payments,
-      paymentCorrections: this.paymentCorrections,
       refunds: this.refunds,
       expenses: this.expenses,
       incomeVouchers: this.incomeVouchers,
@@ -824,6 +836,11 @@ export class ErpStore {
       rewardLedger: this.rewardLedger,
       referralEarnings: this.referralEarnings,
       campaignAuditLogs: this.campaignAuditLogs,
+      paymentCorrections: this.paymentCorrections,
+      customerPromises: this.customerPromises,
+      recoveryFollowUps: this.recoveryFollowUps,
+      reminderEvents: this.reminderEvents,
+      paymentAuditLogs: this.paymentAuditLogs,
     };
   }
 
@@ -972,9 +989,6 @@ export class ErpStore {
       this.cancellationRequests = snapshot.cancellationRequests;
     }
     if (Array.isArray(snapshot.payments)) this.payments = snapshot.payments;
-    if (Array.isArray(snapshot.paymentCorrections)) {
-      this.paymentCorrections = snapshot.paymentCorrections;
-    }
     if (Array.isArray(snapshot.refunds)) this.refunds = snapshot.refunds;
     if (Array.isArray(snapshot.expenses)) this.expenses = snapshot.expenses;
     if (Array.isArray(snapshot.incomeVouchers)) this.incomeVouchers = snapshot.incomeVouchers;
@@ -982,6 +996,21 @@ export class ErpStore {
     if (Array.isArray(snapshot.notifications)) this.notifications = snapshot.notifications;
     if (Array.isArray(snapshot.activities)) this.activities = snapshot.activities;
     if (Array.isArray(snapshot.exportLogs)) this.exportLogs = snapshot.exportLogs;
+    if (Array.isArray(snapshot.paymentCorrections)) {
+      this.paymentCorrections = snapshot.paymentCorrections;
+    }
+    if (Array.isArray(snapshot.customerPromises)) {
+      this.customerPromises = snapshot.customerPromises;
+    }
+    if (Array.isArray(snapshot.recoveryFollowUps)) {
+      this.recoveryFollowUps = snapshot.recoveryFollowUps;
+    }
+    if (Array.isArray(snapshot.reminderEvents)) {
+      this.reminderEvents = snapshot.reminderEvents;
+    }
+    if (Array.isArray(snapshot.paymentAuditLogs)) {
+      this.paymentAuditLogs = snapshot.paymentAuditLogs;
+    }
 
     if (snapshot.nextIds && typeof snapshot.nextIds === 'object') {
       for (const [k, v] of Object.entries(snapshot.nextIds)) {
@@ -1141,10 +1170,6 @@ export class ErpStore {
     for (const ref of this.refunds) {
       const mRef = parsePrefixSeq(ref.refundId, 'MCRF');
       if (mRef) this.phase03Store.docSequence.seed('REFUND', 'MCRF', mRef.fy, mRef.seq);
-    }
-    for (const corr of this.paymentCorrections) {
-      const mCorr = parsePrefixSeq(corr.correctionId, 'MCPC');
-      if (mCorr) this.phase03Store.docSequence.seed('PAYMENT_CORRECTION', 'MCPC', mCorr.fy, mCorr.seq);
     }
     const aptPrefix = this.phase03Store.globalConfig.prefixes.APPOINTMENT || 'MAP';
     for (const apt of this.appointments) {

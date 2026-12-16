@@ -17,7 +17,6 @@ import {
   UnitType,
 } from '../shared/cscTypes.js';
 import { normalizeServiceName } from '../shared/serviceDedupe.js';
-import { computeApplicationPaymentState } from '../shared/paymentLedger.js';
 import { round2 } from './finance/accountingEngine.js';
 
 export interface UnifiedCategoryDto {
@@ -861,19 +860,33 @@ export function getUnifiedCatalogStats(bundle: CatalogStoreBundle): UnifiedCatal
 }
 
 function computeErpAppFinance(erpStore: ErpStore, app: ErpApplication) {
-  const st = computeApplicationPaymentState({
-    application: app,
-    payments: erpStore.payments.filter((p) => p.applicationNo === app.applicationNo),
-    refunds: erpStore.refunds.filter((r) => r.applicationNo === app.applicationNo),
-    corrections: erpStore.paymentCorrections.filter((c) => c.applicationNo === app.applicationNo),
-  });
-  return {
-    netPayable: st.netPayable,
-    totalPaid: st.totalPaid,
-    totalRefunded: st.totalRefunded,
-    netCollected: st.netCollected,
-    balanceDue: st.balanceDue,
-  };
+  const subtotal = round2(
+    Number(app.subtotalAmount ?? app.serviceSnapshot?.customerChargeSnapshot ?? 0)
+  );
+  const serviceCharge = round2(Number(app.serviceSnapshot?.customerChargeSnapshot ?? subtotal));
+  const govtFee = round2(Math.max(0, Number(app.govtFeeAmount ?? 0) || 0));
+  const otherCharges = round2(Math.max(0, Number(app.otherChargesAmount ?? 0) || 0));
+  const gross = round2(app.grossBillAmount ?? Math.max(subtotal, serviceCharge + govtFee + otherCharges));
+  const discount = round2(Math.min(gross, Math.max(0, Number(app.discountAmount ?? 0) || 0)));
+  const netPayable = round2(Math.max(0, gross - discount));
+
+  let paidSum = 0;
+  for (const p of erpStore.payments) {
+    if (p.applicationNo === app.applicationNo && p.verificationStatus === 'Confirmed') {
+      paidSum += Number(p.amount || 0);
+    }
+  }
+  let refundSum = 0;
+  for (const r of erpStore.refunds) {
+    if (r.applicationNo === app.applicationNo && r.status === 'Processed') {
+      refundSum += Number(r.refundAmount || 0);
+    }
+  }
+  const totalPaid = round2(paidSum);
+  const totalRefunded = round2(refundSum);
+  const netCollected = round2(Math.max(0, totalPaid - totalRefunded));
+  const balanceDue = round2(Math.max(0, netPayable - totalPaid));
+  return { netPayable, totalPaid, totalRefunded, netCollected, balanceDue };
 }
 
 export function getUnifiedDashboardOrderStats(

@@ -8,7 +8,6 @@ import {
   ErpPaymentItem,
   ErpRefundItem,
   ErpServiceItem,
-  PaymentCorrectionItem,
   ReferenceFieldDefItem,
   ServiceCategoryItem,
   ServiceSubcategoryItem,
@@ -79,20 +78,14 @@ export const erpApi = {
       documents: ErpApplicationItem['documents'];
       payments: ErpPaymentItem[];
       refunds: ErpRefundItem[];
-      paymentCorrections?: PaymentCorrectionItem[];
       deliveries: NonNullable<ErpApplicationItem['delivery']>[];
       followUps: ErpApplicationItem['followUps'];
       notifications: ErpNotificationDispatchItem[];
       summary?: {
         totalVisits: number;
         totalApplications: number;
-        activeApplications?: number;
-        applicationsWithDue?: number;
         totalBilled: number;
         totalPaid: number;
-        totalVoided?: number;
-        totalRefunded?: number;
-        netCollected?: number;
         balanceDue: number;
       };
     }>(`/api/erp/customers/${encodeURIComponent(customerId)}`),
@@ -651,51 +644,8 @@ export const erpApi = {
     securityRequest<{
       payments: ErpPaymentItem[];
       refunds: ErpRefundItem[];
-      corrections?: PaymentCorrectionItem[];
       expenses: ErpExpenseItem[];
     }>('/api/erp/payments'),
-
-  listPaymentCorrections: (params?: { applicationNo?: string; status?: string }) => {
-    const qs = new URLSearchParams();
-    if (params?.applicationNo) qs.set('applicationNo', params.applicationNo);
-    if (params?.status) qs.set('status', params.status);
-    const qStr = qs.toString();
-    return securityRequest<PaymentCorrectionItem[]>(
-      `/api/erp/payments/corrections${qStr ? `?${qStr}` : ''}`
-    );
-  },
-
-  createPaymentCorrection: (payload: {
-    linkedTransactionId: string;
-    correctionType: 'VOID' | 'REFUND' | 'ADJUSTMENT';
-    adjustmentDirection?: 'DECREASE' | 'INCREASE';
-    amount?: number;
-    refundMethod?: 'Cash' | 'UPI' | 'Bank Transfer' | 'Original Mode';
-    reason: string;
-    clientTxnRef?: string;
-  }) =>
-    securityRequest<{
-      correction: PaymentCorrectionItem;
-      payment: ErpPaymentItem;
-      application: ErpApplicationItem | null;
-    }>('/api/erp/payments/corrections', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  reviewPaymentCorrection: (
-    correctionId: string,
-    decision: 'Approved' | 'Rejected',
-    reason?: string
-  ) =>
-    securityRequest<{
-      correction: PaymentCorrectionItem;
-      payment: ErpPaymentItem;
-      application: ErpApplicationItem | null;
-    }>(`/api/erp/payments/corrections/${encodeURIComponent(correctionId)}/review`, {
-      method: 'POST',
-      body: JSON.stringify({ decision, reason }),
-    }),
 
   recordPayment: (payload: Record<string, unknown>) =>
     securityRequest<ErpPaymentItem>('/api/erp/payments', {

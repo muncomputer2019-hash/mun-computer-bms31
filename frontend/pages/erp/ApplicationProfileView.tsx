@@ -23,10 +23,6 @@ import {
   ReferenceFieldDefItem,
   UserProfile,
 } from '../../modules/types';
-import {
-  computeApplicationPaymentState,
-  formatPaymentStatusLabel,
-} from '../../../shared/paymentLedger';
 import { erpApi, readFileAsBase64 } from '../../services/erpApi';
 import {
   deleteApplicationFromFirestore,
@@ -49,7 +45,6 @@ import { PrintDocumentFooter, PrintDocumentHeader, ShopLogoContainer } from '../
 import { PaymentQrBox } from '../../components/PaymentQrBox';
 import { Button } from '../../components/Button';
 import { Modal } from '../../components/Modal';
-import { StatusText } from '../../components/StatusText';
 import { AmPmTimePicker } from '../../components/annapurna/AmPmTimePicker';
 import { formatCurrency } from '../../services/apiClient';
 import { formatAmountInWordsINR, formatDateIST, formatIndianMobile, formatTimeIST } from '../../services/formatters';
@@ -204,15 +199,9 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
           ''
       );
       setReceivedBy(loadedApp.customerSnapshot?.fullName || '');
-      const reversiblePayments = (loadedApp.payments || []).filter(
-        (p) => p.verificationStatus === 'Confirmed' && !p.isVoided
-      );
-      if (reversiblePayments.length > 0) {
-        setRefundTxnId(reversiblePayments[0].transactionId);
-        setRefundAmount(reversiblePayments[0].amount);
-      } else {
-        setRefundTxnId('');
-        setRefundAmount(0);
+      if (loadedApp.payments.length > 0) {
+        setRefundTxnId(loadedApp.payments[0].transactionId);
+        setRefundAmount(loadedApp.payments[0].amount);
       }
       if (loadedRefs.length > 0) {
         setRefKey((prev) => prev || loadedRefs[0].fieldKey);
@@ -493,12 +482,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
         netPayable: 0,
         totalFee: 0,
         paidAmount: 0,
-        totalVoided: 0,
-        totalRefunded: 0,
         balanceDue: 0,
         pendingVerificationAmount: 0,
-        paymentStatusDisplay: 'Due' as ReturnType<typeof formatPaymentStatusLabel>,
-        isCancelledOrRejected: false,
         amountInWords: formatAmountInWordsINR(0),
       };
     }
@@ -509,14 +494,31 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
       if (s.serviceCode) svcById.set(s.serviceCode, s);
     }
 
-    const ledgerState = computeApplicationPaymentState({
-      application: app,
-      payments: app.payments || [],
-      refunds: app.refunds || [],
-      corrections: app.paymentCorrections || [],
-    });
-    const paidAmount = ledgerState.netCollected;
-    const pendingVerificationAmount = ledgerState.pendingVerificationAmount;
+    const refundedTotal = round2(
+      (app.refunds || [])
+        .filter((r) => r.status === 'Processed')
+        .reduce((acc, r) => acc + Number(r.refundAmount || 0), 0)
+    );
+    const nonRejectedPayments = (app.payments || []).filter(
+      (p) => p.verificationStatus !== 'Rejected'
+    );
+    const recordedPaymentsSum = round2(
+      nonRejectedPayments.reduce((acc, p) => acc + Number(p.amount || 0), 0)
+    );
+    const pendingVerificationAmount = round2(
+      nonRejectedPayments
+        .filter((p) => p.verificationStatus === 'Pending Verification')
+        .reduce((acc, p) => acc + Number(p.amount || 0), 0)
+    );
+    const savedNetCollected = round2(
+      Math.max(
+        Number(app.financialSummary?.netCollected || 0),
+        Number(app.financialSummary?.totalPaid || 0) - refundedTotal
+      )
+    );
+    const paidAmount = round2(
+      Math.max(0, savedNetCollected, Math.max(0, recordedPaymentsSum - refundedTotal))
+    );
 
     const rawItems: ApplicationServiceLineItem[] =
       Array.isArray(app.serviceSnapshot?.serviceItems) && app.serviceSnapshot.serviceItems.length > 0
@@ -601,9 +603,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
       flatDiscountAmount: app.discountAmount ?? app.financialSummary?.discountAmount,
     });
     const netPayable = billing.netPayable;
-    const balanceDue = ledgerState.isCancelledOrRejected
-      ? 0
-      : round2(Math.max(0, netPayable - paidAmount));
+    const balanceDue = round2(Math.max(0, netPayable - paidAmount));
     const wordsBase = netPayable > 0 ? netPayable : paidAmount;
 
     return {
@@ -616,12 +616,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
       netPayable,
       totalFee: netPayable,
       paidAmount,
-      totalVoided: ledgerState.totalVoided,
-      totalRefunded: ledgerState.totalRefunded,
       balanceDue,
       pendingVerificationAmount,
-      paymentStatusDisplay: formatPaymentStatusLabel(ledgerState.paymentStatus),
-      isCancelledOrRejected: ledgerState.isCancelledOrRejected,
       amountInWords: formatAmountInWordsINR(wordsBase),
     };
   }, [app, catalogServices]);
@@ -1729,12 +1725,9 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="font-semibold text-sm flex items-center gap-2">
-                    <CreditCard className="h-4 w-4" />
-                    Collect Payment (Balance: {formatCurrency(acknowledgementFinancials.balanceDue)})
-                  </div>
-                  <StatusText status={acknowledgementFinancials.paymentStatusDisplay} />
+                <div className="font-semibold text-sm flex items-center gap-2">
+                  <CreditCard className="h-4 w-4" />
+                  Collect Payment (Balance: {formatCurrency(acknowledgementFinancials.balanceDue)})
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <input
@@ -1768,11 +1761,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                   size="sm"
                   variant="primary"
                   loading={busyAction === 'payment'}
-                  disabled={
-                    acknowledgementFinancials.isCancelledOrRejected ||
-                    acknowledgementFinancials.balanceDue <= 0 ||
-                    Boolean(busyAction)
-                  }
+                  disabled={acknowledgementFinancials.balanceDue <= 0 || Boolean(busyAction)}
                   onClick={async () => {
                     setBusyAction('payment');
                     try {
@@ -1847,17 +1836,11 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                 <div className="divide-y divide-neutral-100 dark:divide-neutral-800 pt-2">
                   {app.payments.map((p) => (
                     <div key={p.transactionId} className="py-2 flex flex-wrap items-center justify-between gap-2">
-                      <span className="flex flex-wrap items-center gap-2">
-                        <span className={`font-mono font-semibold ${p.isVoided ? 'line-through text-neutral-400' : ''}`}>
-                          {p.receiptNo}
-                        </span>
-                        <span className="text-neutral-500">({p.paymentMethod})</span>
-                        <StatusText status={p.isVoided ? 'VOIDED' : p.verificationStatus} />
+                      <span>
+                        <span className="font-mono font-semibold">{p.receiptNo}</span> ({p.paymentMethod} · {p.verificationStatus})
                       </span>
                       <div className="flex items-center gap-2">
-                        <span className={`font-mono font-bold ${p.isVoided ? 'line-through text-neutral-400' : ''}`}>
-                          {formatCurrency(p.amount)}
-                        </span>
+                        <span className="font-mono font-bold">{formatCurrency(p.amount)}</span>
                         <Button
                           size="sm"
                           variant="outline"
@@ -1880,13 +1863,11 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                   onChange={(e) => setRefundTxnId(e.target.value)}
                   className="w-full h-8 px-2 border rounded font-mono bg-white dark:bg-neutral-950"
                 >
-                  {app.payments
-                    .filter((p) => p.verificationStatus === 'Confirmed' && !p.isVoided)
-                    .map((p) => (
-                      <option key={p.transactionId} value={p.transactionId}>
-                        {p.transactionId} · {p.receiptNo} ({formatCurrency(p.amount)})
-                      </option>
-                    ))}
+                  {app.payments.map((p) => (
+                    <option key={p.transactionId} value={p.transactionId}>
+                      {p.transactionId} · {p.receiptNo} ({formatCurrency(p.amount)})
+                    </option>
+                  ))}
                 </select>
                 <div className="grid grid-cols-2 gap-2">
                   <input
@@ -1963,20 +1944,6 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                     {r.refundId}: {formatCurrency(r.refundAmount)} · {r.status} ({r.refundReason})
                   </div>
                 ))}
-                {(app.paymentCorrections?.length ?? 0) > 0 && (
-                  <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800 space-y-1">
-                    <div className="text-[11px] font-semibold">Linked Payment Corrections ({app.paymentCorrections!.length})</div>
-                    {app.paymentCorrections!.map((c) => (
-                      <div key={c.correctionId} className="text-[11px] font-mono flex flex-wrap items-center justify-between gap-2">
-                        <span>
-                          {c.correctionId} · {c.correctionType}
-                          {c.adjustmentDirection ? ` (${c.adjustmentDirection})` : ''} · {formatCurrency(c.amount)} · {c.reason}
-                        </span>
-                        <StatusText status={c.status} />
-                      </div>
-                    ))}
-                  </div>
-                )}
               </div>
             )}
             </div>
@@ -2193,9 +2160,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
         )}
 
         {tab === 'print' && (() => {
-          const linkedReceipts = (app.payments || []).filter(
-            (p) => p.verificationStatus !== 'Rejected' && !p.isVoided
-          );
+          const linkedReceipts = (app.payments || []).filter((p) => p.verificationStatus !== 'Rejected');
           const receiptNumbersSummary = linkedReceipts.map((p) => p.receiptNo).filter(Boolean).join(', ');
           const paymentModesSummary =
             Array.from(new Set(linkedReceipts.map((p) => p.paymentMethod).filter(Boolean))).join(', ') || 'Unpaid';
@@ -2293,7 +2258,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                 <div className="space-y-0.5 sm:text-right">
                   <div>
                     <span className="text-neutral-500">Payment Mode: </span>
-                    <strong>{paymentModesSummary}</strong> ({acknowledgementFinancials.paymentStatusDisplay})
+                    <strong>{paymentModesSummary}</strong> ({app.financialSummary.paymentStatus})
                   </div>
                   <div>
                     <span className="text-neutral-500">Target Completion: </span>

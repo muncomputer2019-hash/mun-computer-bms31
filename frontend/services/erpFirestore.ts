@@ -276,9 +276,6 @@ export function mapFirestoreApplicationDoc(
     },
     payments: Array.isArray(data.payments) ? (data.payments as ErpPaymentItem[]) : [],
     refunds: Array.isArray(data.refunds) ? (data.refunds as ErpRefundItem[]) : [],
-    paymentCorrections: Array.isArray(data.paymentCorrections)
-      ? (data.paymentCorrections as ErpApplicationItem['paymentCorrections'])
-      : [],
     followUps: Array.isArray(data.followUps)
       ? (data.followUps as ErpApplicationItem['followUps'])
       : [],
@@ -406,16 +403,6 @@ export function mapFirestorePaymentDoc(
     verifiedBy: typeof data.verifiedBy === 'string' ? data.verifiedBy : null,
     recordedAt: String(data.recordedAt || timestampToIso(data.createdAt)),
     notes: boundStr(data.notes, 400),
-    isVoided: Boolean(data.isVoided),
-    voidedAt: typeof data.voidedAt === 'string' && data.voidedAt ? data.voidedAt : null,
-    voidedBy: typeof data.voidedBy === 'string' && data.voidedBy ? data.voidedBy : null,
-    voidCorrectionId:
-      typeof data.voidCorrectionId === 'string' && data.voidCorrectionId ? data.voidCorrectionId : null,
-    voidReason: typeof data.voidReason === 'string' && data.voidReason ? data.voidReason : undefined,
-    ledgerStatus:
-      typeof data.ledgerStatus === 'string'
-        ? (data.ledgerStatus as ErpPaymentItem['ledgerStatus'])
-        : undefined,
     editedAt: typeof data.editedAt === 'string' && data.editedAt ? data.editedAt : undefined,
     editedBy: typeof data.editedBy === 'string' && data.editedBy ? data.editedBy : undefined,
     editHistory: Array.isArray(data.editHistory)

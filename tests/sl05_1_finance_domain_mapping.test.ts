@@ -477,29 +477,17 @@ test('SL-05.1: ERP payment, verify/reverse, edit, refund, expense, duplicate & c
     assert.ok(upiVoucherConfirmed, 'Verified UPI payment must persist GL voucher');
     assert.equal(upiVoucherConfirmed.data.status, 'Posted');
 
-    // 4. PUT /api/erp/payments/:transactionId is metadata-only -> reject amount change (422), allow metadata edit (200) & resync voucher, then post linked adjustment correction
-    const blockedAmountEditRes = await requestApi(
-      baseUrl,
-      'PUT',
-      `/api/erp/payments/${upiTxnId}`,
-      {
-        amount: 90,
-        editReason: 'Blocked in-place amount edit',
-      },
-      adminCookies
-    );
-    assert.equal(blockedAmountEditRes.status, 422);
-
+    // 4. PUT /api/erp/payments/:transactionId -> edit amount & verify voucher updated in Firestore
     const editRes = await requestApi(
       baseUrl,
       'PUT',
       `/api/erp/payments/${upiTxnId}`,
       {
+        amount: 90,
         paymentMethod: 'UPI',
         upiReference: 'UPI-SL051-001',
-        counterCode: 'CTR-02',
-        notes: 'SL-05.1 metadata correction test',
-        editReason: 'SL-05.1 metadata correction test',
+        verificationStatus: 'Confirmed',
+        reason: 'SL-05.1 amount correction test',
       },
       adminCookies
     );
@@ -508,29 +496,7 @@ test('SL-05.1: ERP payment, verify/reverse, edit, refund, expense, duplicate & c
       .listDocs('financeVouchers')
       .find((d) => d.data.idempotencyKey === `erp-payment:${upiTxnId}`);
     assert.ok(upiVoucherEdited);
-    assert.equal((upiVoucherEdited.data.lines as Array<{ debitAmount: number }>)[0].debitAmount, 75);
-
-    const adjRes = await requestApi(
-      baseUrl,
-      'POST',
-      '/api/erp/payments/corrections',
-      {
-        linkedTransactionId: upiTxnId,
-        correctionType: 'ADJUSTMENT',
-        adjustmentDirection: 'DECREASE',
-        amount: 15,
-        reason: 'SL-05.1 linked downward adjustment test',
-      },
-      adminCookies,
-      { 'Idempotency-Key': 'sl051-upi-adj-001' }
-    );
-    assert.equal(adjRes.status, 201, JSON.stringify(adjRes.body));
-    const adjCorrectionId = adjRes.body.data.correction.correctionId as string;
-    const adjVoucherDoc = mockDb
-      .listDocs('financeVouchers')
-      .find((d) => d.data.idempotencyKey === `erp-correction:${adjCorrectionId}`);
-    assert.ok(adjVoucherDoc, 'Linked payment correction GL voucher must persist to financeVouchers');
-    assert.equal((adjVoucherDoc.data.lines as Array<{ debitAmount: number }>)[0].debitAmount, 15);
+    assert.equal((upiVoucherEdited.data.lines as Array<{ debitAmount: number }>)[0].debitAmount, 90);
 
     // Verify Rejected -> GL voucher marked Reversed in Firestore
     const verifyRejectRes = await requestApi(
@@ -649,8 +615,8 @@ test('SL-05.1: ERP payment, verify/reverse, edit, refund, expense, duplicate & c
     assert.ok(expVoucherDoc, 'Approved expense GL voucher must persist immediately');
     assert.equal((expVoucherDoc.data.lines as Array<{ debitAmount: number }>)[0].debitAmount, 350);
 
-    // Expect +6 net vouchers: cashPay, upiPay (Reversed), adjCorrection, refund1, refund2, expense1
-    assert.equal(mockDb.listDocs('financeVouchers').length, initialVoucherCount + 6);
+    // Expect +5 net vouchers: cashPay, upiPay (Reversed), refund1, refund2, expense1
+    assert.equal(mockDb.listDocs('financeVouchers').length, initialVoucherCount + 5);
 
     // 8. Cold-start hydration into a brand-new empty StoreBundle recovers all payments, refunds, expenses & GL vouchers
     const coldBundle = createFreshBundle();

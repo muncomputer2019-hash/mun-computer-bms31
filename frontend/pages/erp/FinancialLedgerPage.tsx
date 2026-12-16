@@ -1,19 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import {
-  AlertTriangle,
-  Ban,
-  CheckCircle2,
-  CreditCard,
-  FileText,
-  History,
-  Pencil,
-  Plus,
-  Printer,
-  Receipt,
-  RotateCcw,
-  Scissors,
-  Wallet,
-} from 'lucide-react';
+import { CheckCircle2, CreditCard, FileText, History, Pencil, Plus, Printer, Receipt, Scissors, Wallet } from 'lucide-react';
 import {
   DailyCashClosingRecord,
   ErpApplicationItem,
@@ -21,7 +7,6 @@ import {
   ErpPaymentItem,
   ErpRefundItem,
   PageKey,
-  PaymentCorrectionItem,
   UserProfile,
 } from '../../modules/types';
 import { erpApi } from '../../services/erpApi';
@@ -49,11 +34,10 @@ import { extractFriendlyErrorMessage } from '../../services/firebase';
 import { useCompanyBranding } from '../../services/companyBranding';
 import { PrintDocumentFooter, PrintDocumentHeader } from '../../components/PrintLayout';
 import { PaymentQrBox } from '../../components/PaymentQrBox';
-import { computeTransactionRemainingReversible } from '../../../shared/paymentLedger';
+import { calculateDiscountedBilling, DiscountType } from '../../../shared/billingDiscount';
 import { Button } from '../../components/Button';
 import { Modal } from '../../components/Modal';
 import { Pagination } from '../../components/Pagination';
-import { StatusText } from '../../components/StatusText';
 import { formatCurrency, paginateArray } from '../../services/apiClient';
 import { formatAmountInWordsINR, formatDateIST, getTodayIsoIST } from '../../services/formatters';
 
@@ -113,49 +97,39 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
   const [editPayForm, setEditPayForm] = useState<{
     paymentMethod: ErpPaymentItem['paymentMethod'];
     upiReference: string;
+    amount: number;
     serviceName: string;
     notes: string;
+    verificationStatus: ErpPaymentItem['verificationStatus'];
     counterCode: string;
     recordedAt: string;
+    discountType: DiscountType;
+    discountValue: number;
+    discountReason: string;
     editReason: string;
   }>({
     paymentMethod: 'Cash',
     upiReference: '',
+    amount: 0,
     serviceName: '',
     notes: '',
+    verificationStatus: 'Confirmed',
     counterCode: 'CTR-01',
     recordedAt: getTodayIsoIST(),
+    discountType: 'FLAT',
+    discountValue: 0,
+    discountReason: '',
     editReason: '',
   });
   const [editPayError, setEditPayError] = useState<string | null>(null);
   const [savingPayEdit, setSavingPayEdit] = useState(false);
-
-  const [corrections, setCorrections] = useState<PaymentCorrectionItem[]>([]);
-  const [correctingPayment, setCorrectingPayment] = useState<ErpPaymentItem | null>(null);
-  const [corrForm, setCorrForm] = useState<{
-    correctionType: 'VOID' | 'REFUND' | 'ADJUSTMENT';
-    adjustmentDirection: 'DECREASE' | 'INCREASE';
-    amount: number;
-    refundMethod: 'Cash' | 'UPI' | 'Bank Transfer' | 'Original Mode';
-    reason: string;
-  }>({
-    correctionType: 'VOID',
-    adjustmentDirection: 'DECREASE',
-    amount: 0,
-    refundMethod: 'Cash',
-    reason: '',
-  });
-  const [corrError, setCorrError] = useState<string | null>(null);
-  const [savingCorr, setSavingCorr] = useState(false);
-  const [reviewingCorrId, setReviewingCorrId] = useState<string | null>(null);
-  const [corrRejectReasons, setCorrRejectReasons] = useState<Record<string, string>>({});
 
   const [printReceipt, setPrintReceipt] = useState<ErpPaymentItem | null>(null);
   const [printInvoice, setPrintInvoice] = useState<InvoiceDoc | null>(null);
   const [printCopyMode, setPrintCopyMode] = useState<'dual' | 'single'>('dual');
   const [paymentsPage, setPaymentsPage] = useState(1);
   const [invoicesPage, setInvoicesPage] = useState(1);
-  const { companyProfile, printSettings, paymentQrSettings } = useCompanyBranding();
+  const { companyProfile, printSettings, paymentQrSettings, maxDiscountPercent } = useCompanyBranding();
   const cloudSync = useCloudSync();
 
   const activeSessionUid =
@@ -164,22 +138,16 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
   const loadFinance = useCallback(async () => {
     setLoading(true);
     try {
-      const [res, incRes, appsRes, corrRes] = await Promise.all([
+      const [res, incRes, appsRes] = await Promise.all([
         erpApi.getFinanceLedger(),
         erpApi.listIncome().catch(() => ({ data: [] as IncomeVoucherDoc[] })),
         erpApi.listApplications().catch(() => ({ data: [] as ErpApplicationItem[] })),
-        erpApi.listPaymentCorrections().catch(() => ({ data: [] as PaymentCorrectionItem[] })),
       ]);
       setBasePayments(res.data.payments);
       setBaseRefunds(res.data.refunds);
       setBaseExpenses(res.data.expenses);
       setBaseIncome(incRes.data);
       setBaseApplications(appsRes.data);
-      setCorrections(
-        Array.isArray(res.data.corrections) && res.data.corrections.length > 0
-          ? res.data.corrections
-          : corrRes.data
-      );
     } catch (err) {
       onShowToast('error', 'Finance Load Failed', extractFriendlyErrorMessage(err));
     } finally {
@@ -260,36 +228,13 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
     [incomeVouchers]
   );
 
-  const approvedCorrections = useMemo(
-    () => corrections.filter((c) => c.status === 'Approved'),
-    [corrections]
-  );
-  const approvedAdjustmentNet = useMemo(
-    () =>
-      approvedCorrections
-        .filter((c) => c.correctionType === 'ADJUSTMENT')
-        .reduce((s, c) => s + (c.adjustmentDirection === 'INCREASE' ? c.amount : -c.amount), 0),
-    [approvedCorrections]
-  );
-  const approvedCorrectionRefunds = useMemo(
-    () =>
-      approvedCorrections
-        .filter((c) => c.correctionType === 'REFUND')
-        .reduce((s, c) => s + c.amount, 0),
-    [approvedCorrections]
-  );
-
-  const totalCollected = Math.max(
-    0,
+  const totalCollected =
     payments
-      .filter((p) => p.verificationStatus === 'Confirmed' && !p.isVoided)
-      .reduce((s, p) => s + p.amount, 0) +
-      approvedAdjustmentNet +
-      directIncomeTotal
-  );
-  const totalRefunded =
-    refunds.filter((r) => r.status === 'Processed').reduce((s, r) => s + r.refundAmount, 0) +
-    approvedCorrectionRefunds;
+      .filter((p) => p.verificationStatus === 'Confirmed')
+      .reduce((s, p) => s + p.amount, 0) + directIncomeTotal;
+  const totalRefunded = refunds
+    .filter((r) => r.status === 'Processed')
+    .reduce((s, r) => s + r.refundAmount, 0);
   const totalExpenses = expenses.reduce((s, e) => s + e.amount, 0);
   const netCashbook = totalCollected - totalRefunded - totalExpenses;
   const totalInvoiceDiscounts = useMemo(
@@ -307,7 +252,7 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
   const paymentByAppNo = useMemo(() => {
     const map = new Map<string, ErpPaymentItem>();
     for (const p of payments) {
-      if (p.applicationNo && !p.isVoided && !map.has(p.applicationNo)) {
+      if (p.applicationNo && !map.has(p.applicationNo)) {
         map.set(p.applicationNo, p);
       }
     }
@@ -320,43 +265,34 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
     [cloudInvoices, invoicesPage]
   );
 
-  const isAdmin = currentUser.role === 'ADMIN';
+  const canManage = currentUser.role === 'ADMIN' || currentUser.role === 'MANAGER';
+  const canEditTransactions =
+    currentUser.role === 'ADMIN' ||
+    currentUser.role === 'MANAGER' ||
+    (currentUser.role === 'STAFF' && currentUser.permissions?.managePayments !== false);
   const isAuditor = currentUser.role === 'AUDITOR';
-  const canManage = (currentUser.role === 'ADMIN' || currentUser.role === 'MANAGER') && !isAuditor;
-  const canEditTransactions = canManage;
 
-  const openEditPaymentModal = useCallback((p: ErpPaymentItem) => {
-    setEditPayError(null);
-    setEditingPayment(p);
-    setEditPayForm({
-      paymentMethod: p.paymentMethod || 'Cash',
-      upiReference: p.upiReference || '',
-      serviceName: p.serviceName || '',
-      notes: p.notes || '',
-      counterCode: p.counterCode || 'CTR-01',
-      recordedAt: String(p.recordedAt || getTodayIsoIST()).slice(0, 10),
-      editReason: 'Receipt metadata correction',
-    });
-  }, []);
-
-  const openCorrectPaymentModal = useCallback(
+  const openEditPaymentModal = useCallback(
     (p: ErpPaymentItem) => {
-      const rem = computeTransactionRemainingReversible({
-        payment: p,
-        refunds,
-        corrections,
-      });
-      setCorrError(null);
-      setCorrectingPayment(p);
-      setCorrForm({
-        correctionType: 'VOID',
-        adjustmentDirection: 'DECREASE',
-        amount: rem > 0 ? rem : Number(p.amount || 0),
-        refundMethod: 'Cash',
-        reason: '',
+      const linkedApp = p.applicationNo ? applicationsByNo.get(p.applicationNo) : undefined;
+      setEditPayError(null);
+      setEditingPayment(p);
+      setEditPayForm({
+        paymentMethod: p.paymentMethod || 'Cash',
+        upiReference: p.upiReference || '',
+        amount: Number(p.amount || 0),
+        serviceName: p.serviceName || '',
+        notes: p.notes || '',
+        verificationStatus: p.verificationStatus || 'Confirmed',
+        counterCode: p.counterCode || 'CTR-01',
+        recordedAt: String(p.recordedAt || getTodayIsoIST()).slice(0, 10),
+        discountType: (linkedApp?.financialSummary.discountType as DiscountType) || 'FLAT',
+        discountValue: Number(linkedApp?.financialSummary.discountValue || 0),
+        discountReason: linkedApp?.financialSummary.discountReason || '',
+        editReason: 'Post-bill receipt correction',
       });
     },
-    [refunds, corrections]
+    [applicationsByNo]
   );
 
   return (
@@ -480,11 +416,8 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
                 return (
                 <div key={p.transactionId} className="p-3 sm:p-4 flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <div className="font-mono font-bold flex flex-wrap items-center gap-2">
-                      <span className={p.isVoided ? 'line-through text-neutral-400' : ''}>
-                        {p.receiptNo} {p.invoiceNo ? `· ${p.invoiceNo}` : ''} · {p.applicationNo}
-                      </span>
-                      <StatusText status={p.isVoided ? 'VOIDED' : p.verificationStatus} />
+                    <div className="font-mono font-bold">
+                      {p.receiptNo} {p.invoiceNo ? `· ${p.invoiceNo}` : ''} · {p.applicationNo}
                     </div>
                     <div className="text-neutral-600 dark:text-neutral-300 flex flex-wrap items-center gap-1">
                       {onOpenCustomerProfile && p.customerId ? (
@@ -505,28 +438,19 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
                     </div>
                     <div className="text-[11px] text-neutral-500 flex flex-wrap items-center gap-2">
                       <span>
-                        Counter {p.counterCode} · {formatDateIST(p.recordedAt.slice(0, 10))}
+                        Status: {p.verificationStatus} · Counter {p.counterCode} · {formatDateIST(p.recordedAt.slice(0, 10))}
                       </span>
-                      {p.isVoided && (
-                        <span className="inline-flex items-center gap-1 text-red-600 dark:text-red-400 font-medium">
-                          <Ban className="h-3 w-3 shrink-0" />
-                          Voided{p.voidCorrectionId ? ` (${p.voidCorrectionId})` : ''}
-                          {p.voidReason ? ` · ${p.voidReason}` : ''}
-                        </span>
-                      )}
                       {latestEdit && (
                         <span className="inline-flex items-center gap-1 text-blue-800 dark:text-blue-400 font-medium">
                           <History className="h-3 w-3 shrink-0" />
-                          Metadata edited by {latestEdit.editedBy} on {formatDateIST(latestEdit.editedAt.slice(0, 10))}
+                          Edited by {latestEdit.editedBy} on {formatDateIST(latestEdit.editedAt.slice(0, 10))}
                         </span>
                       )}
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className={`font-mono font-bold text-sm ${p.isVoided ? 'line-through text-neutral-400' : ''}`}>
-                      {formatCurrency(p.amount)}
-                    </span>
-                    {canManage && !p.isVoided && p.verificationStatus === 'Pending Verification' && (
+                    <span className="font-mono font-bold text-sm">{formatCurrency(p.amount)}</span>
+                    {canManage && p.verificationStatus === 'Pending Verification' && (
                       <Button
                         size="sm"
                         variant="primary"
@@ -560,24 +484,14 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
                         Verify UPI
                       </Button>
                     )}
-                    {canEditTransactions && !p.isVoided && (
+                    {canEditTransactions && !isAuditor && (
                       <Button
                         size="sm"
                         variant="outline"
                         icon={<Pencil className="h-3 w-3" />}
                         onClick={() => openEditPaymentModal(p)}
                       >
-                        Edit Metadata
-                      </Button>
-                    )}
-                    {canEditTransactions && !p.isVoided && p.verificationStatus === 'Confirmed' && (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        icon={<RotateCcw className="h-3 w-3" />}
-                        onClick={() => openCorrectPaymentModal(p)}
-                      >
-                        Correct Payment
+                        Edit
                       </Button>
                     )}
                     {onOpenApplicationBill && p.applicationNo && (
@@ -612,119 +526,6 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
               <Pagination pagination={paginatedPayments.pagination} onPageChange={setPaymentsPage} />
             )}
           </div>
-
-          {corrections.length > 0 && (
-            <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg overflow-hidden">
-              <div className="px-4 py-3 border-b border-neutral-200 dark:border-neutral-800 text-xs font-semibold flex items-center justify-between">
-                <span className="flex items-center gap-1.5">
-                  <RotateCcw className="h-3.5 w-3.5 text-neutral-500" />
-                  <span>Linked Payment Corrections &amp; Approvals ({corrections.length})</span>
-                </span>
-                <span className="text-[11px] text-neutral-500 font-normal">
-                  {corrections.filter((c) => c.status === 'Pending').length} pending Admin approval
-                </span>
-              </div>
-              <div className="divide-y divide-neutral-100 dark:divide-neutral-800 text-xs">
-                {corrections.map((c) => (
-                  <div key={c.correctionId} className="p-3 sm:p-4 flex flex-wrap items-center justify-between gap-3">
-                    <div className="space-y-0.5">
-                      <div className="font-mono font-bold flex flex-wrap items-center gap-2">
-                        <span>{c.correctionId}</span>
-                        <span className="text-neutral-500">·</span>
-                        <span>
-                          {c.correctionType}
-                          {c.adjustmentDirection ? ` (${c.adjustmentDirection})` : ''}
-                        </span>
-                        <span className="text-neutral-500">·</span>
-                        <span>{c.linkedReceiptNo || c.linkedTransactionId}</span>
-                        <span className="text-neutral-500">·</span>
-                        <span>{c.applicationNo}</span>
-                        <StatusText status={c.status} />
-                      </div>
-                      <div className="text-neutral-600 dark:text-neutral-300">
-                        {c.customerName} ({c.customerId}) — Reason: {c.reason}
-                      </div>
-                      <div className="text-[11px] text-neutral-500 font-mono">
-                        Requested by {c.requestedBy} ({c.requestedByRole}) · {formatDateIST(c.createdAt.slice(0, 10))}
-                        {c.approvedBy ? ` · Approved by ${c.approvedBy}` : ''}
-                        {c.rejectedBy ? ` · Rejected by ${c.rejectedBy}${c.rejectionReason ? ` (${c.rejectionReason})` : ''}` : ''}
-                        {c.glVoucherNo ? ` · GL ${c.glVoucherNo}` : ''}
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono font-bold text-sm">{formatCurrency(c.amount)}</span>
-                      {isAdmin && c.status === 'Pending' && (
-                        <>
-                          <input
-                            type="text"
-                            value={corrRejectReasons[c.correctionId] ?? ''}
-                            onChange={(e) =>
-                              setCorrRejectReasons((prev) => ({
-                                ...prev,
-                                [c.correctionId]: e.target.value,
-                              }))
-                            }
-                            placeholder="Rejection note (optional)"
-                            className="h-8 px-2 text-[11px] border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950 w-40"
-                          />
-                          <Button
-                            size="sm"
-                            variant="primary"
-                            loading={reviewingCorrId === c.correctionId}
-                            disabled={Boolean(reviewingCorrId)}
-                            onClick={async () => {
-                              setReviewingCorrId(c.correctionId);
-                              try {
-                                const res = await erpApi.reviewPaymentCorrection(c.correctionId, 'Approved');
-                                if (res.data.payment) {
-                                  await savePaymentToFirestore(
-                                    res.data.payment,
-                                    res.data.application || undefined
-                                  ).catch(() => {});
-                                }
-                                onShowToast('success', 'Correction Approved & GL Posted', c.correctionId);
-                                void loadFinance();
-                              } catch (err) {
-                                onShowToast('error', 'Approval Failed', extractFriendlyErrorMessage(err));
-                              } finally {
-                                setReviewingCorrId(null);
-                              }
-                            }}
-                          >
-                            Approve
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            loading={reviewingCorrId === c.correctionId}
-                            disabled={Boolean(reviewingCorrId)}
-                            onClick={async () => {
-                              setReviewingCorrId(c.correctionId);
-                              try {
-                                const reasonNote =
-                                  (corrRejectReasons[c.correctionId] || '').trim() ||
-                                  'Rejected by Admin';
-                                await erpApi.reviewPaymentCorrection(c.correctionId, 'Rejected', reasonNote);
-                                onShowToast('info', 'Correction Rejected', c.correctionId);
-                                void loadFinance();
-                              } catch (err) {
-                                onShowToast('error', 'Rejection Failed', extractFriendlyErrorMessage(err));
-                              } finally {
-                                setReviewingCorrId(null);
-                              }
-                            }}
-                          >
-                            Reject
-                          </Button>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
 
           {cloudInvoices.length > 0 && (
             <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg overflow-hidden">
@@ -775,14 +576,14 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
                           Paid {formatCurrency(inv.paidAmount)} · Due {formatCurrency(inv.balanceDue)}
                         </div>
                       </div>
-                      {canEditTransactions && linkedPay && !linkedPay.isVoided && (
+                      {canEditTransactions && !isAuditor && linkedPay && (
                         <Button
                           size="sm"
                           variant="outline"
                           icon={<Pencil className="h-3 w-3" />}
                           onClick={() => openEditPaymentModal(linkedPay)}
                         >
-                          Edit Metadata
+                          Edit
                         </Button>
                       )}
                       {onOpenApplicationBill && inv.applicationNo && (
@@ -1044,58 +845,186 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
         </form>
       </Modal>
 
-      {/* Metadata-Only Edit Receipt Modal */}
+      {/* Edit Receipt / Transaction Modal */}
       <Modal
         isOpen={Boolean(editingPayment)}
         onClose={() => {
           setEditingPayment(null);
           setEditPayError(null);
         }}
-        title={editingPayment ? `Edit Receipt Metadata · ${editingPayment.receiptNo}` : 'Edit Receipt Metadata'}
-        description="Update payment mode, UPI reference, counter, receipt date, service label, or notes. Use Correct Payment for voids, refunds, or amount adjustments."
+        title={editingPayment ? `Edit Receipt / Transaction · ${editingPayment.receiptNo}` : 'Edit Receipt'}
+        description="Update payment mode, amount, discount, service details, status or counter/date with automatic MCA/MCR/MCI/GL recalculation."
         maxWidthClass="max-w-2xl"
       >
-        {editingPayment && (
+        {editingPayment && (() => {
+          const linkedApp = editingPayment.applicationNo
+            ? applicationsByNo.get(editingPayment.applicationNo)
+            : undefined;
+          const otherConfirmedSum = linkedApp
+            ? payments
+                .filter(
+                  (p) =>
+                    p.applicationNo === linkedApp.applicationNo &&
+                    p.transactionId !== editingPayment.transactionId &&
+                    p.verificationStatus === 'Confirmed'
+                )
+                .reduce((s, p) => s + Number(p.amount || 0), 0)
+            : 0;
+          const billingPreview = linkedApp
+            ? calculateDiscountedBilling({
+                subtotal: linkedApp.financialSummary.subtotalAmount ?? linkedApp.financialSummary.serviceCharge,
+                discountType: editPayForm.discountType,
+                discountValue: Number(editPayForm.discountValue || 0),
+                maxDiscountPercent,
+              })
+            : null;
+          const totalAfterEdit =
+            otherConfirmedSum +
+            (editPayForm.verificationStatus === 'Confirmed' ? Number(editPayForm.amount || 0) : 0);
+          const previewBalanceDue = billingPreview
+            ? Math.max(0, Math.round((billingPreview.netPayable - totalAfterEdit) * 100) / 100)
+            : 0;
+          const previewPaymentStatus: 'Paid' | 'Partial' | 'Unpaid' =
+            previewBalanceDue <= 0 ? 'Paid' : totalAfterEdit > 0 ? 'Partial' : 'Unpaid';
+          const exceedsNet =
+            Boolean(linkedApp && billingPreview && totalAfterEdit > billingPreview.netPayable + 0.01);
+
+          return (
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
                 setEditPayError(null);
 
+                const amt = Number(editPayForm.amount);
+                if (!Number.isFinite(amt) || amt <= 0) {
+                  setEditPayError('Payment amount must be greater than ₹0.00.');
+                  return;
+                }
                 if (editPayForm.paymentMethod === 'UPI' && editPayForm.upiReference.trim().length < 4) {
                   setEditPayError('Valid UPI transaction reference (at least 4 characters) is required.');
                   return;
                 }
-                if (editPayForm.editReason.trim().length < 3) {
-                  setEditPayError('Audit reason for metadata edit (at least 3 characters) is required.');
+                if (editPayForm.discountValue < 0) {
+                  setEditPayError('Discount value cannot be negative.');
+                  return;
+                }
+                if (
+                  editPayForm.discountType === 'PERCENT' &&
+                  maxDiscountPercent > 0 &&
+                  editPayForm.discountValue > maxDiscountPercent
+                ) {
+                  setEditPayError(`Discount percentage cannot exceed ${maxDiscountPercent}%.`);
+                  return;
+                }
+                if (exceedsNet && billingPreview) {
+                  setEditPayError(
+                    `Confirmed payments (${formatCurrency(totalAfterEdit)}) exceed Net Payable (${formatCurrency(billingPreview.netPayable)}). Reduce payment or discount.`
+                  );
                   return;
                 }
 
                 setSavingPayEdit(true);
                 try {
-                  const res = await erpApi.updatePayment(editingPayment.transactionId, {
-                    paymentMethod: editPayForm.paymentMethod,
-                    upiReference:
-                      editPayForm.paymentMethod === 'UPI'
-                        ? editPayForm.upiReference.trim()
-                        : editPayForm.upiReference.trim() || undefined,
-                    serviceName: editPayForm.serviceName.trim() || editingPayment.serviceName,
-                    notes: editPayForm.notes.trim(),
-                    counterCode: editPayForm.counterCode.trim() || editingPayment.counterCode,
-                    recordedAt: editPayForm.recordedAt,
-                    editReason: editPayForm.editReason.trim(),
-                  });
-                  const updatedPay = res.data.payment;
-                  const updatedApp = res.data.application;
+                  let updatedPay: ErpPaymentItem;
+                  let updatedApp: ErpApplicationItem | null = null;
+                  try {
+                    const res = await erpApi.updatePayment(editingPayment.transactionId, {
+                      paymentMethod: editPayForm.paymentMethod,
+                      upiReference:
+                        editPayForm.paymentMethod === 'UPI'
+                          ? editPayForm.upiReference.trim()
+                          : editPayForm.upiReference.trim() || undefined,
+                      amount: Math.round(amt * 100) / 100,
+                      serviceName: editPayForm.serviceName.trim() || editingPayment.serviceName,
+                      notes: editPayForm.notes.trim(),
+                      verificationStatus: editPayForm.verificationStatus,
+                      counterCode: canManage ? editPayForm.counterCode.trim() : undefined,
+                      recordedAt: canManage ? editPayForm.recordedAt : undefined,
+                      discountType: linkedApp ? editPayForm.discountType : undefined,
+                      discountValue: linkedApp ? Number(editPayForm.discountValue || 0) : undefined,
+                      discountReason: linkedApp ? editPayForm.discountReason.trim() : undefined,
+                      editReason: editPayForm.editReason.trim() || 'Post-bill correction',
+                    });
+                    updatedPay = res.data.payment;
+                    updatedApp = res.data.application;
+                  } catch (apiErr) {
+                    const msg = extractFriendlyErrorMessage(apiErr).toLowerCase();
+                    if (!msg.includes('not found') && !msg.includes('404')) {
+                      throw apiErr;
+                    }
+                    // Cloud-only record fallback
+                    const nowIso = new Date().toISOString();
+                    const prevHistory = editingPayment.editHistory ?? [];
+                    updatedPay = {
+                      ...editingPayment,
+                      paymentMethod: editPayForm.paymentMethod,
+                      upiReference:
+                        editPayForm.paymentMethod === 'UPI' ? editPayForm.upiReference.trim() : undefined,
+                      amount: Math.round(amt * 100) / 100,
+                      serviceName: editPayForm.serviceName.trim() || editingPayment.serviceName,
+                      notes: editPayForm.notes.trim(),
+                      verificationStatus: editPayForm.verificationStatus,
+                      counterCode: canManage
+                        ? editPayForm.counterCode.trim() || editingPayment.counterCode
+                        : editingPayment.counterCode,
+                      recordedAt:
+                        canManage && editPayForm.recordedAt
+                          ? `${editPayForm.recordedAt}T12:00:00.000Z`
+                          : editingPayment.recordedAt,
+                      editedAt: nowIso,
+                      editedBy: currentUser.userId,
+                      editHistory: [
+                        {
+                          editedAt: nowIso,
+                          editedBy: currentUser.userId,
+                          editedByRole: currentUser.role,
+                          reason: editPayForm.editReason.trim() || 'Post-bill correction',
+                          changes: [
+                            {
+                              field: 'Amount',
+                              oldValue: String(editingPayment.amount),
+                              newValue: String(Math.round(amt * 100) / 100),
+                            },
+                            {
+                              field: 'Payment Mode',
+                              oldValue: editingPayment.paymentMethod,
+                              newValue: editPayForm.paymentMethod,
+                            },
+                          ],
+                        },
+                        ...prevHistory,
+                      ].slice(0, 30),
+                    };
+                    if (linkedApp && billingPreview) {
+                      updatedApp = {
+                        ...linkedApp,
+                        financialSummary: {
+                          ...linkedApp.financialSummary,
+                          serviceCharge: billingPreview.netPayable,
+                          discountType: editPayForm.discountType,
+                          discountValue: Number(editPayForm.discountValue || 0),
+                          discountAmount: billingPreview.discountAmount,
+                          discountReason: editPayForm.discountReason.trim() || undefined,
+                          netPayable: billingPreview.netPayable,
+                          totalPaid: totalAfterEdit,
+                          netCollected: Math.max(0, totalAfterEdit - linkedApp.financialSummary.totalRefunded),
+                          balanceDue: previewBalanceDue,
+                          paymentStatus: previewPaymentStatus,
+                        },
+                        updatedAt: nowIso,
+                      };
+                    }
+                  }
 
                   const savedPay = await savePaymentToFirestore(updatedPay, updatedApp || undefined);
                   if (updatedApp) {
                     await saveApplicationToFirestore(updatedApp);
                     setBaseApplications((prev) =>
-                      prev.map((a) => (a.applicationNo === updatedApp.applicationNo ? updatedApp : a))
+                      prev.map((a) => (a.applicationNo === updatedApp!.applicationNo ? updatedApp! : a))
                     );
                     setCloudApplications((prev) => [
-                      updatedApp,
-                      ...prev.filter((a) => a.applicationNo !== updatedApp.applicationNo),
+                      updatedApp!,
+                      ...prev.filter((a) => a.applicationNo !== updatedApp!.applicationNo),
                     ]);
                   }
 
@@ -1111,8 +1040,8 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
                   void loadFinance();
                   onShowToast(
                     'success',
-                    'Receipt Metadata Updated',
-                    `${savedPay.receiptNo} metadata saved cleanly.`
+                    'Receipt Updated & Ledger Synced',
+                    `${savedPay.receiptNo} (${formatCurrency(savedPay.amount)}) updated cleanly.`
                   );
                 } catch (err) {
                   setEditPayError(extractFriendlyErrorMessage(err));
@@ -1131,18 +1060,8 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
                     {editingPayment.customerName} ({editingPayment.customerId})
                   </div>
                 </div>
-                <div className="text-right font-mono">
-                  <div className="font-bold text-neutral-950 dark:text-white">
-                    {formatCurrency(editingPayment.amount)} ({editingPayment.verificationStatus})
-                  </div>
-                  <div className="text-[11px] text-neutral-500">TXN: {editingPayment.transactionId}</div>
-                </div>
-              </div>
-
-              <div className="p-2.5 rounded border border-amber-300 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 flex items-start gap-2">
-                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                <span>
-                  Amount &amp; verification status are locked on metadata edits. To reverse or adjust amounts, use <strong>Correct Payment (VOID / REFUND / ADJUSTMENT)</strong>.
+                <span className="font-mono text-[11px] px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700">
+                  TXN: {editingPayment.transactionId}
                 </span>
               </div>
 
@@ -1152,7 +1071,7 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
                 </div>
               )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block font-medium mb-1">Payment Mode</label>
                   <select
@@ -1173,6 +1092,39 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
                   </select>
                 </div>
                 <div>
+                  <label className="block font-medium mb-1">Amount Paid (₹)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    step="0.01"
+                    required
+                    value={editPayForm.amount}
+                    onChange={(e) => setEditPayForm((prev) => ({ ...prev, amount: Number(e.target.value) }))}
+                    className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded font-mono bg-white dark:bg-neutral-950"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium mb-1">Verification Status</label>
+                  <select
+                    value={editPayForm.verificationStatus}
+                    disabled={!canManage}
+                    onChange={(e) =>
+                      setEditPayForm((prev) => ({
+                        ...prev,
+                        verificationStatus: e.target.value as ErpPaymentItem['verificationStatus'],
+                      }))
+                    }
+                    className="w-full h-9 px-2 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950 disabled:opacity-60"
+                  >
+                    <option value="Confirmed">Confirmed</option>
+                    <option value="Pending Verification">Pending Verification</option>
+                    <option value="Rejected">Rejected</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
                   <label className="block font-medium mb-1">
                     UPI / Reference No {editPayForm.paymentMethod === 'UPI' ? '*' : '(Optional)'}
                   </label>
@@ -1183,15 +1135,13 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
                     className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded font-mono bg-white dark:bg-neutral-950"
                   />
                 </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block font-medium mb-1">Counter Code</label>
                   <input
                     value={editPayForm.counterCode}
+                    disabled={!canManage}
                     onChange={(e) => setEditPayForm((prev) => ({ ...prev, counterCode: e.target.value }))}
-                    className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded font-mono bg-white dark:bg-neutral-950"
+                    className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded font-mono bg-white dark:bg-neutral-950 disabled:opacity-60"
                   />
                 </div>
                 <div>
@@ -1199,8 +1149,9 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
                   <input
                     type="date"
                     value={editPayForm.recordedAt}
+                    disabled={!canManage}
                     onChange={(e) => setEditPayForm((prev) => ({ ...prev, recordedAt: e.target.value }))}
-                    className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded font-mono bg-white dark:bg-neutral-950"
+                    className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded font-mono bg-white dark:bg-neutral-950 disabled:opacity-60"
                   />
                 </div>
               </div>
@@ -1219,19 +1170,91 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
                   <input
                     value={editPayForm.notes}
                     onChange={(e) => setEditPayForm((prev) => ({ ...prev, notes: e.target.value }))}
-                    placeholder="Optional notes"
+                    placeholder="Optional notes or correction remark"
                     className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950"
                   />
                 </div>
               </div>
 
+              {linkedApp && billingPreview && (
+                <div className="border border-neutral-200 dark:border-neutral-800 rounded p-3 space-y-3 bg-neutral-50/70 dark:bg-neutral-950/60">
+                  <div className="font-semibold text-neutral-950 dark:text-white">
+                    Linked Application Discount &amp; Balance Sync ({linkedApp.applicationNo})
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div>
+                      <label className="block font-medium mb-1">Discount Type</label>
+                      <select
+                        value={editPayForm.discountType}
+                        onChange={(e) =>
+                          setEditPayForm((prev) => ({
+                            ...prev,
+                            discountType: e.target.value as DiscountType,
+                          }))
+                        }
+                        className="w-full h-9 px-2 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950"
+                      >
+                        <option value="FLAT">Flat Amount (₹)</option>
+                        <option value="PERCENT">Percentage (%)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-medium mb-1">Discount Value</label>
+                      <input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={editPayForm.discountValue}
+                        onChange={(e) =>
+                          setEditPayForm((prev) => ({ ...prev, discountValue: Number(e.target.value) }))
+                        }
+                        className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded font-mono bg-white dark:bg-neutral-950"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium mb-1">Discount Reason</label>
+                      <input
+                        value={editPayForm.discountReason}
+                        onChange={(e) =>
+                          setEditPayForm((prev) => ({ ...prev, discountReason: e.target.value }))
+                        }
+                        placeholder="e.g. Concession / Adjustment"
+                        className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-neutral-200 dark:border-neutral-800 font-mono tabular-nums text-[11px]">
+                    <div>
+                      <span className="text-neutral-500 block">Gross Fee</span>
+                      <span className="font-semibold">{formatCurrency(billingPreview.subtotal)}</span>
+                    </div>
+                    <div>
+                      <span className="text-neutral-500 block">Net Payable</span>
+                      <span className="font-semibold">{formatCurrency(billingPreview.netPayable)}</span>
+                    </div>
+                    <div>
+                      <span className="text-neutral-500 block">Total Paid (All)</span>
+                      <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                        {formatCurrency(totalAfterEdit)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-neutral-500 block">Balance Due</span>
+                      <span className={`font-bold ${exceedsNet ? 'text-red-600' : 'text-amber-600 dark:text-amber-400'}`}>
+                        {formatCurrency(previewBalanceDue)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div>
-                <label className="block font-medium mb-1">Audit Reason for Metadata Edit *</label>
+                <label className="block font-medium mb-1">Audit Reason for Edit *</label>
                 <input
                   required
                   value={editPayForm.editReason}
                   onChange={(e) => setEditPayForm((prev) => ({ ...prev, editReason: e.target.value }))}
-                  placeholder="Why is this receipt metadata being updated?"
+                  placeholder="Why is this receipt being modified?"
                   className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950"
                 />
               </div>
@@ -1270,240 +1293,9 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
                   size="sm"
                   variant="primary"
                   loading={savingPayEdit}
-                  disabled={savingPayEdit}
+                  disabled={savingPayEdit || exceedsNet}
                 >
-                  Save Metadata
-                </Button>
-              </div>
-            </form>
-        )}
-      </Modal>
-
-      {/* Linked Payment Correction Modal (VOID / REFUND / ADJUSTMENT) */}
-      <Modal
-        isOpen={Boolean(correctingPayment)}
-        onClose={() => {
-          setCorrectingPayment(null);
-          setCorrError(null);
-        }}
-        title={correctingPayment ? `Correct Payment · ${correctingPayment.receiptNo}` : 'Correct Payment'}
-        description={
-          isAdmin
-            ? 'Admin Mode: Correction is approved immediately, posts a balanced GL contra/adjustment voucher, and updates application due.'
-            : 'Manager Mode: Submits a Pending correction (MCPC) for Admin approval before ledger balances change.'
-        }
-        maxWidthClass="max-w-xl"
-      >
-        {correctingPayment && (() => {
-          const remainingReversible = computeTransactionRemainingReversible({
-            payment: correctingPayment,
-            refunds,
-            corrections,
-          });
-          const linkedApp = correctingPayment.applicationNo
-            ? applicationsByNo.get(correctingPayment.applicationNo)
-            : undefined;
-          const appRemainingDue = linkedApp ? Math.max(0, Number(linkedApp.financialSummary?.balanceDue ?? 0)) : 0;
-
-          return (
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                setCorrError(null);
-                if (corrForm.reason.trim().length < 4) {
-                  setCorrError('Provide an audit reason of at least 4 characters.');
-                  return;
-                }
-                const targetAmount =
-                  corrForm.correctionType === 'VOID'
-                    ? correctingPayment.amount
-                    : Number(corrForm.amount || 0);
-                if (!Number.isFinite(targetAmount) || targetAmount <= 0) {
-                  setCorrError('Correction amount must be greater than ₹0.00.');
-                  return;
-                }
-                setSavingCorr(true);
-                try {
-                  const res = await erpApi.createPaymentCorrection({
-                    linkedTransactionId: correctingPayment.transactionId,
-                    correctionType: corrForm.correctionType,
-                    adjustmentDirection:
-                      corrForm.correctionType === 'ADJUSTMENT'
-                        ? corrForm.adjustmentDirection
-                        : undefined,
-                    amount: Math.round(targetAmount * 100) / 100,
-                    refundMethod:
-                      corrForm.correctionType === 'REFUND' ? corrForm.refundMethod : undefined,
-                    reason: corrForm.reason.trim(),
-                  });
-                  if (res.data.payment) {
-                    await savePaymentToFirestore(
-                      res.data.payment,
-                      res.data.application || undefined
-                    ).catch(() => {});
-                  }
-                  if (res.data.application) {
-                    await saveApplicationToFirestore(res.data.application).catch(() => {});
-                  }
-                  setCorrectingPayment(null);
-                  void loadFinance();
-                  onShowToast(
-                    res.data.correction.status === 'Approved' ? 'success' : 'info',
-                    res.data.correction.status === 'Approved'
-                      ? 'Payment Correction Applied & GL Posted'
-                      : 'Payment Correction Submitted for Admin Approval',
-                    res.data.correction.correctionId
-                  );
-                } catch (err) {
-                  setCorrError(extractFriendlyErrorMessage(err));
-                } finally {
-                  setSavingCorr(false);
-                }
-              }}
-              className="space-y-4 text-xs"
-            >
-              <div className="bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 rounded p-3 flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="font-mono font-bold">
-                    {correctingPayment.receiptNo} · {correctingPayment.applicationNo}
-                  </div>
-                  <div className="text-neutral-500">
-                    {correctingPayment.customerName} ({correctingPayment.customerId})
-                  </div>
-                </div>
-                <div className="text-right font-mono">
-                  <div className="font-bold">Original: {formatCurrency(correctingPayment.amount)}</div>
-                  <div className="text-[11px] text-neutral-500">
-                    Reversible: {formatCurrency(remainingReversible)} · App Due: {formatCurrency(appRemainingDue)}
-                  </div>
-                </div>
-              </div>
-
-              {corrError && (
-                <div className="p-2.5 rounded border border-red-300 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300">
-                  {corrError}
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-medium mb-1">Correction Type</label>
-                  <select
-                    value={corrForm.correctionType}
-                    onChange={(e) => {
-                      const nextType = e.target.value as 'VOID' | 'REFUND' | 'ADJUSTMENT';
-                      setCorrForm((prev) => ({
-                        ...prev,
-                        correctionType: nextType,
-                        amount:
-                          nextType === 'VOID'
-                            ? correctingPayment.amount
-                            : nextType === 'ADJUSTMENT' && prev.adjustmentDirection === 'INCREASE'
-                              ? appRemainingDue
-                              : remainingReversible,
-                      }));
-                    }}
-                    className="w-full h-9 px-2 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950"
-                  >
-                    <option value="VOID">VOID (Full Receipt Reversal)</option>
-                    <option value="REFUND">REFUND (Partial / Full Refund)</option>
-                    <option value="ADJUSTMENT">ADJUSTMENT (Decrease / Increase)</option>
-                  </select>
-                </div>
-
-                {corrForm.correctionType === 'ADJUSTMENT' ? (
-                  <div>
-                    <label className="block font-medium mb-1">Adjustment Direction</label>
-                    <select
-                      value={corrForm.adjustmentDirection}
-                      onChange={(e) =>
-                        setCorrForm((prev) => ({
-                          ...prev,
-                          adjustmentDirection: e.target.value as 'DECREASE' | 'INCREASE',
-                        }))
-                      }
-                      className="w-full h-9 px-2 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950"
-                    >
-                      <option value="DECREASE">DECREASE (Over-recorded)</option>
-                      <option value="INCREASE">INCREASE (Under-recorded)</option>
-                    </select>
-                  </div>
-                ) : corrForm.correctionType === 'REFUND' ? (
-                  <div>
-                    <label className="block font-medium mb-1">Refund Method</label>
-                    <select
-                      value={corrForm.refundMethod}
-                      onChange={(e) =>
-                        setCorrForm((prev) => ({
-                          ...prev,
-                          refundMethod: e.target.value as 'Cash' | 'UPI' | 'Bank Transfer' | 'Original Mode',
-                        }))
-                      }
-                      className="w-full h-9 px-2 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950"
-                    >
-                      <option value="Cash">Cash</option>
-                      <option value="UPI">UPI</option>
-                      <option value="Bank Transfer">Bank Transfer</option>
-                      <option value="Original Mode">Original Mode</option>
-                    </select>
-                  </div>
-                ) : (
-                  <div>
-                    <label className="block font-medium mb-1">Void Amount (₹)</label>
-                    <input
-                      type="text"
-                      disabled
-                      value={formatCurrency(correctingPayment.amount)}
-                      className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded font-mono bg-neutral-100 dark:bg-neutral-900 opacity-80"
-                    />
-                  </div>
-                )}
-              </div>
-
-              {corrForm.correctionType !== 'VOID' && (
-                <div>
-                  <label className="block font-medium mb-1">Correction Amount (₹) *</label>
-                  <input
-                    type="number"
-                    min={0.01}
-                    step="0.01"
-                    required
-                    value={corrForm.amount}
-                    onChange={(e) => setCorrForm((prev) => ({ ...prev, amount: Number(e.target.value) }))}
-                    className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded font-mono bg-white dark:bg-neutral-950"
-                  />
-                </div>
-              )}
-
-              <div>
-                <label className="block font-medium mb-1">Mandatory Audit Reason *</label>
-                <input
-                  required
-                  value={corrForm.reason}
-                  onChange={(e) => setCorrForm((prev) => ({ ...prev, reason: e.target.value }))}
-                  placeholder="Why is this receipt being voided, refunded, or adjusted?"
-                  className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950"
-                />
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2 border-t border-neutral-200 dark:border-neutral-800">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setCorrectingPayment(null)}
-                  disabled={savingCorr}
-                >
-                  Cancel
-                </Button>
-                <Button
-                  type="submit"
-                  size="sm"
-                  variant="primary"
-                  loading={savingCorr}
-                  disabled={savingCorr}
-                >
-                  {isAdmin ? 'Apply Correction & Post GL' : 'Submit for Admin Approval'}
+                  Save Changes &amp; Sync Ledger
                 </Button>
               </div>
             </form>
@@ -1551,17 +1343,10 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
                 </div>
               )}
 
-              {printReceipt.isVoided && (
-                <div className="border-2 border-red-700 bg-red-50 text-red-800 rounded p-2 text-center font-mono font-bold uppercase tracking-wider">
-                  VOIDED RECEIPT{printReceipt.voidCorrectionId ? ` · ${printReceipt.voidCorrectionId}` : ''}
-                  {printReceipt.voidReason ? ` (${printReceipt.voidReason})` : ''}
-                </div>
-              )}
-
               <PrintDocumentHeader
                 company={companyProfile}
-                documentTitle={printReceipt.isVoided ? 'OFFICIAL PAYMENT RECEIPT · VOIDED' : 'OFFICIAL PAYMENT RECEIPT'}
-                documentSubtitle={printReceipt.isVoided ? 'Voided MCR Receipt (Cancelled in Ledger)' : 'MCR Counter Receipt'}
+                documentTitle="OFFICIAL PAYMENT RECEIPT"
+                documentSubtitle="MCR Counter Receipt"
                 referenceNo={printReceipt.receiptNo}
                 secondaryRefLabel={printReceipt.invoiceNo ? `Invoice: ${printReceipt.invoiceNo}` : `TXN: ${printReceipt.transactionId}`}
                 dateValue={printReceipt.recordedAt}

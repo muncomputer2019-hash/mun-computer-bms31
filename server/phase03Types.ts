@@ -8,8 +8,7 @@ export type DocumentType =
   | 'SERVICE'
   | 'DELIVERY'
   | 'REFUND'
-  | 'APPOINTMENT'
-  | 'PAYMENT_CORRECTION';
+  | 'APPOINTMENT';
 export type TemplateVariant = 'Simple Professional' | 'Detailed Professional';
 export type ProposalStatus = 'Pending' | 'Approved' | 'Rejected';
 
