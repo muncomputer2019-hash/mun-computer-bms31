@@ -120,6 +120,9 @@ export interface ErpCustomer {
   village: string;
   postOffice: string;
   policeStation: string;
+  areaType?: 'Rural' | 'Urban';
+  blockMunicipalityId?: string;
+  blockMunicipality?: string;
   district: string;
   country?: string;
   pinCode: string;

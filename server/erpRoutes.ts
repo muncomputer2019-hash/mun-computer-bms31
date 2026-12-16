@@ -14,6 +14,11 @@ import {
 import { normalizeServiceName } from '../shared/serviceDedupe.js';
 import { normalizeTimeTo24h } from '../shared/appointmentHelpers.js';
 import {
+  normalizeBlockAreaType,
+  resolveBlockMunicipalityRecord,
+  sanitizeBlockMunicipalityName,
+} from '../shared/blockMunicipalityMaster.js';
+import {
   computeApplicationPaymentState,
   computeCustomerBalanceSummary,
   computeTransactionRemainingReversible,
@@ -762,6 +767,7 @@ export function registerErpRoutes(
     const presentAddress = String(rec.presentAddress ?? '').trim();
     const postOffice = String(rec.postOffice ?? '').trim();
     const policeStation = String(rec.policeStation ?? '').trim();
+    const blockMunicipality = String(rec.blockMunicipality ?? '').trim();
     const district = String(rec.district ?? '').trim();
     const state = String(rec.state ?? rec.stateName ?? '').trim();
     const pinCode = String(rec.pinCode ?? '').trim();
@@ -786,6 +792,7 @@ export function registerErpRoutes(
       parts.some((p) => p.toLowerCase().includes(token.toLowerCase()));
     if (postOffice && !hasToken(postOffice)) parts.push(`PO: ${postOffice}`);
     if (policeStation && !hasToken(policeStation)) parts.push(`PS: ${policeStation}`);
+    if (blockMunicipality && !hasToken(blockMunicipality)) parts.push(blockMunicipality);
     if (district && !hasToken(district)) parts.push(district);
     if (state && !hasToken(state)) parts.push(state);
 
@@ -917,6 +924,18 @@ export function registerErpRoutes(
         ? String(matched.updatedAt || matched.createdAt || '').trim() || null
         : null;
 
+    const resolvedBlock = p3.resolveBlockMunicipality({
+      blockMunicipalityId: matched.blockMunicipalityId,
+      blockMunicipality: matched.blockMunicipality,
+      areaType: matched.areaType,
+    });
+    const matchedWithLiveBlock: Record<string, unknown> = {
+      ...matched,
+      ...(resolvedBlock.areaType ? { areaType: resolvedBlock.areaType } : {}),
+      ...(resolvedBlock.blockMunicipalityId ? { blockMunicipalityId: resolvedBlock.blockMunicipalityId } : {}),
+      ...(resolvedBlock.blockMunicipality ? { blockMunicipality: resolvedBlock.blockMunicipality } : {}),
+    };
+
     return ok(
       res,
       {
@@ -928,9 +947,16 @@ export function registerErpRoutes(
         fatherOrHusbandName: String(matched.fatherOrHusbandName || '').trim(),
         maskedMobile: maskPublicMobile(matched.mobile ?? matched.phone),
         village: String(matched.village || '').trim(),
+        ...(resolvedBlock.areaType ? { areaType: resolvedBlock.areaType } : {}),
+        ...(resolvedBlock.blockMunicipalityId
+          ? { blockMunicipalityId: resolvedBlock.blockMunicipalityId }
+          : {}),
+        ...(resolvedBlock.blockMunicipality
+          ? { blockMunicipality: resolvedBlock.blockMunicipality }
+          : {}),
         district: String(matched.district || '').trim(),
         pinCode: String(matched.pinCode || '').trim(),
-        addressDisplay: buildPublicAddressDisplay(matched),
+        addressDisplay: buildPublicAddressDisplay(matchedWithLiveBlock),
         issuedDate: String(matched.createdAt || '').trim(),
         accountStatus: String(matched.status || 'Active').trim(),
         verificationStatus,
@@ -967,6 +993,11 @@ export function registerErpRoutes(
       if (status && c.status !== status) return false;
       if (segment && c.segment !== segment) return false;
       if (search) {
+        const resolvedBlock = p3.resolveBlockMunicipality({
+          blockMunicipalityId: c.blockMunicipalityId,
+          blockMunicipality: c.blockMunicipality,
+          areaType: c.areaType,
+        });
         const hay = [
           c.customerId,
           c.fullName,
@@ -974,6 +1005,8 @@ export function registerErpRoutes(
           c.mobile,
           c.whatsapp,
           c.village,
+          resolvedBlock.blockMunicipality,
+          resolvedBlock.areaType,
           c.email,
           c.panNumber ?? '',
         ]
@@ -1964,6 +1997,41 @@ export function registerErpRoutes(
       rawPhotoUrlInput ||
       (rawPhotoStoragePath && !errors.photoStoragePath ? buildPrivateStorageFileUrl(rawPhotoStoragePath) : '');
 
+    const requestedAreaType = normalizeBlockAreaType(b.areaType);
+    const requestedBlockId = String(b.blockMunicipalityId ?? '').trim();
+    const requestedBlockName = sanitizeBlockMunicipalityName(
+      b.blockMunicipality ?? b.blockOrMunicipality ?? ''
+    );
+    let resolvedBlockId: string | undefined;
+    let resolvedBlockName: string | undefined;
+    let resolvedAreaType: 'Rural' | 'Urban' | undefined = requestedAreaType || undefined;
+    if (requestedBlockId || requestedBlockName) {
+      const matchedBlock = resolveBlockMunicipalityRecord(p3.blockMunicipalityMaster, {
+        blockMunicipalityId: requestedBlockId,
+        blockMunicipality: requestedBlockName,
+        areaType: requestedAreaType,
+      });
+      if (matchedBlock) {
+        if (matchedBlock.status !== 'Active') {
+          errors.blockMunicipality = [
+            `"${matchedBlock.name}" is inactive. Please choose an active Block / Municipality.`,
+          ];
+        } else if (requestedAreaType && matchedBlock.areaType !== requestedAreaType) {
+          errors.blockMunicipality = [
+            `"${matchedBlock.name}" belongs to ${matchedBlock.areaType}, not ${requestedAreaType}.`,
+          ];
+        } else {
+          resolvedBlockId = matchedBlock.id;
+          resolvedBlockName = matchedBlock.name;
+          resolvedAreaType = matchedBlock.areaType;
+        }
+      } else if (requestedBlockId) {
+        errors.blockMunicipality = ['Selected Block / Municipality record does not exist.'];
+      } else if (requestedBlockName) {
+        resolvedBlockName = requestedBlockName;
+      }
+    }
+
     if (Object.keys(errors).length > 0) {
       return fail(res, 'Customer validation failed.', 422, errors, 'VALIDATION_FAILED');
     }
@@ -2184,6 +2252,9 @@ export function registerErpRoutes(
             village,
             postOffice: sanitizeText(String(b.postOffice ?? '')),
             policeStation: sanitizeText(String(b.policeStation ?? '')),
+            ...(resolvedAreaType ? { areaType: resolvedAreaType } : {}),
+            ...(resolvedBlockId ? { blockMunicipalityId: resolvedBlockId } : {}),
+            ...(resolvedBlockName ? { blockMunicipality: resolvedBlockName } : {}),
             district: sanitizeText(String(b.district ?? 'Murshidabad')),
             country: sanitizeText(String(b.country ?? 'India')) || 'India',
             pinCode: rawPin,
@@ -2430,6 +2501,68 @@ export function registerErpRoutes(
         ];
       }
     }
+    const hasBlockEditInput =
+      b.areaType !== undefined ||
+      b.blockMunicipalityId !== undefined ||
+      b.blockMunicipality !== undefined ||
+      b.blockOrMunicipality !== undefined;
+    let nextAreaType = customer.areaType;
+    let nextBlockId = customer.blockMunicipalityId;
+    let nextBlockName = customer.blockMunicipality;
+    if (hasBlockEditInput) {
+      const requestedArea =
+        b.areaType !== undefined ? normalizeBlockAreaType(b.areaType) : customer.areaType || '';
+      const requestedId =
+        b.blockMunicipalityId !== undefined
+          ? String(b.blockMunicipalityId ?? '').trim()
+          : '';
+      const requestedName = sanitizeBlockMunicipalityName(
+        b.blockMunicipality ?? b.blockOrMunicipality ?? ''
+      );
+      if (
+        (b.blockMunicipalityId === '' || b.blockMunicipalityId === null) &&
+        !requestedName
+      ) {
+        nextBlockId = undefined;
+        nextBlockName = undefined;
+        nextAreaType = requestedArea || undefined;
+      } else if (requestedId || requestedName) {
+        const matchedBlock = resolveBlockMunicipalityRecord(p3.blockMunicipalityMaster, {
+          blockMunicipalityId: requestedId,
+          blockMunicipality: requestedName,
+          areaType: requestedArea,
+        });
+        if (matchedBlock) {
+          const isKeepingExistingBinding =
+            Boolean(customer.blockMunicipalityId && matchedBlock.id === customer.blockMunicipalityId) ||
+            (!customer.blockMunicipalityId &&
+              Boolean(customer.blockMunicipality) &&
+              matchedBlock.name.toLowerCase() === customer.blockMunicipality!.trim().toLowerCase());
+          if (matchedBlock.status !== 'Active' && !isKeepingExistingBinding) {
+            errors.blockMunicipality = [
+              `"${matchedBlock.name}" is inactive. Please choose an active Block / Municipality.`,
+            ];
+          } else if (requestedArea && matchedBlock.areaType !== requestedArea) {
+            errors.blockMunicipality = [
+              `"${matchedBlock.name}" belongs to ${matchedBlock.areaType}, not ${requestedArea}.`,
+            ];
+          } else {
+            nextBlockId = matchedBlock.id;
+            nextBlockName = matchedBlock.name;
+            nextAreaType = matchedBlock.areaType;
+          }
+        } else if (requestedId && !requestedId.startsWith('__legacy__:')) {
+          errors.blockMunicipality = ['Selected Block / Municipality record does not exist.'];
+        } else {
+          nextBlockId = undefined;
+          nextBlockName = requestedName || undefined;
+          nextAreaType = requestedArea || undefined;
+        }
+      } else if (b.areaType !== undefined) {
+        nextAreaType = requestedArea || undefined;
+      }
+    }
+
     if (Object.keys(errors).length > 0) {
       return fail(res, 'Customer validation failed.', 422, errors);
     }
@@ -2482,6 +2615,11 @@ export function registerErpRoutes(
       if (typeof b.village === 'string' && b.village.trim()) customer.village = sanitizeText(b.village);
       if (typeof b.postOffice === 'string') customer.postOffice = sanitizeText(b.postOffice);
       if (typeof b.policeStation === 'string') customer.policeStation = sanitizeText(b.policeStation);
+      if (hasBlockEditInput) {
+        customer.areaType = nextAreaType;
+        customer.blockMunicipalityId = nextBlockId;
+        customer.blockMunicipality = nextBlockName;
+      }
       if (typeof b.district === 'string') customer.district = sanitizeText(b.district);
       if (typeof b.country === 'string') customer.country = sanitizeText(b.country) || 'India';
       if (typeof b.pinCode === 'string') customer.pinCode = sanitizeText(b.pinCode.trim());

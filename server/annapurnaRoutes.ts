@@ -23,6 +23,12 @@ import {
   maskRationCardNumber,
 } from '../shared/annapurnaTypes.js';
 import { formatSlotRange12h, formatTime12h, normalizeTimeTo24h, parseTimeToMinutes } from '../shared/appointmentHelpers.js';
+import {
+  normalizeBlockAreaType,
+  resolveBlockMunicipalityDisplay,
+  resolveBlockMunicipalityRecord,
+  sanitizeBlockMunicipalityName,
+} from '../shared/blockMunicipalityMaster.js';
 import { AnnapurnaCalendarEngine } from './annapurnaCalendar.js';
 import { AnnapurnaStore, getCurrentFinancialYearIst } from './annapurnaStore.js';
 import { getClientIp } from './clientIp.js';
@@ -255,6 +261,25 @@ export function registerAnnapurnaRoutes(
     );
   };
 
+  const resolveMasterBlock = (input?: {
+    blockMunicipalityId?: unknown;
+    blockMunicipality?: unknown;
+    areaType?: unknown;
+  }) =>
+    resolveBlockMunicipalityDisplay(phase03Store?.blockMunicipalityMaster ?? [], input);
+
+  const resolveCustomerBlockFromMaster = (c?: ErpCustomer) => {
+    if (!c) {
+      return { blockMunicipalityId: '', blockMunicipality: '', areaType: '' as '' | 'Rural' | 'Urban' };
+    }
+    const fallbackName = resolveBlockMunicipalityFromCustomer(c);
+    return resolveMasterBlock({
+      blockMunicipalityId: c.blockMunicipalityId,
+      blockMunicipality: c.blockMunicipality || fallbackName,
+      areaType: c.areaType,
+    });
+  };
+
   const computeCustomerDiff = (record: AnnapurnaCaseRecord) => {
     if (!record.customerId || !record.customerSnapshot) {
       return { profileSyncAvailable: false, profileDiffFields: [] as string[] };
@@ -265,7 +290,12 @@ export function registerAnnapurnaRoutes(
     const diffs: string[] = [];
     const liveGuardian = resolveGuardianNameFromCustomer(live);
     const liveVillage = resolveVillageWardFromCustomer(live);
-    const liveBlock = resolveBlockMunicipalityFromCustomer(live);
+    const liveBlock = resolveCustomerBlockFromMaster(live).blockMunicipality;
+    const snapBlock = resolveMasterBlock({
+      blockMunicipalityId: snap.blockMunicipalityId,
+      blockMunicipality: snap.blockMunicipality,
+      areaType: snap.areaType,
+    }).blockMunicipality;
     if (sanitizeText(live.fullName || '') !== sanitizeText(snap.fullName || '')) diffs.push('Beneficiary Name');
     if (liveGuardian !== sanitizeText(snap.fatherOrHusbandName || '')) {
       diffs.push('Guardian Name');
@@ -274,7 +304,7 @@ export function registerAnnapurnaRoutes(
       diffs.push('Mobile');
     }
     if (liveVillage !== sanitizeText(snap.village || '')) diffs.push('Village / Ward');
-    if (liveBlock !== sanitizeText(snap.blockMunicipality || '')) diffs.push('Block / Municipality');
+    if (liveBlock !== sanitizeText(snapBlock || '')) diffs.push('Block / Municipality');
     if (sanitizeText(live.district || '') !== sanitizeText(snap.district || '')) diffs.push('District');
     if (sanitizeText(live.pinCode || '') !== sanitizeText(snap.pinCode || '')) diffs.push('PIN Code');
     return {
@@ -293,8 +323,38 @@ export function registerAnnapurnaRoutes(
     const caseRefs = annapurnaStore.references.filter(
       (r) => r.caseId === record.caseId && !r.isArchived
     );
+    const resolvedCaseBlock = resolveMasterBlock({
+      blockMunicipalityId: record.blockMunicipalityId,
+      blockMunicipality: record.blockMunicipality,
+      areaType: record.areaType,
+    });
+    const resolvedSnapBlock = record.customerSnapshot
+      ? resolveMasterBlock({
+          blockMunicipalityId: record.customerSnapshot.blockMunicipalityId,
+          blockMunicipality: record.customerSnapshot.blockMunicipality,
+          areaType: record.customerSnapshot.areaType,
+        })
+      : null;
     return {
       ...record,
+      ...(resolvedCaseBlock.areaType ? { areaType: resolvedCaseBlock.areaType } : {}),
+      ...(resolvedCaseBlock.blockMunicipalityId
+        ? { blockMunicipalityId: resolvedCaseBlock.blockMunicipalityId }
+        : {}),
+      blockMunicipality: resolvedCaseBlock.blockMunicipality || record.blockMunicipality,
+      ...(record.customerSnapshot && resolvedSnapBlock
+        ? {
+            customerSnapshot: {
+              ...record.customerSnapshot,
+              ...(resolvedSnapBlock.areaType ? { areaType: resolvedSnapBlock.areaType } : {}),
+              ...(resolvedSnapBlock.blockMunicipalityId
+                ? { blockMunicipalityId: resolvedSnapBlock.blockMunicipalityId }
+                : {}),
+              blockMunicipality:
+                resolvedSnapBlock.blockMunicipality || record.customerSnapshot.blockMunicipality,
+            },
+          }
+        : {}),
       temporaryApplicationId: record.temporaryApplicationId || record.caseId,
       rationCardNumber: canSeeFullRation ? record.rationCardNumber : maskedRation,
       rationCardMasked: maskedRation,
@@ -468,7 +528,7 @@ export function registerAnnapurnaRoutes(
         if (!q) return true;
         const guardian = resolveGuardianNameFromCustomer(c).toLowerCase();
         const villageWard = resolveVillageWardFromCustomer(c).toLowerCase();
-        const blockMun = resolveBlockMunicipalityFromCustomer(c).toLowerCase();
+        const blockMun = resolveCustomerBlockFromMaster(c).blockMunicipality.toLowerCase();
         return (
           c.customerId.toLowerCase().includes(q) ||
           c.fullName.toLowerCase().includes(q) ||
@@ -500,6 +560,7 @@ export function registerAnnapurnaRoutes(
           customerId: c.customerId,
           mobile: mobile10,
         });
+        const resolvedBlock = resolveCustomerBlockFromMaster(c);
         return {
           customerId: c.customerId,
           customerDocId: c.customerId, // Firestore doc ID in erp_customers / customers
@@ -507,7 +568,11 @@ export function registerAnnapurnaRoutes(
           guardianName: resolveGuardianNameFromCustomer(c),
           mobile: mobile10,
           village: resolveVillageWardFromCustomer(c),
-          blockMunicipality: resolveBlockMunicipalityFromCustomer(c),
+          ...(resolvedBlock.areaType ? { areaType: resolvedBlock.areaType } : {}),
+          ...(resolvedBlock.blockMunicipalityId
+            ? { blockMunicipalityId: resolvedBlock.blockMunicipalityId }
+            : {}),
+          blockMunicipality: resolvedBlock.blockMunicipality,
           district: sanitizeText(String(c.district || '')).trim(),
           pinCode: String(c.pinCode || '').replace(/\D/g, '').slice(0, 6),
           aadhaarLast4: resolveCustomerAadhaarLast4(c),
@@ -767,6 +832,7 @@ export function registerAnnapurnaRoutes(
                 : DEFAULT_ANNAPURNA_CHECKLIST.map((d) => ({ ...d }));
 
               const remarksText = body.remarks ? sanitizeText(String(body.remarks)).slice(0, 500) : '';
+              const customerMasterBlock = resolveCustomerBlockFromMaster(linkedCustomer);
               const snapshot = linkedCustomer
                 ? {
                     customerId: linkedCustomer.customerId,
@@ -775,7 +841,11 @@ export function registerAnnapurnaRoutes(
                     fatherOrHusbandName: resolveGuardianNameFromCustomer(linkedCustomer),
                     mobile: String(linkedCustomer.mobile || linkedCustomer.whatsapp || '').replace(/\D/g, '').slice(-10),
                     village: resolveVillageWardFromCustomer(linkedCustomer),
-                    blockMunicipality: resolveBlockMunicipalityFromCustomer(linkedCustomer),
+                    ...(customerMasterBlock.areaType ? { areaType: customerMasterBlock.areaType } : {}),
+                    ...(customerMasterBlock.blockMunicipalityId
+                      ? { blockMunicipalityId: customerMasterBlock.blockMunicipalityId }
+                      : {}),
+                    blockMunicipality: customerMasterBlock.blockMunicipality,
                     district: sanitizeText(String(linkedCustomer.district || '')).trim(),
                     pinCode: String(linkedCustomer.pinCode || '').replace(/\D/g, '').slice(0, 6),
                     smsConsent: Boolean(
@@ -849,9 +919,42 @@ export function registerAnnapurnaRoutes(
                 familyMembersCount: Math.max(1, Math.min(30, Number(body.familyMembersCount || 1) || 1)),
                 headOfFamilyAge: body.headOfFamilyAge ? Math.max(1, Math.min(120, Number(body.headOfFamilyAge) || 60)) : undefined,
                 village: sanitizeText(String(body.village ?? resolveVillageWardFromCustomer(linkedCustomer))).slice(0, 120),
-                blockMunicipality: sanitizeText(
-                  String(body.blockMunicipality ?? resolveBlockMunicipalityFromCustomer(linkedCustomer))
-                ).slice(0, 120),
+                ...(() => {
+                  const reqArea = normalizeBlockAreaType(body.areaType);
+                  const reqId = String(body.blockMunicipalityId ?? '').trim();
+                  const reqName = sanitizeBlockMunicipalityName(body.blockMunicipality ?? '');
+                  if (reqId || reqName) {
+                    const matched = resolveBlockMunicipalityRecord(
+                      phase03Store?.blockMunicipalityMaster ?? [],
+                      {
+                        blockMunicipalityId: reqId,
+                        blockMunicipality: reqName,
+                        areaType: reqArea,
+                      }
+                    );
+                    if (matched) {
+                      return {
+                        areaType: matched.areaType,
+                        blockMunicipalityId: matched.id,
+                        blockMunicipality: matched.name,
+                      };
+                    }
+                    return {
+                      ...(reqArea ? { areaType: reqArea } : {}),
+                      ...(reqId && !reqId.startsWith('__legacy__:') ? { blockMunicipalityId: reqId } : {}),
+                      blockMunicipality: reqName,
+                    };
+                  }
+                  return {
+                    ...(customerMasterBlock.areaType || reqArea
+                      ? { areaType: customerMasterBlock.areaType || (reqArea as 'Rural' | 'Urban') }
+                      : {}),
+                    ...(customerMasterBlock.blockMunicipalityId
+                      ? { blockMunicipalityId: customerMasterBlock.blockMunicipalityId }
+                      : {}),
+                    blockMunicipality: customerMasterBlock.blockMunicipality,
+                  };
+                })(),
                 district: sanitizeText(String(body.district ?? linkedCustomer?.district ?? '')).slice(0, 120),
                 pinCode,
                 bankAccountMasked: body.bankAccountNumber ? maskBankAccount(String(body.bankAccountNumber)) : undefined,
@@ -1056,7 +1159,8 @@ export function registerAnnapurnaRoutes(
     const now = new Date().toISOString();
     const nextGuardian = resolveGuardianNameFromCustomer(live);
     const nextVillage = resolveVillageWardFromCustomer(live);
-    const nextBlock = resolveBlockMunicipalityFromCustomer(live);
+    const nextMasterBlock = resolveCustomerBlockFromMaster(live);
+    const nextBlock = nextMasterBlock.blockMunicipality;
     const prevFields = {
       beneficiaryName: target.beneficiaryName,
       guardianName: target.guardianName,
@@ -1071,6 +1175,10 @@ export function registerAnnapurnaRoutes(
     if (nextGuardian) target.guardianName = nextGuardian;
     target.mobile = String(live.mobile || live.whatsapp || '').replace(/\D/g, '').slice(-10) || target.mobile;
     target.village = nextVillage || target.village;
+    if (nextMasterBlock.areaType) target.areaType = nextMasterBlock.areaType;
+    if (nextMasterBlock.blockMunicipalityId) {
+      target.blockMunicipalityId = nextMasterBlock.blockMunicipalityId;
+    }
     target.blockMunicipality = nextBlock || target.blockMunicipality;
     target.district = live.district || target.district;
     target.pinCode = live.pinCode || target.pinCode;
@@ -1081,6 +1189,10 @@ export function registerAnnapurnaRoutes(
       fatherOrHusbandName: nextGuardian,
       mobile: String(live.mobile || live.whatsapp || '').replace(/\D/g, '').slice(-10),
       village: nextVillage,
+      ...(nextMasterBlock.areaType ? { areaType: nextMasterBlock.areaType } : {}),
+      ...(nextMasterBlock.blockMunicipalityId
+        ? { blockMunicipalityId: nextMasterBlock.blockMunicipalityId }
+        : {}),
       blockMunicipality: nextBlock,
       district: live.district || '',
       pinCode: live.pinCode || '',
@@ -1705,8 +1817,60 @@ export function registerAnnapurnaRoutes(
     if (typeof body.village === 'string') {
       target.village = sanitizeText(body.village).slice(0, 120);
     }
-    if (typeof body.blockMunicipality === 'string') {
-      target.blockMunicipality = sanitizeText(body.blockMunicipality).slice(0, 120);
+    if (
+      body.areaType !== undefined ||
+      body.blockMunicipalityId !== undefined ||
+      typeof body.blockMunicipality === 'string'
+    ) {
+      const reqArea =
+        body.areaType !== undefined
+          ? normalizeBlockAreaType(body.areaType)
+          : target.areaType || '';
+      const reqId =
+        body.blockMunicipalityId !== undefined
+          ? String(body.blockMunicipalityId ?? '').trim()
+          : '';
+      const reqName =
+        body.blockMunicipality !== undefined
+          ? sanitizeBlockMunicipalityName(body.blockMunicipality)
+          : '';
+      if ((body.blockMunicipalityId === '' || body.blockMunicipalityId === null) && !reqName) {
+        target.blockMunicipalityId = undefined;
+        target.blockMunicipality = '';
+        target.areaType = reqArea || undefined;
+      } else if (reqId || reqName) {
+        const matched = resolveBlockMunicipalityRecord(
+          phase03Store?.blockMunicipalityMaster ?? [],
+          {
+            blockMunicipalityId: reqId,
+            blockMunicipality: reqName,
+            areaType: reqArea,
+          }
+        );
+        if (matched) {
+          const keepingExisting =
+            Boolean(target.blockMunicipalityId && matched.id === target.blockMunicipalityId) ||
+            (!target.blockMunicipalityId &&
+              Boolean(target.blockMunicipality) &&
+              matched.name.toLowerCase() === target.blockMunicipality.trim().toLowerCase());
+          if (matched.status !== 'Active' && !keepingExisting) {
+            return fail(
+              res,
+              `"${matched.name}" is inactive. Please choose an active Block / Municipality.`,
+              422
+            );
+          }
+          target.areaType = matched.areaType;
+          target.blockMunicipalityId = matched.id;
+          target.blockMunicipality = matched.name;
+        } else {
+          target.areaType = reqArea || target.areaType;
+          target.blockMunicipalityId = undefined;
+          target.blockMunicipality = reqName.slice(0, 120);
+        }
+      } else if (body.areaType !== undefined) {
+        target.areaType = reqArea || undefined;
+      }
     }
     if (typeof body.district === 'string') {
       target.district = sanitizeText(body.district).slice(0, 120);

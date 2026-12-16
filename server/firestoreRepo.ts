@@ -3955,6 +3955,14 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
       ['userLanguagePrefs', { prefs: Object.fromEntries(p3.userLanguagePrefs.entries()) }],
       ['userUiPrefs', { prefs: Object.fromEntries(p3.userUiPrefs.entries()) }],
       ['integrationsConfig', p3.exportIntegrationsSnapshot() as unknown as Record<string, unknown>],
+      [
+        'blockMunicipalityMaster',
+        {
+          items: p3.blockMunicipalityMaster,
+          seeded: p3.blockMunicipalityMasterSeeded,
+          nextSeq: p3.exportCounters().blockMunicipalityNextSeq,
+        },
+      ],
     ];
     for (const [docId, docData] of masterDocs) {
       ops.push({ collection: 'masterSettings', id: docId, data: { ...docData, docId } });
@@ -3964,6 +3972,13 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
       manifestId: 'settingsHistory',
       shardCollection: 'masterSettingsShards',
       bundle: { items: p3.settingsHistory },
+      anchor: stores,
+    });
+    pushShardedBundleOps(ops, {
+      manifestCollection: 'masterSettings',
+      manifestId: 'blockMunicipalityAuditLogs',
+      shardCollection: 'masterSettingsShards',
+      bundle: { items: p3.blockMunicipalityAuditLogs },
       anchor: stores,
     });
     pushShardedBundleOps(ops, {
@@ -5583,6 +5598,7 @@ export async function hydrateAllStoresFromFirestore(
         nextRateId?: number;
         nextBackupId?: number;
         nextClosingId?: number;
+        blockMunicipalityNextSeq?: number;
         lastSuccessfulBackupAt?: string | null;
       }
     | undefined;
@@ -5593,6 +5609,9 @@ export async function hydrateAllStoresFromFirestore(
       delete copy._phase03VaultDoc;
       return copy as never;
     });
+  const bmMasterDoc = masterMap.get('blockMunicipalityMaster') as
+    | { items?: unknown[]; seeded?: boolean; nextSeq?: number }
+    | undefined;
   stores.phase03Store.hydrateSnapshot({
     ...(masterMap.get('companyProfile') ? { companyProfile: masterMap.get('companyProfile') as never } : {}),
     ...(masterMap.get('globalConfig') ? { globalConfig: masterMap.get('globalConfig') as never } : {}),
@@ -5625,8 +5644,20 @@ export async function hydrateAllStoresFromFirestore(
     ...(Array.isArray(reconstructShardedBundle(undefined, masterMap.get('settingsHistory'), masterSettingsShardDocs).items)
       ? { settingsHistory: reconstructShardedBundle(undefined, masterMap.get('settingsHistory'), masterSettingsShardDocs).items as never }
       : {}),
+    ...(Array.isArray(reconstructShardedBundle(undefined, masterMap.get('blockMunicipalityAuditLogs'), masterSettingsShardDocs).items)
+      ? { blockMunicipalityAuditLogs: reconstructShardedBundle(undefined, masterMap.get('blockMunicipalityAuditLogs'), masterSettingsShardDocs).items as never }
+      : {}),
     ...(Array.isArray(reconstructShardedBundle(undefined, masterMap.get('completedRateSnapshots'), masterSettingsShardDocs).items)
       ? { completedRateSnapshots: reconstructShardedBundle(undefined, masterMap.get('completedRateSnapshots'), masterSettingsShardDocs).items as never }
+      : {}),
+    ...(Array.isArray(bmMasterDoc?.items)
+      ? { blockMunicipalityMaster: bmMasterDoc!.items as never }
+      : {}),
+    ...(typeof bmMasterDoc?.seeded === 'boolean'
+      ? { blockMunicipalityMasterSeeded: bmMasterDoc.seeded }
+      : {}),
+    ...(typeof bmMasterDoc?.nextSeq === 'number'
+      ? { blockMunicipalityNextSeq: bmMasterDoc.nextSeq }
       : {}),
     ...(serviceRates.length > 0 ? { serviceRates: serviceRates.map((d) => d.data as never) } : {}),
     ...(branches.length > 0 ? { branches: branches.map((d) => d.data as never) } : {}),
@@ -5651,6 +5682,7 @@ export async function hydrateAllStoresFromFirestore(
       ...(typeof p3Counters.nextRateId === 'number' ? { nextRateId: p3Counters.nextRateId } : {}),
       ...(typeof p3Counters.nextBackupId === 'number' ? { nextBackupId: p3Counters.nextBackupId } : {}),
       ...(typeof p3Counters.nextClosingId === 'number' ? { nextClosingId: p3Counters.nextClosingId } : {}),
+      ...(typeof p3Counters.blockMunicipalityNextSeq === 'number' ? { blockMunicipalityNextSeq: p3Counters.blockMunicipalityNextSeq } : {}),
       ...(p3Counters.lastSuccessfulBackupAt !== undefined ? { lastSuccessfulBackupAt: p3Counters.lastSuccessfulBackupAt } : {}),
     } : {}),
   });
@@ -6715,6 +6747,9 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
   }
   if (clean.startsWith('/api/qa/') || clean.startsWith('/api/v1/qa/')) {
     return ['qa', 'phase08'];
+  }
+  if (clean.startsWith('/api/master-settings/block-municipalities')) {
+    return ['phase03', 'erp', 'csc', 'annapurna', 'phase08'];
   }
   if (
     [

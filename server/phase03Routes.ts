@@ -3,11 +3,23 @@ import crypto from 'node:crypto';
 import { SecurityStore } from './securityStore.js';
 import { Phase03Store } from './phase03Store.js';
 import type { ErpStore } from './erpStore.js';
+import type { CscStore } from './cscStore.js';
+import type { AnnapurnaStore } from './annapurnaStore.js';
 import { ServerUser } from './types.js';
 import { DocumentType, LanguageCode, NotificationTemplateItem } from './phase03Types.js';
 import { decryptSensitiveField, generateNumericOtp, sanitizeText, sha256 } from './crypto.js';
 import { sanitizePaymentQrImageUrl } from '../shared/paymentQr.js';
 import { normalizeTimeTo24h } from '../shared/appointmentHelpers.js';
+import {
+  BlockAreaType,
+  BlockMunicipalityRecord,
+  BlockMunicipalityUsageCounts,
+  BlockMunicipalityWithUsage,
+  normalizeBlockAreaType,
+  normalizeBlockNameKey,
+  resolveBlockMunicipalityRecord,
+  validateBlockMunicipalityInput,
+} from '../shared/blockMunicipalityMaster.js';
 import {
   cleanFast2SmsApiKey,
   sendFast2SmsOtp,
@@ -67,7 +79,12 @@ export function registerPhase03Routes(
   p3: Phase03Store,
   requireAuth: (req: AuthedRequest, res: Response, next: () => void) => void,
   persistSecurityState?: () => void,
-  erpStore?: ErpStore
+  erpStore?: ErpStore,
+  extraDeps?: {
+    cscStore?: CscStore;
+    annapurnaStore?: AnnapurnaStore;
+    onPersistRuntime?: () => void;
+  }
 ) {
   const logUnauthorized = (user: ServerUser, req: Request) => {
     securityStore.addSecurityLog({
@@ -96,6 +113,217 @@ export function registerPhase03Routes(
       return apiFail(res, 'Forbidden: Only Master Admin is authorized for this configuration.', 403);
     }
     return next();
+  };
+
+  const requireStrictAdminRole = (req: AuthedRequest, res: Response, next: () => void) => {
+    const user = req.authUser;
+    if (!user || user.role !== 'ADMIN') {
+      if (user) logUnauthorized(user, req);
+      return apiFail(
+        res,
+        'Forbidden: Only Admin role can manage Block / Municipality Master.',
+        403
+      );
+    }
+    return next();
+  };
+
+  const computeBlockUsageMap = (): Map<string, BlockMunicipalityUsageCounts> => {
+    const counts = new Map<string, BlockMunicipalityUsageCounts>();
+    for (const rec of p3.blockMunicipalityMaster) {
+      counts.set(rec.id, { customerCount: 0, caseCount: 0, totalUsageCount: 0 });
+    }
+    const matchMasterId = (
+      refId?: unknown,
+      refName?: unknown,
+      refArea?: unknown
+    ): string | null => {
+      const cleanId = String(refId ?? '').trim();
+      if (cleanId && counts.has(cleanId)) return cleanId;
+      const matched = resolveBlockMunicipalityRecord(p3.blockMunicipalityMaster, {
+        blockMunicipalityId: cleanId,
+        blockMunicipality: refName,
+        areaType: refArea,
+      });
+      return matched ? matched.id : null;
+    };
+
+    const countedCustomerIds = new Set<string>();
+    for (const cust of erpStore?.customers ?? []) {
+      if (cust.deletedAt || cust.isArchived) continue;
+      const matchedId = matchMasterId(
+        cust.blockMunicipalityId,
+        cust.blockMunicipality,
+        cust.areaType
+      );
+      if (matchedId) {
+        const entry = counts.get(matchedId)!;
+        entry.customerCount += 1;
+        entry.totalUsageCount += 1;
+      }
+      if (cust.customerId) {
+        countedCustomerIds.add(cust.customerId);
+      }
+    }
+
+    for (const cscCust of extraDeps?.cscStore?.customers ?? []) {
+      if (cscCust.customerId && countedCustomerIds.has(cscCust.customerId)) continue;
+      const matchedId = matchMasterId(
+        cscCust.blockMunicipalityId,
+        cscCust.blockOrMunicipality,
+        cscCust.areaType
+      );
+      if (matchedId) {
+        const entry = counts.get(matchedId)!;
+        entry.customerCount += 1;
+        entry.totalUsageCount += 1;
+      }
+    }
+
+    for (const aCase of extraDeps?.annapurnaStore?.cases ?? []) {
+      if (aCase.isArchived) continue;
+      const matchedId = matchMasterId(
+        aCase.blockMunicipalityId ?? aCase.customerSnapshot?.blockMunicipalityId,
+        aCase.blockMunicipality || aCase.customerSnapshot?.blockMunicipality,
+        aCase.areaType ?? aCase.customerSnapshot?.areaType
+      );
+      if (matchedId) {
+        const entry = counts.get(matchedId)!;
+        entry.caseCount += 1;
+        entry.totalUsageCount += 1;
+      }
+    }
+
+    for (const grievance of extraDeps?.cscStore?.grievances ?? []) {
+      const matchedId = matchMasterId(
+        grievance.blockMunicipalityId,
+        grievance.blockOrMunicipality,
+        grievance.areaType
+      );
+      if (matchedId) {
+        const entry = counts.get(matchedId)!;
+        entry.caseCount += 1;
+        entry.totalUsageCount += 1;
+      }
+    }
+
+    for (const order of extraDeps?.cscStore?.orders ?? []) {
+      const appDetails = order.applicationDetails ?? {};
+      const matchedId = matchMasterId(
+        order.blockMunicipalityId ?? appDetails.blockMunicipalityId,
+        order.blockOrMunicipality ?? appDetails.blockOrMunicipality ?? appDetails.blockMunicipality,
+        order.areaType ?? appDetails.areaType
+      );
+      if (matchedId) {
+        const entry = counts.get(matchedId)!;
+        entry.caseCount += 1;
+        entry.totalUsageCount += 1;
+      }
+    }
+
+    return counts;
+  };
+
+  const propagateBlockMasterUpdateToLinkedRecords = (
+    updated: BlockMunicipalityRecord,
+    prevName: string,
+    prevAreaType: BlockAreaType
+  ): void => {
+    const prevKey = normalizeBlockNameKey(prevName);
+    const nowIso = updated.updatedAt;
+
+    const matchesRef = (refId?: unknown, refName?: unknown, refArea?: unknown): boolean => {
+      const cleanId = String(refId ?? '').trim();
+      if (cleanId) return cleanId === updated.id;
+      const nameKey = normalizeBlockNameKey(refName);
+      if (!nameKey || nameKey !== prevKey) return false;
+      const normArea = normalizeBlockAreaType(refArea);
+      return !normArea || normArea === prevAreaType;
+    };
+
+    for (const cust of erpStore?.customers ?? []) {
+      if (matchesRef(cust.blockMunicipalityId, cust.blockMunicipality, cust.areaType)) {
+        cust.blockMunicipalityId = updated.id;
+        cust.blockMunicipality = updated.name;
+        cust.areaType = updated.areaType;
+        cust.updatedAt = nowIso;
+      }
+    }
+
+    for (const appItem of erpStore?.applications ?? []) {
+      const snap = appItem.customerSnapshot as unknown as Record<string, unknown> | undefined;
+      if (snap && matchesRef(snap.blockMunicipalityId, snap.blockMunicipality, snap.areaType)) {
+        snap.blockMunicipalityId = updated.id;
+        snap.blockMunicipality = updated.name;
+        snap.areaType = updated.areaType;
+      }
+    }
+
+    for (const aCase of extraDeps?.annapurnaStore?.cases ?? []) {
+      let touched = false;
+      if (matchesRef(aCase.blockMunicipalityId, aCase.blockMunicipality, aCase.areaType)) {
+        aCase.blockMunicipalityId = updated.id;
+        aCase.blockMunicipality = updated.name;
+        aCase.areaType = updated.areaType;
+        touched = true;
+      }
+      if (
+        aCase.customerSnapshot &&
+        matchesRef(
+          aCase.customerSnapshot.blockMunicipalityId,
+          aCase.customerSnapshot.blockMunicipality,
+          aCase.customerSnapshot.areaType
+        )
+      ) {
+        aCase.customerSnapshot.blockMunicipalityId = updated.id;
+        aCase.customerSnapshot.blockMunicipality = updated.name;
+        aCase.customerSnapshot.areaType = updated.areaType;
+        touched = true;
+      }
+      if (touched) {
+        aCase.updatedAt = nowIso;
+      }
+    }
+
+    for (const cscCust of extraDeps?.cscStore?.customers ?? []) {
+      if (matchesRef(cscCust.blockMunicipalityId, cscCust.blockOrMunicipality, cscCust.areaType)) {
+        cscCust.blockMunicipalityId = updated.id;
+        cscCust.blockOrMunicipality = updated.name;
+        cscCust.areaType = updated.areaType;
+        cscCust.updatedAt = nowIso;
+      }
+    }
+
+    for (const grievance of extraDeps?.cscStore?.grievances ?? []) {
+      if (matchesRef(grievance.blockMunicipalityId, grievance.blockOrMunicipality, grievance.areaType)) {
+        grievance.blockMunicipalityId = updated.id;
+        grievance.blockOrMunicipality = updated.name;
+        grievance.areaType = updated.areaType;
+        grievance.updatedAt = nowIso;
+      }
+    }
+
+    for (const order of extraDeps?.cscStore?.orders ?? []) {
+      const details = order.applicationDetails ?? {};
+      if (
+        matchesRef(
+          order.blockMunicipalityId ?? details.blockMunicipalityId,
+          order.blockOrMunicipality ?? details.blockOrMunicipality ?? details.blockMunicipality,
+          order.areaType ?? details.areaType
+        )
+      ) {
+        order.blockMunicipalityId = updated.id;
+        order.blockOrMunicipality = updated.name;
+        order.areaType = updated.areaType;
+        if (order.applicationDetails) {
+          order.applicationDetails.blockMunicipalityId = updated.id;
+          order.applicationDetails.blockOrMunicipality = updated.name;
+          order.applicationDetails.blockMunicipality = updated.name;
+          order.applicationDetails.areaType = updated.areaType;
+        }
+        order.updatedAt = nowIso;
+      }
+    }
   };
 
   const requireProposalApprove = (req: AuthedRequest, res: Response, next: () => void) => {
@@ -1957,4 +2185,339 @@ export function registerPhase03Routes(
     }
     return apiOk(res, updated, 'UI preferences saved.');
   });
+
+  // ==========================================================================
+  // BLOCK / MUNICIPALITY MASTER (ADMIN-MANAGED, ID-LINKED EVERYWHERE)
+  // ==========================================================================
+  app.get('/api/master-settings/block-municipalities', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const isAdmin = user.role === 'ADMIN';
+    const usageMap = isAdmin ? computeBlockUsageMap() : null;
+    const areaFilter = normalizeBlockAreaType(req.query.areaType);
+    const statusFilter =
+      req.query.status === 'Active' || req.query.status === 'Inactive' ? req.query.status : '';
+    const q = normalizeBlockNameKey(req.query.q ?? '');
+
+    const list: Array<BlockMunicipalityRecord | BlockMunicipalityWithUsage> =
+      p3.blockMunicipalityMaster
+        .filter((rec) => {
+          if (areaFilter && rec.areaType !== areaFilter) return false;
+          if (statusFilter && rec.status !== statusFilter) return false;
+          if (q && !normalizeBlockNameKey(rec.name).includes(q)) return false;
+          return true;
+        })
+        .map((rec) => {
+          if (!isAdmin || !usageMap) return { ...rec };
+          const usage = usageMap.get(rec.id) ?? {
+            customerCount: 0,
+            caseCount: 0,
+            totalUsageCount: 0,
+          };
+          return {
+            ...rec,
+            ...usage,
+          };
+        });
+
+    return apiOk(res, {
+      items: list,
+      seeded: p3.blockMunicipalityMasterSeeded,
+      nextSeq: isAdmin ? p3.exportCounters().blockMunicipalityNextSeq : undefined,
+      isAdmin,
+    });
+  });
+
+  app.get(
+    '/api/master-settings/block-municipalities/audit-logs',
+    requireAuth,
+    requireStrictAdminRole,
+    (_req: AuthedRequest, res) => {
+      return apiOk(res, p3.blockMunicipalityAuditLogs);
+    }
+  );
+
+  app.post(
+    '/api/master-settings/block-municipalities',
+    requireAuth,
+    requireStrictAdminRole,
+    (req: AuthedRequest, res) => {
+      const actor = req.authUser!;
+      const validation = validateBlockMunicipalityInput(p3.blockMunicipalityMaster, {
+        name: req.body?.name,
+        areaType: req.body?.areaType,
+      });
+      if (!validation.ok) {
+        return apiFail(res, validation.error, 422, { [validation.field]: [validation.error] });
+      }
+
+      const nowIso = new Date().toISOString();
+      const created: BlockMunicipalityRecord = {
+        id: p3.nextBlockMunicipalityId(),
+        name: validation.name,
+        areaType: validation.areaType,
+        status: 'Active',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      p3.blockMunicipalityMaster.push(created);
+      p3.blockMunicipalityMasterSeeded = true;
+
+      p3.addBlockMunicipalityAudit({
+        action: 'ADD',
+        recordId: created.id,
+        recordName: created.name,
+        areaType: created.areaType,
+        actorUserId: actor.userId,
+        actorName: actor.fullName || actor.userId,
+        actorRole: actor.role,
+        oldValue: 'None',
+        newValue: `${created.name} (${created.areaType}, Active)`,
+      });
+      p3.addHistory({
+        settingModule: 'Block / Municipality Master',
+        settingName: `${created.id} — ${created.name}`,
+        oldValue: 'None',
+        newValue: `${created.name} (${created.areaType}, Active)`,
+        changeReason: 'Admin created Block / Municipality record',
+        changedBy: actor.userId,
+        approvedBy: actor.userId,
+      });
+
+      persistSecurityState?.();
+      extraDeps?.onPersistRuntime?.();
+      return apiOk(
+        res,
+        {
+          ...created,
+          customerCount: 0,
+          caseCount: 0,
+          totalUsageCount: 0,
+        },
+        `Block / Municipality "${created.name}" added.`,
+        201
+      );
+    }
+  );
+
+  app.put(
+    '/api/master-settings/block-municipalities/:id',
+    requireAuth,
+    requireStrictAdminRole,
+    (req: AuthedRequest, res) => {
+      const actor = req.authUser!;
+      const targetId = String(req.params.id ?? '').trim();
+      const target = p3.blockMunicipalityMaster.find((item) => item.id === targetId);
+      if (!target) {
+        return apiFail(res, 'Block / Municipality record not found.', 404);
+      }
+
+      const validation = validateBlockMunicipalityInput(p3.blockMunicipalityMaster, {
+        name: req.body?.name ?? target.name,
+        areaType: req.body?.areaType ?? target.areaType,
+        excludeId: target.id,
+      });
+      if (!validation.ok) {
+        return apiFail(res, validation.error, 422, { [validation.field]: [validation.error] });
+      }
+
+      const usageMap = computeBlockUsageMap();
+      const usage = usageMap.get(target.id) ?? {
+        customerCount: 0,
+        caseCount: 0,
+        totalUsageCount: 0,
+      };
+      if (validation.areaType !== target.areaType && usage.totalUsageCount > 0) {
+        return apiFail(
+          res,
+          'This block is already used. Create a new one or deactivate this one instead.',
+          409,
+          {
+            areaType: ['This block is already used. Create a new one or deactivate this one instead.'],
+          }
+        );
+      }
+
+      const prevName = target.name;
+      const prevAreaType = target.areaType;
+      const nowIso = new Date().toISOString();
+      target.name = validation.name;
+      target.areaType = validation.areaType;
+      target.updatedAt = nowIso;
+
+      if (prevName !== target.name || prevAreaType !== target.areaType) {
+        propagateBlockMasterUpdateToLinkedRecords(target, prevName, prevAreaType);
+      }
+
+      const isRenameOnly = prevName !== target.name && prevAreaType === target.areaType;
+      p3.addBlockMunicipalityAudit({
+        action: isRenameOnly ? 'RENAME' : 'EDIT',
+        recordId: target.id,
+        recordName: target.name,
+        areaType: target.areaType,
+        actorUserId: actor.userId,
+        actorName: actor.fullName || actor.userId,
+        actorRole: actor.role,
+        oldValue: `${prevName} (${prevAreaType})`,
+        newValue: `${target.name} (${target.areaType})`,
+      });
+      p3.addHistory({
+        settingModule: 'Block / Municipality Master',
+        settingName: `${target.id} — ${target.name}`,
+        oldValue: `${prevName} (${prevAreaType})`,
+        newValue: `${target.name} (${target.areaType})`,
+        changeReason: isRenameOnly
+          ? 'Admin renamed Block / Municipality'
+          : 'Admin updated Block / Municipality',
+        changedBy: actor.userId,
+        approvedBy: actor.userId,
+      });
+
+      persistSecurityState?.();
+      extraDeps?.onPersistRuntime?.();
+      return apiOk(
+        res,
+        {
+          ...target,
+          ...usage,
+        },
+        `Block / Municipality "${target.name}" updated.`
+      );
+    }
+  );
+
+  app.patch(
+    '/api/master-settings/block-municipalities/:id/status',
+    requireAuth,
+    requireStrictAdminRole,
+    (req: AuthedRequest, res) => {
+      const actor = req.authUser!;
+      const targetId = String(req.params.id ?? '').trim();
+      const target = p3.blockMunicipalityMaster.find((item) => item.id === targetId);
+      if (!target) {
+        return apiFail(res, 'Block / Municipality record not found.', 404);
+      }
+
+      const nextStatus =
+        req.body?.status === 'Active' || req.body?.status === 'Inactive'
+          ? req.body.status
+          : target.status === 'Active'
+            ? 'Inactive'
+            : 'Active';
+
+      const prevStatus = target.status;
+      target.status = nextStatus;
+      target.updatedAt = new Date().toISOString();
+
+      const usageMap = computeBlockUsageMap();
+      const usage = usageMap.get(target.id) ?? {
+        customerCount: 0,
+        caseCount: 0,
+        totalUsageCount: 0,
+      };
+
+      if (prevStatus !== nextStatus) {
+        const auditAction = nextStatus === 'Active' ? 'ACTIVATE' : 'DEACTIVATE';
+        p3.addBlockMunicipalityAudit({
+          action: auditAction,
+          recordId: target.id,
+          recordName: target.name,
+          areaType: target.areaType,
+          actorUserId: actor.userId,
+          actorName: actor.fullName || actor.userId,
+          actorRole: actor.role,
+          oldValue: `${target.name} (${prevStatus})`,
+          newValue: `${target.name} (${nextStatus})`,
+        });
+        p3.addHistory({
+          settingModule: 'Block / Municipality Master',
+          settingName: `${target.id} — ${target.name}`,
+          oldValue: prevStatus,
+          newValue: nextStatus,
+          changeReason: `Admin ${nextStatus === 'Active' ? 'activated' : 'deactivated'} Block / Municipality`,
+          changedBy: actor.userId,
+          approvedBy: actor.userId,
+        });
+      }
+
+      persistSecurityState?.();
+      extraDeps?.onPersistRuntime?.();
+      return apiOk(
+        res,
+        {
+          ...target,
+          ...usage,
+        },
+        `Block / Municipality "${target.name}" marked ${nextStatus}.`
+      );
+    }
+  );
+
+  app.delete(
+    '/api/master-settings/block-municipalities/:id',
+    requireAuth,
+    requireStrictAdminRole,
+    (req: AuthedRequest, res) => {
+      const actor = req.authUser!;
+      const targetId = String(req.params.id ?? '').trim();
+      const idx = p3.blockMunicipalityMaster.findIndex((item) => item.id === targetId);
+      if (idx === -1) {
+        return apiFail(res, 'Block / Municipality record not found.', 404);
+      }
+      const target = p3.blockMunicipalityMaster[idx];
+
+      const usageMap = computeBlockUsageMap();
+      const usage = usageMap.get(target.id) ?? {
+        customerCount: 0,
+        caseCount: 0,
+        totalUsageCount: 0,
+      };
+
+      if (usage.totalUsageCount > 0) {
+        return res.status(409).json({
+          success: false,
+          code: 'BLOCK_IN_USE',
+          message: `Used by ${usage.totalUsageCount} customers / cases. You can deactivate it instead.`,
+          data: {
+            id: target.id,
+            name: target.name,
+            ...usage,
+            canDeactivate: true,
+          },
+          meta: { timestamp: new Date().toISOString() },
+        });
+      }
+
+      p3.blockMunicipalityMaster.splice(idx, 1);
+      p3.blockMunicipalityMasterSeeded = true;
+
+      p3.addBlockMunicipalityAudit({
+        action: 'DELETE',
+        recordId: target.id,
+        recordName: target.name,
+        areaType: target.areaType,
+        actorUserId: actor.userId,
+        actorName: actor.fullName || actor.userId,
+        actorRole: actor.role,
+        oldValue: `${target.name} (${target.areaType}, ${target.status})`,
+        newValue: 'Deleted permanently',
+      });
+      p3.addHistory({
+        settingModule: 'Block / Municipality Master',
+        settingName: `${target.id} — ${target.name}`,
+        oldValue: `${target.name} (${target.areaType}, ${target.status})`,
+        newValue: 'Deleted permanently',
+        changeReason: 'Admin permanently deleted unused Block / Municipality record',
+        changedBy: actor.userId,
+        approvedBy: actor.userId,
+      });
+
+      persistSecurityState?.();
+      extraDeps?.onPersistRuntime?.();
+      return apiOk(
+        res,
+        { id: target.id, name: target.name, deleted: true },
+        `Block / Municipality "${target.name}" permanently deleted.`
+      );
+    }
+  );
 }

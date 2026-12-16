@@ -214,6 +214,8 @@ export interface AnnapurnaCustomerSnapshot {
   fatherOrHusbandName: string;
   mobile: string;
   village: string;
+  areaType?: 'Rural' | 'Urban';
+  blockMunicipalityId?: string;
   blockMunicipality: string;
   district: string;
   pinCode: string;
@@ -423,6 +425,8 @@ export interface AnnapurnaCaseRecord {
   familyMembersCount: number;
   headOfFamilyAge?: number;
   village: string;
+  areaType?: 'Rural' | 'Urban';
+  blockMunicipalityId?: string;
   blockMunicipality: string;
   district: string;
   pinCode: string;

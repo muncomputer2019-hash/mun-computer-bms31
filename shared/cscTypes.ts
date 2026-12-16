@@ -376,6 +376,9 @@ export interface CscOrderRecord {
   customerId: string;
   customerName: string;
   mobile: string;
+  areaType?: 'Rural' | 'Urban';
+  blockMunicipalityId?: string;
+  blockOrMunicipality?: string;
   selectedCategoryId: string;
   selectedCategoryName: string;
   selectedServiceId: string;
@@ -461,6 +464,8 @@ export interface GrievanceRecord {
   mobile: string;
   address: string;
   district: string;
+  areaType?: 'Rural' | 'Urban';
+  blockMunicipalityId?: string;
   blockOrMunicipality: string;
   complaintCategory: string;
   serviceType: GrievanceServiceType;
@@ -507,6 +512,8 @@ export interface CscCustomerExtended {
   email?: string;
   address: string;
   district: string;
+  areaType?: 'Rural' | 'Urban';
+  blockMunicipalityId?: string;
   blockOrMunicipality: string;
   aadhaarMasked?: string;
   registrationDate: string;

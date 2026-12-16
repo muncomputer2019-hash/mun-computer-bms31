@@ -4883,7 +4883,11 @@ export function createApp(
   // ==========================================================================
   // PHASE 03: MASTER SETTINGS, SERVICE RATES, BACKUPS, DAILY CASH, INTEGRATIONS
   // ==========================================================================
-  registerPhase03Routes(app, store, phase03Store, requireAuth, persistSecurityState, erpStore);
+  registerPhase03Routes(app, store, phase03Store, requireAuth, persistSecurityState, erpStore, {
+    cscStore,
+    annapurnaStore,
+    onPersistRuntime: () => persistRuntimeState(),
+  });
 
   // ==========================================================================
   // ENTERPRISE ERP Q1-51: CUSTOMERS CRM, SERVICES/FORMS, WORKFLOWS & FINANCE

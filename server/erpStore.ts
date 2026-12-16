@@ -662,12 +662,20 @@ export class ErpStore {
         : undefined;
     const safeDownloadUrl = rawCandidate || derivedPrivateUrl;
     const base = isCustomerOtpConsentLocked(c) ? applyPermanentOtpConsentLockToCustomer(c) : c;
+    const resolvedBlock = this.phase03Store.resolveBlockMunicipality({
+      blockMunicipalityId: base.blockMunicipalityId,
+      blockMunicipality: base.blockMunicipality,
+      areaType: base.areaType,
+    });
     const photoNicVerified =
       typeof base.photoNicVerified === 'boolean'
         ? base.photoNicVerified
         : Boolean(safeDownloadUrl);
     return {
       ...base,
+      ...(resolvedBlock.areaType ? { areaType: resolvedBlock.areaType } : {}),
+      ...(resolvedBlock.blockMunicipalityId ? { blockMunicipalityId: resolvedBlock.blockMunicipalityId } : {}),
+      ...(resolvedBlock.blockMunicipality ? { blockMunicipality: resolvedBlock.blockMunicipality } : {}),
       referenceNo: base.referenceNo || (base.customerId ? `MCR-${base.customerId.replace(/^MCC-/, '')}` : undefined),
       referralCode:
         base.referralCode || (base.customerId ? `REF-${base.customerId.replace(/^MCC-/, '')}` : undefined),

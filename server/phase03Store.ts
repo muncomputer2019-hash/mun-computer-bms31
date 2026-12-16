@@ -25,6 +25,16 @@ import {
   ThemeMode,
   UploadedDocumentItem,
 } from './phase03Types.js';
+import {
+  BlockMunicipalityAuditEntry,
+  BlockMunicipalityRecord,
+  BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ,
+  cloneDefaultBlockMunicipalitySeed,
+  formatBlockIstTimestamp,
+  formatBlockMunicipalityId,
+  parseBlockMunicipalitySeq,
+  resolveBlockMunicipalityDisplay,
+} from '../shared/blockMunicipalityMaster.js';
 import { decryptSensitiveField, encryptSensitiveField, sha256 } from './crypto.js';
 import { cleanFast2SmsApiKey } from './fast2smsService.js';
 import {
@@ -665,6 +675,11 @@ export class Phase03Store {
   public nextScheduledBackupNote =
     'Requires server Cron Job (daily at 23:30 IST) — automatic server cron is not active in preview sandbox.';
 
+  public blockMunicipalityMaster: BlockMunicipalityRecord[] = cloneDefaultBlockMunicipalitySeed();
+  public blockMunicipalityMasterSeeded = true;
+  public blockMunicipalityAuditLogs: BlockMunicipalityAuditEntry[] = [];
+  private blockMunicipalityNextSeq = BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ;
+
   private nextHistoryId = 2;
   private nextProposalNum = 1;
   private nextRateId = 4;
@@ -707,6 +722,41 @@ export class Phase03Store {
     const n = this.nextClosingId++;
     const istDate = new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
     return `DCC-${istDate}-${String(n).padStart(2, '0')}`;
+  }
+
+  public nextBlockMunicipalityId(): string {
+    const existingIds = new Set(this.blockMunicipalityMaster.map((item) => item.id));
+    let candidate = formatBlockMunicipalityId(this.blockMunicipalityNextSeq++);
+    while (existingIds.has(candidate)) {
+      candidate = formatBlockMunicipalityId(this.blockMunicipalityNextSeq++);
+    }
+    return candidate;
+  }
+
+  public addBlockMunicipalityAudit(
+    entry: Omit<BlockMunicipalityAuditEntry, 'id' | 'timestampIso' | 'timestampIst'>
+  ): BlockMunicipalityAuditEntry {
+    const now = new Date();
+    const record: BlockMunicipalityAuditEntry = {
+      id: `BMA-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+      ...entry,
+      timestampIso: now.toISOString(),
+      timestampIst: formatBlockIstTimestamp(now),
+    };
+    this.blockMunicipalityAuditLogs.unshift(record);
+    if (this.blockMunicipalityAuditLogs.length > 500) {
+      this.blockMunicipalityAuditLogs = this.blockMunicipalityAuditLogs.slice(0, 500);
+    }
+    return record;
+  }
+
+  public resolveBlockMunicipality(input?: {
+    blockMunicipalityId?: unknown;
+    blockMunicipality?: unknown;
+    blockOrMunicipality?: unknown;
+    areaType?: unknown;
+  } | null) {
+    return resolveBlockMunicipalityDisplay(this.blockMunicipalityMaster, input);
   }
 
   public saveIntegrationCredential(channel: string, rawSecret: string): void {
@@ -924,6 +974,9 @@ export class Phase03Store {
       branches: this.branches,
       counters: this.counters,
       customerPrivacy: this.customerPrivacy,
+      blockMunicipalityMaster: this.blockMunicipalityMaster,
+      blockMunicipalityMasterSeeded: this.blockMunicipalityMasterSeeded,
+      blockMunicipalityNextSeq: this.blockMunicipalityNextSeq,
     });
     const encryptedPayload = encryptSensitiveField(snapshot);
     const checksumSha256 = sha256(encryptedPayload);
@@ -951,6 +1004,7 @@ export class Phase03Store {
     nextRateId: number;
     nextBackupId: number;
     nextClosingId: number;
+    blockMunicipalityNextSeq: number;
     lastSuccessfulBackupAt: string | null;
   } {
     return {
@@ -959,6 +1013,7 @@ export class Phase03Store {
       nextRateId: this.nextRateId,
       nextBackupId: this.nextBackupId,
       nextClosingId: this.nextClosingId,
+      blockMunicipalityNextSeq: this.blockMunicipalityNextSeq,
       lastSuccessfulBackupAt: this.lastSuccessfulBackupAt,
     };
   }
@@ -989,6 +1044,10 @@ export class Phase03Store {
       maintenanceSettings: this.maintenanceSettings,
       backupLogs: this.backupLogs,
       lastSuccessfulBackupAt: this.lastSuccessfulBackupAt,
+      blockMunicipalityMaster: this.blockMunicipalityMaster,
+      blockMunicipalityMasterSeeded: this.blockMunicipalityMasterSeeded,
+      blockMunicipalityAuditLogs: this.blockMunicipalityAuditLogs,
+      blockMunicipalityNextSeq: this.blockMunicipalityNextSeq,
       nextHistoryId: this.nextHistoryId,
       nextProposalNum: this.nextProposalNum,
       nextRateId: this.nextRateId,
@@ -1075,6 +1134,30 @@ export class Phase03Store {
     }
     if (typeof snapshot.nextClosingId === 'number') {
       this.nextClosingId = exact ? snapshot.nextClosingId : Math.max(this.nextClosingId, snapshot.nextClosingId);
+    }
+    if (Array.isArray(snapshot.blockMunicipalityMaster)) {
+      this.blockMunicipalityMaster = snapshot.blockMunicipalityMaster.map((item) => ({ ...item }));
+      this.blockMunicipalityMasterSeeded = true;
+    } else if (snapshot.blockMunicipalityMasterSeeded === true) {
+      this.blockMunicipalityMaster = [];
+      this.blockMunicipalityMasterSeeded = true;
+    } else if (!this.blockMunicipalityMasterSeeded) {
+      this.blockMunicipalityMaster = cloneDefaultBlockMunicipalitySeed();
+      this.blockMunicipalityMasterSeeded = true;
+    }
+    if (Array.isArray(snapshot.blockMunicipalityAuditLogs)) {
+      this.blockMunicipalityAuditLogs = snapshot.blockMunicipalityAuditLogs.map((a) => ({ ...a }));
+    }
+    const maxItemSeq = this.blockMunicipalityMaster.reduce(
+      (max, item) => Math.max(max, parseBlockMunicipalitySeq(item.id) + 1),
+      BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ
+    );
+    if (typeof snapshot.blockMunicipalityNextSeq === 'number') {
+      this.blockMunicipalityNextSeq = exact
+        ? Math.max(snapshot.blockMunicipalityNextSeq, maxItemSeq)
+        : Math.max(this.blockMunicipalityNextSeq, snapshot.blockMunicipalityNextSeq, maxItemSeq);
+    } else {
+      this.blockMunicipalityNextSeq = Math.max(this.blockMunicipalityNextSeq, maxItemSeq);
     }
   }
 }
