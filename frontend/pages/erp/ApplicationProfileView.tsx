@@ -784,9 +784,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
               </Button>
             )}
 
-            {(currentUser.role === 'ADMIN' ||
-              Boolean(currentUser.isMasterAdmin) ||
-              Boolean(currentUser.permissions?.['applications.DELETE'] || currentUser.permissions?.['applications:DELETE'])) &&
+            {currentUser.role === 'ADMIN' &&
               (!confirmPermanentDelete ? (
                 <Button
                   size="sm"
@@ -805,18 +803,28 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                     onClick={async () => {
                       setDeletingApp(true);
                       try {
-                        await erpApi.deleteApplication(
-                          app.applicationNo,
-                          'Permanently deleted from Application Profile'
-                        );
+                        let cleanedSummary = '';
+                        try {
+                          const delRes = await erpApi.deleteApplication(
+                            app.applicationNo,
+                            'Permanent delete via Application Profile'
+                          );
+                          const c = delRes.data?.cleaned;
+                          if (c && (c.invoices || c.receipts || c.payments || c.pvcOrders)) {
+                            cleanedSummary = ` (cleaned ${c.invoices ?? 0} invoice ref(s), ${c.receipts ?? 0} MCR receipt(s), ${c.payments ?? 0} ledger entry(s))`;
+                          }
+                        } catch (err) {
+                          const msg = err instanceof Error ? err.message.toLowerCase() : '';
+                          if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+                        }
                         await deleteApplicationFromFirestore(app.applicationNo);
-                        onShowToast('success', 'Application Permanently Deleted', app.applicationNo);
-                        window.dispatchEvent(
-                          new CustomEvent('mun:applications-changed', {
-                            detail: { applicationNo: app.applicationNo, deleted: true },
-                          })
+                        onShowToast(
+                          'success',
+                          'Application Permanently Deleted',
+                          `${app.applicationNo}${cleanedSummary}`
                         );
-                        window.dispatchEvent(new CustomEvent('mun:finance-changed'));
+                        window.dispatchEvent(new CustomEvent('mun:applications-changed'));
+                        window.dispatchEvent(new CustomEvent('mun:payments-changed'));
                         window.dispatchEvent(new CustomEvent('mun:customers-changed'));
                         onUpdated();
                         onClose();

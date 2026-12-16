@@ -670,7 +670,7 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
     );
     assert.equal(dupOpenShopRes.status, 409);
 
-    // Staff and Manager CANNOT edit locked Opening (403); ONLY Admin can with mandatory reason
+    // Staff cannot edit locked Opening; Manager CAN with mandatory reason
     const staffEditOpen = await apiReq(
       baseUrl,
       'PUT',
@@ -680,33 +680,24 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
     );
     assert.equal(staffEditOpen.status, 403);
 
-    const mgrEditOpenForbidden = await apiReq(
-      baseUrl,
-      'PUT',
-      `/api/daily-cash/${openShopRes.body.data.closingCode}`,
-      { actualCashCount: 60100, editReason: 'Manager attempting to edit locked opening' },
-      managerCookies
-    );
-    assert.equal(mgrEditOpenForbidden.status, 403);
-
-    const adminEditOpenMissingReason = await apiReq(
+    const mgrEditOpenMissingReason = await apiReq(
       baseUrl,
       'PUT',
       `/api/daily-cash/${openShopRes.body.data.closingCode}`,
       { actualCashCount: 60100, editReason: '' },
-      adminCookies
+      managerCookies
     );
-    assert.equal(adminEditOpenMissingReason.status, 422);
+    assert.equal(mgrEditOpenMissingReason.status, 422);
 
-    const adminEditOpenOk = await apiReq(
+    const mgrEditOpenOk = await apiReq(
       baseUrl,
       'PUT',
       `/api/daily-cash/${openShopRes.body.data.closingCode}`,
       { actualCashCount: 60100, editReason: 'Added ₹100 coin float to shop drawer' },
-      adminCookies
+      managerCookies
     );
-    assert.equal(adminEditOpenOk.status, 200);
-    assert.equal(adminEditOpenOk.body.data.actualCashCount, 60100);
+    assert.equal(mgrEditOpenOk.status, 200);
+    assert.equal(mgrEditOpenOk.body.data.actualCashCount, 60100);
 
     // Group B: Opening COUNTER-1 (Kiosk) = Account Balance ₹10,000 + Cash in Hand ₹2,000 (4 x ₹500) = ₹12,000
     const openKioskRes = await apiReq(

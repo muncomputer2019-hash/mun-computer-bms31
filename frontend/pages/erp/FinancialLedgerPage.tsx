@@ -230,6 +230,15 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
 
   useEffect(() => {
     void loadFinance();
+    const handleRefresh = () => {
+      void loadFinance();
+    };
+    window.addEventListener('mun:applications-changed', handleRefresh);
+    window.addEventListener('mun:payments-changed', handleRefresh);
+    return () => {
+      window.removeEventListener('mun:applications-changed', handleRefresh);
+      window.removeEventListener('mun:payments-changed', handleRefresh);
+    };
   }, [loadFinance]);
 
   useEffect(() => {

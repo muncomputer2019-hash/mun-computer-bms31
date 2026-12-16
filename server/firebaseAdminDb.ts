@@ -3696,6 +3696,170 @@ export async function deleteErpCustomerFromFirebaseAdmin(customerId: string): Pr
   }
 }
 
+export async function deleteErpApplicationCascadeFromFirebaseAdmin(params: {
+  applicationNo: string;
+  transactionIds?: string[];
+  receiptNos?: string[];
+  invoiceNos?: string[];
+  upiRefs?: string[];
+  extRefs?: string[];
+  documentIds?: string[];
+  deliveryDocIds?: string[];
+  refundIds?: string[];
+  correctionIds?: string[];
+  incomeNos?: string[];
+  feedbackDocIds?: string[];
+  notificationDocIds?: string[];
+  pvcOrderIds?: string[];
+  scratchCardIds?: string[];
+  referralEarningIds?: string[];
+  rewardLedgerIds?: string[];
+  voucherNos?: string[];
+}): Promise<void> {
+  const appNo = String(params.applicationNo || '').trim();
+  if (!appNo || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('erp application permanent delete');
+  const safeAppNo = sanitizeKey(appNo);
+  const FINANCIAL_UNIQUE_REFS_COLLECTION = 'financialUniqueRefs';
+
+  try {
+    const deleteRefs = new Map<string, ReturnType<ReturnType<Firestore['collection']>['doc']>>();
+    const queueDocDelete = (col: string, rawId: string) => {
+      const cleanId = sanitizeKey(String(rawId || '').trim());
+      if (!cleanId) return;
+      deleteRefs.set(`${col}/${cleanId}`, firestore.collection(col).doc(cleanId));
+    };
+    const queueUniqueRefDelete = (namespace: string, rawKey?: string) => {
+      const key = String(rawKey || '').trim().toLowerCase();
+      if (!key) return;
+      const cleanKey = sanitizeKey(`${namespace}__${key}`);
+      if (!cleanKey) return;
+      deleteRefs.set(
+        `${FINANCIAL_UNIQUE_REFS_COLLECTION}/${cleanKey}`,
+        firestore.collection(FINANCIAL_UNIQUE_REFS_COLLECTION).doc(cleanKey)
+      );
+    };
+
+    queueDocDelete('applications', safeAppNo);
+
+    const txnIdSet = new Set((params.transactionIds ?? []).map((v) => sanitizeKey(v)).filter(Boolean));
+    const receiptIdSet = new Set((params.receiptNos ?? []).map((v) => sanitizeKey(v)).filter(Boolean));
+    const invoiceIdSet = new Set(
+      [...(params.invoiceNos ?? []), `INV-${appNo}`].map((v) => sanitizeKey(v)).filter(Boolean)
+    );
+    const pvcOrderIdSet = new Set((params.pvcOrderIds ?? []).map((v) => sanitizeKey(v)).filter(Boolean));
+
+    for (const id of params.transactionIds ?? []) queueDocDelete('payments', id);
+    for (const id of params.receiptNos ?? []) {
+      queueDocDelete('receipts', id);
+      queueUniqueRefDelete('receipt_no', id);
+    }
+    for (const id of [...(params.invoiceNos ?? []), `INV-${appNo}`]) {
+      queueDocDelete('invoices', id);
+      queueUniqueRefDelete('invoice_no', id);
+    }
+    for (const ref of params.upiRefs ?? []) queueUniqueRefDelete('upi_ref', ref);
+    for (const ref of params.extRefs ?? []) queueUniqueRefDelete('payment_ext_ref', ref);
+    for (const id of params.refundIds ?? []) {
+      queueDocDelete('refunds', id);
+      queueUniqueRefDelete('refund_id', id);
+    }
+    for (const id of params.documentIds ?? []) queueDocDelete('uploadedDocuments', id);
+    for (const id of params.deliveryDocIds ?? []) queueDocDelete('deliveryRecords', id);
+    for (const id of params.correctionIds ?? []) queueDocDelete('masterSettings', `paymentCorrection:${id}`);
+    for (const id of params.incomeNos ?? []) queueDocDelete('income', id);
+    for (const id of params.feedbackDocIds ?? []) queueDocDelete('feedbacks', id);
+    for (const id of params.notificationDocIds ?? []) queueDocDelete('notifications', id);
+    for (const id of params.pvcOrderIds ?? []) queueDocDelete('pvcOrders', id);
+    for (const id of params.scratchCardIds ?? []) queueDocDelete('rewardScratchCards', id);
+    for (const id of params.referralEarningIds ?? []) queueDocDelete('rewardReferralEarnings', id);
+    for (const id of params.rewardLedgerIds ?? []) queueDocDelete('rewardLedger', id);
+    for (const id of params.voucherNos ?? []) queueDocDelete('financeVouchers', id);
+
+    // Query Firestore directly by applicationNo so orphan/legacy MCI/MCR or doc records
+    // not present in in-memory arrays are also permanently removed.
+    const isSafeOrphanFinancialDoc = (docId: string, data: Record<string, unknown>, idSet: Set<string>) => {
+      if (idSet.has(sanitizeKey(docId))) return true;
+      const amt = Number(data.amount ?? data.totalAmount ?? data.paidAmount ?? 0);
+      const status = String(data.status ?? data.verificationStatus ?? '').trim();
+      const isVoided = Boolean(data.isVoided);
+      return (
+        !Number.isFinite(amt) ||
+        amt <= 0 ||
+        isVoided ||
+        ['Pending Verification', 'Pending', 'Rejected', 'Voided', 'Unpaid', 'Cancelled'].includes(status)
+      );
+    };
+
+    const queryCols = [
+      'payments',
+      'receipts',
+      'invoices',
+      'uploadedDocuments',
+      'deliveryRecords',
+      'refunds',
+      'feedbacks',
+      'notifications',
+      'income',
+      'rewardScratchCards',
+      'rewardReferralEarnings',
+      'rewardLedger',
+    ] as const;
+
+    const [colSnaps, pvcSnap] = await Promise.all([
+      Promise.all(queryCols.map((col) => firestore.collection(col).where('applicationNo', '==', appNo).get())),
+      firestore.collection('pvcOrders').where('parentApplicationNo', '==', appNo).get(),
+    ]);
+
+    colSnaps.forEach((snap, idx) => {
+      const col = queryCols[idx];
+      snap.forEach((d) => {
+        const data = (d.data() || {}) as Record<string, unknown>;
+        if (col === 'payments' && !isSafeOrphanFinancialDoc(d.id, data, txnIdSet)) return;
+        if (col === 'receipts' && !isSafeOrphanFinancialDoc(d.id, data, receiptIdSet)) return;
+        if (col === 'invoices' && !isSafeOrphanFinancialDoc(d.id, data, invoiceIdSet)) return;
+        if (col === 'refunds') {
+          const rAmt = Number(data.refundAmount ?? 0);
+          if (String(data.status ?? '') === 'Processed' && rAmt > 0) return;
+        }
+        if (col === 'income') {
+          const iAmt = Number(data.amount ?? 0);
+          if (String(data.status ?? '') === 'Approved' && iAmt > 0) return;
+        }
+        deleteRefs.set(`${col}/${d.id}`, d.ref);
+        if (typeof data.receiptNo === 'string' && data.receiptNo.trim()) {
+          queueUniqueRefDelete('receipt_no', data.receiptNo);
+        }
+        if (typeof data.invoiceNo === 'string' && data.invoiceNo.trim()) {
+          queueUniqueRefDelete('invoice_no', data.invoiceNo);
+        }
+        if (typeof data.upiReference === 'string' && data.upiReference.trim()) {
+          queueUniqueRefDelete('upi_ref', data.upiReference);
+        }
+      });
+    });
+
+    pvcSnap.forEach((d) => {
+      if (pvcOrderIdSet.has(sanitizeKey(d.id))) {
+        deleteRefs.set(`pvcOrders/${d.id}`, d.ref);
+      }
+    });
+
+    const refsToDelete = Array.from(deleteRefs.values());
+    const BATCH_LIMIT = 400;
+    for (let i = 0; i < refsToDelete.length; i += BATCH_LIMIT) {
+      const batch = firestore.batch();
+      const chunk = refsToDelete.slice(i, i + BATCH_LIMIT);
+      for (const ref of chunk) {
+        batch.delete(ref);
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    throw formatAdminFirestoreError(`delete application cascade ${safeAppNo}`, err);
+  }
+}
+
 export async function hydrateErpCustomersFromFirebase(target: {
   customers: ErpCustomer[];
   deletedCustomerIds: Set<string>;

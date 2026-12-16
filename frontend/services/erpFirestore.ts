@@ -333,8 +333,10 @@ export async function deleteApplicationFromFirestore(applicationNo: string): Pro
       API_SYNC_TOPICS.receipts,
       API_SYNC_TOPICS.invoices,
       API_SYNC_TOPICS.customers,
-      API_SYNC_TOPICS.csc,
+      API_SYNC_TOPICS.refunds,
       API_SYNC_TOPICS.finance,
+      API_SYNC_TOPICS.csc,
+      API_SYNC_TOPICS.rewards,
     ],
     { applicationNo, deleted: true }
   );

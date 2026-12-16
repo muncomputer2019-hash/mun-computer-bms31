@@ -49,11 +49,13 @@ import {
 import { ModuleKey, PermissionType, SecurityLogRecord, ServerUser } from './types.js';
 import type { FinanceStore } from './finance/financeStore.js';
 import type { CscStore } from './cscStore.js';
+import type { Phase08Store } from './phase08/phase08Store.js';
 import { calculateDiscountedBilling, DiscountType } from '../shared/billingDiscount.js';
 import { sendFast2SmsTemplateMessage } from './fast2smsService.js';
 import {
   assertRequiredAdminFirestoreWrite,
   consumeOtpChallengeInFirebase,
+  deleteErpApplicationCascadeFromFirebaseAdmin,
   deleteErpCustomerFromFirebaseAdmin,
   deleteFileFromFirebaseStorage,
   downloadFileFromFirebaseStorage,
@@ -95,13 +97,11 @@ import {
 import {
   commitRecordRevision,
   commitRecordRevisionsAtomic,
-  deleteApplicationCascadeFromFirestore,
   executeIdempotentMutation,
   fastCloneSnapshotValue,
   hasContextDurableOrUncertainWrites,
   operationContextStorage,
   runCoordinatorProtectedDirectWrite,
-  type StoreBundle,
   withOperationLock,
 } from './firestoreRepo.js';
 import {
@@ -260,6 +260,19 @@ function resolveErpMutationTopics(method: string, path: string): string[] {
   if (cleanPath.startsWith('/service') || cleanPath.startsWith('/reference-fields')) {
     return ['mun:services-changed'];
   }
+  if (m === 'DELETE' && cleanPath.startsWith('/applications/')) {
+    return [
+      'mun:applications-changed',
+      'mun:payments-changed',
+      'mun:receipts-changed',
+      'mun:invoices-changed',
+      'mun:customers-changed',
+      'mun:finance-changed',
+      'mun:csc-changed',
+      'mun:rewards-changed',
+      'mun:refunds-changed',
+    ];
+  }
   if (
     cleanPath.startsWith('/applications') ||
     cleanPath.startsWith('/cancellation-requests') ||
@@ -267,15 +280,6 @@ function resolveErpMutationTopics(method: string, path: string): string[] {
     cleanPath.startsWith('/follow-ups') ||
     cleanPath.startsWith('/documents')
   ) {
-    if (m === 'DELETE' && cleanPath.startsWith('/applications/')) {
-      return [
-        'mun:applications-changed',
-        'mun:payments-changed',
-        'mun:receipts-changed',
-        'mun:finance-changed',
-        'mun:customers-changed',
-      ];
-    }
     return ['mun:applications-changed'];
   }
   if (cleanPath.startsWith('/payments')) {
@@ -1040,17 +1044,15 @@ export function registerErpRoutes(
       string,
       { applicationCount: number; activeApplications: number; totalBilled: number }
     >();
-    const visibleAppNos = new Set<string>();
     for (const a of erp.applications) {
       if (
         a.archivedAt ||
+        (a as { deletedAt?: string | null }).deletedAt ||
         erp.deletedApplicationNos.has(a.applicationNo) ||
-        (a as { deletedAt?: string | null }).deletedAt
+        !targetIds.has(a.customerId)
       ) {
         continue;
       }
-      visibleAppNos.add(a.applicationNo);
-      if (!targetIds.has(a.customerId)) continue;
       const entry = appStatsByCustomer.get(a.customerId) ?? {
         applicationCount: 0,
         activeApplications: 0,
@@ -1068,12 +1070,16 @@ export function registerErpRoutes(
       appStatsByCustomer.set(a.customerId, entry);
     }
 
-    const approvedCustCorrections = erp.paymentCorrections.filter((c) => c.status === 'Approved');
     const paidByCustomer = new Map<string, number>();
     for (const p of erp.payments) {
-      if (p.verificationStatus !== 'Confirmed' || !targetIds.has(p.customerId)) continue;
-      if (p.applicationNo && (erp.deletedApplicationNos.has(p.applicationNo) || !visibleAppNos.has(p.applicationNo))) continue;
-      if (isPaymentVoided(p, approvedCustCorrections)) continue;
+      if (
+        p.verificationStatus !== 'Confirmed' ||
+        p.isVoided ||
+        (p.applicationNo && erp.deletedApplicationNos.has(p.applicationNo)) ||
+        !targetIds.has(p.customerId)
+      ) {
+        continue;
+      }
       paidByCustomer.set(p.customerId, (paidByCustomer.get(p.customerId) ?? 0) + p.amount);
     }
 
@@ -1216,8 +1222,8 @@ export function registerErpRoutes(
     const matchedApps = erp.applications.filter(
       (a) =>
         a.customerId === customer.customerId &&
-        !erp.deletedApplicationNos.has(a.applicationNo) &&
         !(a as { deletedAt?: string | null }).deletedAt &&
+        !erp.deletedApplicationNos.has(a.applicationNo) &&
         canAccessApplication(actor, a)
     );
     const custApps = enrichApplicationsBatch(matchedApps, true);
@@ -1227,7 +1233,7 @@ export function registerErpRoutes(
         (d) =>
           d.customerId === customer.customerId &&
           !d.deletedAt &&
-          !erp.deletedApplicationNos.has(d.applicationNo)
+          (!d.applicationNo || !erp.deletedApplicationNos.has(d.applicationNo))
       )
       .map((d) => erp.sanitizePublicDocument(d));
     const custPayments = erp.payments.filter(
@@ -1248,11 +1254,9 @@ export function registerErpRoutes(
     const custDeliveries = erp.deliveries.filter(
       (d) =>
         d.customerId === customer.customerId &&
-        !erp.deletedApplicationNos.has(d.applicationNo)
+        (!d.applicationNo || !erp.deletedApplicationNos.has(d.applicationNo))
     );
-    const custFollowUps = erp.followUps.filter(
-      (f) => custAppNos.has(f.applicationNo) && !erp.deletedApplicationNos.has(f.applicationNo)
-    );
+    const custFollowUps = erp.followUps.filter((f) => custAppNos.has(f.applicationNo));
     const custNotifs = erp.notifications.filter(
       (n) =>
         n.customerId === customer.customerId &&
@@ -3310,9 +3314,13 @@ export function registerErpRoutes(
     const actor = req.authUser!;
     const canView =
       securityStore.hasPermission(actor, 'services', 'VIEW') ||
-      securityStore.hasPermission(actor, 'customers', 'VIEW');
+      securityStore.hasPermission(actor, 'customers', 'VIEW') ||
+      securityStore.hasPermission(actor, 'applications', 'VIEW') ||
+      securityStore.hasPermission(actor, 'invoices', 'VIEW') ||
+      securityStore.hasPermission(actor, 'receipts', 'VIEW') ||
+      securityStore.hasPermission(actor, 'transactions', 'VIEW');
     if (!canView) {
-      return fail(res, 'Forbidden: Missing customers.VIEW or services.VIEW permission.', 403);
+      return fail(res, 'Forbidden: Missing ERP module VIEW permission.', 403);
     }
     return ok(res, erp.getTombstones());
   });
@@ -5752,14 +5760,13 @@ export function registerErpRoutes(
     const visibleApps = erp.applications.filter(
       (a) =>
         !a.archivedAt &&
-        !erp.deletedApplicationNos.has(a.applicationNo) &&
         !(a as { deletedAt?: string | null }).deletedAt &&
+        !erp.deletedApplicationNos.has(a.applicationNo) &&
         canAccessApplication(actor, a)
     );
     const docsByApp = groupArrayByAppNo(erp.documents, (d) => !d.deletedAt);
     const pendingFollowUps = erp.followUps.filter((f) => {
       if (f.status !== 'Pending') return false;
-      if (f.applicationNo && erp.deletedApplicationNos.has(f.applicationNo)) return false;
       if (actor.role === 'STAFF' && f.assignedStaffId !== actor.userId) return false;
       return true;
     });
@@ -5776,7 +5783,6 @@ export function registerErpRoutes(
     let todayRevenue = 0;
     for (const p of erp.payments) {
       if (p.verificationStatus !== 'Confirmed') continue;
-      if (p.applicationNo && erp.deletedApplicationNos.has(p.applicationNo)) continue;
       if (isPaymentVoided(p, approvedCorrections)) continue;
       totalRevenue += p.amount;
       if (p.recordedAt.startsWith(todayStr)) {
@@ -5848,8 +5854,12 @@ export function registerErpRoutes(
         pendingCancellations: erp.cancellationRequests.filter((c) => c.status === 'Pending').length,
       },
       recentApplications: enrichApplicationsBatch(visibleApps.slice(0, 8), true),
-      recentPayments: erp.payments.slice(0, 8),
-      recentNotifications: erp.notifications.slice(0, 8),
+      recentPayments: erp.payments
+        .filter((p) => !p.applicationNo || !erp.deletedApplicationNos.has(p.applicationNo))
+        .slice(0, 8),
+      recentNotifications: erp.notifications
+        .filter((n) => !n.applicationNo || !erp.deletedApplicationNos.has(n.applicationNo))
+        .slice(0, 8),
       applicationStatusBreakdown: visibleApps.reduce<Record<string, number>>((acc, a) => {
         acc[a.status] = (acc[a.status] || 0) + 1;
         return acc;
@@ -5871,8 +5881,8 @@ export function registerErpRoutes(
     const matches = erp.applications.filter(
       (a) =>
         !a.archivedAt &&
-        !erp.deletedApplicationNos.has(a.applicationNo) &&
         !(a as { deletedAt?: string | null }).deletedAt &&
+        !erp.deletedApplicationNos.has(a.applicationNo) &&
         a.customerId === customerId &&
         (targetIds.has(a.serviceId) ||
           (a.serviceSnapshot.serviceItems || []).some((si) => targetIds.has(si.serviceId))) &&
@@ -5910,7 +5920,10 @@ export function registerErpRoutes(
         : undefined;
 
     const list = erp.applications.filter((a) => {
-      if (erp.deletedApplicationNos.has(a.applicationNo) || (a as { deletedAt?: string | null }).deletedAt) {
+      if (
+        erp.deletedApplicationNos.has(a.applicationNo) ||
+        (a as { deletedAt?: string | null }).deletedAt
+      ) {
         return false;
       }
       if (!includeArchived && a.archivedAt) return false;
@@ -6260,8 +6273,8 @@ export function registerErpRoutes(
     const dupApps = erp.applications.filter(
       (a) =>
         !a.archivedAt &&
-        !erp.deletedApplicationNos.has(a.applicationNo) &&
         !(a as { deletedAt?: string | null }).deletedAt &&
+        !erp.deletedApplicationNos.has(a.applicationNo) &&
         a.customerId === customer.customerId &&
         (selectedServiceIds.has(a.serviceId) ||
           (a.serviceSnapshot.serviceItems || []).some((si) => selectedServiceIds.has(si.serviceId))) &&
@@ -8242,84 +8255,85 @@ export function registerErpRoutes(
   app.delete('/api/erp/applications/:appNo', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'applications', 'DELETE');
     if (!actor) return;
+    const appNo = decodeURIComponent(req.params.appNo || '').trim();
+    if (!appNo) return fail(res, 'Invalid application number.', 400);
 
-    const appNo = decodeURIComponent(String(req.params.appNo || '').trim());
-    if (!appNo) {
-      return fail(res, 'Application number is required.', 400);
-    }
-
-    const reason =
-      sanitizeText(String(req.body?.reason ?? 'Permanently deleted from Applications Queue')).trim() ||
-      'Permanently deleted from Applications Queue';
-
-    return withOperationLock(`erp:applications:delete:${appNo}`, async () => {
+    const outcome = await withOperationLock(`erp:applications:${appNo}`, async () => {
       const idx = erp.applications.findIndex((a) => a.applicationNo === appNo);
-      if (idx === -1) return fail(res, 'Application not found.', 404);
+      if (idx === -1) {
+        return { kind: 'not_found' as const };
+      }
 
       const targetApp = erp.applications[idx];
       if (!canAccessApplication(actor, targetApp)) {
-        securityStore.addSecurityLog({
-          actorUserId: actor.userId,
-          eventType: 'UNAUTHORIZED_ACCESS',
-          result: 'BLOCKED',
-          ipAddress: getIp(req),
-          deviceInfo: 'ERP Application Permanent Delete',
-          summary: `User ${actor.userId} blocked from permanently deleting unauthorized application ${targetApp.applicationNo}.`,
-        });
-        return fail(res, 'Forbidden: you are not allowed to permanently delete this application.', 403);
+        return { kind: 'forbidden' as const };
       }
 
-      const linkedPayments = erp.payments.filter((p) => p.applicationNo === targetApp.applicationNo);
-      const linkedCorrections = erp.paymentCorrections.filter(
-        (c) => c.applicationNo === targetApp.applicationNo
-      );
-      const approvedCorrections = linkedCorrections.filter((c) => c.status === 'Approved');
-      const linkedRefunds = erp.refunds.filter((r) => r.applicationNo === targetApp.applicationNo);
-
-      // Block ONLY if there is real confirmed positive non-voided monetary collection or processed refund.
-      // Draft / Submitted / ₹0 / Unconfirmed / Pending Verification / Rejected / Voided entries are allowed.
-      const hasConfirmedPositivePayment = linkedPayments.some(
+      const linkedPayments = erp.payments.filter((p) => p.applicationNo === appNo);
+      const approvedCorrections = erp.paymentCorrections.filter((c) => c.status === 'Approved');
+      const confirmedPositivePayments = linkedPayments.filter(
         (p) =>
           p.verificationStatus === 'Confirmed' &&
           !isPaymentVoided(p, approvedCorrections) &&
           round2(Number(p.amount || 0)) > 0
       );
-      const hasProcessedRefund = linkedRefunds.some(
+      if (confirmedPositivePayments.length > 0) {
+        return {
+          kind: 'conflict' as const,
+          message: `Cannot permanently delete ${appNo} because it has ${confirmedPositivePayments.length} confirmed non-zero payment receipt(s) (${confirmedPositivePayments.map((p) => p.receiptNo || p.transactionId).join(', ')}). Archive it or void the payment first to preserve the accounting audit trail.`,
+        };
+      }
+
+      const linkedRefunds = erp.refunds.filter((r) => r.applicationNo === appNo);
+      const processedPositiveRefunds = linkedRefunds.filter(
         (r) => r.status === 'Processed' && round2(Number(r.refundAmount || 0)) > 0
       );
-      const hasApprovedPositiveAdjustment = approvedCorrections.some(
-        (c) => c.correctionType !== 'VOID' && round2(Number(c.amount || 0)) > 0
-      );
+      if (processedPositiveRefunds.length > 0) {
+        return {
+          kind: 'conflict' as const,
+          message: `Cannot permanently delete ${appNo} because it has processed non-zero refund(s) (${processedPositiveRefunds.map((r) => r.refundId).join(', ')}). Archive it instead to preserve accounting history.`,
+        };
+      }
 
       const linkedPvcOrders = cscStore
         ? cscStore.pvcOrders.filter(
             (o) =>
-              String(o.parentApplicationId || '') === String(targetApp.id) ||
-              o.parentApplicationNo === targetApp.applicationNo
+              o.parentApplicationNo === appNo ||
+              (o.parentApplicationId && String(o.parentApplicationId) === String(targetApp.id))
           )
         : [];
-      const hasStandalonePositivePvcPayment = linkedPvcOrders.some((o) =>
+      const blockedPvc = linkedPvcOrders.find((o) =>
         (o.payments || []).some((pp) => !pp.isMirrored && round2(Number(pp.amount || 0)) > 0)
       );
-
-      if (
-        hasConfirmedPositivePayment ||
-        hasProcessedRefund ||
-        hasApprovedPositiveAdjustment ||
-        hasStandalonePositivePvcPayment
-      ) {
-        return fail(
-          res,
-          `Cannot permanently delete ${targetApp.applicationNo} because it has confirmed non-zero financial payment or refund records. Archive or void/refund them first to preserve the accounting audit trail.`,
-          409
-        );
+      if (blockedPvc) {
+        return {
+          kind: 'conflict' as const,
+          message: `Cannot permanently delete ${appNo} because linked PVC order ${blockedPvc.orderId} has independent confirmed payments.`,
+        };
       }
 
-      const storeBundle = req.app?.locals?.storeBundle as StoreBundle | undefined;
-      const phase08Store = storeBundle?.phase08Store;
+      const linkedIncome = erp.incomeVouchers.filter((v) => v.applicationNo === appNo);
+      const approvedPositiveIncome = linkedIncome.filter(
+        (v) => v.status === 'Approved' && round2(Number(v.amount || 0)) > 0
+      );
+      if (approvedPositiveIncome.length > 0) {
+        return {
+          kind: 'conflict' as const,
+          message: `Cannot permanently delete ${appNo} because it has approved positive income voucher(s) (${approvedPositiveIncome.map((v) => v.incomeNo).join(', ')}).`,
+        };
+      }
 
-      // Capture full pre-mutation rollback state
+      const deleteReason =
+        sanitizeText(String(req.body?.reason ?? '')).trim().slice(0, 300) ||
+        `Permanent delete executed by ${actor.userId}`;
+      const now = new Date().toISOString();
+      const phase08Store = (app.locals?.phase08Store ?? req.app?.locals?.phase08Store) as
+        | Phase08Store
+        | undefined;
+
+      // Capture lightweight rollback snapshots in case durable Firestore commit fails
       const prevApps = [...erp.applications];
+      const prevDeletedAppNos = new Set(erp.deletedApplicationNos);
       const prevDocs = [...erp.documents];
       const prevNotes = [...erp.notes];
       const prevFollowUps = [...erp.followUps];
@@ -8329,103 +8343,48 @@ export function registerErpRoutes(
       const prevPayments = [...erp.payments];
       const prevRefunds = [...erp.refunds];
       const prevCorrections = [...erp.paymentCorrections];
+      const prevIncome = [...erp.incomeVouchers];
+      const prevFeedbacks = [...erp.feedbacks];
       const prevNotifications = [...erp.notifications];
       const prevPromises = [...erp.customerPromises];
       const prevRecoveryFollowUps = [...erp.recoveryFollowUps];
       const prevReminders = [...erp.reminderEvents];
-      const prevPayAudits = [...erp.paymentAuditLogs];
+      const prevPaymentAuditLogs = [...erp.paymentAuditLogs];
       const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
       const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
-      const wasTombstonedBefore = erp.deletedApplicationNos.has(targetApp.applicationNo);
+      const prevReferralEarnings = fastCloneSnapshotValue(erp.referralEarnings);
       const prevCscSnap = cscStore ? fastCloneSnapshotValue(cscStore.exportSnapshot()) : null;
       const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
-      const prevPhase08Deleted = phase08Store
-        ? fastCloneSnapshotValue(phase08Store.deletedRecords)
-        : null;
-
-      const rollbackInMemory = () => {
-        erp.applications = prevApps;
-        erp.documents = prevDocs;
-        erp.notes = prevNotes;
-        erp.followUps = prevFollowUps;
-        erp.deliveries = prevDeliveries;
-        erp.reassignmentRequests = prevReassigns;
-        erp.cancellationRequests = prevCancels;
-        erp.payments = prevPayments;
-        erp.refunds = prevRefunds;
-        erp.paymentCorrections = prevCorrections;
-        erp.notifications = prevNotifications;
-        erp.customerPromises = prevPromises;
-        erp.recoveryFollowUps = prevRecoveryFollowUps;
-        erp.reminderEvents = prevReminders;
-        erp.paymentAuditLogs = prevPayAudits;
-        erp.scratchCards = prevScratchCards;
-        erp.rewardLedger = prevRewardLedger;
-        if (!wasTombstonedBefore) {
-          erp.deletedApplicationNos.delete(targetApp.applicationNo);
-        }
-        if (cscStore && prevCscSnap) {
-          cscStore.hydrateSnapshot(prevCscSnap, { exactRestore: true });
-        }
-        if (financeStore && prevFinSnap) {
-          financeStore.hydrateSnapshot(prevFinSnap, { exactRestore: true });
-        }
-        if (phase08Store && prevPhase08Deleted) {
-          phase08Store.deletedRecords.splice(
-            0,
-            phase08Store.deletedRecords.length,
-            ...prevPhase08Deleted
-          );
-        }
-      };
-
-      const deletedPaymentTxnIds = linkedPayments
-        .map((p) => p.transactionId)
-        .filter((id): id is string => Boolean(id));
-      const deletedReceiptNos = Array.from(
-        new Set([
-          ...linkedPayments.map((p) => p.receiptNo).filter((r): r is string => Boolean(r)),
-          ...linkedPvcOrders.flatMap((o) =>
-            (o.payments || []).map((pp) => pp.receiptNumber).filter((r): r is string => Boolean(r))
-          ),
-        ])
-      );
-      const deletedInvoiceNos = Array.from(
-        new Set([
-          `INV-${targetApp.applicationNo}`,
-          ...linkedPayments.map((p) => p.invoiceNo).filter((i): i is string => Boolean(i)),
-          ...linkedPvcOrders.map((o) => o.invoiceNo).filter((i): i is string => Boolean(i)),
-        ])
-      );
-      const linkedDocs = erp.documents.filter((d) => d.applicationNo === targetApp.applicationNo);
-      const deletedDocIds = linkedDocs
-        .map((d) => String(d.fileUuid || d.id))
-        .filter(Boolean);
-      const linkedDeliveries = erp.deliveries.filter(
-        (d) => d.applicationNo === targetApp.applicationNo
-      );
-      const deliveryDocIds = linkedDeliveries.map(
-        (d) => `DEL-${targetApp.applicationNo}-${d.id}`
-      );
-      const linkedNotifs = erp.notifications.filter(
-        (n) => n.applicationNo === targetApp.applicationNo
-      );
-      const notificationDocIds = linkedNotifs.map((n) => `NOTIF-${n.id}`);
-      const deletedPvcOrderIds = linkedPvcOrders
-        .map((o) => o.orderId || String(o.id))
-        .filter(Boolean);
-
-      const deletedVoucherNos: string[] = [];
+      const prevP8Snap = phase08Store ? fastCloneSnapshotValue(phase08Store.exportSnapshot()) : null;
 
       try {
+        // Restore any redeemed/credited rewards linked to this application before pruning reward records
         await reverseRewardsForInvoice(erp, {
-          invoiceRef: targetApp.applicationNo,
-          reason,
+          invoiceRef: appNo,
+          reason: deleteReason,
           actorUserId: actor.userId,
         });
 
         const removed = erp.applications.splice(idx, 1)[0];
         erp.deletedApplicationNos.add(removed.applicationNo);
+
+        const removedDocs = erp.documents.filter((d) => d.applicationNo === removed.applicationNo);
+        const removedNotes = erp.notes.filter((n) => n.applicationNo === removed.applicationNo);
+        const removedFollowUps = erp.followUps.filter((f) => f.applicationNo === removed.applicationNo);
+        const removedDeliveries = erp.deliveries.filter((d) => d.applicationNo === removed.applicationNo);
+        const removedReassigns = erp.reassignmentRequests.filter(
+          (r) => r.applicationNo === removed.applicationNo
+        );
+        const removedCancels = erp.cancellationRequests.filter(
+          (c) => c.applicationNo === removed.applicationNo
+        );
+        const removedCorrections = erp.paymentCorrections.filter(
+          (c) => c.applicationNo === removed.applicationNo
+        );
+        const removedFeedbacks = erp.feedbacks.filter((f) => f.applicationNo === removed.applicationNo);
+        const removedNotifications = erp.notifications.filter(
+          (n) => n.applicationNo === removed.applicationNo
+        );
 
         erp.documents = erp.documents.filter((d) => d.applicationNo !== removed.applicationNo);
         erp.notes = erp.notes.filter((n) => n.applicationNo !== removed.applicationNo);
@@ -8442,116 +8401,190 @@ export function registerErpRoutes(
         erp.paymentCorrections = erp.paymentCorrections.filter(
           (c) => c.applicationNo !== removed.applicationNo
         );
-        erp.notifications = erp.notifications.filter(
-          (n) => n.applicationNo !== removed.applicationNo
-        );
+        erp.incomeVouchers = erp.incomeVouchers.filter((v) => v.applicationNo !== removed.applicationNo);
+        erp.feedbacks = erp.feedbacks.filter((f) => f.applicationNo !== removed.applicationNo);
+        erp.notifications = erp.notifications.filter((n) => n.applicationNo !== removed.applicationNo);
         erp.customerPromises = erp.customerPromises.filter(
-          (p) => p.applicationNo !== removed.applicationNo
+          (pr) => pr.applicationNo !== removed.applicationNo
         );
         erp.recoveryFollowUps = erp.recoveryFollowUps.filter(
-          (f) => f.applicationNo !== removed.applicationNo
+          (rf) => rf.applicationNo !== removed.applicationNo
         );
-        erp.reminderEvents = erp.reminderEvents.filter(
-          (r) => r.applicationNo !== removed.applicationNo
-        );
+        erp.reminderEvents = erp.reminderEvents.filter((re) => re.applicationNo !== removed.applicationNo);
+
+        const removedTxnIdSet = new Set(linkedPayments.map((p) => p.transactionId).filter(Boolean));
+        const removedReceiptNoSet = new Set(linkedPayments.map((p) => p.receiptNo).filter(Boolean));
+        const removedInvoiceNoSet = new Set<string>([`INV-${removed.applicationNo}`]);
+        const removedUpiRefSet = new Set<string>();
+        const removedExtRefSet = new Set<string>();
+        for (const p of linkedPayments) {
+          if (p.invoiceNo) removedInvoiceNoSet.add(p.invoiceNo);
+          if (p.upiReference) removedUpiRefSet.add(p.upiReference);
+          const extRef = (p as unknown as { externalRef?: string }).externalRef;
+          if (extRef) removedExtRefSet.add(extRef);
+        }
+
         erp.paymentAuditLogs = erp.paymentAuditLogs.filter(
-          (l) => l.applicationNo !== removed.applicationNo
+          (log) => log.applicationNo !== removed.applicationNo
         );
 
-        if (cscStore && linkedPvcOrders.length > 0) {
-          const pvcIdSet = new Set(linkedPvcOrders.map((o) => String(o.id)));
-          const pvcOrderNoSet = new Set(linkedPvcOrders.map((o) => o.orderId));
-          cscStore.pvcOrders = cscStore.pvcOrders.filter(
-            (o) => !pvcIdSet.has(String(o.id)) && !pvcOrderNoSet.has(o.orderId)
+        // Clean orphan scratch cards / reward ledger / referral earnings tied solely to deleted unpaid/Draft/Submitted app
+        const removedScratchCards = erp.scratchCards.filter(
+          (c) =>
+            (c.applicationNo === removed.applicationNo ||
+              (c.invoiceNo && removedInvoiceNoSet.has(c.invoiceNo))) &&
+            round2(Number(c.redeemedAmount || 0)) <= 0
+        );
+        const removedCardIds = new Set(removedScratchCards.map((c) => c.cardId));
+        if (removedCardIds.size > 0) {
+          erp.scratchCards = erp.scratchCards.filter((c) => !removedCardIds.has(c.cardId));
+        }
+
+        const removedRefEarnings = erp.referralEarnings.filter(
+          (e) =>
+            e.applicationNo === removed.applicationNo ||
+            (e.invoiceNo && removedInvoiceNoSet.has(e.invoiceNo))
+        );
+        const removedRefEarningIds = new Set(removedRefEarnings.map((e) => e.earningId));
+        if (removedRefEarningIds.size > 0) {
+          erp.referralEarnings = erp.referralEarnings.filter(
+            (e) => !removedRefEarningIds.has(e.earningId)
           );
         }
 
-        if (financeStore) {
-          const refSet = new Set<string>([
-            removed.applicationNo,
-            ...deletedPaymentTxnIds,
-            ...deletedReceiptNos,
-            ...deletedInvoiceNos,
-            ...deletedPvcOrderIds,
-          ]);
-          const linkedReversedVoucherNos = new Set<string>();
-          for (const v of financeStore.vouchers) {
-            if (v.status === 'Reversed' && v.referenceId && refSet.has(String(v.referenceId))) {
-              linkedReversedVoucherNos.add(v.voucherNo);
-              if (v.reversedVoucherNo) linkedReversedVoucherNos.add(v.reversedVoucherNo);
-            }
+        const removedLedgerEntries = erp.rewardLedger.filter(
+          (l) =>
+            l.applicationNo === removed.applicationNo ||
+            l.sourceRef === removed.applicationNo ||
+            (l.invoiceNo && removedInvoiceNoSet.has(l.invoiceNo))
+        );
+        const removedLedgerIds = new Set(removedLedgerEntries.map((l) => l.ledgerId));
+        if (removedLedgerIds.size > 0) {
+          erp.rewardLedger = erp.rewardLedger.filter((l) => !removedLedgerIds.has(l.ledgerId));
+        }
+
+        // Remove linked PVC orders with zero independent payments
+        const pvcOrderIdSet = new Set(linkedPvcOrders.map((o) => o.orderId));
+        if (cscStore && pvcOrderIdSet.size > 0) {
+          for (const o of linkedPvcOrders) {
+            if (o.invoiceNo) removedInvoiceNoSet.add(o.invoiceNo);
           }
+          cscStore.pvcOrders = cscStore.pvcOrders.filter((o) => !pvcOrderIdSet.has(o.orderId));
+        }
+
+        // Remove zero-amount / draft orphan GL vouchers referencing deleted txns/app and recalculate counter balances
+        const removedVoucherNos: string[] = [];
+        if (financeStore) {
+          const removedCorrectionIdSet = new Set(removedCorrections.map((c) => c.correctionId));
           financeStore.vouchers = financeStore.vouchers.filter((v) => {
-            const matchesRef = Boolean(v.referenceId && refSet.has(String(v.referenceId)));
-            const isLinkedReversalPair =
-              linkedReversedVoucherNos.has(v.voucherNo) ||
-              Boolean(v.reversalOfVoucherNo && linkedReversedVoucherNos.has(v.reversalOfVoucherNo));
-            const isRemovableLinkedVoucher =
-              matchesRef &&
-              (v.status === 'Draft' ||
-                v.status === 'Pending_Approval' ||
-                v.status === 'Cancelled' ||
-                isLinkedReversalPair ||
-                (round2(Number(v.totalDebit || 0)) === 0 &&
-                  round2(Number(v.totalCredit || 0)) === 0));
-            const shouldDrop = isRemovableLinkedVoucher || isLinkedReversalPair;
-            if (shouldDrop) {
-              deletedVoucherNos.push(v.voucherNo);
+            const refId = String(v.referenceId || '');
+            const matchesDeletedRef =
+              Boolean(refId) &&
+              ((v.referenceType === 'ERP_PAYMENT' && removedTxnIdSet.has(refId)) ||
+                (v.referenceType === 'PAYMENT_CORRECTION' && removedCorrectionIdSet.has(refId)) ||
+                refId === removed.applicationNo);
+            const totalAmt = round2(
+              Math.max(
+                ...v.lines.map((l) => Math.max(Number(l.debitAmount || 0), Number(l.creditAmount || 0))),
+                0
+              )
+            );
+            const isZeroOrDraft = totalAmt <= 0 || v.status === 'Draft' || v.status === 'Cancelled';
+            if (matchesDeletedRef && isZeroOrDraft) {
+              removedVoucherNos.push(v.voucherNo);
+              return false;
             }
-            return !shouldDrop;
+            return true;
           });
           financeStore.recomputeCounterBalances();
         }
 
+        erp.syncSequencesFromCollections();
+
         if (phase08Store) {
-          const nowIso = new Date().toISOString();
-          for (const dr of phase08Store.deletedRecords) {
-            if (
-              dr.entityType === 'APPLICATION' &&
-              dr.entityId === removed.applicationNo &&
-              dr.recoveryStatus !== 'PERMANENTLY_DELETED'
-            ) {
-              dr.recoveryStatus = 'PERMANENTLY_DELETED';
-              dr.permanentDeleteApprovedAt = nowIso;
-              dr.permanentDeleteApprovedBy = actor.userId;
-            }
+          const recoveryRecord = phase08Store.deletedRecords.find(
+            (r) =>
+              r.entityType === 'APPLICATION' &&
+              r.entityId === removed.applicationNo &&
+              r.recoveryStatus !== 'PERMANENTLY_DELETED'
+          );
+          if (recoveryRecord) {
+            recoveryRecord.recoveryStatus = 'PERMANENTLY_DELETED';
+            recoveryRecord.permanentDeleteApprovedBy = actor.userId;
+            recoveryRecord.permanentDeleteApprovedAt = now;
+            phase08Store.dataRecoveryLogs.unshift({
+              id: phase08Store.dataRecoveryLogs.length + 1,
+              deletionCode: recoveryRecord.deletionCode,
+              action: 'PERMANENT_DELETE_APPROVED',
+              actorUserId: actor.userId,
+              reason: deleteReason,
+              createdAt: now,
+            });
           }
         }
 
-        await deleteApplicationCascadeFromFirestore({
-          applicationNo: removed.applicationNo,
-          paymentTxnIds: deletedPaymentTxnIds,
-          receiptNos: deletedReceiptNos,
-          invoiceNos: deletedInvoiceNos,
-          documentIds: deletedDocIds,
-          deliveryDocIds,
-          notificationDocIds,
-          pvcOrderIds: deletedPvcOrderIds,
-          voucherNos: deletedVoucherNos,
-          stores: storeBundle,
+        await runCoordinatorProtectedDirectWrite({
+          collection: 'applications',
+          docId: removed.applicationNo,
+          label: 'applications/permanent-delete',
+          rawBody: req.body,
+          writeFn: () =>
+            deleteErpApplicationCascadeFromFirebaseAdmin({
+              applicationNo: removed.applicationNo,
+              transactionIds: Array.from(removedTxnIdSet),
+              receiptNos: Array.from(removedReceiptNoSet),
+              invoiceNos: Array.from(removedInvoiceNoSet),
+              upiRefs: Array.from(removedUpiRefSet),
+              extRefs: Array.from(removedExtRefSet),
+              documentIds: removedDocs.map((d) => String(d.fileUuid || d.id)),
+              deliveryDocIds: removedDeliveries.map((d) =>
+                String(d.applicationNo ? `DEL-${d.applicationNo}-${d.id}` : d.id)
+              ),
+              refundIds: linkedRefunds.map((r) => r.refundId),
+              correctionIds: removedCorrections.map((c) => c.correctionId),
+              incomeNos: linkedIncome.map((v) => v.incomeNo),
+              feedbackDocIds: removedFeedbacks.map((f) => `FB-${String(f.id)}`),
+              notificationDocIds: removedNotifications.map((n) => `NOTIF-${String(n.id)}`),
+              pvcOrderIds: Array.from(pvcOrderIdSet),
+              scratchCardIds: Array.from(removedCardIds),
+              referralEarningIds: Array.from(removedRefEarningIds),
+              rewardLedgerIds: Array.from(removedLedgerIds),
+              voucherNos: removedVoucherNos,
+            }),
         });
 
-        // Recompute customer summary cleanly after permanent removal
+        const cleanedCounts = {
+          payments: linkedPayments.length,
+          receipts: removedReceiptNoSet.size,
+          invoices: removedInvoiceNoSet.size,
+          documents: removedDocs.length,
+          notes: removedNotes.length,
+          followUps: removedFollowUps.length,
+          deliveries: removedDeliveries.length,
+          reassignments: removedReassigns.length,
+          cancellations: removedCancels.length,
+          refunds: linkedRefunds.length,
+          corrections: removedCorrections.length,
+          incomeVouchers: linkedIncome.length,
+          feedbacks: removedFeedbacks.length,
+          notifications: removedNotifications.length,
+          pvcOrders: pvcOrderIdSet.size,
+          rewardEntries: removedCardIds.size + removedRefEarningIds.size + removedLedgerIds.size,
+          vouchers: removedVoucherNos.length,
+        };
+
+        // Compute clean post-delete summary for the customer
         const remainingApps = erp.applications.filter(
           (a) =>
             a.customerId === removed.customerId &&
             !a.archivedAt &&
+            !(a as { deletedAt?: string | null }).deletedAt &&
             !erp.deletedApplicationNos.has(a.applicationNo)
         );
-        const remainingPayments = erp.payments.filter(
-          (p) =>
-            p.customerId === removed.customerId &&
-            (!p.applicationNo || !erp.deletedApplicationNos.has(p.applicationNo))
-        );
-        const remainingRefunds = erp.refunds.filter(
-          (r) =>
-            r.customerId === removed.customerId &&
-            (!r.applicationNo || !erp.deletedApplicationNos.has(r.applicationNo))
-        );
+        const remainingPayments = erp.payments.filter((p) => p.customerId === removed.customerId);
+        const remainingRefunds = erp.refunds.filter((r) => r.customerId === removed.customerId);
         const remainingCorrections = erp.paymentCorrections.filter(
-          (c) =>
-            c.customerId === removed.customerId &&
-            (!c.applicationNo || !erp.deletedApplicationNos.has(c.applicationNo))
+          (c) => c.customerId === removed.customerId
         );
         const customerSummary = computeCustomerBalanceSummary({
           applications: remainingApps,
@@ -8565,54 +8598,106 @@ export function registerErpRoutes(
           actorRole: actor.role,
           action: 'DELETE_APPLICATION_PERMANENT',
           applicationNo: removed.applicationNo,
-          previousValue: removed.status,
-          newValue: JSON.stringify({
-            customerId: removed.customerId,
-            customerName: removed.customerSnapshot?.fullName || '',
-            deletedInvoices: deletedInvoiceNos,
-            deletedReceipts: deletedReceiptNos,
-            deletedPayments: deletedPaymentTxnIds.length,
-            deletedDocuments: deletedDocIds.length,
-            deletedPvcOrders: deletedPvcOrderIds,
-            deletedVouchers: deletedVoucherNos,
-          }),
-          reason,
+          previousValue: `${removed.status} · ${removed.customerId} · ₹${round2(removed.subtotalAmount ?? removed.serviceSnapshot?.customerChargeSnapshot ?? 0)}`,
+          newValue: `Cleaned ${cleanedCounts.payments} payment(s), ${cleanedCounts.receipts} MCR, ${cleanedCounts.invoices} MCI, ${cleanedCounts.pvcOrders} PVC, ${cleanedCounts.documents} doc(s)`,
+          reason: deleteReason,
+          ipAddress: getIp(req),
+        });
+        securityStore.addAuditLog({
+          actorUserId: actor.userId,
+          action: 'DELETE_APPLICATION_PERMANENT',
+          targetType: 'application',
+          targetId: removed.applicationNo,
+          details: `Permanently deleted ${removed.applicationNo} (${removed.status}) for customer ${removed.customerId}. Cascade cleaned: ${JSON.stringify(cleanedCounts)}. Reason: ${deleteReason}`,
           ipAddress: getIp(req),
         });
         securityStore.addSecurityLog({
           actorUserId: actor.userId,
-          targetUserId: removed.customerId,
           eventType: 'APPLICATION_DELETED',
           result: 'SUCCESS',
           ipAddress: getIp(req),
           deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-          summary: `Permanently deleted ${removed.status} application ${removed.applicationNo} (${removed.customerSnapshot?.fullName || removed.customerId}) and cascaded ${deletedInvoiceNos.length} invoice ref(s), ${deletedPaymentTxnIds.length} unconfirmed/voided payment(s), ${deletedDocIds.length} doc(s), ${deletedPvcOrderIds.length} PVC order(s). Reason: ${reason}`,
+          summary: `Permanently deleted application ${removed.applicationNo} (${removed.status}) and ${cleanedCounts.receipts} receipt(s)/${cleanedCounts.invoices} invoice ref(s).`,
         });
+        if (phase08Store) {
+          phase08Store.recordBeforeAfterAudit({
+            userId: actor.userId,
+            userRole: actor.role,
+            actionType: 'PERMANENT_DELETE_APPLICATION',
+            module: 'applications',
+            recordId: removed.applicationNo,
+            beforeValues: {
+              applicationNo: removed.applicationNo,
+              status: removed.status,
+              customerId: removed.customerId,
+              paymentCount: linkedPayments.length,
+              pvcOrderCount: linkedPvcOrders.length,
+            },
+            afterValues: {
+              deleted: true,
+              cleaned: cleanedCounts,
+              reason: deleteReason,
+            },
+            ipAddress: getIp(req),
+            deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+            actionResult: 'SUCCESS',
+          });
+        }
 
-        return ok(
-          res,
-          {
+        return {
+          kind: 'ok' as const,
+          data: {
             deleted: true,
             applicationNo: removed.applicationNo,
+            previousStatus: removed.status,
             customerId: removed.customerId,
-            status: removed.status,
-            deletedInvoices: deletedInvoiceNos,
-            deletedReceipts: deletedReceiptNos,
-            deletedPayments: deletedPaymentTxnIds,
-            deletedDocuments: deletedDocIds.length,
-            deletedPvcOrders: deletedPvcOrderIds,
-            deletedVouchers: deletedVoucherNos,
+            cleaned: cleanedCounts,
             customerSummary,
           },
-          `Application ${removed.applicationNo} and linked unpaid/invalid bills deleted permanently.`
-        );
+        };
       } catch (err) {
         if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
-          rollbackInMemory();
+          erp.applications = prevApps;
+          erp.deletedApplicationNos = prevDeletedAppNos;
+          erp.documents = prevDocs;
+          erp.notes = prevNotes;
+          erp.followUps = prevFollowUps;
+          erp.deliveries = prevDeliveries;
+          erp.reassignmentRequests = prevReassigns;
+          erp.cancellationRequests = prevCancels;
+          erp.payments = prevPayments;
+          erp.refunds = prevRefunds;
+          erp.paymentCorrections = prevCorrections;
+          erp.incomeVouchers = prevIncome;
+          erp.feedbacks = prevFeedbacks;
+          erp.notifications = prevNotifications;
+          erp.customerPromises = prevPromises;
+          erp.recoveryFollowUps = prevRecoveryFollowUps;
+          erp.reminderEvents = prevReminders;
+          erp.paymentAuditLogs = prevPaymentAuditLogs;
+          erp.scratchCards = prevScratchCards;
+          erp.rewardLedger = prevRewardLedger;
+          erp.referralEarnings = prevReferralEarnings;
+          if (cscStore && prevCscSnap) cscStore.hydrateSnapshot(prevCscSnap);
+          if (financeStore && prevFinSnap) financeStore.hydrateSnapshot(prevFinSnap);
+          if (phase08Store && prevP8Snap) phase08Store.hydrateSnapshot(prevP8Snap);
         }
         throw err;
       }
     });
+
+    if (outcome.kind === 'not_found') return fail(res, 'Application not found.', 404);
+    if (outcome.kind === 'forbidden') {
+      return fail(res, 'Forbidden: you are not authorized to delete this application.', 403);
+    }
+    if (outcome.kind === 'conflict') {
+      return fail(res, outcome.message, 409);
+    }
+    return ok(
+      res,
+      outcome.data,
+      `Application ${outcome.data.applicationNo} and linked zero/unconfirmed records deleted permanently.`
+    );
   }));
 
   // ==========================================================================
@@ -8632,16 +8717,11 @@ export function registerErpRoutes(
           )
           .map((c) => c.customerId)
       );
-      return ok(
-        res,
-        erp.deliveries.filter(
-          (d) => custIds.has(d.customerId) && !erp.deletedApplicationNos.has(d.applicationNo)
-        )
-      );
+      return ok(res, erp.deliveries.filter((d) => custIds.has(d.customerId)));
     }
     const appByNo = new Map(erp.applications.map((a) => [a.applicationNo, a]));
     const items = erp.deliveries.filter((d) => {
-      if (erp.deletedApplicationNos.has(d.applicationNo)) return false;
+      if (d.applicationNo && erp.deletedApplicationNos.has(d.applicationNo)) return false;
       const appItem = appByNo.get(d.applicationNo);
       return appItem ? canAccessApplication(actor, appItem) : true;
     });
@@ -8665,12 +8745,10 @@ export function registerErpRoutes(
               .map((c) => c.customerId)
           )
         : null;
-    const approvedInvCorrections = erp.paymentCorrections.filter((c) => c.status === 'Approved');
     const paidByApp = new Map<string, { paidAmount: number; invoiceNo?: string }>();
     for (const p of erp.payments) {
       if (p.applicationNo && erp.deletedApplicationNos.has(p.applicationNo)) continue;
-      if (p.verificationStatus !== 'Confirmed') continue;
-      if (isPaymentVoided(p, approvedInvCorrections) || round2(Number(p.amount || 0)) <= 0) continue;
+      if (p.verificationStatus !== 'Confirmed' || p.isVoided) continue;
       const entry = paidByApp.get(p.applicationNo);
       if (entry) {
         entry.paidAmount += p.amount;
@@ -8683,8 +8761,8 @@ export function registerErpRoutes(
     for (const appItem of erp.applications) {
       if (
         appItem.archivedAt ||
-        erp.deletedApplicationNos.has(appItem.applicationNo) ||
-        (appItem as { deletedAt?: string | null }).deletedAt
+        (appItem as { deletedAt?: string | null }).deletedAt ||
+        erp.deletedApplicationNos.has(appItem.applicationNo)
       ) {
         continue;
       }
@@ -8749,10 +8827,11 @@ export function registerErpRoutes(
           )
         : null;
     const items = erp.payments
-      .filter((p) => {
-        if (p.applicationNo && erp.deletedApplicationNos.has(p.applicationNo)) return false;
-        return ownCustomerIds ? ownCustomerIds.has(p.customerId) || p.customerId === actor.userId : true;
-      })
+      .filter(
+        (p) =>
+          (!p.applicationNo || !erp.deletedApplicationNos.has(p.applicationNo)) &&
+          (ownCustomerIds ? ownCustomerIds.has(p.customerId) || p.customerId === actor.userId : true)
+      )
       .map((p) => ({
         receiptNo: p.receiptNo || p.transactionId,
         transactionId: p.transactionId,
@@ -8786,9 +8865,15 @@ export function registerErpRoutes(
     }
 
     return ok(res, {
-      payments: erp.payments,
-      refunds: erp.refunds,
-      corrections: erp.paymentCorrections,
+      payments: erp.payments.filter(
+        (p) => !p.applicationNo || !erp.deletedApplicationNos.has(p.applicationNo)
+      ),
+      refunds: erp.refunds.filter(
+        (r) => !r.applicationNo || !erp.deletedApplicationNos.has(r.applicationNo)
+      ),
+      corrections: erp.paymentCorrections.filter(
+        (c) => !c.applicationNo || !erp.deletedApplicationNos.has(c.applicationNo)
+      ),
       expenses: erp.expenses,
     });
   });

@@ -42751,6 +42751,133 @@ async function deleteErpCustomerFromFirebaseAdmin(customerId) {
     throw formatAdminFirestoreError(`delete customer ${safeId}`, err);
   }
 }
+async function deleteErpApplicationCascadeFromFirebaseAdmin(params) {
+  const appNo = String(params.applicationNo || "").trim();
+  if (!appNo || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore("erp application permanent delete");
+  const safeAppNo = sanitizeKey(appNo);
+  const FINANCIAL_UNIQUE_REFS_COLLECTION2 = "financialUniqueRefs";
+  try {
+    const deleteRefs = /* @__PURE__ */ new Map();
+    const queueDocDelete = (col, rawId) => {
+      const cleanId = sanitizeKey(String(rawId || "").trim());
+      if (!cleanId) return;
+      deleteRefs.set(`${col}/${cleanId}`, firestore.collection(col).doc(cleanId));
+    };
+    const queueUniqueRefDelete = (namespace, rawKey2) => {
+      const key = String(rawKey2 || "").trim().toLowerCase();
+      if (!key) return;
+      const cleanKey = sanitizeKey(`${namespace}__${key}`);
+      if (!cleanKey) return;
+      deleteRefs.set(
+        `${FINANCIAL_UNIQUE_REFS_COLLECTION2}/${cleanKey}`,
+        firestore.collection(FINANCIAL_UNIQUE_REFS_COLLECTION2).doc(cleanKey)
+      );
+    };
+    queueDocDelete("applications", safeAppNo);
+    const txnIdSet = new Set((params.transactionIds ?? []).map((v) => sanitizeKey(v)).filter(Boolean));
+    const receiptIdSet = new Set((params.receiptNos ?? []).map((v) => sanitizeKey(v)).filter(Boolean));
+    const invoiceIdSet = new Set(
+      [...params.invoiceNos ?? [], `INV-${appNo}`].map((v) => sanitizeKey(v)).filter(Boolean)
+    );
+    const pvcOrderIdSet = new Set((params.pvcOrderIds ?? []).map((v) => sanitizeKey(v)).filter(Boolean));
+    for (const id of params.transactionIds ?? []) queueDocDelete("payments", id);
+    for (const id of params.receiptNos ?? []) {
+      queueDocDelete("receipts", id);
+      queueUniqueRefDelete("receipt_no", id);
+    }
+    for (const id of [...params.invoiceNos ?? [], `INV-${appNo}`]) {
+      queueDocDelete("invoices", id);
+      queueUniqueRefDelete("invoice_no", id);
+    }
+    for (const ref of params.upiRefs ?? []) queueUniqueRefDelete("upi_ref", ref);
+    for (const ref of params.extRefs ?? []) queueUniqueRefDelete("payment_ext_ref", ref);
+    for (const id of params.refundIds ?? []) {
+      queueDocDelete("refunds", id);
+      queueUniqueRefDelete("refund_id", id);
+    }
+    for (const id of params.documentIds ?? []) queueDocDelete("uploadedDocuments", id);
+    for (const id of params.deliveryDocIds ?? []) queueDocDelete("deliveryRecords", id);
+    for (const id of params.correctionIds ?? []) queueDocDelete("masterSettings", `paymentCorrection:${id}`);
+    for (const id of params.incomeNos ?? []) queueDocDelete("income", id);
+    for (const id of params.feedbackDocIds ?? []) queueDocDelete("feedbacks", id);
+    for (const id of params.notificationDocIds ?? []) queueDocDelete("notifications", id);
+    for (const id of params.pvcOrderIds ?? []) queueDocDelete("pvcOrders", id);
+    for (const id of params.scratchCardIds ?? []) queueDocDelete("rewardScratchCards", id);
+    for (const id of params.referralEarningIds ?? []) queueDocDelete("rewardReferralEarnings", id);
+    for (const id of params.rewardLedgerIds ?? []) queueDocDelete("rewardLedger", id);
+    for (const id of params.voucherNos ?? []) queueDocDelete("financeVouchers", id);
+    const isSafeOrphanFinancialDoc = (docId, data, idSet) => {
+      if (idSet.has(sanitizeKey(docId))) return true;
+      const amt = Number(data.amount ?? data.totalAmount ?? data.paidAmount ?? 0);
+      const status = String(data.status ?? data.verificationStatus ?? "").trim();
+      const isVoided = Boolean(data.isVoided);
+      return !Number.isFinite(amt) || amt <= 0 || isVoided || ["Pending Verification", "Pending", "Rejected", "Voided", "Unpaid", "Cancelled"].includes(status);
+    };
+    const queryCols = [
+      "payments",
+      "receipts",
+      "invoices",
+      "uploadedDocuments",
+      "deliveryRecords",
+      "refunds",
+      "feedbacks",
+      "notifications",
+      "income",
+      "rewardScratchCards",
+      "rewardReferralEarnings",
+      "rewardLedger"
+    ];
+    const [colSnaps, pvcSnap] = await Promise.all([
+      Promise.all(queryCols.map((col) => firestore.collection(col).where("applicationNo", "==", appNo).get())),
+      firestore.collection("pvcOrders").where("parentApplicationNo", "==", appNo).get()
+    ]);
+    colSnaps.forEach((snap, idx) => {
+      const col = queryCols[idx];
+      snap.forEach((d) => {
+        const data = d.data() || {};
+        if (col === "payments" && !isSafeOrphanFinancialDoc(d.id, data, txnIdSet)) return;
+        if (col === "receipts" && !isSafeOrphanFinancialDoc(d.id, data, receiptIdSet)) return;
+        if (col === "invoices" && !isSafeOrphanFinancialDoc(d.id, data, invoiceIdSet)) return;
+        if (col === "refunds") {
+          const rAmt = Number(data.refundAmount ?? 0);
+          if (String(data.status ?? "") === "Processed" && rAmt > 0) return;
+        }
+        if (col === "income") {
+          const iAmt = Number(data.amount ?? 0);
+          if (String(data.status ?? "") === "Approved" && iAmt > 0) return;
+        }
+        deleteRefs.set(`${col}/${d.id}`, d.ref);
+        if (typeof data.receiptNo === "string" && data.receiptNo.trim()) {
+          queueUniqueRefDelete("receipt_no", data.receiptNo);
+        }
+        if (typeof data.invoiceNo === "string" && data.invoiceNo.trim()) {
+          queueUniqueRefDelete("invoice_no", data.invoiceNo);
+        }
+        if (typeof data.upiReference === "string" && data.upiReference.trim()) {
+          queueUniqueRefDelete("upi_ref", data.upiReference);
+        }
+      });
+    });
+    pvcSnap.forEach((d) => {
+      if (pvcOrderIdSet.has(sanitizeKey(d.id))) {
+        deleteRefs.set(`pvcOrders/${d.id}`, d.ref);
+      }
+    });
+    const refsToDelete = Array.from(deleteRefs.values());
+    const BATCH_LIMIT = 400;
+    for (let i = 0; i < refsToDelete.length; i += BATCH_LIMIT) {
+      const batch = firestore.batch();
+      const chunk = refsToDelete.slice(i, i + BATCH_LIMIT);
+      for (const ref of chunk) {
+        batch.delete(ref);
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    throw formatAdminFirestoreError(`delete application cascade ${safeAppNo}`, err);
+  }
+}
 async function syncAppointmentToFirebase(appointment) {
   if (!appointment?.appointmentId || isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore("appointment write");
@@ -52170,6 +52297,9 @@ function resolveDomainsForApiPath(method, reqPath) {
   if (clean === "/api/erp/customers/reserve-id" || clean === "/api/erp/customers/verify-reservation") {
     return [];
   }
+  if (upper === "DELETE" && clean.startsWith("/api/erp/applications/")) {
+    return ["erp", "finance", "csc", "rewards", "phase08"];
+  }
   if (clean.startsWith("/api/erp/")) {
     return ["erp", "phase08"];
   }
@@ -57496,6 +57626,954 @@ function resolveBlockMunicipalityDisplay(records, input) {
   };
 }
 
+// server/phase03Store.ts
+var DocumentSequenceGenerator = class {
+  constructor() {
+    this.counters = /* @__PURE__ */ new Map();
+    this.issued = /* @__PURE__ */ new Set();
+    this.lock = Promise.resolve();
+  }
+  getCurrentFinancialYear(date = /* @__PURE__ */ new Date()) {
+    const istOffsetMs = 330 * 6e4;
+    const ist = new Date(date.getTime() + istOffsetMs);
+    const year = ist.getUTCFullYear();
+    const month = ist.getUTCMonth() + 1;
+    const startYear = month >= 4 ? year : year - 1;
+    const endShort = String(startYear + 1).slice(-2);
+    return `${startYear}-${endShort}`;
+  }
+  seed(docType, prefix, fy, serial) {
+    const key = `${docType}:${fy}`;
+    const prev = this.counters.get(key) ?? 0;
+    if (serial > prev) this.counters.set(key, serial);
+    if (serial > 0) {
+      this.issued.add(`${prefix}-${fy}-${String(serial).padStart(6, "0")}`);
+    }
+  }
+  allocateNextSync(docType, prefix, date = /* @__PURE__ */ new Date()) {
+    const fy = this.getCurrentFinancialYear(date);
+    const key = `${docType}:${fy}`;
+    let next = (this.counters.get(key) ?? 0) + 1;
+    let code = `${prefix}-${fy}-${String(next).padStart(6, "0")}`;
+    while (this.issued.has(code)) {
+      next += 1;
+      code = `${prefix}-${fy}-${String(next).padStart(6, "0")}`;
+    }
+    this.counters.set(key, next);
+    this.issued.add(code);
+    return code;
+  }
+  async allocateNext(docType, prefix, date = /* @__PURE__ */ new Date()) {
+    let release;
+    const wait = this.lock;
+    this.lock = new Promise((r) => {
+      release = r;
+    });
+    await wait;
+    try {
+      return this.allocateNextSync(docType, prefix, date);
+    } finally {
+      release();
+    }
+  }
+  getCountersSnapshot(prefixes) {
+    const fy = this.getCurrentFinancialYear();
+    return ["RECEIPT", "INVOICE", "APPLICATION", "APPOINTMENT"].map((docType) => {
+      const serial = this.counters.get(`${docType}:${fy}`) ?? 0;
+      const prefix = prefixes[docType] || (docType === "APPOINTMENT" ? "MAP" : docType.slice(0, 3));
+      return {
+        docType,
+        prefix,
+        financialYear: fy,
+        lastSerial: serial,
+        nextPreview: `${prefix}-${fy}-${String(serial + 1).padStart(6, "0")}`
+      };
+    });
+  }
+  exportState() {
+    return {
+      counters: Object.fromEntries(this.counters.entries()),
+      issued: Array.from(this.issued.values())
+    };
+  }
+  hydrateState(state) {
+    if (!state) return;
+    if (state.counters && typeof state.counters === "object") {
+      for (const [k, v] of Object.entries(state.counters)) {
+        const prev = this.counters.get(k) ?? 0;
+        if (typeof v === "number" && v > prev) {
+          this.counters.set(k, v);
+        }
+      }
+    }
+    if (Array.isArray(state.issued)) {
+      for (const code of state.issued) {
+        if (typeof code === "string" && code) this.issued.add(code);
+      }
+    }
+  }
+  restoreState(state) {
+    if (!state) return;
+    this.counters.clear();
+    if (state.counters && typeof state.counters === "object") {
+      for (const [k, v] of Object.entries(state.counters)) {
+        if (typeof v === "number" && Number.isFinite(v)) {
+          this.counters.set(k, v);
+        }
+      }
+    }
+    this.issued.clear();
+    if (Array.isArray(state.issued)) {
+      for (const code of state.issued) {
+        if (typeof code === "string" && code) this.issued.add(code);
+      }
+    }
+  }
+};
+var Phase03Store = class {
+  constructor() {
+    this.docSequence = new DocumentSequenceGenerator();
+    this.companyProfile = {
+      companyName: "MUN COMPUTER",
+      addressLine: "Village Mamudpur (Chowmatha More)",
+      postOffice: "Juginda",
+      policeStation: "Domkal",
+      district: "Murshidabad",
+      stateName: "West Bengal",
+      countryName: "India",
+      pinCode: "742406",
+      mobile: "+91 8101352105",
+      whatsapp: "+91 8101352105",
+      email: "MUNCOMPUTER2019@GMAIL.COM",
+      website: "",
+      gstNumber: "",
+      panNumber: "",
+      upiId: "8101352105-10@ybl",
+      bankDetails: "",
+      logoUrl: "/assets/aistudio/MUN_COMPUTER_Gmail_Profile_1024_32358fab.png",
+      signatureUrl: "",
+      stampUrl: "",
+      updatedAt: "2026-11-16T10:00:00.000Z"
+    };
+    this.serviceRates = [
+      {
+        id: 1,
+        serviceCode: "MC2627SRV-001",
+        serviceName: "Lakshmir Bhandar Application",
+        category: "Government Scheme Services",
+        customerCharge: 500,
+        serviceCost: 150,
+        profitAmount: 350,
+        currentVersion: 1,
+        effectiveDate: "2026-04-01",
+        status: "active",
+        versions: [
+          {
+            versionNo: 1,
+            customerCharge: 500,
+            serviceCost: 150,
+            profitAmount: 350,
+            effectiveDate: "2026-04-01",
+            changeReason: "FY 2026-27 Base Schedule",
+            approvalStatus: "Approved",
+            proposedBy: "MC2627110001",
+            approvedBy: "MC2627110001",
+            createdAt: "2026-04-01T09:00:00.000Z"
+          }
+        ]
+      },
+      {
+        id: 2,
+        serviceCode: "MC2627SRV-002",
+        serviceName: "Swasthya Sathi Card Application",
+        category: "Government Scheme Services",
+        customerCharge: 1200,
+        serviceCost: 400,
+        profitAmount: 800,
+        currentVersion: 1,
+        effectiveDate: "2026-04-01",
+        status: "active",
+        versions: [
+          {
+            versionNo: 1,
+            customerCharge: 1200,
+            serviceCost: 400,
+            profitAmount: 800,
+            effectiveDate: "2026-04-01",
+            changeReason: "FY 2026-27 Base Schedule",
+            approvalStatus: "Approved",
+            proposedBy: "MC2627110001",
+            approvedBy: "MC2627110001",
+            createdAt: "2026-04-01T09:00:00.000Z"
+          }
+        ]
+      },
+      {
+        id: 3,
+        serviceCode: "MC2627SRV-003",
+        serviceName: "Krishak Bandhu Registration",
+        category: "Government Scheme Services",
+        customerCharge: 3200,
+        serviceCost: 2400,
+        profitAmount: 800,
+        currentVersion: 1,
+        effectiveDate: "2026-04-01",
+        status: "active",
+        versions: [
+          {
+            versionNo: 1,
+            customerCharge: 3200,
+            serviceCost: 2400,
+            profitAmount: 800,
+            effectiveDate: "2026-04-01",
+            changeReason: "FY 2026-27 Base Schedule",
+            approvalStatus: "Approved",
+            proposedBy: "MC2627110001",
+            approvedBy: "MC2627110001",
+            createdAt: "2026-04-01T09:00:00.000Z"
+          }
+        ]
+      }
+    ];
+    // Completed transaction snapshots remain IMMUTABLE even when service rates change
+    this.completedRateSnapshots = [];
+    this.globalConfig = {
+      financialYearLabel: "April to March",
+      financialYearStartMonth: 4,
+      financialYearEndMonth: 3,
+      timezone: "Asia/Kolkata",
+      defaultLanguage: "en",
+      dateFormat: "DD/MM/YYYY",
+      currencyCode: "INR",
+      currencySymbol: "\u20B9",
+      maxDiscountPercent: 100,
+      prefixes: {
+        RECEIPT: "MCR",
+        INVOICE: "MCI",
+        APPLICATION: "MCA",
+        APPOINTMENT: "MAP"
+      }
+    };
+    this.notificationTemplates = [
+      {
+        eventKey: "PAYMENT_RECEIVED",
+        eventLabel: "Payment Received",
+        smsEnabled: false,
+        emailEnabled: false,
+        whatsappEnabled: false,
+        dashboardEnabled: true,
+        subject: "MUN COMPUTER \u2014 Payment Receipt {{receipt_no}}",
+        body: "Dear {{customer_name}}, we received \u20B9{{amount}} for {{service_name}} ({{receipt_no}}). Thank you \u2014 MUN COMPUTER."
+      },
+      {
+        eventKey: "PAYMENT_PENDING",
+        eventLabel: "Payment Pending",
+        smsEnabled: false,
+        emailEnabled: false,
+        whatsappEnabled: false,
+        dashboardEnabled: true,
+        subject: "MUN COMPUTER \u2014 Payment Reminder {{application_no}}",
+        body: "Dear {{customer_name}}, balance \u20B9{{balance_due}} is pending for {{application_no}}."
+      },
+      {
+        eventKey: "APPLICATION_STATUS_UPDATE",
+        eventLabel: "Application Status Update",
+        smsEnabled: false,
+        emailEnabled: false,
+        whatsappEnabled: false,
+        dashboardEnabled: true,
+        subject: "Application {{application_no}} Status: {{status}}",
+        body: "Hello {{customer_name}}, your application {{application_no}} status is now {{status}}."
+      },
+      {
+        eventKey: "SERVICE_COMPLETED",
+        eventLabel: "Service Completed",
+        smsEnabled: false,
+        emailEnabled: false,
+        whatsappEnabled: false,
+        dashboardEnabled: true,
+        subject: "Service Completed \u2014 {{application_no}}",
+        body: "Dear {{customer_name}}, your service {{service_name}} is completed and ready for delivery at MUN COMPUTER."
+      },
+      {
+        eventKey: "SECURE_LOGIN_OTP",
+        eventLabel: "Secure Login OTP",
+        smsEnabled: false,
+        emailEnabled: false,
+        whatsappEnabled: false,
+        dashboardEnabled: true,
+        subject: "MUN COMPUTER Login Verification OTP",
+        body: "Your one-time verification code is {{otp}}. Valid for 5 minutes. Never share this code."
+      },
+      {
+        eventKey: "PASSWORD_RESET_OTP",
+        eventLabel: "Password Reset OTP",
+        smsEnabled: false,
+        emailEnabled: false,
+        whatsappEnabled: false,
+        dashboardEnabled: true,
+        subject: "MUN COMPUTER Password Reset OTP",
+        body: "Use code {{otp}} to reset your MUN COMPUTER password. Valid for 5 minutes."
+      },
+      {
+        eventKey: "SERVICE_THANK_YOU",
+        eventLabel: "Service Thank You",
+        smsEnabled: false,
+        emailEnabled: false,
+        whatsappEnabled: false,
+        dashboardEnabled: true,
+        subject: "Thank You for Visiting MUN COMPUTER",
+        body: "Thank you {{customer_name}} for choosing MUN COMPUTER, Mamudpur, Domkal. Call +91 8101352105 for assistance."
+      },
+      {
+        eventKey: "APPOINTMENT_CONFIRMED",
+        eventLabel: "Appointment Confirmed",
+        smsEnabled: true,
+        emailEnabled: false,
+        whatsappEnabled: false,
+        dashboardEnabled: true,
+        subject: "Appointment Confirmed \u2014 {{appointment_id}} (Token {{token_number}})",
+        body: "Dear {{customer_name}}, your appointment {{appointment_id}} (Token {{token_number}}) for {{service_name}} is confirmed on {{appointment_date}} at {{slot_time}} IST \u2014 MUN COMPUTER."
+      },
+      {
+        eventKey: "APPOINTMENT_RESCHEDULED",
+        eventLabel: "Appointment Rescheduled",
+        smsEnabled: true,
+        emailEnabled: false,
+        whatsappEnabled: false,
+        dashboardEnabled: true,
+        subject: "Appointment Rescheduled \u2014 {{appointment_id}}",
+        body: "Dear {{customer_name}}, your appointment {{appointment_id}} (Token {{token_number}}) has been rescheduled to {{appointment_date}} at {{slot_time}} IST \u2014 MUN COMPUTER."
+      },
+      {
+        eventKey: "APPOINTMENT_CANCELLED",
+        eventLabel: "Appointment Cancelled",
+        smsEnabled: true,
+        emailEnabled: false,
+        whatsappEnabled: false,
+        dashboardEnabled: true,
+        subject: "Appointment Cancelled \u2014 {{appointment_id}}",
+        body: "Dear {{customer_name}}, your appointment {{appointment_id}} scheduled for {{appointment_date}} at {{slot_time}} has been cancelled. Reason: {{reason}} \u2014 MUN COMPUTER."
+      }
+    ];
+    this.printSettings = {
+      paperSize: "A4",
+      printMode: "Print Preview then Print",
+      includeLogo: true,
+      includeDigitalSignature: true,
+      includeCompanyStamp: true,
+      defaultCopies: 1
+    };
+    this.documentTemplates = [
+      {
+        id: 1,
+        docType: "RECEIPT",
+        designVariant: "Simple Professional",
+        termsAndConditions: "1. All receipts are valid subject to realization of payment. 2. Original receipt required for hardware pickup.",
+        disclaimer: "MUN COMPUTER is not responsible for customer-supplied external storage media beyond 30 days.",
+        showQr: true,
+        versionNo: 1,
+        updatedAt: "2026-04-01T09:00:00.000Z",
+        snapshots: [
+          {
+            versionNo: 1,
+            designVariant: "Simple Professional",
+            termsAndConditions: "1. All receipts are valid subject to realization of payment. 2. Original receipt required for hardware pickup.",
+            disclaimer: "MUN COMPUTER is not responsible for customer-supplied external storage media beyond 30 days.",
+            savedAt: "2026-04-01T09:00:00.000Z"
+          }
+        ]
+      },
+      {
+        id: 2,
+        docType: "INVOICE",
+        designVariant: "Detailed Professional",
+        termsAndConditions: "1. Payment due upon delivery unless corporate credit is approved. 2. Subject to Murshidabad jurisdiction.",
+        disclaimer: "Computer-generated invoice verified by MUN COMPUTER authorized counter.",
+        showQr: true,
+        versionNo: 1,
+        updatedAt: "2026-04-01T09:00:00.000Z",
+        snapshots: [
+          {
+            versionNo: 1,
+            designVariant: "Detailed Professional",
+            termsAndConditions: "1. Payment due upon delivery unless corporate credit is approved. 2. Subject to Murshidabad jurisdiction.",
+            disclaimer: "Computer-generated invoice verified by MUN COMPUTER authorized counter.",
+            savedAt: "2026-04-01T09:00:00.000Z"
+          }
+        ]
+      }
+    ];
+    this.paymentQrSettings = {
+      cashEnabled: true,
+      upiEnabled: true,
+      otherEnabled: true,
+      qrType: "Dynamic QR",
+      qrOnReceipt: true,
+      qrOnInvoice: true,
+      qrOnAcknowledgement: true,
+      manualVerificationRequired: true,
+      upiId: "8101352105-10@ybl",
+      payeeName: "MAMUN REJA",
+      staticQrPreviewUrl: "/assets/aistudio/WhatsApp_Image_2026-11-24_at_5.41.45_PM_2269e4e5.jpeg",
+      qrAmountSource: "BALANCE_DUE",
+      hideQrWhenZeroDue: false,
+      dynamicQrProviderConfigured: false
+    };
+    this.securityPolicy = {
+      masterSettingsAccess: "ADMIN_ONLY",
+      userCreationAuthority: "ADMIN_ONLY",
+      approvalAuthority: "ADMIN_ONLY",
+      sessionDurationMinutes: 60,
+      inactivityAutoLogoutMinutes: 60,
+      passwordPolicy: "Strong",
+      failedLoginAttemptsLimit: 5,
+      accountLockoutMinutes: 3,
+      twoFactorRequiredRoles: ["ADMIN", "MANAGER", "STAFF"]
+    };
+    this.settingsProposals = [];
+    this.settingsHistory = [
+      {
+        id: 1,
+        settingModule: "Global Configuration",
+        settingName: "Financial Year & Timezone",
+        oldValue: "Default",
+        newValue: "April\u2013March \xB7 Asia/Kolkata \xB7 INR \u20B9",
+        changeReason: "Phase 03 Initial Regional Configuration",
+        changedBy: "MC2627110001",
+        approvedBy: "MC2627110001",
+        createdAt: "2026-04-01T09:00:00.000Z"
+      }
+    ];
+    this.branches = [
+      {
+        id: 1,
+        branchCode: "BR-01",
+        name: "Single Branch \u2013 MUN COMPUTER",
+        address: "Village Mamudpur (Chowmatha More), P.O. Juginda, P.S. Domkal, Murshidabad, WB - 742406",
+        pinCode: "742406",
+        isDefault: true,
+        status: "active"
+      }
+    ];
+    this.counters = [
+      {
+        id: 1,
+        branchId: 1,
+        counterCode: "COUNTER-1",
+        name: "Counter 1 \u2013 Kiosk Banking / PNB CSP",
+        assignedUserId: "MC2627110001",
+        status: "active"
+      },
+      {
+        id: 2,
+        branchId: 1,
+        counterCode: "COUNTER-2",
+        name: "Counter 2 \u2013 Shop Cash Drawer",
+        assignedUserId: "MC2627110002",
+        status: "active"
+      }
+    ];
+    this.dailyCashClosings = [];
+    this.customerPrivacy = {
+      duplicateCheckMobile: true,
+      duplicateCheckAadhaar: true,
+      consentMandatory: true,
+      maskAadhaarByDefault: true,
+      dataExportAdminOnly: true,
+      retentionPolicy: "Long-term retention subject to applicable Indian law",
+      declarationModes: ["Digital", "Printed"],
+      termsEditableByAdmin: "Customer information is collected solely for requested services at MUN COMPUTER with explicit consent."
+    };
+    this.uploadedDocuments = [];
+    // Secrets are stored encrypted in `integrationSecrets` and NEVER sent to the frontend!
+    this.integrationSecrets = /* @__PURE__ */ new Map();
+    this.apiIntegrations = [
+      {
+        channel: "SMS",
+        providerName: "Fast2SMS API Gateway",
+        endpointOrHost: "https://www.fast2sms.com/dev/bulkV2",
+        senderOrFrom: process.env.FAST2SMS_SENDER_ID || process.env.SMS_SENDER_ID || "MUNCMP",
+        smsRoute: ["dlt", "dlt_manual", "otp", "q"].includes(
+          (process.env.FAST2SMS_ROUTE || "").trim().toLowerCase()
+        ) ? (process.env.FAST2SMS_ROUTE || "").trim().toLowerCase() : "dlt",
+        dltTemplateId: resolveFast2SmsEnvDefaultTemplateId(),
+        dltTemplates: this.buildMergedDltTemplates(),
+        isConfigured: Boolean(
+          cleanFast2SmsApiKey(
+            process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
+          )
+        ),
+        hasSecret: Boolean(
+          cleanFast2SmsApiKey(
+            process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
+          )
+        ),
+        lastTestedAt: null,
+        lastTestStatus: cleanFast2SmsApiKey(
+          process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
+        ) ? "Connected" : "Not Tested"
+      },
+      {
+        channel: "EMAIL_SMTP",
+        providerName: "SMTP (Gmail / Custom)",
+        endpointOrHost: process.env.SMTP_HOST || "",
+        senderOrFrom: "MUNCOMPUTER2019@GMAIL.COM",
+        isConfigured: Boolean(process.env.SMTP_HOST && process.env.SMTP_USER),
+        hasSecret: Boolean(process.env.SMTP_PASS),
+        lastTestedAt: null,
+        lastTestStatus: "Not Tested"
+      },
+      {
+        channel: "WHATSAPP",
+        providerName: "Official WhatsApp Business API",
+        endpointOrHost: "",
+        senderOrFrom: "+91 8101352105",
+        isConfigured: false,
+        hasSecret: false,
+        lastTestedAt: null,
+        lastTestStatus: "Not Tested"
+      }
+    ];
+    this.dashboardPreferences = {
+      ADMIN: {
+        role: "ADMIN",
+        defaultPeriod: "Today",
+        enabledWidgets: [
+          "Total Customers",
+          "Total Applications",
+          "Today Collection",
+          "Pending Payments",
+          "Total Expenses",
+          "Today Profit",
+          "Recent Activities",
+          "Pending Approvals",
+          "Service-wise Reports",
+          "Monthly Collection"
+        ]
+      },
+      MANAGER: {
+        role: "MANAGER",
+        defaultPeriod: "Today",
+        enabledWidgets: [
+          "Total Customers",
+          "Total Applications",
+          "Today Collection",
+          "Pending Payments",
+          "Recent Activities",
+          "Pending Approvals",
+          "Service-wise Reports"
+        ]
+      },
+      STAFF: {
+        role: "STAFF",
+        defaultPeriod: "Today",
+        enabledWidgets: [
+          "Total Customers",
+          "Total Applications",
+          "Today Collection",
+          "Pending Payments",
+          "Recent Activities"
+        ]
+      }
+    };
+    this.reportSettings = {
+      defaultExportFormat: "PDF",
+      autoDailyReportEnabled: false,
+      autoReportTime: "21:00"
+    };
+    this.appearanceTheme = "light";
+    this.userLanguagePrefs = /* @__PURE__ */ new Map();
+    this.userUiPrefs = /* @__PURE__ */ new Map();
+    this.maintenanceSettings = {
+      maintenanceMode: false,
+      maintenanceMessage: "MUN COMPUTER is undergoing scheduled maintenance.",
+      debugMode: false,
+      errorAlertAdmin: true,
+      errorAlertManager: true,
+      lastHealthCheckAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    this.backupLogs = [];
+    this.lastSuccessfulBackupAt = null;
+    this.nextScheduledBackupNote = "Requires server Cron Job (daily at 23:30 IST) \u2014 automatic server cron is not active in preview sandbox.";
+    this.blockMunicipalityMaster = cloneDefaultBlockMunicipalitySeed();
+    this.blockMunicipalityMasterSeeded = true;
+    this.blockMunicipalityAuditLogs = [];
+    this.blockMunicipalityNextSeq = BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ;
+    this.nextHistoryId = 2;
+    this.nextProposalNum = 1;
+    this.nextRateId = 4;
+    this.nextBackupId = 1;
+    this.nextClosingId = 1;
+    this.docSequence.seed("RECEIPT", "MCR", "2026-27", 0);
+    this.docSequence.seed("INVOICE", "MCI", "2026-27", 0);
+    this.docSequence.seed("APPLICATION", "MCA", "2026-27", 0);
+    this.docSequence.seed("CUSTOMER", "MCC", "2026-27", 0);
+    this.docSequence.seed("SERVICE", "MCS", "2026-27", 3);
+    this.docSequence.seed("DELIVERY", "MCD", "2026-27", 0);
+    this.docSequence.seed("REFUND", "MCRF", "2026-27", 0);
+    this.docSequence.seed("APPOINTMENT", "MAP", "2026-27", 0);
+    this.docSequence.seed("PAYMENT_CORRECTION", "MCPC", "2026-27", 0);
+  }
+  addHistory(entry) {
+    const rec = {
+      id: this.nextHistoryId++,
+      ...entry,
+      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    this.settingsHistory.unshift(rec);
+    return rec;
+  }
+  nextProposalCode() {
+    return `PROP-2026-${String(this.nextProposalNum++).padStart(4, "0")}`;
+  }
+  nextRateNumericId() {
+    return this.nextRateId++;
+  }
+  nextClosingCode() {
+    const n = this.nextClosingId++;
+    const istDate = new Date(Date.now() + 330 * 6e4).toISOString().slice(0, 10);
+    return `DCC-${istDate}-${String(n).padStart(2, "0")}`;
+  }
+  nextBlockMunicipalityId() {
+    const existingIds = new Set(this.blockMunicipalityMaster.map((item) => item.id));
+    let candidate = formatBlockMunicipalityId(this.blockMunicipalityNextSeq++);
+    while (existingIds.has(candidate)) {
+      candidate = formatBlockMunicipalityId(this.blockMunicipalityNextSeq++);
+    }
+    return candidate;
+  }
+  addBlockMunicipalityAudit(entry) {
+    const now = /* @__PURE__ */ new Date();
+    const record = {
+      id: `BMA-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
+      ...entry,
+      timestampIso: now.toISOString(),
+      timestampIst: formatBlockIstTimestamp(now)
+    };
+    this.blockMunicipalityAuditLogs.unshift(record);
+    if (this.blockMunicipalityAuditLogs.length > 500) {
+      this.blockMunicipalityAuditLogs = this.blockMunicipalityAuditLogs.slice(0, 500);
+    }
+    return record;
+  }
+  resolveBlockMunicipality(input) {
+    return resolveBlockMunicipalityDisplay(this.blockMunicipalityMaster, input);
+  }
+  saveIntegrationCredential(channel, rawSecret) {
+    const cleaned = channel === "SMS" ? cleanFast2SmsApiKey(rawSecret) : rawSecret.trim();
+    if (cleaned) {
+      this.integrationSecrets.set(channel, encryptSensitiveField(cleaned));
+    }
+  }
+  getIntegrationCredential(channel) {
+    const enc = this.integrationSecrets.get(channel);
+    if (!enc) return "";
+    try {
+      const decrypted = decryptSensitiveField(enc);
+      return channel === "SMS" ? cleanFast2SmsApiKey(decrypted) : decrypted;
+    } catch {
+      return "";
+    }
+  }
+  exportIntegrationsSnapshot() {
+    return {
+      apiIntegrations: this.apiIntegrations.map((item) => ({ ...item })),
+      integrationSecrets: Object.fromEntries(this.integrationSecrets.entries())
+    };
+  }
+  hydrateIntegrationsSnapshot(snapshot) {
+    if (!snapshot || typeof snapshot !== "object") return;
+    if (snapshot.integrationSecrets && typeof snapshot.integrationSecrets === "object") {
+      for (const [channel, encVal] of Object.entries(snapshot.integrationSecrets)) {
+        if (typeof encVal === "string" && encVal.trim()) {
+          this.integrationSecrets.set(channel, encVal);
+        }
+      }
+    }
+    if (Array.isArray(snapshot.apiIntegrations)) {
+      for (const saved of snapshot.apiIntegrations) {
+        if (!saved || typeof saved.channel !== "string") continue;
+        const target = this.apiIntegrations.find((i) => i.channel === saved.channel);
+        if (!target) continue;
+        if (typeof saved.providerName === "string" && saved.providerName.trim()) {
+          target.providerName = saved.providerName;
+        }
+        if (typeof saved.endpointOrHost === "string") {
+          const cleanedHost = saved.endpointOrHost.trim();
+          if (target.channel === "SMS") {
+            target.endpointOrHost = cleanedHost.includes("fast2sms.com") && /\/dev\/bulk(v2)?\/?$/i.test(cleanedHost) ? cleanedHost.replace(/\/+$/, "") : "https://www.fast2sms.com/dev/bulkV2";
+          } else {
+            target.endpointOrHost = saved.endpointOrHost;
+          }
+        }
+        if (typeof saved.senderOrFrom === "string" && saved.senderOrFrom.trim()) {
+          target.senderOrFrom = saved.senderOrFrom.trim();
+        }
+        if (typeof saved.smsRoute === "string" && ["dlt", "dlt_manual", "otp", "q"].includes(saved.smsRoute.trim().toLowerCase())) {
+          target.smsRoute = saved.smsRoute.trim().toLowerCase();
+        }
+        if (typeof saved.dltTemplateId === "string") {
+          target.dltTemplateId = cleanFast2SmsTemplateId(saved.dltTemplateId);
+        }
+        if (target.channel === "SMS") {
+          target.dltTemplates = this.buildMergedDltTemplates(
+            saved.dltTemplates
+          );
+          if (!target.dltTemplateId) {
+            target.dltTemplateId = resolveFast2SmsEnvDefaultTemplateId() || target.dltTemplates?.LOGIN_OTP || "";
+          }
+        }
+        const hasDecryptedSecret = Boolean(this.getIntegrationCredential(target.channel));
+        const hasEnvSecret = target.channel === "SMS" ? Boolean(
+          cleanFast2SmsApiKey(
+            process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
+          )
+        ) : target.channel === "EMAIL_SMTP" ? Boolean(process.env.SMTP_PASS) : false;
+        target.hasSecret = hasDecryptedSecret || hasEnvSecret;
+        target.isConfigured = Boolean(target.endpointOrHost && target.hasSecret);
+        if (saved.lastTestedAt !== void 0) {
+          target.lastTestedAt = saved.lastTestedAt;
+        }
+        if (saved.lastTestStatus) {
+          target.lastTestStatus = saved.lastTestStatus;
+        }
+      }
+    }
+  }
+  buildMergedDltTemplates(overrides) {
+    const merged = {};
+    for (const { key } of FAST2SMS_TEMPLATE_PURPOSES) {
+      const val = cleanFast2SmsTemplateId(overrides?.[key]) || resolveFast2SmsEnvTemplateId(key) || (key === "PORTAL_LOGIN_OTP" ? cleanFast2SmsTemplateId(overrides?.LOGIN_OTP) || resolveFast2SmsEnvTemplateId("LOGIN_OTP") : "");
+      if (val) {
+        merged[key] = val;
+      }
+    }
+    return merged;
+  }
+  syncSmsIntegrationMetadataFromRuntime() {
+    const sms = this.apiIntegrations.find((i) => i.channel === "SMS");
+    if (!sms) return void 0;
+    const cfg = this.getSmsGatewayConfig();
+    sms.endpointOrHost = cfg.endpoint || "https://www.fast2sms.com/dev/bulkV2";
+    sms.senderOrFrom = cfg.senderId || "MUNCMP";
+    if (cfg.route === "dlt" || cfg.route === "dlt_manual" || cfg.route === "otp" || cfg.route === "q") {
+      sms.smsRoute = cfg.route;
+    }
+    sms.dltTemplateId = cfg.dltTemplateId;
+    sms.dltTemplates = cfg.dltTemplates;
+    sms.hasSecret = Boolean(cfg.apiKey);
+    sms.isConfigured = Boolean(sms.endpointOrHost && sms.hasSecret);
+    if (sms.hasSecret && sms.lastTestStatus === "Not Tested") {
+      sms.lastTestStatus = "Connected";
+    }
+    return sms;
+  }
+  getSmsGatewayConfig() {
+    const sms = this.apiIntegrations.find((i) => i.channel === "SMS");
+    const savedSecret = this.getIntegrationCredential("SMS");
+    const dltTemplates = this.buildMergedDltTemplates(sms?.dltTemplates);
+    const resolvedApiKey = savedSecret || cleanFast2SmsApiKey(
+      process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY || ""
+    );
+    return {
+      apiKey: resolvedApiKey || void 0,
+      senderId: (sms?.senderOrFrom?.trim() || process.env.FAST2SMS_SENDER_ID || process.env.SMS_SENDER_ID || "MUNCMP").trim(),
+      route: (sms?.smsRoute || process.env.FAST2SMS_ROUTE || "dlt").trim().toLowerCase(),
+      dltTemplateId: cleanFast2SmsTemplateId(sms?.dltTemplateId) || resolveFast2SmsEnvDefaultTemplateId() || dltTemplates.LOGIN_OTP || "",
+      dltTemplates,
+      endpoint: (sms?.endpointOrHost || "https://www.fast2sms.com/dev/bulkV2").trim()
+    };
+  }
+  createEncryptedBackup(storageTarget, triggeredBy) {
+    const snapshot = JSON.stringify({
+      exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      companyProfile: this.companyProfile,
+      globalConfig: this.globalConfig,
+      serviceRates: this.serviceRates,
+      notificationTemplates: this.notificationTemplates,
+      printSettings: this.printSettings,
+      documentTemplates: this.documentTemplates,
+      paymentQrSettings: this.paymentQrSettings,
+      securityPolicy: this.securityPolicy,
+      branches: this.branches,
+      counters: this.counters,
+      customerPrivacy: this.customerPrivacy,
+      blockMunicipalityMaster: this.blockMunicipalityMaster,
+      blockMunicipalityMasterSeeded: this.blockMunicipalityMasterSeeded,
+      blockMunicipalityNextSeq: this.blockMunicipalityNextSeq
+    });
+    const encryptedPayload = encryptSensitiveField(snapshot);
+    const checksumSha256 = sha256(encryptedPayload);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const record = {
+      id: this.nextBackupId++,
+      backupCode: `BKP-${Date.now().toString().slice(-6)}-${import_node_crypto9.default.randomBytes(2).toString("hex").toUpperCase()}`,
+      storageTarget,
+      encryptionAlgo: "AES-256-GCM",
+      checksumSha256,
+      fileSizeBytes: Buffer.byteLength(encryptedPayload, "utf8"),
+      triggeredBy,
+      status: "Success",
+      encryptedPayload,
+      createdAt: now
+    };
+    this.backupLogs.unshift(record);
+    this.lastSuccessfulBackupAt = now;
+    return record;
+  }
+  exportCounters() {
+    return {
+      nextHistoryId: this.nextHistoryId,
+      nextProposalNum: this.nextProposalNum,
+      nextRateId: this.nextRateId,
+      nextBackupId: this.nextBackupId,
+      nextClosingId: this.nextClosingId,
+      blockMunicipalityNextSeq: this.blockMunicipalityNextSeq,
+      lastSuccessfulBackupAt: this.lastSuccessfulBackupAt
+    };
+  }
+  exportSnapshot() {
+    return {
+      companyProfile: this.companyProfile,
+      serviceRates: this.serviceRates,
+      completedRateSnapshots: this.completedRateSnapshots,
+      globalConfig: this.globalConfig,
+      notificationTemplates: this.notificationTemplates,
+      printSettings: this.printSettings,
+      documentTemplates: this.documentTemplates,
+      paymentQrSettings: this.paymentQrSettings,
+      securityPolicy: this.securityPolicy,
+      settingsProposals: this.settingsProposals,
+      settingsHistory: this.settingsHistory,
+      branches: this.branches,
+      counters: this.counters,
+      dailyCashClosings: this.dailyCashClosings,
+      customerPrivacy: this.customerPrivacy,
+      uploadedDocuments: this.uploadedDocuments,
+      dashboardPreferences: this.dashboardPreferences,
+      reportSettings: this.reportSettings,
+      appearanceTheme: this.appearanceTheme,
+      userLanguagePrefs: Object.fromEntries(this.userLanguagePrefs.entries()),
+      userUiPrefs: Object.fromEntries(this.userUiPrefs.entries()),
+      maintenanceSettings: this.maintenanceSettings,
+      backupLogs: this.backupLogs,
+      lastSuccessfulBackupAt: this.lastSuccessfulBackupAt,
+      blockMunicipalityMaster: this.blockMunicipalityMaster,
+      blockMunicipalityMasterSeeded: this.blockMunicipalityMasterSeeded,
+      blockMunicipalityAuditLogs: this.blockMunicipalityAuditLogs,
+      blockMunicipalityNextSeq: this.blockMunicipalityNextSeq,
+      nextHistoryId: this.nextHistoryId,
+      nextProposalNum: this.nextProposalNum,
+      nextRateId: this.nextRateId,
+      nextBackupId: this.nextBackupId,
+      nextClosingId: this.nextClosingId
+    };
+  }
+  hydrateSnapshot(snapshot, opts) {
+    if (!snapshot || typeof snapshot !== "object") return;
+    const exact = Boolean(opts?.exactRestore);
+    if (snapshot.companyProfile) this.companyProfile = snapshot.companyProfile;
+    if (Array.isArray(snapshot.serviceRates)) this.serviceRates = snapshot.serviceRates;
+    if (Array.isArray(snapshot.completedRateSnapshots)) {
+      this.completedRateSnapshots = snapshot.completedRateSnapshots;
+    }
+    if (snapshot.globalConfig) {
+      this.globalConfig = {
+        ...this.globalConfig,
+        ...snapshot.globalConfig,
+        prefixes: {
+          RECEIPT: snapshot.globalConfig.prefixes?.RECEIPT || "MCR",
+          INVOICE: snapshot.globalConfig.prefixes?.INVOICE || "MCI",
+          APPLICATION: snapshot.globalConfig.prefixes?.APPLICATION || "MCA",
+          APPOINTMENT: snapshot.globalConfig.prefixes?.APPOINTMENT || "MAP"
+        }
+      };
+    }
+    if (Array.isArray(snapshot.notificationTemplates)) {
+      const existingKeys = new Set(snapshot.notificationTemplates.map((t) => t.eventKey));
+      const missingDefaults = this.notificationTemplates.filter((d) => !existingKeys.has(d.eventKey));
+      this.notificationTemplates = [...snapshot.notificationTemplates, ...missingDefaults];
+    }
+    if (snapshot.printSettings) this.printSettings = snapshot.printSettings;
+    if (Array.isArray(snapshot.documentTemplates)) this.documentTemplates = snapshot.documentTemplates;
+    if (snapshot.paymentQrSettings) this.paymentQrSettings = snapshot.paymentQrSettings;
+    if (snapshot.securityPolicy) this.securityPolicy = snapshot.securityPolicy;
+    if (Array.isArray(snapshot.settingsProposals)) this.settingsProposals = snapshot.settingsProposals;
+    if (Array.isArray(snapshot.settingsHistory)) this.settingsHistory = snapshot.settingsHistory;
+    if (Array.isArray(snapshot.branches)) this.branches = snapshot.branches;
+    if (Array.isArray(snapshot.counters)) this.counters = snapshot.counters;
+    if (Array.isArray(snapshot.dailyCashClosings)) this.dailyCashClosings = snapshot.dailyCashClosings;
+    if (snapshot.customerPrivacy) this.customerPrivacy = snapshot.customerPrivacy;
+    if (Array.isArray(snapshot.uploadedDocuments)) this.uploadedDocuments = snapshot.uploadedDocuments;
+    if (snapshot.dashboardPreferences) this.dashboardPreferences = snapshot.dashboardPreferences;
+    if (snapshot.reportSettings) this.reportSettings = snapshot.reportSettings;
+    if (snapshot.appearanceTheme) this.appearanceTheme = snapshot.appearanceTheme;
+    if (snapshot.userLanguagePrefs && typeof snapshot.userLanguagePrefs === "object") {
+      this.userLanguagePrefs.clear();
+      for (const [k, v] of Object.entries(snapshot.userLanguagePrefs)) {
+        if (v) this.userLanguagePrefs.set(k, v);
+      }
+    }
+    if (snapshot.userUiPrefs && typeof snapshot.userUiPrefs === "object") {
+      this.userUiPrefs.clear();
+      for (const [k, v] of Object.entries(snapshot.userUiPrefs)) {
+        if (v && typeof v === "object") {
+          this.userUiPrefs.set(k, {
+            ...typeof v.lang === "string" ? { lang: v.lang } : {},
+            ...v.theme === "dark" || v.theme === "light" ? { theme: v.theme } : {}
+          });
+        }
+      }
+    }
+    if (snapshot.maintenanceSettings) this.maintenanceSettings = snapshot.maintenanceSettings;
+    if (Array.isArray(snapshot.backupLogs)) this.backupLogs = snapshot.backupLogs;
+    if (snapshot.lastSuccessfulBackupAt !== void 0) {
+      this.lastSuccessfulBackupAt = snapshot.lastSuccessfulBackupAt;
+    }
+    if (typeof snapshot.nextHistoryId === "number") {
+      this.nextHistoryId = exact ? snapshot.nextHistoryId : Math.max(this.nextHistoryId, snapshot.nextHistoryId);
+    }
+    if (typeof snapshot.nextProposalNum === "number") {
+      this.nextProposalNum = exact ? snapshot.nextProposalNum : Math.max(this.nextProposalNum, snapshot.nextProposalNum);
+    }
+    if (typeof snapshot.nextRateId === "number") {
+      this.nextRateId = exact ? snapshot.nextRateId : Math.max(this.nextRateId, snapshot.nextRateId);
+    }
+    if (typeof snapshot.nextBackupId === "number") {
+      this.nextBackupId = exact ? snapshot.nextBackupId : Math.max(this.nextBackupId, snapshot.nextBackupId);
+    }
+    if (typeof snapshot.nextClosingId === "number") {
+      this.nextClosingId = exact ? snapshot.nextClosingId : Math.max(this.nextClosingId, snapshot.nextClosingId);
+    }
+    if (Array.isArray(snapshot.blockMunicipalityMaster)) {
+      this.blockMunicipalityMaster = snapshot.blockMunicipalityMaster.map((item) => ({ ...item }));
+      this.blockMunicipalityMasterSeeded = true;
+    } else if (snapshot.blockMunicipalityMasterSeeded === true) {
+      this.blockMunicipalityMaster = [];
+      this.blockMunicipalityMasterSeeded = true;
+    } else if (!this.blockMunicipalityMasterSeeded) {
+      this.blockMunicipalityMaster = cloneDefaultBlockMunicipalitySeed();
+      this.blockMunicipalityMasterSeeded = true;
+    }
+    if (Array.isArray(snapshot.blockMunicipalityAuditLogs)) {
+      this.blockMunicipalityAuditLogs = snapshot.blockMunicipalityAuditLogs.map((a) => ({ ...a }));
+    }
+    const maxItemSeq = this.blockMunicipalityMaster.reduce(
+      (max, item) => Math.max(max, parseBlockMunicipalitySeq(item.id) + 1),
+      BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ
+    );
+    if (typeof snapshot.blockMunicipalityNextSeq === "number") {
+      this.blockMunicipalityNextSeq = exact ? Math.max(snapshot.blockMunicipalityNextSeq, maxItemSeq) : Math.max(this.blockMunicipalityNextSeq, snapshot.blockMunicipalityNextSeq, maxItemSeq);
+    } else {
+      this.blockMunicipalityNextSeq = Math.max(this.blockMunicipalityNextSeq, maxItemSeq);
+    }
+  }
+};
+
+// server/phase03Routes.ts
+var import_node_crypto10 = __toESM(require("node:crypto"), 1);
+
 // server/finance/accountingEngine.ts
 function round2(n) {
   return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
@@ -58137,1248 +59215,6 @@ function runCounterConsolidationMigration(params) {
   };
 }
 
-// server/phase03Store.ts
-var Phase03ValidationError = class extends Error {
-  constructor(message2, statusCode = 422, errors) {
-    super(message2);
-    this.name = "Phase03ValidationError";
-    this.statusCode = statusCode;
-    this.errors = errors;
-  }
-};
-function toCashPaise(value) {
-  const num = Number(value);
-  if (!Number.isFinite(num)) return NaN;
-  return Math.round(num * 100);
-}
-function fromCashPaise(paise) {
-  return Math.round(paise) / 100;
-}
-function formatRupeesFromPaise(paise, signed = false) {
-  const abs = (Math.abs(Math.round(paise)) / 100).toFixed(2);
-  if (!signed) return `\u20B9${abs}`;
-  return paise < 0 ? `-\u20B9${abs}` : `+\u20B9${abs}`;
-}
-function normalizeStoreDateYmd(raw) {
-  const s2 = String(raw ?? "").trim();
-  if (/^\d{4}-\d{2}-\d{2}/.test(s2)) return s2.slice(0, 10);
-  const dmy = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(s2);
-  if (dmy) return `${dmy[3]}-${dmy[2]}-${dmy[1]}`;
-  return s2;
-}
-function validateCounter2ClosingZeroVariance(params) {
-  const counter = normalizeCounterCode(params.counterCode) === "COUNTER-1" ? "COUNTER-1" : "COUNTER-2";
-  const expectedPaise = toCashPaise(params.expectedCash);
-  const actualPaise = toCashPaise(params.actualCashCount);
-  if (!Number.isFinite(actualPaise) || actualPaise < 0) {
-    throw new Phase03ValidationError(
-      "Counted cash amount must be a valid non-negative number.",
-      422
-    );
-  }
-  if (!Number.isFinite(expectedPaise)) {
-    throw new Phase03ValidationError(
-      "Server expected cash could not be computed cleanly.",
-      422
-    );
-  }
-  const diffPaise = actualPaise - expectedPaise;
-  if (counter === "COUNTER-2" && params.entryType === "CLOSING" && diffPaise !== 0) {
-    const signedDiff = formatRupeesFromPaise(diffPaise, true);
-    const expectedStr = formatRupeesFromPaise(expectedPaise);
-    const actualStr = formatRupeesFromPaise(actualPaise);
-    throw new Phase03ValidationError(
-      `Counter-2 Closing rejected: Cash difference of ${signedDiff} detected (Expected ${expectedStr}, Counted ${actualStr}). Counter-2 Closing requires exact balance (\u20B90.00 difference); difference override is disabled for all roles.`,
-      422,
-      {
-        actualCashCount: [
-          `Cash difference ${signedDiff} must be \u20B90.00 for Counter-2 Closing.`
-        ]
-      }
-    );
-  }
-  return { expectedPaise, actualPaise, diffPaise };
-}
-var DocumentSequenceGenerator = class {
-  constructor() {
-    this.counters = /* @__PURE__ */ new Map();
-    this.issued = /* @__PURE__ */ new Set();
-    this.lock = Promise.resolve();
-  }
-  getCurrentFinancialYear(date = /* @__PURE__ */ new Date()) {
-    const istOffsetMs = 330 * 6e4;
-    const ist = new Date(date.getTime() + istOffsetMs);
-    const year = ist.getUTCFullYear();
-    const month = ist.getUTCMonth() + 1;
-    const startYear = month >= 4 ? year : year - 1;
-    const endShort = String(startYear + 1).slice(-2);
-    return `${startYear}-${endShort}`;
-  }
-  seed(docType, prefix, fy, serial) {
-    const key = `${docType}:${fy}`;
-    const prev = this.counters.get(key) ?? 0;
-    if (serial > prev) this.counters.set(key, serial);
-    if (serial > 0) {
-      this.issued.add(`${prefix}-${fy}-${String(serial).padStart(6, "0")}`);
-    }
-  }
-  allocateNextSync(docType, prefix, date = /* @__PURE__ */ new Date()) {
-    const fy = this.getCurrentFinancialYear(date);
-    const key = `${docType}:${fy}`;
-    let next = (this.counters.get(key) ?? 0) + 1;
-    let code = `${prefix}-${fy}-${String(next).padStart(6, "0")}`;
-    while (this.issued.has(code)) {
-      next += 1;
-      code = `${prefix}-${fy}-${String(next).padStart(6, "0")}`;
-    }
-    this.counters.set(key, next);
-    this.issued.add(code);
-    return code;
-  }
-  async allocateNext(docType, prefix, date = /* @__PURE__ */ new Date()) {
-    let release;
-    const wait = this.lock;
-    this.lock = new Promise((r) => {
-      release = r;
-    });
-    await wait;
-    try {
-      return this.allocateNextSync(docType, prefix, date);
-    } finally {
-      release();
-    }
-  }
-  getCountersSnapshot(prefixes) {
-    const fy = this.getCurrentFinancialYear();
-    return ["RECEIPT", "INVOICE", "APPLICATION", "APPOINTMENT"].map((docType) => {
-      const serial = this.counters.get(`${docType}:${fy}`) ?? 0;
-      const prefix = prefixes[docType] || (docType === "APPOINTMENT" ? "MAP" : docType.slice(0, 3));
-      return {
-        docType,
-        prefix,
-        financialYear: fy,
-        lastSerial: serial,
-        nextPreview: `${prefix}-${fy}-${String(serial + 1).padStart(6, "0")}`
-      };
-    });
-  }
-  exportState() {
-    return {
-      counters: Object.fromEntries(this.counters.entries()),
-      issued: Array.from(this.issued.values())
-    };
-  }
-  hydrateState(state) {
-    if (!state) return;
-    if (state.counters && typeof state.counters === "object") {
-      for (const [k, v] of Object.entries(state.counters)) {
-        const prev = this.counters.get(k) ?? 0;
-        if (typeof v === "number" && v > prev) {
-          this.counters.set(k, v);
-        }
-      }
-    }
-    if (Array.isArray(state.issued)) {
-      for (const code of state.issued) {
-        if (typeof code === "string" && code) this.issued.add(code);
-      }
-    }
-  }
-  restoreState(state) {
-    if (!state) return;
-    this.counters.clear();
-    if (state.counters && typeof state.counters === "object") {
-      for (const [k, v] of Object.entries(state.counters)) {
-        if (typeof v === "number" && Number.isFinite(v)) {
-          this.counters.set(k, v);
-        }
-      }
-    }
-    this.issued.clear();
-    if (Array.isArray(state.issued)) {
-      for (const code of state.issued) {
-        if (typeof code === "string" && code) this.issued.add(code);
-      }
-    }
-  }
-};
-var Phase03Store = class {
-  constructor() {
-    this.docSequence = new DocumentSequenceGenerator();
-    this.companyProfile = {
-      companyName: "MUN COMPUTER",
-      addressLine: "Village Mamudpur (Chowmatha More)",
-      postOffice: "Juginda",
-      policeStation: "Domkal",
-      district: "Murshidabad",
-      stateName: "West Bengal",
-      countryName: "India",
-      pinCode: "742406",
-      mobile: "+91 8101352105",
-      whatsapp: "+91 8101352105",
-      email: "MUNCOMPUTER2019@GMAIL.COM",
-      website: "",
-      gstNumber: "",
-      panNumber: "",
-      upiId: "8101352105-10@ybl",
-      bankDetails: "",
-      logoUrl: "/assets/aistudio/MUN_COMPUTER_Gmail_Profile_1024_32358fab.png",
-      signatureUrl: "",
-      stampUrl: "",
-      updatedAt: "2026-11-16T10:00:00.000Z"
-    };
-    this.serviceRates = [
-      {
-        id: 1,
-        serviceCode: "MC2627SRV-001",
-        serviceName: "Lakshmir Bhandar Application",
-        category: "Government Scheme Services",
-        customerCharge: 500,
-        serviceCost: 150,
-        profitAmount: 350,
-        currentVersion: 1,
-        effectiveDate: "2026-04-01",
-        status: "active",
-        versions: [
-          {
-            versionNo: 1,
-            customerCharge: 500,
-            serviceCost: 150,
-            profitAmount: 350,
-            effectiveDate: "2026-04-01",
-            changeReason: "FY 2026-27 Base Schedule",
-            approvalStatus: "Approved",
-            proposedBy: "MC2627110001",
-            approvedBy: "MC2627110001",
-            createdAt: "2026-04-01T09:00:00.000Z"
-          }
-        ]
-      },
-      {
-        id: 2,
-        serviceCode: "MC2627SRV-002",
-        serviceName: "Swasthya Sathi Card Application",
-        category: "Government Scheme Services",
-        customerCharge: 1200,
-        serviceCost: 400,
-        profitAmount: 800,
-        currentVersion: 1,
-        effectiveDate: "2026-04-01",
-        status: "active",
-        versions: [
-          {
-            versionNo: 1,
-            customerCharge: 1200,
-            serviceCost: 400,
-            profitAmount: 800,
-            effectiveDate: "2026-04-01",
-            changeReason: "FY 2026-27 Base Schedule",
-            approvalStatus: "Approved",
-            proposedBy: "MC2627110001",
-            approvedBy: "MC2627110001",
-            createdAt: "2026-04-01T09:00:00.000Z"
-          }
-        ]
-      },
-      {
-        id: 3,
-        serviceCode: "MC2627SRV-003",
-        serviceName: "Krishak Bandhu Registration",
-        category: "Government Scheme Services",
-        customerCharge: 3200,
-        serviceCost: 2400,
-        profitAmount: 800,
-        currentVersion: 1,
-        effectiveDate: "2026-04-01",
-        status: "active",
-        versions: [
-          {
-            versionNo: 1,
-            customerCharge: 3200,
-            serviceCost: 2400,
-            profitAmount: 800,
-            effectiveDate: "2026-04-01",
-            changeReason: "FY 2026-27 Base Schedule",
-            approvalStatus: "Approved",
-            proposedBy: "MC2627110001",
-            approvedBy: "MC2627110001",
-            createdAt: "2026-04-01T09:00:00.000Z"
-          }
-        ]
-      }
-    ];
-    // Completed transaction snapshots remain IMMUTABLE even when service rates change
-    this.completedRateSnapshots = [];
-    this.globalConfig = {
-      financialYearLabel: "April to March",
-      financialYearStartMonth: 4,
-      financialYearEndMonth: 3,
-      timezone: "Asia/Kolkata",
-      defaultLanguage: "en",
-      dateFormat: "DD/MM/YYYY",
-      currencyCode: "INR",
-      currencySymbol: "\u20B9",
-      maxDiscountPercent: 100,
-      prefixes: {
-        RECEIPT: "MCR",
-        INVOICE: "MCI",
-        APPLICATION: "MCA",
-        APPOINTMENT: "MAP"
-      }
-    };
-    this.notificationTemplates = [
-      {
-        eventKey: "PAYMENT_RECEIVED",
-        eventLabel: "Payment Received",
-        smsEnabled: false,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "MUN COMPUTER \u2014 Payment Receipt {{receipt_no}}",
-        body: "Dear {{customer_name}}, we received \u20B9{{amount}} for {{service_name}} ({{receipt_no}}). Thank you \u2014 MUN COMPUTER."
-      },
-      {
-        eventKey: "PAYMENT_PENDING",
-        eventLabel: "Payment Pending",
-        smsEnabled: false,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "MUN COMPUTER \u2014 Payment Reminder {{application_no}}",
-        body: "Dear {{customer_name}}, balance \u20B9{{balance_due}} is pending for {{application_no}}."
-      },
-      {
-        eventKey: "APPLICATION_STATUS_UPDATE",
-        eventLabel: "Application Status Update",
-        smsEnabled: false,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "Application {{application_no}} Status: {{status}}",
-        body: "Hello {{customer_name}}, your application {{application_no}} status is now {{status}}."
-      },
-      {
-        eventKey: "SERVICE_COMPLETED",
-        eventLabel: "Service Completed",
-        smsEnabled: false,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "Service Completed \u2014 {{application_no}}",
-        body: "Dear {{customer_name}}, your service {{service_name}} is completed and ready for delivery at MUN COMPUTER."
-      },
-      {
-        eventKey: "SECURE_LOGIN_OTP",
-        eventLabel: "Secure Login OTP",
-        smsEnabled: false,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "MUN COMPUTER Login Verification OTP",
-        body: "Your one-time verification code is {{otp}}. Valid for 5 minutes. Never share this code."
-      },
-      {
-        eventKey: "PASSWORD_RESET_OTP",
-        eventLabel: "Password Reset OTP",
-        smsEnabled: false,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "MUN COMPUTER Password Reset OTP",
-        body: "Use code {{otp}} to reset your MUN COMPUTER password. Valid for 5 minutes."
-      },
-      {
-        eventKey: "SERVICE_THANK_YOU",
-        eventLabel: "Service Thank You",
-        smsEnabled: false,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "Thank You for Visiting MUN COMPUTER",
-        body: "Thank you {{customer_name}} for choosing MUN COMPUTER, Mamudpur, Domkal. Call +91 8101352105 for assistance."
-      },
-      {
-        eventKey: "APPOINTMENT_CONFIRMED",
-        eventLabel: "Appointment Confirmed",
-        smsEnabled: true,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "Appointment Confirmed \u2014 {{appointment_id}} (Token {{token_number}})",
-        body: "Dear {{customer_name}}, your appointment {{appointment_id}} (Token {{token_number}}) for {{service_name}} is confirmed on {{appointment_date}} at {{slot_time}} IST \u2014 MUN COMPUTER."
-      },
-      {
-        eventKey: "APPOINTMENT_RESCHEDULED",
-        eventLabel: "Appointment Rescheduled",
-        smsEnabled: true,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "Appointment Rescheduled \u2014 {{appointment_id}}",
-        body: "Dear {{customer_name}}, your appointment {{appointment_id}} (Token {{token_number}}) has been rescheduled to {{appointment_date}} at {{slot_time}} IST \u2014 MUN COMPUTER."
-      },
-      {
-        eventKey: "APPOINTMENT_CANCELLED",
-        eventLabel: "Appointment Cancelled",
-        smsEnabled: true,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "Appointment Cancelled \u2014 {{appointment_id}}",
-        body: "Dear {{customer_name}}, your appointment {{appointment_id}} scheduled for {{appointment_date}} at {{slot_time}} has been cancelled. Reason: {{reason}} \u2014 MUN COMPUTER."
-      }
-    ];
-    this.printSettings = {
-      paperSize: "A4",
-      printMode: "Print Preview then Print",
-      includeLogo: true,
-      includeDigitalSignature: true,
-      includeCompanyStamp: true,
-      defaultCopies: 1
-    };
-    this.documentTemplates = [
-      {
-        id: 1,
-        docType: "RECEIPT",
-        designVariant: "Simple Professional",
-        termsAndConditions: "1. All receipts are valid subject to realization of payment. 2. Original receipt required for hardware pickup.",
-        disclaimer: "MUN COMPUTER is not responsible for customer-supplied external storage media beyond 30 days.",
-        showQr: true,
-        versionNo: 1,
-        updatedAt: "2026-04-01T09:00:00.000Z",
-        snapshots: [
-          {
-            versionNo: 1,
-            designVariant: "Simple Professional",
-            termsAndConditions: "1. All receipts are valid subject to realization of payment. 2. Original receipt required for hardware pickup.",
-            disclaimer: "MUN COMPUTER is not responsible for customer-supplied external storage media beyond 30 days.",
-            savedAt: "2026-04-01T09:00:00.000Z"
-          }
-        ]
-      },
-      {
-        id: 2,
-        docType: "INVOICE",
-        designVariant: "Detailed Professional",
-        termsAndConditions: "1. Payment due upon delivery unless corporate credit is approved. 2. Subject to Murshidabad jurisdiction.",
-        disclaimer: "Computer-generated invoice verified by MUN COMPUTER authorized counter.",
-        showQr: true,
-        versionNo: 1,
-        updatedAt: "2026-04-01T09:00:00.000Z",
-        snapshots: [
-          {
-            versionNo: 1,
-            designVariant: "Detailed Professional",
-            termsAndConditions: "1. Payment due upon delivery unless corporate credit is approved. 2. Subject to Murshidabad jurisdiction.",
-            disclaimer: "Computer-generated invoice verified by MUN COMPUTER authorized counter.",
-            savedAt: "2026-04-01T09:00:00.000Z"
-          }
-        ]
-      }
-    ];
-    this.paymentQrSettings = {
-      cashEnabled: true,
-      upiEnabled: true,
-      otherEnabled: true,
-      qrType: "Dynamic QR",
-      qrOnReceipt: true,
-      qrOnInvoice: true,
-      qrOnAcknowledgement: true,
-      manualVerificationRequired: true,
-      upiId: "8101352105-10@ybl",
-      payeeName: "MAMUN REJA",
-      staticQrPreviewUrl: "/assets/aistudio/WhatsApp_Image_2026-11-24_at_5.41.45_PM_2269e4e5.jpeg",
-      qrAmountSource: "BALANCE_DUE",
-      hideQrWhenZeroDue: false,
-      dynamicQrProviderConfigured: false
-    };
-    this.securityPolicy = {
-      masterSettingsAccess: "ADMIN_ONLY",
-      userCreationAuthority: "ADMIN_ONLY",
-      approvalAuthority: "ADMIN_ONLY",
-      sessionDurationMinutes: 60,
-      inactivityAutoLogoutMinutes: 60,
-      passwordPolicy: "Strong",
-      failedLoginAttemptsLimit: 5,
-      accountLockoutMinutes: 3,
-      twoFactorRequiredRoles: ["ADMIN", "MANAGER", "STAFF"]
-    };
-    this.settingsProposals = [];
-    this.settingsHistory = [
-      {
-        id: 1,
-        settingModule: "Global Configuration",
-        settingName: "Financial Year & Timezone",
-        oldValue: "Default",
-        newValue: "April\u2013March \xB7 Asia/Kolkata \xB7 INR \u20B9",
-        changeReason: "Phase 03 Initial Regional Configuration",
-        changedBy: "MC2627110001",
-        approvedBy: "MC2627110001",
-        createdAt: "2026-04-01T09:00:00.000Z"
-      }
-    ];
-    this.branches = [
-      {
-        id: 1,
-        branchCode: "BR-01",
-        name: "Single Branch \u2013 MUN COMPUTER",
-        address: "Village Mamudpur (Chowmatha More), P.O. Juginda, P.S. Domkal, Murshidabad, WB - 742406",
-        pinCode: "742406",
-        isDefault: true,
-        status: "active"
-      }
-    ];
-    this.counters = [
-      {
-        id: 1,
-        branchId: 1,
-        counterCode: "COUNTER-1",
-        name: "Counter 1 \u2013 Kiosk Banking / PNB CSP",
-        assignedUserId: "MC2627110001",
-        status: "active"
-      },
-      {
-        id: 2,
-        branchId: 1,
-        counterCode: "COUNTER-2",
-        name: "Counter 2 \u2013 Shop Cash Drawer",
-        assignedUserId: "MC2627110002",
-        status: "active"
-      }
-    ];
-    this.dailyCashClosings = [];
-    this.customerPrivacy = {
-      duplicateCheckMobile: true,
-      duplicateCheckAadhaar: true,
-      consentMandatory: true,
-      maskAadhaarByDefault: true,
-      dataExportAdminOnly: true,
-      retentionPolicy: "Long-term retention subject to applicable Indian law",
-      declarationModes: ["Digital", "Printed"],
-      termsEditableByAdmin: "Customer information is collected solely for requested services at MUN COMPUTER with explicit consent."
-    };
-    this.uploadedDocuments = [];
-    // Secrets are stored encrypted in `integrationSecrets` and NEVER sent to the frontend!
-    this.integrationSecrets = /* @__PURE__ */ new Map();
-    this.apiIntegrations = [
-      {
-        channel: "SMS",
-        providerName: "Fast2SMS API Gateway",
-        endpointOrHost: "https://www.fast2sms.com/dev/bulkV2",
-        senderOrFrom: process.env.FAST2SMS_SENDER_ID || process.env.SMS_SENDER_ID || "MUNCMP",
-        smsRoute: ["dlt", "dlt_manual", "otp", "q"].includes(
-          (process.env.FAST2SMS_ROUTE || "").trim().toLowerCase()
-        ) ? (process.env.FAST2SMS_ROUTE || "").trim().toLowerCase() : "dlt",
-        dltTemplateId: resolveFast2SmsEnvDefaultTemplateId(),
-        dltTemplates: this.buildMergedDltTemplates(),
-        isConfigured: Boolean(
-          cleanFast2SmsApiKey(
-            process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
-          )
-        ),
-        hasSecret: Boolean(
-          cleanFast2SmsApiKey(
-            process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
-          )
-        ),
-        lastTestedAt: null,
-        lastTestStatus: cleanFast2SmsApiKey(
-          process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
-        ) ? "Connected" : "Not Tested"
-      },
-      {
-        channel: "EMAIL_SMTP",
-        providerName: "SMTP (Gmail / Custom)",
-        endpointOrHost: process.env.SMTP_HOST || "",
-        senderOrFrom: "MUNCOMPUTER2019@GMAIL.COM",
-        isConfigured: Boolean(process.env.SMTP_HOST && process.env.SMTP_USER),
-        hasSecret: Boolean(process.env.SMTP_PASS),
-        lastTestedAt: null,
-        lastTestStatus: "Not Tested"
-      },
-      {
-        channel: "WHATSAPP",
-        providerName: "Official WhatsApp Business API",
-        endpointOrHost: "",
-        senderOrFrom: "+91 8101352105",
-        isConfigured: false,
-        hasSecret: false,
-        lastTestedAt: null,
-        lastTestStatus: "Not Tested"
-      }
-    ];
-    this.dashboardPreferences = {
-      ADMIN: {
-        role: "ADMIN",
-        defaultPeriod: "Today",
-        enabledWidgets: [
-          "Total Customers",
-          "Total Applications",
-          "Today Collection",
-          "Pending Payments",
-          "Total Expenses",
-          "Today Profit",
-          "Recent Activities",
-          "Pending Approvals",
-          "Service-wise Reports",
-          "Monthly Collection"
-        ]
-      },
-      MANAGER: {
-        role: "MANAGER",
-        defaultPeriod: "Today",
-        enabledWidgets: [
-          "Total Customers",
-          "Total Applications",
-          "Today Collection",
-          "Pending Payments",
-          "Recent Activities",
-          "Pending Approvals",
-          "Service-wise Reports"
-        ]
-      },
-      STAFF: {
-        role: "STAFF",
-        defaultPeriod: "Today",
-        enabledWidgets: [
-          "Total Customers",
-          "Total Applications",
-          "Today Collection",
-          "Pending Payments",
-          "Recent Activities"
-        ]
-      }
-    };
-    this.reportSettings = {
-      defaultExportFormat: "PDF",
-      autoDailyReportEnabled: false,
-      autoReportTime: "21:00"
-    };
-    this.appearanceTheme = "light";
-    this.userLanguagePrefs = /* @__PURE__ */ new Map();
-    this.userUiPrefs = /* @__PURE__ */ new Map();
-    this.maintenanceSettings = {
-      maintenanceMode: false,
-      maintenanceMessage: "MUN COMPUTER is undergoing scheduled maintenance.",
-      debugMode: false,
-      errorAlertAdmin: true,
-      errorAlertManager: true,
-      lastHealthCheckAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
-    this.backupLogs = [];
-    this.lastSuccessfulBackupAt = null;
-    this.nextScheduledBackupNote = "Requires server Cron Job (daily at 23:30 IST) \u2014 automatic server cron is not active in preview sandbox.";
-    this.blockMunicipalityMaster = cloneDefaultBlockMunicipalitySeed();
-    this.blockMunicipalityMasterSeeded = true;
-    this.blockMunicipalityAuditLogs = [];
-    this.blockMunicipalityNextSeq = BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ;
-    this.nextHistoryId = 2;
-    this.nextProposalNum = 1;
-    this.nextRateId = 4;
-    this.nextBackupId = 1;
-    this.nextClosingId = 1;
-    this.dailyCashLocks = /* @__PURE__ */ new Map();
-    this.docSequence.seed("RECEIPT", "MCR", "2026-27", 0);
-    this.docSequence.seed("INVOICE", "MCI", "2026-27", 0);
-    this.docSequence.seed("APPLICATION", "MCA", "2026-27", 0);
-    this.docSequence.seed("CUSTOMER", "MCC", "2026-27", 0);
-    this.docSequence.seed("SERVICE", "MCS", "2026-27", 3);
-    this.docSequence.seed("DELIVERY", "MCD", "2026-27", 0);
-    this.docSequence.seed("REFUND", "MCRF", "2026-27", 0);
-    this.docSequence.seed("APPOINTMENT", "MAP", "2026-27", 0);
-    this.docSequence.seed("PAYMENT_CORRECTION", "MCPC", "2026-27", 0);
-  }
-  addHistory(entry) {
-    const rec = {
-      id: this.nextHistoryId++,
-      ...entry,
-      createdAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
-    this.settingsHistory.unshift(rec);
-    return rec;
-  }
-  nextProposalCode() {
-    return `PROP-2026-${String(this.nextProposalNum++).padStart(4, "0")}`;
-  }
-  nextRateNumericId() {
-    return this.nextRateId++;
-  }
-  nextClosingCode() {
-    const n = this.nextClosingId++;
-    const istDate = new Date(Date.now() + 330 * 6e4).toISOString().slice(0, 10);
-    return `DCC-${istDate}-${String(n).padStart(2, "0")}`;
-  }
-  async runWithDailyCashLock(lockKey, task) {
-    const prior = this.dailyCashLocks.get(lockKey) ?? Promise.resolve();
-    let releaseCurrent;
-    const current = new Promise((resolve) => {
-      releaseCurrent = resolve;
-    });
-    const chained = prior.then(
-      () => current,
-      () => current
-    );
-    this.dailyCashLocks.set(lockKey, chained);
-    await prior.catch(() => {
-    });
-    try {
-      return await task();
-    } finally {
-      releaseCurrent();
-      if (this.dailyCashLocks.get(lockKey) === chained) {
-        this.dailyCashLocks.delete(lockKey);
-      }
-    }
-  }
-  createDailyCashEntry(input) {
-    const targetCounter = normalizeCounterCode(input.counterCode) === "COUNTER-1" ? "COUNTER-1" : "COUNTER-2";
-    const normDate = normalizeStoreDateYmd(input.closingDateYmd);
-    const existingDup = this.dailyCashClosings.find(
-      (r) => (normalizeCounterCode(r.counterCode) === "COUNTER-1" ? "COUNTER-1" : "COUNTER-2") === targetCounter && normalizeStoreDateYmd(r.closingDate) === normDate && (input.entryType === "OPENING" ? r.entryType === "OPENING" : r.entryType === "CLOSING" || !r.entryType)
-    );
-    if (existingDup) {
-      throw new Phase03ValidationError(
-        `${input.entryType === "OPENING" ? "Opening" : "Closing"} cash is already recorded for ${targetCounter} on ${normDate}. Duplicate entries are blocked; Admin can edit with a mandatory reason.`,
-        409
-      );
-    }
-    const { expectedPaise, actualPaise, diffPaise } = validateCounter2ClosingZeroVariance({
-      counterCode: targetCounter,
-      entryType: input.entryType,
-      expectedCash: input.expectedCash,
-      actualCashCount: input.actualCashCount
-    });
-    const actual = fromCashPaise(actualPaise);
-    const expected = fromCashPaise(expectedPaise);
-    const diff = fromCashPaise(diffPaise);
-    const cleanReason = sanitizeText(String(input.differenceReason || ""));
-    if ((input.entryType === "OPENING" && input.previousApprovedClosing !== null && diffPaise !== 0 || input.entryType === "CLOSING" && diffPaise !== 0) && !cleanReason) {
-      throw new Phase03ValidationError(
-        "Reason is mandatory whenever Counted Cash differs from Expected Cash.",
-        422,
-        { differenceReason: ["Provide an explanation for the cash difference."] }
-      );
-    }
-    const approvalStatus = input.entryType === "OPENING" ? "Locked" : diffPaise !== 0 ? "Pending Admin Approval" : "Approved";
-    const isLocked = input.entryType === "OPENING" || diffPaise === 0;
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    const record = {
-      id: this.dailyCashClosings.length + 1,
-      closingCode: this.nextClosingCode(),
-      branchId: 1,
-      counterCode: targetCounter,
-      closingDate: normDate,
-      entryType: input.entryType,
-      ...targetCounter === "COUNTER-1" ? {
-        accountBalance: fromCashPaise(toCashPaise(input.accountBalance ?? 0)),
-        cashInHand: fromCashPaise(toCashPaise(input.cashInHand ?? 0))
-      } : {},
-      ...input.denominationBreakdown ? { denominationBreakdown: input.denominationBreakdown } : {},
-      openingCash: fromCashPaise(toCashPaise(input.openingCash)),
-      cashReceived: fromCashPaise(toCashPaise(input.cashReceived)),
-      cashExpenses: fromCashPaise(toCashPaise(input.cashExpenses)),
-      expectedCash: expected,
-      actualCashCount: actual,
-      cashDifference: diff,
-      differenceReason: cleanReason || (diffPaise === 0 ? targetCounter === "COUNTER-1" && input.entryType === "CLOSING" ? "Matched" : "Balanced" : "No prior closing"),
-      submittedBy: input.submittedBy,
-      approvedBy: approvalStatus === "Pending Admin Approval" ? null : input.submittedBy,
-      approvalStatus,
-      isLocked,
-      createdAt: now,
-      correctionAudit: [
-        {
-          action: input.entryType === "OPENING" ? diffPaise === 0 ? "OPENING_LOCKED" : "OPENING_LOCKED_WITH_DIFFERENCE" : diffPaise === 0 ? "CLOSING_APPROVED_BALANCED" : "CLOSING_PENDING_VARIANCE",
-          actor: input.submittedBy,
-          note: diffPaise === 0 ? `${input.entryType} Counted \u20B9${actual} (Expected \u20B9${expected})` : `${input.entryType} Difference \u20B9${diff}: ${cleanReason}`,
-          at: now
-        }
-      ]
-    };
-    this.dailyCashClosings.unshift(record);
-    return record;
-  }
-  editDailyCashEntry(input) {
-    if (input.actorRole !== "ADMIN") {
-      throw new Phase03ValidationError(
-        "Forbidden: Only Admin role can edit locked Daily Cash Counting records.",
-        403
-      );
-    }
-    const record = this.dailyCashClosings.find((c) => c.closingCode === input.closingCode);
-    if (!record) {
-      throw new Phase03ValidationError("Cash counting record not found.", 404);
-    }
-    const cleanEditReason = sanitizeText(String(input.editReason || ""));
-    if (cleanEditReason.length < 3) {
-      throw new Phase03ValidationError(
-        "Edit reason (minimum 3 characters) is mandatory to modify a locked cash record.",
-        422,
-        { editReason: ["Provide an audit reason for modifying this locked cash record."] }
-      );
-    }
-    const targetCounter = normalizeCounterCode(record.counterCode) === "COUNTER-1" ? "COUNTER-1" : "COUNTER-2";
-    const normDate = normalizeStoreDateYmd(record.closingDate);
-    const entryType = record.entryType === "OPENING" ? "OPENING" : "CLOSING";
-    const nextActual = fromCashPaise(toCashPaise(input.nextActualCashCount));
-    if (!Number.isFinite(nextActual) || nextActual < 0) {
-      throw new Phase03ValidationError(
-        "Counted cash amount must be a valid non-negative number.",
-        422
-      );
-    }
-    const nextExpected = entryType === "OPENING" ? input.previousApprovedClosing !== null ? fromCashPaise(toCashPaise(input.previousApprovedClosing)) : nextActual : fromCashPaise(toCashPaise(input.serverExpectedClosing));
-    const { diffPaise } = validateCounter2ClosingZeroVariance({
-      counterCode: targetCounter,
-      entryType,
-      expectedCash: nextExpected,
-      actualCashCount: nextActual
-    });
-    let siblingClosing = null;
-    let projectedSiblingExpected = 0;
-    let siblingDiffPaise = 0;
-    if (entryType === "OPENING") {
-      siblingClosing = this.dailyCashClosings.find(
-        (c) => c.closingCode !== record.closingCode && (normalizeCounterCode(c.counterCode) === "COUNTER-1" ? "COUNTER-1" : "COUNTER-2") === targetCounter && normalizeStoreDateYmd(c.closingDate) === normDate && (c.entryType === "CLOSING" || !c.entryType)
-      ) || null;
-      if (siblingClosing) {
-        projectedSiblingExpected = input.recomputeSiblingExpectedClosing ? fromCashPaise(toCashPaise(input.recomputeSiblingExpectedClosing(nextActual))) : nextActual;
-        const siblingCheck = validateCounter2ClosingZeroVariance({
-          counterCode: targetCounter,
-          entryType: "CLOSING",
-          expectedCash: projectedSiblingExpected,
-          actualCashCount: siblingClosing.actualCashCount
-        });
-        siblingDiffPaise = siblingCheck.diffPaise;
-      }
-    }
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    const prevActual = record.actualCashCount;
-    if (input.denominationBreakdown) {
-      record.denominationBreakdown = input.denominationBreakdown;
-    }
-    if (targetCounter === "COUNTER-1") {
-      record.accountBalance = fromCashPaise(toCashPaise(input.nextAccountBalance ?? 0));
-      record.cashInHand = fromCashPaise(toCashPaise(input.nextCashInHand ?? 0));
-    }
-    record.actualCashCount = nextActual;
-    if (entryType === "OPENING") {
-      record.openingCash = nextActual;
-      record.expectedCash = nextExpected;
-      record.cashDifference = fromCashPaise(diffPaise);
-      record.approvalStatus = "Locked";
-      record.isLocked = true;
-    } else {
-      record.cashReceived = fromCashPaise(toCashPaise(input.serverCashIn));
-      record.cashExpenses = fromCashPaise(toCashPaise(input.serverCashOut));
-      record.expectedCash = nextExpected;
-      record.cashDifference = fromCashPaise(diffPaise);
-      record.approvalStatus = diffPaise !== 0 ? "Pending Admin Approval" : "Approved";
-      record.isLocked = diffPaise === 0;
-      record.approvedBy = diffPaise !== 0 ? null : input.actorUserId;
-    }
-    if (typeof input.differenceReason === "string" && input.differenceReason.trim()) {
-      record.differenceReason = sanitizeText(input.differenceReason);
-    } else if (diffPaise === 0) {
-      record.differenceReason = targetCounter === "COUNTER-1" && entryType !== "OPENING" ? "Matched" : "Balanced";
-    } else {
-      record.differenceReason = cleanEditReason;
-    }
-    record.editedBy = input.actorUserId;
-    record.editedAt = now;
-    record.editReason = cleanEditReason;
-    record.correctionAudit.push({
-      action: `ADMIN_EDITED_${record.entryType || "CLOSING"}`,
-      actor: input.actorUserId,
-      note: `\u20B9${prevActual} -> \u20B9${nextActual} | Reason: ${cleanEditReason}`,
-      at: now
-    });
-    if (siblingClosing) {
-      siblingClosing.openingCash = nextActual;
-      siblingClosing.expectedCash = projectedSiblingExpected;
-      siblingClosing.cashDifference = fromCashPaise(siblingDiffPaise);
-      siblingClosing.approvalStatus = siblingDiffPaise !== 0 ? "Pending Admin Approval" : "Approved";
-      siblingClosing.isLocked = siblingDiffPaise === 0;
-      siblingClosing.approvedBy = siblingDiffPaise !== 0 ? null : input.actorUserId;
-      siblingClosing.correctionAudit.push({
-        action: "RECOMPUTED_FROM_OPENING_EDIT",
-        actor: input.actorUserId,
-        note: `Opening updated to \u20B9${nextActual}; Expected Closing recalculated to \u20B9${siblingClosing.expectedCash}`,
-        at: now
-      });
-    }
-    return { record, siblingClosing, prevActual };
-  }
-  approveDailyCashEntry(input) {
-    if (input.actorRole !== "ADMIN") {
-      throw new Phase03ValidationError(
-        "Forbidden: Only Admin role can approve Daily Cash Counting records.",
-        403
-      );
-    }
-    const record = this.dailyCashClosings.find((c) => c.closingCode === input.closingCode);
-    if (!record) {
-      throw new Phase03ValidationError("Closing record not found.", 404);
-    }
-    if (record.entryType === "OPENING") {
-      throw new Phase03ValidationError(
-        "Opening cash entries are already locked and do not require approval.",
-        422
-      );
-    }
-    if (record.approvalStatus === "Approved") {
-      return { record, alreadyApproved: true };
-    }
-    record.approvalStatus = "Approved";
-    record.isLocked = true;
-    record.approvedBy = input.actorUserId;
-    record.correctionAudit.push({
-      action: "ADMIN_APPROVED_VARIANCE",
-      actor: input.actorUserId,
-      note: sanitizeText(String(input.note || "Variance approved by Admin")),
-      at: (/* @__PURE__ */ new Date()).toISOString()
-    });
-    return { record, alreadyApproved: false };
-  }
-  nextBlockMunicipalityId() {
-    const existingIds = new Set(this.blockMunicipalityMaster.map((item) => item.id));
-    let candidate = formatBlockMunicipalityId(this.blockMunicipalityNextSeq++);
-    while (existingIds.has(candidate)) {
-      candidate = formatBlockMunicipalityId(this.blockMunicipalityNextSeq++);
-    }
-    return candidate;
-  }
-  addBlockMunicipalityAudit(entry) {
-    const now = /* @__PURE__ */ new Date();
-    const record = {
-      id: `BMA-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
-      ...entry,
-      timestampIso: now.toISOString(),
-      timestampIst: formatBlockIstTimestamp(now)
-    };
-    this.blockMunicipalityAuditLogs.unshift(record);
-    if (this.blockMunicipalityAuditLogs.length > 500) {
-      this.blockMunicipalityAuditLogs = this.blockMunicipalityAuditLogs.slice(0, 500);
-    }
-    return record;
-  }
-  resolveBlockMunicipality(input) {
-    return resolveBlockMunicipalityDisplay(this.blockMunicipalityMaster, input);
-  }
-  saveIntegrationCredential(channel, rawSecret) {
-    const cleaned = channel === "SMS" ? cleanFast2SmsApiKey(rawSecret) : rawSecret.trim();
-    if (cleaned) {
-      this.integrationSecrets.set(channel, encryptSensitiveField(cleaned));
-    }
-  }
-  getIntegrationCredential(channel) {
-    const enc = this.integrationSecrets.get(channel);
-    if (!enc) return "";
-    try {
-      const decrypted = decryptSensitiveField(enc);
-      return channel === "SMS" ? cleanFast2SmsApiKey(decrypted) : decrypted;
-    } catch {
-      return "";
-    }
-  }
-  exportIntegrationsSnapshot() {
-    return {
-      apiIntegrations: this.apiIntegrations.map((item) => ({ ...item })),
-      integrationSecrets: Object.fromEntries(this.integrationSecrets.entries())
-    };
-  }
-  hydrateIntegrationsSnapshot(snapshot) {
-    if (!snapshot || typeof snapshot !== "object") return;
-    if (snapshot.integrationSecrets && typeof snapshot.integrationSecrets === "object") {
-      for (const [channel, encVal] of Object.entries(snapshot.integrationSecrets)) {
-        if (typeof encVal === "string" && encVal.trim()) {
-          this.integrationSecrets.set(channel, encVal);
-        }
-      }
-    }
-    if (Array.isArray(snapshot.apiIntegrations)) {
-      for (const saved of snapshot.apiIntegrations) {
-        if (!saved || typeof saved.channel !== "string") continue;
-        const target = this.apiIntegrations.find((i) => i.channel === saved.channel);
-        if (!target) continue;
-        if (typeof saved.providerName === "string" && saved.providerName.trim()) {
-          target.providerName = saved.providerName;
-        }
-        if (typeof saved.endpointOrHost === "string") {
-          const cleanedHost = saved.endpointOrHost.trim();
-          if (target.channel === "SMS") {
-            target.endpointOrHost = cleanedHost.includes("fast2sms.com") && /\/dev\/bulk(v2)?\/?$/i.test(cleanedHost) ? cleanedHost.replace(/\/+$/, "") : "https://www.fast2sms.com/dev/bulkV2";
-          } else {
-            target.endpointOrHost = saved.endpointOrHost;
-          }
-        }
-        if (typeof saved.senderOrFrom === "string" && saved.senderOrFrom.trim()) {
-          target.senderOrFrom = saved.senderOrFrom.trim();
-        }
-        if (typeof saved.smsRoute === "string" && ["dlt", "dlt_manual", "otp", "q"].includes(saved.smsRoute.trim().toLowerCase())) {
-          target.smsRoute = saved.smsRoute.trim().toLowerCase();
-        }
-        if (typeof saved.dltTemplateId === "string") {
-          target.dltTemplateId = cleanFast2SmsTemplateId(saved.dltTemplateId);
-        }
-        if (target.channel === "SMS") {
-          target.dltTemplates = this.buildMergedDltTemplates(
-            saved.dltTemplates
-          );
-          if (!target.dltTemplateId) {
-            target.dltTemplateId = resolveFast2SmsEnvDefaultTemplateId() || target.dltTemplates?.LOGIN_OTP || "";
-          }
-        }
-        const hasDecryptedSecret = Boolean(this.getIntegrationCredential(target.channel));
-        const hasEnvSecret = target.channel === "SMS" ? Boolean(
-          cleanFast2SmsApiKey(
-            process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
-          )
-        ) : target.channel === "EMAIL_SMTP" ? Boolean(process.env.SMTP_PASS) : false;
-        target.hasSecret = hasDecryptedSecret || hasEnvSecret;
-        target.isConfigured = Boolean(target.endpointOrHost && target.hasSecret);
-        if (saved.lastTestedAt !== void 0) {
-          target.lastTestedAt = saved.lastTestedAt;
-        }
-        if (saved.lastTestStatus) {
-          target.lastTestStatus = saved.lastTestStatus;
-        }
-      }
-    }
-  }
-  buildMergedDltTemplates(overrides) {
-    const merged = {};
-    for (const { key } of FAST2SMS_TEMPLATE_PURPOSES) {
-      const val = cleanFast2SmsTemplateId(overrides?.[key]) || resolveFast2SmsEnvTemplateId(key) || (key === "PORTAL_LOGIN_OTP" ? cleanFast2SmsTemplateId(overrides?.LOGIN_OTP) || resolveFast2SmsEnvTemplateId("LOGIN_OTP") : "");
-      if (val) {
-        merged[key] = val;
-      }
-    }
-    return merged;
-  }
-  syncSmsIntegrationMetadataFromRuntime() {
-    const sms = this.apiIntegrations.find((i) => i.channel === "SMS");
-    if (!sms) return void 0;
-    const cfg = this.getSmsGatewayConfig();
-    sms.endpointOrHost = cfg.endpoint || "https://www.fast2sms.com/dev/bulkV2";
-    sms.senderOrFrom = cfg.senderId || "MUNCMP";
-    if (cfg.route === "dlt" || cfg.route === "dlt_manual" || cfg.route === "otp" || cfg.route === "q") {
-      sms.smsRoute = cfg.route;
-    }
-    sms.dltTemplateId = cfg.dltTemplateId;
-    sms.dltTemplates = cfg.dltTemplates;
-    sms.hasSecret = Boolean(cfg.apiKey);
-    sms.isConfigured = Boolean(sms.endpointOrHost && sms.hasSecret);
-    if (sms.hasSecret && sms.lastTestStatus === "Not Tested") {
-      sms.lastTestStatus = "Connected";
-    }
-    return sms;
-  }
-  getSmsGatewayConfig() {
-    const sms = this.apiIntegrations.find((i) => i.channel === "SMS");
-    const savedSecret = this.getIntegrationCredential("SMS");
-    const dltTemplates = this.buildMergedDltTemplates(sms?.dltTemplates);
-    const resolvedApiKey = savedSecret || cleanFast2SmsApiKey(
-      process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY || ""
-    );
-    return {
-      apiKey: resolvedApiKey || void 0,
-      senderId: (sms?.senderOrFrom?.trim() || process.env.FAST2SMS_SENDER_ID || process.env.SMS_SENDER_ID || "MUNCMP").trim(),
-      route: (sms?.smsRoute || process.env.FAST2SMS_ROUTE || "dlt").trim().toLowerCase(),
-      dltTemplateId: cleanFast2SmsTemplateId(sms?.dltTemplateId) || resolveFast2SmsEnvDefaultTemplateId() || dltTemplates.LOGIN_OTP || "",
-      dltTemplates,
-      endpoint: (sms?.endpointOrHost || "https://www.fast2sms.com/dev/bulkV2").trim()
-    };
-  }
-  createEncryptedBackup(storageTarget, triggeredBy) {
-    const snapshot = JSON.stringify({
-      exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
-      companyProfile: this.companyProfile,
-      globalConfig: this.globalConfig,
-      serviceRates: this.serviceRates,
-      notificationTemplates: this.notificationTemplates,
-      printSettings: this.printSettings,
-      documentTemplates: this.documentTemplates,
-      paymentQrSettings: this.paymentQrSettings,
-      securityPolicy: this.securityPolicy,
-      branches: this.branches,
-      counters: this.counters,
-      customerPrivacy: this.customerPrivacy,
-      blockMunicipalityMaster: this.blockMunicipalityMaster,
-      blockMunicipalityMasterSeeded: this.blockMunicipalityMasterSeeded,
-      blockMunicipalityNextSeq: this.blockMunicipalityNextSeq
-    });
-    const encryptedPayload = encryptSensitiveField(snapshot);
-    const checksumSha256 = sha256(encryptedPayload);
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    const record = {
-      id: this.nextBackupId++,
-      backupCode: `BKP-${Date.now().toString().slice(-6)}-${import_node_crypto9.default.randomBytes(2).toString("hex").toUpperCase()}`,
-      storageTarget,
-      encryptionAlgo: "AES-256-GCM",
-      checksumSha256,
-      fileSizeBytes: Buffer.byteLength(encryptedPayload, "utf8"),
-      triggeredBy,
-      status: "Success",
-      encryptedPayload,
-      createdAt: now
-    };
-    this.backupLogs.unshift(record);
-    this.lastSuccessfulBackupAt = now;
-    return record;
-  }
-  exportCounters() {
-    return {
-      nextHistoryId: this.nextHistoryId,
-      nextProposalNum: this.nextProposalNum,
-      nextRateId: this.nextRateId,
-      nextBackupId: this.nextBackupId,
-      nextClosingId: this.nextClosingId,
-      blockMunicipalityNextSeq: this.blockMunicipalityNextSeq,
-      lastSuccessfulBackupAt: this.lastSuccessfulBackupAt
-    };
-  }
-  exportSnapshot() {
-    return {
-      companyProfile: this.companyProfile,
-      serviceRates: this.serviceRates,
-      completedRateSnapshots: this.completedRateSnapshots,
-      globalConfig: this.globalConfig,
-      notificationTemplates: this.notificationTemplates,
-      printSettings: this.printSettings,
-      documentTemplates: this.documentTemplates,
-      paymentQrSettings: this.paymentQrSettings,
-      securityPolicy: this.securityPolicy,
-      settingsProposals: this.settingsProposals,
-      settingsHistory: this.settingsHistory,
-      branches: this.branches,
-      counters: this.counters,
-      dailyCashClosings: this.dailyCashClosings,
-      customerPrivacy: this.customerPrivacy,
-      uploadedDocuments: this.uploadedDocuments,
-      dashboardPreferences: this.dashboardPreferences,
-      reportSettings: this.reportSettings,
-      appearanceTheme: this.appearanceTheme,
-      userLanguagePrefs: Object.fromEntries(this.userLanguagePrefs.entries()),
-      userUiPrefs: Object.fromEntries(this.userUiPrefs.entries()),
-      maintenanceSettings: this.maintenanceSettings,
-      backupLogs: this.backupLogs,
-      lastSuccessfulBackupAt: this.lastSuccessfulBackupAt,
-      blockMunicipalityMaster: this.blockMunicipalityMaster,
-      blockMunicipalityMasterSeeded: this.blockMunicipalityMasterSeeded,
-      blockMunicipalityAuditLogs: this.blockMunicipalityAuditLogs,
-      blockMunicipalityNextSeq: this.blockMunicipalityNextSeq,
-      nextHistoryId: this.nextHistoryId,
-      nextProposalNum: this.nextProposalNum,
-      nextRateId: this.nextRateId,
-      nextBackupId: this.nextBackupId,
-      nextClosingId: this.nextClosingId
-    };
-  }
-  hydrateSnapshot(snapshot, opts) {
-    if (!snapshot || typeof snapshot !== "object") return;
-    const exact = Boolean(opts?.exactRestore);
-    if (snapshot.companyProfile) this.companyProfile = snapshot.companyProfile;
-    if (Array.isArray(snapshot.serviceRates)) this.serviceRates = snapshot.serviceRates;
-    if (Array.isArray(snapshot.completedRateSnapshots)) {
-      this.completedRateSnapshots = snapshot.completedRateSnapshots;
-    }
-    if (snapshot.globalConfig) {
-      this.globalConfig = {
-        ...this.globalConfig,
-        ...snapshot.globalConfig,
-        prefixes: {
-          RECEIPT: snapshot.globalConfig.prefixes?.RECEIPT || "MCR",
-          INVOICE: snapshot.globalConfig.prefixes?.INVOICE || "MCI",
-          APPLICATION: snapshot.globalConfig.prefixes?.APPLICATION || "MCA",
-          APPOINTMENT: snapshot.globalConfig.prefixes?.APPOINTMENT || "MAP"
-        }
-      };
-    }
-    if (Array.isArray(snapshot.notificationTemplates)) {
-      const existingKeys = new Set(snapshot.notificationTemplates.map((t) => t.eventKey));
-      const missingDefaults = this.notificationTemplates.filter((d) => !existingKeys.has(d.eventKey));
-      this.notificationTemplates = [...snapshot.notificationTemplates, ...missingDefaults];
-    }
-    if (snapshot.printSettings) this.printSettings = snapshot.printSettings;
-    if (Array.isArray(snapshot.documentTemplates)) this.documentTemplates = snapshot.documentTemplates;
-    if (snapshot.paymentQrSettings) this.paymentQrSettings = snapshot.paymentQrSettings;
-    if (snapshot.securityPolicy) this.securityPolicy = snapshot.securityPolicy;
-    if (Array.isArray(snapshot.settingsProposals)) this.settingsProposals = snapshot.settingsProposals;
-    if (Array.isArray(snapshot.settingsHistory)) this.settingsHistory = snapshot.settingsHistory;
-    if (Array.isArray(snapshot.branches)) this.branches = snapshot.branches;
-    if (Array.isArray(snapshot.counters)) this.counters = snapshot.counters;
-    if (Array.isArray(snapshot.dailyCashClosings)) this.dailyCashClosings = snapshot.dailyCashClosings;
-    if (snapshot.customerPrivacy) this.customerPrivacy = snapshot.customerPrivacy;
-    if (Array.isArray(snapshot.uploadedDocuments)) this.uploadedDocuments = snapshot.uploadedDocuments;
-    if (snapshot.dashboardPreferences) this.dashboardPreferences = snapshot.dashboardPreferences;
-    if (snapshot.reportSettings) this.reportSettings = snapshot.reportSettings;
-    if (snapshot.appearanceTheme) this.appearanceTheme = snapshot.appearanceTheme;
-    if (snapshot.userLanguagePrefs && typeof snapshot.userLanguagePrefs === "object") {
-      this.userLanguagePrefs.clear();
-      for (const [k, v] of Object.entries(snapshot.userLanguagePrefs)) {
-        if (v) this.userLanguagePrefs.set(k, v);
-      }
-    }
-    if (snapshot.userUiPrefs && typeof snapshot.userUiPrefs === "object") {
-      this.userUiPrefs.clear();
-      for (const [k, v] of Object.entries(snapshot.userUiPrefs)) {
-        if (v && typeof v === "object") {
-          this.userUiPrefs.set(k, {
-            ...typeof v.lang === "string" ? { lang: v.lang } : {},
-            ...v.theme === "dark" || v.theme === "light" ? { theme: v.theme } : {}
-          });
-        }
-      }
-    }
-    if (snapshot.maintenanceSettings) this.maintenanceSettings = snapshot.maintenanceSettings;
-    if (Array.isArray(snapshot.backupLogs)) this.backupLogs = snapshot.backupLogs;
-    if (snapshot.lastSuccessfulBackupAt !== void 0) {
-      this.lastSuccessfulBackupAt = snapshot.lastSuccessfulBackupAt;
-    }
-    if (typeof snapshot.nextHistoryId === "number") {
-      this.nextHistoryId = exact ? snapshot.nextHistoryId : Math.max(this.nextHistoryId, snapshot.nextHistoryId);
-    }
-    if (typeof snapshot.nextProposalNum === "number") {
-      this.nextProposalNum = exact ? snapshot.nextProposalNum : Math.max(this.nextProposalNum, snapshot.nextProposalNum);
-    }
-    if (typeof snapshot.nextRateId === "number") {
-      this.nextRateId = exact ? snapshot.nextRateId : Math.max(this.nextRateId, snapshot.nextRateId);
-    }
-    if (typeof snapshot.nextBackupId === "number") {
-      this.nextBackupId = exact ? snapshot.nextBackupId : Math.max(this.nextBackupId, snapshot.nextBackupId);
-    }
-    if (typeof snapshot.nextClosingId === "number") {
-      this.nextClosingId = exact ? snapshot.nextClosingId : Math.max(this.nextClosingId, snapshot.nextClosingId);
-    }
-    if (Array.isArray(snapshot.blockMunicipalityMaster)) {
-      this.blockMunicipalityMaster = snapshot.blockMunicipalityMaster.map((item) => ({ ...item }));
-      this.blockMunicipalityMasterSeeded = true;
-    } else if (snapshot.blockMunicipalityMasterSeeded === true) {
-      this.blockMunicipalityMaster = [];
-      this.blockMunicipalityMasterSeeded = true;
-    } else if (!this.blockMunicipalityMasterSeeded) {
-      this.blockMunicipalityMaster = cloneDefaultBlockMunicipalitySeed();
-      this.blockMunicipalityMasterSeeded = true;
-    }
-    if (Array.isArray(snapshot.blockMunicipalityAuditLogs)) {
-      this.blockMunicipalityAuditLogs = snapshot.blockMunicipalityAuditLogs.map((a) => ({ ...a }));
-    }
-    const maxItemSeq = this.blockMunicipalityMaster.reduce(
-      (max, item) => Math.max(max, parseBlockMunicipalitySeq(item.id) + 1),
-      BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ
-    );
-    if (typeof snapshot.blockMunicipalityNextSeq === "number") {
-      this.blockMunicipalityNextSeq = exact ? Math.max(snapshot.blockMunicipalityNextSeq, maxItemSeq) : Math.max(this.blockMunicipalityNextSeq, snapshot.blockMunicipalityNextSeq, maxItemSeq);
-    } else {
-      this.blockMunicipalityNextSeq = Math.max(this.blockMunicipalityNextSeq, maxItemSeq);
-    }
-  }
-};
-
-// server/phase03Routes.ts
-var import_node_crypto10 = __toESM(require("node:crypto"), 1);
-
 // shared/paymentQr.ts
 var SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
 function sanitizePaymentQrImageUrl(raw) {
@@ -59644,13 +59480,9 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
   };
   const requireDailyCashApprove = (req, res, next) => {
     const user = req.authUser;
-    if (!user || user.role !== "ADMIN") {
+    if (!user || !securityStore.hasPermission(user, "daily_cash", "APPROVE")) {
       if (user) logUnauthorized(user, req);
-      return apiFail(
-        res,
-        "Forbidden: Only Admin role can approve Daily Cash Counting records.",
-        403
-      );
+      return apiFail(res, "Forbidden: Missing daily_cash.APPROVE permission.", 403);
     }
     return next();
   };
@@ -60841,305 +60673,416 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       accountBalance,
       cashInHand,
       denominationBreakdown,
+      openingCash,
+      cashReceived,
+      cashExpenses,
       actualCashCount,
       differenceReason
     } = req.body ?? {};
-    const rawEntryType = typeof entryType === "string" ? entryType.trim().toUpperCase() : "";
-    if (rawEntryType && rawEntryType !== "OPENING" && rawEntryType !== "CLOSING") {
-      return apiFail(res, "Invalid entryType; expected OPENING or CLOSING.", 422);
-    }
-    const resolvedEntryType = rawEntryType === "OPENING" ? "OPENING" : "CLOSING";
-    const targetCounter = normalizeCashCounter(counterCode);
-    const normDate = normalizeDateYmd(closingDate);
+    const isStructuredEntry = entryType === "OPENING" || entryType === "CLOSING";
+    const normCounter = isStructuredEntry ? normalizeCashCounter(counterCode) : sanitizeText(String(counterCode || "COUNTER-2"));
+    const normDate = isStructuredEntry ? normalizeDateYmd(closingDate) : sanitizeText(String(closingDate || getTodayIstYmd()));
     const normalizedDenom = denominationBreakdown && typeof denominationBreakdown === "object" ? normalizeDenominations(denominationBreakdown) : void 0;
-    return p3.runWithDailyCashLock(
-      `create:${targetCounter}:${normDate}:${resolvedEntryType}`,
-      async () => {
-        const existingDup = p3.dailyCashClosings.find(
-          (r) => normalizeCashCounter(r.counterCode) === targetCounter && normalizeDateYmd(r.closingDate) === normDate && (resolvedEntryType === "OPENING" ? r.entryType === "OPENING" : r.entryType === "CLOSING" || !r.entryType)
-        );
-        if (existingDup) {
-          return apiFail(
-            res,
-            `${resolvedEntryType === "OPENING" ? "Opening" : "Closing"} cash is already recorded for ${targetCounter} on ${normDate}. Duplicate entries are blocked; Admin can edit with a mandatory reason.`,
-            409
-          );
-        }
-        const statusInfo = computeCounterCashStatus(targetCounter, normDate);
-        if (resolvedEntryType === "CLOSING" && !statusInfo.openingSaved) {
-          return apiFail(
-            res,
-            `Opening cash must be saved for ${targetCounter} on ${normDate} before saving Closing cash.`,
-            422
-          );
-        }
-        let parsedAccountBalance;
-        let parsedCashInHand;
-        let actual;
-        if (targetCounter === "COUNTER-1") {
-          parsedAccountBalance = accountBalance !== void 0 && accountBalance !== null && accountBalance !== "" ? round2Cash(Number(accountBalance)) : 0;
-          if (Number.isNaN(parsedAccountBalance) || parsedAccountBalance < 0) {
-            return apiFail(
-              res,
-              "Kiosk Account Balance must be a valid non-negative number.",
-              422
-            );
-          }
-          parsedCashInHand = normalizedDenom ? computeDenominationTotal(normalizedDenom) : cashInHand !== void 0 && cashInHand !== null && cashInHand !== "" ? round2Cash(Number(cashInHand)) : accountBalance === void 0 && actualCashCount !== void 0 ? round2Cash(Number(actualCashCount)) : 0;
-          if (Number.isNaN(parsedCashInHand) || parsedCashInHand < 0) {
-            return apiFail(res, "Cash in Hand must be a valid non-negative number.", 422);
-          }
-          actual = round2Cash(parsedAccountBalance + parsedCashInHand);
-        } else {
-          if (!normalizedDenom && (actualCashCount === void 0 || actualCashCount === null || actualCashCount === "" || !Number.isFinite(Number(actualCashCount)))) {
-            return apiFail(res, "Counted cash amount must be a valid non-negative number.", 422);
-          }
-          actual = normalizedDenom ? computeDenominationTotal(normalizedDenom) : round2Cash(Number(actualCashCount));
-          if (Number.isNaN(actual) || actual < 0) {
-            return apiFail(res, "Counted cash amount must be a valid non-negative number.", 422);
-          }
-        }
-        const expected = resolvedEntryType === "OPENING" ? statusInfo.previousApprovedClosing !== null ? round2Cash(statusInfo.previousApprovedClosing) : actual : statusInfo.expectedClosing;
-        let diffPaise = 0;
-        try {
-          ({ diffPaise } = validateCounter2ClosingZeroVariance({
-            counterCode: targetCounter,
-            entryType: resolvedEntryType,
-            expectedCash: expected,
-            actualCashCount: actual
-          }));
-        } catch (err) {
-          if (err instanceof Phase03ValidationError) {
-            return apiFail(res, err.message, err.statusCode, err.errors);
-          }
-          throw err;
-        }
-        const cleanReason = sanitizeText(String(differenceReason || ""));
-        if ((resolvedEntryType === "OPENING" && statusInfo.previousApprovedClosing !== null && diffPaise !== 0 || resolvedEntryType === "CLOSING" && diffPaise !== 0) && !cleanReason) {
-          return apiFail(
-            res,
-            "Reason is mandatory whenever Counted Cash differs from Expected Cash.",
-            422,
-            { differenceReason: ["Provide an explanation for the cash difference."] }
-          );
-        }
-        const openVal = resolvedEntryType === "OPENING" ? actual : statusInfo.openingCash;
-        const inVal = resolvedEntryType === "OPENING" ? 0 : statusInfo.breakdown.cashIn;
-        const outVal = resolvedEntryType === "OPENING" ? 0 : statusInfo.breakdown.cashOut;
-        const prevClosingsSnap = structuredClone(p3.dailyCashClosings);
-        try {
-          const { duplicate, result } = await executeIdempotentMutation({
-            req,
-            res,
-            scope: `phase03:daily-cash:create:${resolvedEntryType}`,
-            actorUserId: actor.userId,
-            run: async () => {
-              const record = p3.createDailyCashEntry({
-                counterCode: targetCounter,
-                closingDateYmd: normDate,
-                entryType: resolvedEntryType,
-                actualCashCount: actual,
-                expectedCash: expected,
-                openingCash: openVal,
-                cashReceived: inVal,
-                cashExpenses: outVal,
-                ...targetCounter === "COUNTER-1" ? {
-                  accountBalance: parsedAccountBalance ?? 0,
-                  cashInHand: parsedCashInHand ?? 0
-                } : {},
-                ...normalizedDenom ? { denominationBreakdown: normalizedDenom } : {},
-                differenceReason: cleanReason,
-                previousApprovedClosing: statusInfo.previousApprovedClosing,
-                submittedBy: actor.userId
-              });
-              const cashAuditAction = resolvedEntryType === "OPENING" ? "CASHBOOK_OPENING_SAVED" : "CASHBOOK_CLOSING_SAVED";
-              erpStore?.addActivity({
-                actorUserId: actor.userId,
-                actorRole: actor.role,
-                action: cashAuditAction,
-                newValue: `${targetCounter} ${normDate} \u20B9${record.actualCashCount} (${record.approvalStatus})`,
-                reason: cleanReason || "Balanced",
-                ipAddress: req.socket?.remoteAddress || "127.0.0.1"
-              });
-              securityStore.addSecurityLog({
-                actorUserId: actor.userId,
-                eventType: cashAuditAction,
-                result: "SUCCESS",
-                ipAddress: req.socket?.remoteAddress || "127.0.0.1",
-                deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-                summary: `${resolvedEntryType} Cash ${record.closingCode} (${targetCounter} \xB7 ${normDate}) = \u20B9${record.actualCashCount}, Diff \u20B9${record.cashDifference}, Status=${record.approvalStatus}`
-              });
-              await commitRecordRevision({
-                req,
-                collection: "dailyCashClosings",
-                docId: record.closingCode,
-                record,
-                actorUserId: actor.userId,
-                requireExpectedIfExisting: false
-              });
-              return record;
-            }
-          });
-          if (duplicate) {
-            return apiOk(
-              res,
-              result,
-              `Cash record ${result.closingCode} already recorded (idempotent replay).`,
-              200
-            );
-          }
-          return apiOk(
-            res,
-            result,
-            resolvedEntryType === "OPENING" ? "Opening cash counted and locked." : diffPaise !== 0 ? "Closing cash recorded; variance requires Admin approval." : "Closing cash balanced and approved.",
-            201
-          );
-        } catch (err) {
-          if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
-            p3.dailyCashClosings = prevClosingsSnap;
-          }
-          if (err instanceof Phase03ValidationError) {
-            return apiFail(res, err.message, err.statusCode, err.errors);
-          }
-          if (err instanceof FirestorePersistenceError) {
-            return apiFail(res, err.message, err.statusCode);
-          }
-          return apiFail(
-            res,
-            err instanceof Error ? err.message : "Failed to save daily cash count.",
-            503
-          );
-        }
-      }
-    );
-  });
-  app.put("/api/daily-cash/:code", requireAuth, async (req, res) => {
-    const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      logUnauthorized(actor, req);
-      return apiFail(
-        res,
-        "Forbidden: Only Admin role can edit locked Daily Cash Counting records.",
-        403
+    if (isStructuredEntry) {
+      const targetCounter = normCounter;
+      const existingDup = p3.dailyCashClosings.find(
+        (r) => normalizeCashCounter(r.counterCode) === targetCounter && normalizeDateYmd(r.closingDate) === normDate && (entryType === "OPENING" ? r.entryType === "OPENING" : r.entryType === "CLOSING" || !r.entryType)
       );
-    }
-    return p3.runWithDailyCashLock(`edit:${req.params.code}`, async () => {
-      const record = p3.dailyCashClosings.find((c) => c.closingCode === req.params.code);
-      if (!record) return apiFail(res, "Cash counting record not found.", 404);
-      const {
-        accountBalance,
-        cashInHand,
-        denominationBreakdown,
-        actualCashCount,
-        editReason,
-        differenceReason
-      } = req.body ?? {};
-      const cleanEditReason = sanitizeText(String(editReason || ""));
-      if (cleanEditReason.length < 3) {
+      if (existingDup) {
         return apiFail(
           res,
-          "Edit reason (minimum 3 characters) is mandatory to modify a locked cash record.",
-          422,
-          { editReason: ["Provide an audit reason for modifying this locked cash record."] }
+          `${entryType === "OPENING" ? "Opening" : "Closing"} cash is already recorded for ${targetCounter} on ${normDate}. Duplicate entries are blocked; Admin/Manager can edit with a mandatory reason.`,
+          409
         );
       }
-      const targetCounter = normalizeCashCounter(record.counterCode);
-      const normDate = normalizeDateYmd(record.closingDate);
-      const normalizedDenom = denominationBreakdown && typeof denominationBreakdown === "object" ? normalizeDenominations(denominationBreakdown) : void 0;
-      let nextAccountBal;
-      let nextCashInHand;
-      let nextActual;
+      const statusInfo = computeCounterCashStatus(targetCounter, normDate);
+      if (entryType === "CLOSING" && !statusInfo.openingSaved) {
+        return apiFail(
+          res,
+          `Opening cash must be saved for ${targetCounter} on ${normDate} before saving Closing cash.`,
+          422
+        );
+      }
+      let parsedAccountBalance;
+      let parsedCashInHand;
+      let actual2;
       if (targetCounter === "COUNTER-1") {
-        nextAccountBal = accountBalance !== void 0 && accountBalance !== null && accountBalance !== "" ? round2Cash(Number(accountBalance)) : round2Cash(Number(record.accountBalance ?? 0));
-        if (Number.isNaN(nextAccountBal) || nextAccountBal < 0) {
+        parsedAccountBalance = accountBalance !== void 0 && accountBalance !== null && accountBalance !== "" ? round2Cash(Number(accountBalance)) : 0;
+        if (Number.isNaN(parsedAccountBalance) || parsedAccountBalance < 0) {
           return apiFail(res, "Kiosk Account Balance must be a valid non-negative number.", 422);
         }
-        nextCashInHand = normalizedDenom ? computeDenominationTotal(normalizedDenom) : cashInHand !== void 0 && cashInHand !== null && cashInHand !== "" ? round2Cash(Number(cashInHand)) : accountBalance === void 0 && actualCashCount !== void 0 ? round2Cash(Math.max(0, Number(actualCashCount) - nextAccountBal)) : round2Cash(
-          Number(
-            record.cashInHand ?? (record.denominationBreakdown ? computeDenominationTotal(record.denominationBreakdown) : record.actualCashCount)
-          )
-        );
-        if (Number.isNaN(nextCashInHand) || nextCashInHand < 0) {
+        parsedCashInHand = normalizedDenom ? computeDenominationTotal(normalizedDenom) : cashInHand !== void 0 && cashInHand !== null && cashInHand !== "" ? round2Cash(Number(cashInHand)) : accountBalance === void 0 && actualCashCount !== void 0 ? round2Cash(Number(actualCashCount)) : 0;
+        if (Number.isNaN(parsedCashInHand) || parsedCashInHand < 0) {
           return apiFail(res, "Cash in Hand must be a valid non-negative number.", 422);
         }
-        nextActual = round2Cash(nextAccountBal + nextCashInHand);
+        actual2 = round2Cash(parsedAccountBalance + parsedCashInHand);
       } else {
-        nextActual = normalizedDenom ? computeDenominationTotal(normalizedDenom) : round2Cash(Number(actualCashCount ?? record.actualCashCount));
-        if (Number.isNaN(nextActual) || nextActual < 0) {
+        actual2 = normalizedDenom ? computeDenominationTotal(normalizedDenom) : round2Cash(Number(actualCashCount));
+        if (Number.isNaN(actual2) || actual2 < 0) {
           return apiFail(res, "Counted cash amount must be a valid non-negative number.", 422);
         }
       }
-      const statusInfo = computeCounterCashStatus(targetCounter, normDate);
-      const prevSnap = structuredClone(p3.dailyCashClosings);
+      const expected2 = entryType === "OPENING" ? statusInfo.previousApprovedClosing !== null ? round2Cash(statusInfo.previousApprovedClosing) : actual2 : statusInfo.expectedClosing;
+      const diff2 = round2Cash(actual2 - expected2);
+      const cleanReason = sanitizeText(String(differenceReason || ""));
+      if ((entryType === "OPENING" && statusInfo.previousApprovedClosing !== null && diff2 !== 0 || entryType === "CLOSING" && diff2 !== 0) && !cleanReason) {
+        return apiFail(
+          res,
+          "Reason is mandatory whenever Counted Cash differs from Expected Cash.",
+          422,
+          { differenceReason: ["Provide an explanation for the cash difference."] }
+        );
+      }
+      const openVal = entryType === "OPENING" ? actual2 : statusInfo.openingCash;
+      const inVal = entryType === "OPENING" ? 0 : statusInfo.breakdown.cashIn;
+      const outVal = entryType === "OPENING" ? 0 : statusInfo.breakdown.cashOut;
+      const approvalStatus = entryType === "OPENING" ? "Locked" : diff2 !== 0 ? "Pending Admin Approval" : "Approved";
+      const isLocked = entryType === "OPENING" || diff2 === 0;
+      const prevClosingsSnap2 = structuredClone(p3.dailyCashClosings);
       try {
-        const { record: updatedRecord, siblingClosing, prevActual } = p3.editDailyCashEntry({
-          closingCode: req.params.code,
-          actorUserId: actor.userId,
-          actorRole: actor.role,
-          editReason: cleanEditReason,
-          nextActualCashCount: nextActual,
-          ...targetCounter === "COUNTER-1" ? { nextAccountBalance: nextAccountBal ?? 0, nextCashInHand: nextCashInHand ?? 0 } : {},
-          ...normalizedDenom ? { denominationBreakdown: normalizedDenom } : {},
-          differenceReason: typeof differenceReason === "string" ? differenceReason : void 0,
-          previousApprovedClosing: statusInfo.previousApprovedClosing,
-          serverCashIn: statusInfo.breakdown.cashIn,
-          serverCashOut: statusInfo.breakdown.cashOut,
-          serverExpectedClosing: statusInfo.expectedClosing,
-          recomputeSiblingExpectedClosing: (nextOpeningCash) => fromCashPaise(
-            toCashPaise(statusInfo.expectedClosing) - toCashPaise(statusInfo.openingCash) + toCashPaise(nextOpeningCash)
-          )
-        });
-        erpStore?.addActivity({
-          actorUserId: actor.userId,
-          actorRole: actor.role,
-          action: `CASHBOOK_${updatedRecord.entryType || "CLOSING"}_EDITED`,
-          previousValue: `\u20B9${prevActual}`,
-          newValue: `\u20B9${nextActual}`,
-          reason: cleanEditReason,
-          ipAddress: req.socket?.remoteAddress || "127.0.0.1"
-        });
-        securityStore.addSecurityLog({
-          actorUserId: actor.userId,
-          eventType: `CASHBOOK_${updatedRecord.entryType || "CLOSING"}_EDITED`,
-          result: "SUCCESS",
-          ipAddress: req.socket?.remoteAddress || "127.0.0.1",
-          deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-          summary: `Edited ${updatedRecord.closingCode} (${targetCounter} \xB7 ${normDate}) \u20B9${prevActual} -> \u20B9${nextActual}: ${cleanEditReason}`
-        });
-        await commitRecordRevision({
+        const { duplicate, result } = await executeIdempotentMutation({
           req,
-          collection: "dailyCashClosings",
-          docId: updatedRecord.closingCode,
-          record: updatedRecord,
-          actorUserId: actor.userId
+          res,
+          scope: `phase03:daily-cash:create:${entryType}`,
+          actorUserId: actor.userId,
+          run: async () => {
+            const now = (/* @__PURE__ */ new Date()).toISOString();
+            const record = {
+              id: p3.dailyCashClosings.length + 1,
+              closingCode: p3.nextClosingCode(),
+              branchId: 1,
+              counterCode: targetCounter,
+              closingDate: normDate,
+              entryType,
+              ...targetCounter === "COUNTER-1" ? {
+                accountBalance: parsedAccountBalance ?? 0,
+                cashInHand: parsedCashInHand ?? 0
+              } : {},
+              ...normalizedDenom ? { denominationBreakdown: normalizedDenom } : {},
+              openingCash: openVal,
+              cashReceived: inVal,
+              cashExpenses: outVal,
+              expectedCash: expected2,
+              actualCashCount: actual2,
+              cashDifference: diff2,
+              differenceReason: cleanReason || (diff2 === 0 ? targetCounter === "COUNTER-1" && entryType === "CLOSING" ? "Matched" : "Balanced" : "No prior closing"),
+              submittedBy: actor.userId,
+              approvedBy: approvalStatus === "Pending Admin Approval" ? null : actor.userId,
+              approvalStatus,
+              isLocked,
+              createdAt: now,
+              correctionAudit: [
+                {
+                  action: entryType === "OPENING" ? diff2 === 0 ? "OPENING_LOCKED" : "OPENING_LOCKED_WITH_DIFFERENCE" : diff2 === 0 ? "CLOSING_APPROVED_BALANCED" : "CLOSING_PENDING_VARIANCE",
+                  actor: actor.userId,
+                  note: diff2 === 0 ? `${entryType} Counted \u20B9${actual2} (Expected \u20B9${expected2})` : `${entryType} Difference \u20B9${diff2}: ${cleanReason}`,
+                  at: now
+                }
+              ]
+            };
+            const structuredType = entryType === "OPENING" ? "OPENING" : "CLOSING";
+            const cashAuditAction = structuredType === "OPENING" ? "CASHBOOK_OPENING_SAVED" : "CASHBOOK_CLOSING_SAVED";
+            p3.dailyCashClosings.unshift(record);
+            erpStore?.addActivity({
+              actorUserId: actor.userId,
+              actorRole: actor.role,
+              action: cashAuditAction,
+              newValue: `${targetCounter} ${normDate} \u20B9${actual2} (${approvalStatus})`,
+              reason: cleanReason || "Balanced",
+              ipAddress: req.socket?.remoteAddress || "127.0.0.1"
+            });
+            securityStore.addSecurityLog({
+              actorUserId: actor.userId,
+              eventType: cashAuditAction,
+              result: "SUCCESS",
+              ipAddress: req.socket?.remoteAddress || "127.0.0.1",
+              deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+              summary: `${entryType} Cash ${record.closingCode} (${targetCounter} \xB7 ${normDate}) = \u20B9${actual2}, Diff \u20B9${diff2}, Status=${approvalStatus}`
+            });
+            await commitRecordRevision({
+              req,
+              collection: "dailyCashClosings",
+              docId: record.closingCode,
+              record,
+              actorUserId: actor.userId,
+              requireExpectedIfExisting: false
+            });
+            return record;
+          }
         });
-        if (siblingClosing) {
-          await commitRecordRevision({
-            req,
-            collection: "dailyCashClosings",
-            docId: siblingClosing.closingCode,
-            record: siblingClosing,
-            actorUserId: actor.userId
-          });
+        if (duplicate) {
+          return apiOk(res, result, `Cash record ${result.closingCode} already recorded (idempotent replay).`, 200);
         }
-        return apiOk(res, updatedRecord, `Cash record ${updatedRecord.closingCode} updated and audited.`);
+        return apiOk(
+          res,
+          result,
+          entryType === "OPENING" ? "Opening cash counted and locked." : diff2 !== 0 ? "Closing cash recorded; variance requires Admin approval." : "Closing cash balanced and approved.",
+          201
+        );
       } catch (err) {
         if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
-          p3.dailyCashClosings = prevSnap;
-        }
-        if (err instanceof Phase03ValidationError) {
-          return apiFail(res, err.message, err.statusCode, err.errors);
+          p3.dailyCashClosings = prevClosingsSnap2;
         }
         if (err instanceof FirestorePersistenceError) {
           return apiFail(res, err.message, err.statusCode);
         }
-        return apiFail(
-          res,
-          err instanceof Error ? err.message : "Failed to edit daily cash record.",
-          503
-        );
+        return apiFail(res, err instanceof Error ? err.message : "Failed to save daily cash count.", 503);
       }
-    });
+    }
+    const open = round2Cash(Number(openingCash));
+    const received = round2Cash(Number(cashReceived));
+    const expenses = round2Cash(Number(cashExpenses));
+    const actual = normalizedDenom ? computeDenominationTotal(normalizedDenom) : round2Cash(Number(actualCashCount));
+    if ([open, received, expenses, actual].some((n) => Number.isNaN(n) || n < 0)) {
+      return apiFail(res, "All cash fields must be valid non-negative numbers.", 422);
+    }
+    const expected = round2Cash(open + received - expenses);
+    const diff = round2Cash(actual - expected);
+    if (diff !== 0 && !String(differenceReason || "").trim()) {
+      return apiFail(
+        res,
+        "Reason is mandatory whenever Actual Cash differs from Expected Cash.",
+        422,
+        { differenceReason: ["Provide an explanation for the cash difference."] }
+      );
+    }
+    const requiresAdminApproval = diff !== 0 && !securityStore.hasPermission(actor, "daily_cash", "APPROVE");
+    const prevClosingsSnap = structuredClone(p3.dailyCashClosings);
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: "phase03:daily-cash:create",
+        actorUserId: actor.userId,
+        run: async () => {
+          const now = (/* @__PURE__ */ new Date()).toISOString();
+          const record = {
+            id: p3.dailyCashClosings.length + 1,
+            closingCode: p3.nextClosingCode(),
+            branchId: 1,
+            counterCode: normCounter,
+            closingDate: normDate,
+            entryType: "CLOSING",
+            ...normalizedDenom ? { denominationBreakdown: normalizedDenom } : {},
+            openingCash: open,
+            cashReceived: received,
+            cashExpenses: expenses,
+            expectedCash: expected,
+            actualCashCount: actual,
+            cashDifference: diff,
+            differenceReason: sanitizeText(String(differenceReason || "Balanced")),
+            submittedBy: actor.userId,
+            approvedBy: requiresAdminApproval ? null : actor.userId,
+            approvalStatus: requiresAdminApproval ? "Pending Admin Approval" : "Approved",
+            isLocked: !requiresAdminApproval,
+            createdAt: now,
+            correctionAudit: [
+              {
+                action: diff === 0 ? "SUBMITTED_BALANCED" : "SUBMITTED_WITH_DIFFERENCE",
+                actor: actor.userId,
+                note: diff === 0 ? `Expected \u20B9${expected}, Counted \u20B9${actual}` : `Difference \u20B9${diff}: ${sanitizeText(String(differenceReason))}`,
+                at: now
+              }
+            ]
+          };
+          p3.dailyCashClosings.unshift(record);
+          await commitRecordRevision({
+            req,
+            collection: "dailyCashClosings",
+            docId: record.closingCode,
+            record,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          return record;
+        }
+      });
+      if (duplicate) {
+        return apiOk(res, result, `Daily cash closing ${result.closingCode} already recorded (idempotent replay).`, 200);
+      }
+      return apiOk(
+        res,
+        result,
+        requiresAdminApproval ? "Daily cash closing recorded; cash difference requires approval." : "Daily cash closing recorded and approved.",
+        201
+      );
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        p3.dailyCashClosings = prevClosingsSnap;
+      }
+      if (err instanceof FirestorePersistenceError) {
+        return apiFail(res, err.message, err.statusCode);
+      }
+      return apiFail(res, err instanceof Error ? err.message : "Failed to record daily cash closing.", 503);
+    }
+  });
+  app.put("/api/daily-cash/:code", requireAuth, async (req, res) => {
+    const actor = req.authUser;
+    const canEditLocked = actor.role === "ADMIN" || actor.role === "MANAGER" || securityStore.hasPermission(actor, "daily_cash", "APPROVE");
+    if (!canEditLocked) {
+      logUnauthorized(actor, req);
+      return apiFail(
+        res,
+        "Forbidden: Only Admin or Manager can edit locked Daily Cash Counting records.",
+        403
+      );
+    }
+    const record = p3.dailyCashClosings.find((c) => c.closingCode === req.params.code);
+    if (!record) return apiFail(res, "Cash counting record not found.", 404);
+    const {
+      accountBalance,
+      cashInHand,
+      denominationBreakdown,
+      actualCashCount,
+      editReason,
+      differenceReason
+    } = req.body ?? {};
+    const cleanEditReason = sanitizeText(String(editReason || ""));
+    if (cleanEditReason.length < 3) {
+      return apiFail(
+        res,
+        "Edit reason (minimum 3 characters) is mandatory to modify a locked cash record.",
+        422,
+        { editReason: ["Provide an audit reason for modifying this locked cash record."] }
+      );
+    }
+    const targetCounter = normalizeCashCounter(record.counterCode);
+    const normDate = normalizeDateYmd(record.closingDate);
+    const normalizedDenom = denominationBreakdown && typeof denominationBreakdown === "object" ? normalizeDenominations(denominationBreakdown) : void 0;
+    let nextAccountBal;
+    let nextCashInHand;
+    let nextActual;
+    if (targetCounter === "COUNTER-1") {
+      nextAccountBal = accountBalance !== void 0 && accountBalance !== null && accountBalance !== "" ? round2Cash(Number(accountBalance)) : round2Cash(Number(record.accountBalance ?? 0));
+      if (Number.isNaN(nextAccountBal) || nextAccountBal < 0) {
+        return apiFail(res, "Kiosk Account Balance must be a valid non-negative number.", 422);
+      }
+      nextCashInHand = normalizedDenom ? computeDenominationTotal(normalizedDenom) : cashInHand !== void 0 && cashInHand !== null && cashInHand !== "" ? round2Cash(Number(cashInHand)) : accountBalance === void 0 && actualCashCount !== void 0 ? round2Cash(Math.max(0, Number(actualCashCount) - nextAccountBal)) : round2Cash(
+        Number(
+          record.cashInHand ?? (record.denominationBreakdown ? computeDenominationTotal(record.denominationBreakdown) : record.actualCashCount)
+        )
+      );
+      if (Number.isNaN(nextCashInHand) || nextCashInHand < 0) {
+        return apiFail(res, "Cash in Hand must be a valid non-negative number.", 422);
+      }
+      nextActual = round2Cash(nextAccountBal + nextCashInHand);
+    } else {
+      nextActual = normalizedDenom ? computeDenominationTotal(normalizedDenom) : round2Cash(Number(actualCashCount ?? record.actualCashCount));
+      if (Number.isNaN(nextActual) || nextActual < 0) {
+        return apiFail(res, "Counted cash amount must be a valid non-negative number.", 422);
+      }
+    }
+    const statusInfo = computeCounterCashStatus(targetCounter, normDate);
+    const prevSnap = structuredClone(p3.dailyCashClosings);
+    try {
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const prevActual = record.actualCashCount;
+      if (normalizedDenom) record.denominationBreakdown = normalizedDenom;
+      if (targetCounter === "COUNTER-1") {
+        record.accountBalance = nextAccountBal ?? 0;
+        record.cashInHand = nextCashInHand ?? 0;
+      }
+      record.actualCashCount = nextActual;
+      if (record.entryType === "OPENING") {
+        record.openingCash = nextActual;
+        record.expectedCash = statusInfo.previousApprovedClosing !== null ? round2Cash(statusInfo.previousApprovedClosing) : nextActual;
+        record.cashDifference = round2Cash(nextActual - record.expectedCash);
+        record.approvalStatus = "Locked";
+        record.isLocked = true;
+      } else {
+        const refreshedStatus = computeCounterCashStatus(targetCounter, normDate);
+        record.openingCash = refreshedStatus.openingCash;
+        record.cashReceived = refreshedStatus.breakdown.cashIn;
+        record.cashExpenses = refreshedStatus.breakdown.cashOut;
+        record.expectedCash = refreshedStatus.expectedClosing;
+        record.cashDifference = round2Cash(nextActual - record.expectedCash);
+        record.approvalStatus = record.cashDifference !== 0 ? "Pending Admin Approval" : "Approved";
+        record.isLocked = record.cashDifference === 0;
+        record.approvedBy = record.cashDifference !== 0 ? null : actor.userId;
+      }
+      if (typeof differenceReason === "string" && differenceReason.trim()) {
+        record.differenceReason = sanitizeText(differenceReason);
+      } else if (record.cashDifference === 0) {
+        record.differenceReason = targetCounter === "COUNTER-1" && record.entryType !== "OPENING" ? "Matched" : "Balanced";
+      } else {
+        record.differenceReason = cleanEditReason;
+      }
+      record.editedBy = actor.userId;
+      record.editedAt = now;
+      record.editReason = cleanEditReason;
+      record.correctionAudit.push({
+        action: `ADMIN_EDITED_${record.entryType || "CLOSING"}`,
+        actor: actor.userId,
+        note: `\u20B9${prevActual} -> \u20B9${nextActual} | Reason: ${cleanEditReason}`,
+        at: now
+      });
+      let linkedClosingToCommit = null;
+      if (record.entryType === "OPENING") {
+        const siblingClosing = p3.dailyCashClosings.find(
+          (c) => c.closingCode !== record.closingCode && normalizeCashCounter(c.counterCode) === targetCounter && normalizeDateYmd(c.closingDate) === normDate && (c.entryType === "CLOSING" || !c.entryType)
+        );
+        if (siblingClosing) {
+          const updatedStatus = computeCounterCashStatus(targetCounter, normDate);
+          siblingClosing.openingCash = updatedStatus.openingCash;
+          siblingClosing.expectedCash = updatedStatus.expectedClosing;
+          siblingClosing.cashDifference = round2Cash(
+            siblingClosing.actualCashCount - siblingClosing.expectedCash
+          );
+          siblingClosing.approvalStatus = siblingClosing.cashDifference !== 0 ? "Pending Admin Approval" : "Approved";
+          siblingClosing.isLocked = siblingClosing.cashDifference === 0;
+          siblingClosing.approvedBy = siblingClosing.cashDifference !== 0 ? null : actor.userId;
+          siblingClosing.correctionAudit.push({
+            action: "RECOMPUTED_FROM_OPENING_EDIT",
+            actor: actor.userId,
+            note: `Opening updated to \u20B9${nextActual}; Expected Closing recalculated to \u20B9${siblingClosing.expectedCash}`,
+            at: now
+          });
+          linkedClosingToCommit = siblingClosing;
+        }
+      }
+      erpStore?.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: `CASHBOOK_${record.entryType || "CLOSING"}_EDITED`,
+        previousValue: `\u20B9${prevActual}`,
+        newValue: `\u20B9${nextActual}`,
+        reason: cleanEditReason,
+        ipAddress: req.socket?.remoteAddress || "127.0.0.1"
+      });
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: `CASHBOOK_${record.entryType || "CLOSING"}_EDITED`,
+        result: "SUCCESS",
+        ipAddress: req.socket?.remoteAddress || "127.0.0.1",
+        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+        summary: `Edited ${record.closingCode} (${targetCounter} \xB7 ${normDate}) \u20B9${prevActual} -> \u20B9${nextActual}: ${cleanEditReason}`
+      });
+      await commitRecordRevision({
+        req,
+        collection: "dailyCashClosings",
+        docId: record.closingCode,
+        record,
+        actorUserId: actor.userId
+      });
+      if (linkedClosingToCommit) {
+        await commitRecordRevision({
+          req,
+          collection: "dailyCashClosings",
+          docId: linkedClosingToCommit.closingCode,
+          record: linkedClosingToCommit,
+          actorUserId: actor.userId
+        });
+      }
+      return apiOk(res, record, `Cash record ${record.closingCode} updated and audited.`);
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        p3.dailyCashClosings = prevSnap;
+      }
+      if (err instanceof FirestorePersistenceError) {
+        return apiFail(res, err.message, err.statusCode);
+      }
+      return apiFail(res, err instanceof Error ? err.message : "Failed to edit daily cash record.", 503);
+    }
   });
   app.post(
     "/api/daily-cash/:code/approve",
@@ -61147,59 +61090,44 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     requireDailyCashApprove,
     async (req, res) => {
       const actor = req.authUser;
-      return p3.runWithDailyCashLock(`approve:${req.params.code}`, async () => {
-        const existingRecord = p3.dailyCashClosings.find(
-          (c) => c.closingCode === req.params.code
-        );
-        if (!existingRecord) return apiFail(res, "Closing record not found.", 404);
-        const prevSnap = structuredClone(existingRecord);
-        try {
-          const { record, alreadyApproved } = p3.approveDailyCashEntry({
-            closingCode: req.params.code,
-            actorUserId: actor.userId,
-            actorRole: actor.role,
-            note: req.body?.note
-          });
-          if (alreadyApproved) {
-            return apiOk(
-              res,
-              record,
-              `Closing ${record.closingCode} is already approved (no duplicate posting).`
-            );
-          }
-          securityStore.addSecurityLog({
-            actorUserId: actor.userId,
-            eventType: "CASHBOOK_VARIANCE_APPROVED",
-            result: "SUCCESS",
-            ipAddress: req.socket?.remoteAddress || "127.0.0.1",
-            deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-            summary: `Approved cash closing ${record.closingCode} (${record.counterCode} \xB7 ${record.closingDate})`
-          });
-          await commitRecordRevision({
-            req,
-            collection: "dailyCashClosings",
-            docId: record.closingCode,
-            record,
-            actorUserId: actor.userId
-          });
-          return apiOk(res, record, `Closing ${record.closingCode} approved.`);
-        } catch (err) {
-          if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
-            Object.assign(existingRecord, prevSnap);
-          }
-          if (err instanceof Phase03ValidationError) {
-            return apiFail(res, err.message, err.statusCode, err.errors);
-          }
-          if (err instanceof FirestorePersistenceError) {
-            return apiFail(res, err.message, err.statusCode);
-          }
-          return apiFail(
-            res,
-            err instanceof Error ? err.message : "Failed to approve daily cash closing.",
-            503
-          );
+      const record = p3.dailyCashClosings.find((c) => c.closingCode === req.params.code);
+      if (!record) return apiFail(res, "Closing record not found.", 404);
+      const prevSnap = structuredClone(record);
+      try {
+        record.approvalStatus = "Approved";
+        record.isLocked = true;
+        record.approvedBy = actor.userId;
+        record.correctionAudit.push({
+          action: "ADMIN_APPROVED_VARIANCE",
+          actor: actor.userId,
+          note: sanitizeText(String(req.body?.note || "Variance approved by Admin")),
+          at: (/* @__PURE__ */ new Date()).toISOString()
+        });
+        securityStore.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: "CASHBOOK_VARIANCE_APPROVED",
+          result: "SUCCESS",
+          ipAddress: req.socket?.remoteAddress || "127.0.0.1",
+          deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+          summary: `Approved cash closing ${record.closingCode} (${record.counterCode} \xB7 ${record.closingDate})`
+        });
+        await commitRecordRevision({
+          req,
+          collection: "dailyCashClosings",
+          docId: record.closingCode,
+          record,
+          actorUserId: actor.userId
+        });
+        return apiOk(res, record, `Closing ${record.closingCode} approved.`);
+      } catch (err) {
+        if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+          Object.assign(record, prevSnap);
         }
-      });
+        if (err instanceof FirestorePersistenceError) {
+          return apiFail(res, err.message, err.statusCode);
+        }
+        return apiFail(res, err instanceof Error ? err.message : "Failed to approve daily cash closing.", 503);
+      }
     }
   );
   app.get("/api/integrations", requireAuth, requireMasterAdmin, async (_req, res) => {
@@ -63937,6 +63865,19 @@ function resolveErpMutationTopics(method, path9) {
   if (cleanPath.startsWith("/service") || cleanPath.startsWith("/reference-fields")) {
     return ["mun:services-changed"];
   }
+  if (m === "DELETE" && cleanPath.startsWith("/applications/")) {
+    return [
+      "mun:applications-changed",
+      "mun:payments-changed",
+      "mun:receipts-changed",
+      "mun:invoices-changed",
+      "mun:customers-changed",
+      "mun:finance-changed",
+      "mun:csc-changed",
+      "mun:rewards-changed",
+      "mun:refunds-changed"
+    ];
+  }
   if (cleanPath.startsWith("/applications") || cleanPath.startsWith("/cancellation-requests") || cleanPath.startsWith("/reassignment-requests") || cleanPath.startsWith("/follow-ups") || cleanPath.startsWith("/documents")) {
     return ["mun:applications-changed"];
   }
@@ -64464,7 +64405,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const targetIds = new Set(targetSlice.map((c) => c.customerId));
     const appStatsByCustomer = /* @__PURE__ */ new Map();
     for (const a of erp.applications) {
-      if (a.archivedAt || !targetIds.has(a.customerId)) continue;
+      if (a.archivedAt || a.deletedAt || erp.deletedApplicationNos.has(a.applicationNo) || !targetIds.has(a.customerId)) {
+        continue;
+      }
       const entry = appStatsByCustomer.get(a.customerId) ?? {
         applicationCount: 0,
         activeApplications: 0,
@@ -64483,7 +64426,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     const paidByCustomer = /* @__PURE__ */ new Map();
     for (const p of erp.payments) {
-      if (p.verificationStatus !== "Confirmed" || !targetIds.has(p.customerId)) continue;
+      if (p.verificationStatus !== "Confirmed" || p.isVoided || p.applicationNo && erp.deletedApplicationNos.has(p.applicationNo) || !targetIds.has(p.customerId)) {
+        continue;
+      }
       paidByCustomer.set(p.customerId, (paidByCustomer.get(p.customerId) ?? 0) + p.amount);
     }
     const data = targetSlice.map((c) => {
@@ -64604,19 +64549,29 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, "Customer not found.", 404);
     const matchedApps = erp.applications.filter(
-      (a) => a.customerId === customer.customerId && canAccessApplication(actor, a)
+      (a) => a.customerId === customer.customerId && !a.deletedAt && !erp.deletedApplicationNos.has(a.applicationNo) && canAccessApplication(actor, a)
     );
     const custApps = enrichApplicationsBatch(matchedApps, true);
     const custAppNos = new Set(custApps.map((a) => a.applicationNo));
-    const custDocs = erp.documents.filter((d) => d.customerId === customer.customerId && !d.deletedAt).map((d) => erp.sanitizePublicDocument(d));
-    const custPayments = erp.payments.filter((p) => p.customerId === customer.customerId);
-    const custRefunds = erp.refunds.filter((r) => r.customerId === customer.customerId);
-    const custCorrections = erp.paymentCorrections.filter(
-      (c) => c.customerId === customer.customerId || custAppNos.has(c.applicationNo)
+    const custDocs = erp.documents.filter(
+      (d) => d.customerId === customer.customerId && !d.deletedAt && (!d.applicationNo || !erp.deletedApplicationNos.has(d.applicationNo))
+    ).map((d) => erp.sanitizePublicDocument(d));
+    const custPayments = erp.payments.filter(
+      (p) => p.customerId === customer.customerId && (!p.applicationNo || !erp.deletedApplicationNos.has(p.applicationNo))
     );
-    const custDeliveries = erp.deliveries.filter((d) => d.customerId === customer.customerId);
+    const custRefunds = erp.refunds.filter(
+      (r) => r.customerId === customer.customerId && (!r.applicationNo || !erp.deletedApplicationNos.has(r.applicationNo))
+    );
+    const custCorrections = erp.paymentCorrections.filter(
+      (c) => (c.customerId === customer.customerId || custAppNos.has(c.applicationNo)) && (!c.applicationNo || !erp.deletedApplicationNos.has(c.applicationNo))
+    );
+    const custDeliveries = erp.deliveries.filter(
+      (d) => d.customerId === customer.customerId && (!d.applicationNo || !erp.deletedApplicationNos.has(d.applicationNo))
+    );
     const custFollowUps = erp.followUps.filter((f) => custAppNos.has(f.applicationNo));
-    const custNotifs = erp.notifications.filter((n) => n.customerId === customer.customerId);
+    const custNotifs = erp.notifications.filter(
+      (n) => n.customerId === customer.customerId && (!n.applicationNo || !erp.deletedApplicationNos.has(n.applicationNo))
+    );
     const custBalance = computeCustomerBalanceSummary({
       applications: matchedApps.filter((a) => !a.archivedAt),
       payments: custPayments,
@@ -66336,9 +66291,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   }));
   app.get("/api/erp/tombstones", requireAuth, (req, res) => {
     const actor = req.authUser;
-    const canView = securityStore.hasPermission(actor, "services", "VIEW") || securityStore.hasPermission(actor, "customers", "VIEW");
+    const canView = securityStore.hasPermission(actor, "services", "VIEW") || securityStore.hasPermission(actor, "customers", "VIEW") || securityStore.hasPermission(actor, "applications", "VIEW") || securityStore.hasPermission(actor, "invoices", "VIEW") || securityStore.hasPermission(actor, "receipts", "VIEW") || securityStore.hasPermission(actor, "transactions", "VIEW");
     if (!canView) {
-      return fail(res, "Forbidden: Missing customers.VIEW or services.VIEW permission.", 403);
+      return fail(res, "Forbidden: Missing ERP module VIEW permission.", 403);
     }
     return ok(res, erp.getTombstones());
   });
@@ -68304,7 +68259,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       return fail(res, "Forbidden: Missing dashboard.VIEW permission.", 403);
     }
     const visibleApps = erp.applications.filter(
-      (a) => !a.archivedAt && canAccessApplication(actor, a)
+      (a) => !a.archivedAt && !a.deletedAt && !erp.deletedApplicationNos.has(a.applicationNo) && canAccessApplication(actor, a)
     );
     const docsByApp = groupArrayByAppNo(erp.documents, (d) => !d.deletedAt);
     const pendingFollowUps = erp.followUps.filter((f) => {
@@ -68393,8 +68348,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         pendingCancellations: erp.cancellationRequests.filter((c) => c.status === "Pending").length
       },
       recentApplications: enrichApplicationsBatch(visibleApps.slice(0, 8), true),
-      recentPayments: erp.payments.slice(0, 8),
-      recentNotifications: erp.notifications.slice(0, 8),
+      recentPayments: erp.payments.filter((p) => !p.applicationNo || !erp.deletedApplicationNos.has(p.applicationNo)).slice(0, 8),
+      recentNotifications: erp.notifications.filter((n) => !n.applicationNo || !erp.deletedApplicationNos.has(n.applicationNo)).slice(0, 8),
       applicationStatusBreakdown: visibleApps.reduce((acc, a) => {
         acc[a.status] = (acc[a.status] || 0) + 1;
         return acc;
@@ -68409,7 +68364,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       Array.isArray(serviceIds) ? serviceIds.map((id) => String(id)).filter(Boolean) : serviceId ? [String(serviceId)] : []
     );
     const matches = erp.applications.filter(
-      (a) => !a.archivedAt && a.customerId === customerId && (targetIds.has(a.serviceId) || (a.serviceSnapshot.serviceItems || []).some((si) => targetIds.has(si.serviceId))) && !["Completed", "Cancelled", "Rejected"].includes(a.status)
+      (a) => !a.archivedAt && !a.deletedAt && !erp.deletedApplicationNos.has(a.applicationNo) && a.customerId === customerId && (targetIds.has(a.serviceId) || (a.serviceSnapshot.serviceItems || []).some((si) => targetIds.has(si.serviceId))) && !["Completed", "Cancelled", "Rejected"].includes(a.status)
     );
     return ok(res, {
       hasDuplicate: matches.length > 0,
@@ -68437,6 +68392,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const page = Math.max(1, Number.isFinite(rawPage) ? Math.trunc(rawPage) : 1);
     const docsByApp = scope === "pending_docs" ? groupArrayByAppNo(erp.documents, (d) => !d.deletedAt) : void 0;
     const list = erp.applications.filter((a) => {
+      if (erp.deletedApplicationNos.has(a.applicationNo) || a.deletedAt) {
+        return false;
+      }
       if (!includeArchived && a.archivedAt) return false;
       if (!canAccessApplication(actor, a)) return false;
       if (scope === "mine" && a.assignedStaffId !== actor.userId) return false;
@@ -68692,7 +68650,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     const selectedServiceIds = new Set(resolvedItems.map((i) => i.service.serviceId));
     const dupApps = erp.applications.filter(
-      (a) => !a.archivedAt && a.customerId === customer.customerId && (selectedServiceIds.has(a.serviceId) || (a.serviceSnapshot.serviceItems || []).some((si) => selectedServiceIds.has(si.serviceId))) && !["Completed", "Cancelled", "Rejected"].includes(a.status)
+      (a) => !a.archivedAt && !a.deletedAt && !erp.deletedApplicationNos.has(a.applicationNo) && a.customerId === customer.customerId && (selectedServiceIds.has(a.serviceId) || (a.serviceSnapshot.serviceItems || []).some((si) => selectedServiceIds.has(si.serviceId))) && !["Completed", "Cancelled", "Rejected"].includes(a.status)
     );
     if (dupApps.length > 0 && !b.duplicateOverrideReason) {
       return fail(
@@ -70344,48 +70302,389 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     application.deletionProposalStatus = "None";
     return ok(res, { archived: true }, `Application ${application.applicationNo} archived.`);
   });
-  app.delete("/api/erp/applications/:appNo", requireAuth, (req, res) => {
+  app.delete("/api/erp/applications/:appNo", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "applications", "DELETE");
     if (!actor) return;
-    const appNo = decodeURIComponent(req.params.appNo);
-    const idx = erp.applications.findIndex((a) => a.applicationNo === appNo);
-    if (idx === -1) return fail(res, "Application not found.", 404);
-    const hasConfirmedPayments = erp.payments.some(
-      (p) => p.applicationNo === appNo && p.verificationStatus === "Confirmed"
-    );
-    if (hasConfirmedPayments) {
-      return fail(
-        res,
-        `Cannot permanently delete ${appNo} because it has confirmed payment receipts. Archive it instead to preserve accounting audit trail.`,
-        409
+    const appNo = decodeURIComponent(req.params.appNo || "").trim();
+    if (!appNo) return fail(res, "Invalid application number.", 400);
+    const outcome = await withOperationLock(`erp:applications:${appNo}`, async () => {
+      const idx = erp.applications.findIndex((a) => a.applicationNo === appNo);
+      if (idx === -1) {
+        return { kind: "not_found" };
+      }
+      const targetApp = erp.applications[idx];
+      if (!canAccessApplication(actor, targetApp)) {
+        return { kind: "forbidden" };
+      }
+      const linkedPayments = erp.payments.filter((p) => p.applicationNo === appNo);
+      const approvedCorrections = erp.paymentCorrections.filter((c) => c.status === "Approved");
+      const confirmedPositivePayments = linkedPayments.filter(
+        (p) => p.verificationStatus === "Confirmed" && !isPaymentVoided(p, approvedCorrections) && round23(Number(p.amount || 0)) > 0
       );
-    }
-    const removed = erp.applications.splice(idx, 1)[0];
-    erp.deletedApplicationNos.add(removed.applicationNo);
-    erp.documents = erp.documents.filter((d) => d.applicationNo !== removed.applicationNo);
-    erp.notes = erp.notes.filter((n) => n.applicationNo !== removed.applicationNo);
-    erp.followUps = erp.followUps.filter((f) => f.applicationNo !== removed.applicationNo);
-    erp.deliveries = erp.deliveries.filter((d) => d.applicationNo !== removed.applicationNo);
-    erp.reassignmentRequests = erp.reassignmentRequests.filter(
-      (r) => r.applicationNo !== removed.applicationNo
-    );
-    erp.cancellationRequests = erp.cancellationRequests.filter(
-      (c) => c.applicationNo !== removed.applicationNo
-    );
-    erp.payments = erp.payments.filter((p) => p.applicationNo !== removed.applicationNo);
-    erp.addActivity({
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: "DELETE_APPLICATION_PERMANENT",
-      applicationNo: removed.applicationNo,
-      ipAddress: getClientIp(req)
+      if (confirmedPositivePayments.length > 0) {
+        return {
+          kind: "conflict",
+          message: `Cannot permanently delete ${appNo} because it has ${confirmedPositivePayments.length} confirmed non-zero payment receipt(s) (${confirmedPositivePayments.map((p) => p.receiptNo || p.transactionId).join(", ")}). Archive it or void the payment first to preserve the accounting audit trail.`
+        };
+      }
+      const linkedRefunds = erp.refunds.filter((r) => r.applicationNo === appNo);
+      const processedPositiveRefunds = linkedRefunds.filter(
+        (r) => r.status === "Processed" && round23(Number(r.refundAmount || 0)) > 0
+      );
+      if (processedPositiveRefunds.length > 0) {
+        return {
+          kind: "conflict",
+          message: `Cannot permanently delete ${appNo} because it has processed non-zero refund(s) (${processedPositiveRefunds.map((r) => r.refundId).join(", ")}). Archive it instead to preserve accounting history.`
+        };
+      }
+      const linkedPvcOrders = cscStore ? cscStore.pvcOrders.filter(
+        (o) => o.parentApplicationNo === appNo || o.parentApplicationId && String(o.parentApplicationId) === String(targetApp.id)
+      ) : [];
+      const blockedPvc = linkedPvcOrders.find(
+        (o) => (o.payments || []).some((pp) => !pp.isMirrored && round23(Number(pp.amount || 0)) > 0)
+      );
+      if (blockedPvc) {
+        return {
+          kind: "conflict",
+          message: `Cannot permanently delete ${appNo} because linked PVC order ${blockedPvc.orderId} has independent confirmed payments.`
+        };
+      }
+      const linkedIncome = erp.incomeVouchers.filter((v) => v.applicationNo === appNo);
+      const approvedPositiveIncome = linkedIncome.filter(
+        (v) => v.status === "Approved" && round23(Number(v.amount || 0)) > 0
+      );
+      if (approvedPositiveIncome.length > 0) {
+        return {
+          kind: "conflict",
+          message: `Cannot permanently delete ${appNo} because it has approved positive income voucher(s) (${approvedPositiveIncome.map((v) => v.incomeNo).join(", ")}).`
+        };
+      }
+      const deleteReason = sanitizeText(String(req.body?.reason ?? "")).trim().slice(0, 300) || `Permanent delete executed by ${actor.userId}`;
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const phase08Store = app.locals?.phase08Store ?? req.app?.locals?.phase08Store;
+      const prevApps = [...erp.applications];
+      const prevDeletedAppNos = new Set(erp.deletedApplicationNos);
+      const prevDocs = [...erp.documents];
+      const prevNotes = [...erp.notes];
+      const prevFollowUps = [...erp.followUps];
+      const prevDeliveries = [...erp.deliveries];
+      const prevReassigns = [...erp.reassignmentRequests];
+      const prevCancels = [...erp.cancellationRequests];
+      const prevPayments = [...erp.payments];
+      const prevRefunds = [...erp.refunds];
+      const prevCorrections = [...erp.paymentCorrections];
+      const prevIncome = [...erp.incomeVouchers];
+      const prevFeedbacks = [...erp.feedbacks];
+      const prevNotifications = [...erp.notifications];
+      const prevPromises = [...erp.customerPromises];
+      const prevRecoveryFollowUps = [...erp.recoveryFollowUps];
+      const prevReminders = [...erp.reminderEvents];
+      const prevPaymentAuditLogs = [...erp.paymentAuditLogs];
+      const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
+      const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
+      const prevReferralEarnings = fastCloneSnapshotValue(erp.referralEarnings);
+      const prevCscSnap = cscStore ? fastCloneSnapshotValue(cscStore.exportSnapshot()) : null;
+      const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
+      const prevP8Snap = phase08Store ? fastCloneSnapshotValue(phase08Store.exportSnapshot()) : null;
+      try {
+        await reverseRewardsForInvoice(erp, {
+          invoiceRef: appNo,
+          reason: deleteReason,
+          actorUserId: actor.userId
+        });
+        const removed = erp.applications.splice(idx, 1)[0];
+        erp.deletedApplicationNos.add(removed.applicationNo);
+        const removedDocs = erp.documents.filter((d) => d.applicationNo === removed.applicationNo);
+        const removedNotes = erp.notes.filter((n) => n.applicationNo === removed.applicationNo);
+        const removedFollowUps = erp.followUps.filter((f) => f.applicationNo === removed.applicationNo);
+        const removedDeliveries = erp.deliveries.filter((d) => d.applicationNo === removed.applicationNo);
+        const removedReassigns = erp.reassignmentRequests.filter(
+          (r) => r.applicationNo === removed.applicationNo
+        );
+        const removedCancels = erp.cancellationRequests.filter(
+          (c) => c.applicationNo === removed.applicationNo
+        );
+        const removedCorrections = erp.paymentCorrections.filter(
+          (c) => c.applicationNo === removed.applicationNo
+        );
+        const removedFeedbacks = erp.feedbacks.filter((f) => f.applicationNo === removed.applicationNo);
+        const removedNotifications = erp.notifications.filter(
+          (n) => n.applicationNo === removed.applicationNo
+        );
+        erp.documents = erp.documents.filter((d) => d.applicationNo !== removed.applicationNo);
+        erp.notes = erp.notes.filter((n) => n.applicationNo !== removed.applicationNo);
+        erp.followUps = erp.followUps.filter((f) => f.applicationNo !== removed.applicationNo);
+        erp.deliveries = erp.deliveries.filter((d) => d.applicationNo !== removed.applicationNo);
+        erp.reassignmentRequests = erp.reassignmentRequests.filter(
+          (r) => r.applicationNo !== removed.applicationNo
+        );
+        erp.cancellationRequests = erp.cancellationRequests.filter(
+          (c) => c.applicationNo !== removed.applicationNo
+        );
+        erp.payments = erp.payments.filter((p) => p.applicationNo !== removed.applicationNo);
+        erp.refunds = erp.refunds.filter((r) => r.applicationNo !== removed.applicationNo);
+        erp.paymentCorrections = erp.paymentCorrections.filter(
+          (c) => c.applicationNo !== removed.applicationNo
+        );
+        erp.incomeVouchers = erp.incomeVouchers.filter((v) => v.applicationNo !== removed.applicationNo);
+        erp.feedbacks = erp.feedbacks.filter((f) => f.applicationNo !== removed.applicationNo);
+        erp.notifications = erp.notifications.filter((n) => n.applicationNo !== removed.applicationNo);
+        erp.customerPromises = erp.customerPromises.filter(
+          (pr) => pr.applicationNo !== removed.applicationNo
+        );
+        erp.recoveryFollowUps = erp.recoveryFollowUps.filter(
+          (rf) => rf.applicationNo !== removed.applicationNo
+        );
+        erp.reminderEvents = erp.reminderEvents.filter((re) => re.applicationNo !== removed.applicationNo);
+        const removedTxnIdSet = new Set(linkedPayments.map((p) => p.transactionId).filter(Boolean));
+        const removedReceiptNoSet = new Set(linkedPayments.map((p) => p.receiptNo).filter(Boolean));
+        const removedInvoiceNoSet = /* @__PURE__ */ new Set([`INV-${removed.applicationNo}`]);
+        const removedUpiRefSet = /* @__PURE__ */ new Set();
+        const removedExtRefSet = /* @__PURE__ */ new Set();
+        for (const p of linkedPayments) {
+          if (p.invoiceNo) removedInvoiceNoSet.add(p.invoiceNo);
+          if (p.upiReference) removedUpiRefSet.add(p.upiReference);
+          const extRef = p.externalRef;
+          if (extRef) removedExtRefSet.add(extRef);
+        }
+        erp.paymentAuditLogs = erp.paymentAuditLogs.filter(
+          (log) => log.applicationNo !== removed.applicationNo
+        );
+        const removedScratchCards = erp.scratchCards.filter(
+          (c) => (c.applicationNo === removed.applicationNo || c.invoiceNo && removedInvoiceNoSet.has(c.invoiceNo)) && round23(Number(c.redeemedAmount || 0)) <= 0
+        );
+        const removedCardIds = new Set(removedScratchCards.map((c) => c.cardId));
+        if (removedCardIds.size > 0) {
+          erp.scratchCards = erp.scratchCards.filter((c) => !removedCardIds.has(c.cardId));
+        }
+        const removedRefEarnings = erp.referralEarnings.filter(
+          (e) => e.applicationNo === removed.applicationNo || e.invoiceNo && removedInvoiceNoSet.has(e.invoiceNo)
+        );
+        const removedRefEarningIds = new Set(removedRefEarnings.map((e) => e.earningId));
+        if (removedRefEarningIds.size > 0) {
+          erp.referralEarnings = erp.referralEarnings.filter(
+            (e) => !removedRefEarningIds.has(e.earningId)
+          );
+        }
+        const removedLedgerEntries = erp.rewardLedger.filter(
+          (l) => l.applicationNo === removed.applicationNo || l.sourceRef === removed.applicationNo || l.invoiceNo && removedInvoiceNoSet.has(l.invoiceNo)
+        );
+        const removedLedgerIds = new Set(removedLedgerEntries.map((l) => l.ledgerId));
+        if (removedLedgerIds.size > 0) {
+          erp.rewardLedger = erp.rewardLedger.filter((l) => !removedLedgerIds.has(l.ledgerId));
+        }
+        const pvcOrderIdSet = new Set(linkedPvcOrders.map((o) => o.orderId));
+        if (cscStore && pvcOrderIdSet.size > 0) {
+          for (const o of linkedPvcOrders) {
+            if (o.invoiceNo) removedInvoiceNoSet.add(o.invoiceNo);
+          }
+          cscStore.pvcOrders = cscStore.pvcOrders.filter((o) => !pvcOrderIdSet.has(o.orderId));
+        }
+        const removedVoucherNos = [];
+        if (financeStore) {
+          const removedCorrectionIdSet = new Set(removedCorrections.map((c) => c.correctionId));
+          financeStore.vouchers = financeStore.vouchers.filter((v) => {
+            const refId = String(v.referenceId || "");
+            const matchesDeletedRef = Boolean(refId) && (v.referenceType === "ERP_PAYMENT" && removedTxnIdSet.has(refId) || v.referenceType === "PAYMENT_CORRECTION" && removedCorrectionIdSet.has(refId) || refId === removed.applicationNo);
+            const totalAmt = round23(
+              Math.max(
+                ...v.lines.map((l) => Math.max(Number(l.debitAmount || 0), Number(l.creditAmount || 0))),
+                0
+              )
+            );
+            const isZeroOrDraft = totalAmt <= 0 || v.status === "Draft" || v.status === "Cancelled";
+            if (matchesDeletedRef && isZeroOrDraft) {
+              removedVoucherNos.push(v.voucherNo);
+              return false;
+            }
+            return true;
+          });
+          financeStore.recomputeCounterBalances();
+        }
+        erp.syncSequencesFromCollections();
+        if (phase08Store) {
+          const recoveryRecord = phase08Store.deletedRecords.find(
+            (r) => r.entityType === "APPLICATION" && r.entityId === removed.applicationNo && r.recoveryStatus !== "PERMANENTLY_DELETED"
+          );
+          if (recoveryRecord) {
+            recoveryRecord.recoveryStatus = "PERMANENTLY_DELETED";
+            recoveryRecord.permanentDeleteApprovedBy = actor.userId;
+            recoveryRecord.permanentDeleteApprovedAt = now;
+            phase08Store.dataRecoveryLogs.unshift({
+              id: phase08Store.dataRecoveryLogs.length + 1,
+              deletionCode: recoveryRecord.deletionCode,
+              action: "PERMANENT_DELETE_APPROVED",
+              actorUserId: actor.userId,
+              reason: deleteReason,
+              createdAt: now
+            });
+          }
+        }
+        await runCoordinatorProtectedDirectWrite({
+          collection: "applications",
+          docId: removed.applicationNo,
+          label: "applications/permanent-delete",
+          rawBody: req.body,
+          writeFn: () => deleteErpApplicationCascadeFromFirebaseAdmin({
+            applicationNo: removed.applicationNo,
+            transactionIds: Array.from(removedTxnIdSet),
+            receiptNos: Array.from(removedReceiptNoSet),
+            invoiceNos: Array.from(removedInvoiceNoSet),
+            upiRefs: Array.from(removedUpiRefSet),
+            extRefs: Array.from(removedExtRefSet),
+            documentIds: removedDocs.map((d) => String(d.fileUuid || d.id)),
+            deliveryDocIds: removedDeliveries.map(
+              (d) => String(d.applicationNo ? `DEL-${d.applicationNo}-${d.id}` : d.id)
+            ),
+            refundIds: linkedRefunds.map((r) => r.refundId),
+            correctionIds: removedCorrections.map((c) => c.correctionId),
+            incomeNos: linkedIncome.map((v) => v.incomeNo),
+            feedbackDocIds: removedFeedbacks.map((f) => `FB-${String(f.id)}`),
+            notificationDocIds: removedNotifications.map((n) => `NOTIF-${String(n.id)}`),
+            pvcOrderIds: Array.from(pvcOrderIdSet),
+            scratchCardIds: Array.from(removedCardIds),
+            referralEarningIds: Array.from(removedRefEarningIds),
+            rewardLedgerIds: Array.from(removedLedgerIds),
+            voucherNos: removedVoucherNos
+          })
+        });
+        const cleanedCounts = {
+          payments: linkedPayments.length,
+          receipts: removedReceiptNoSet.size,
+          invoices: removedInvoiceNoSet.size,
+          documents: removedDocs.length,
+          notes: removedNotes.length,
+          followUps: removedFollowUps.length,
+          deliveries: removedDeliveries.length,
+          reassignments: removedReassigns.length,
+          cancellations: removedCancels.length,
+          refunds: linkedRefunds.length,
+          corrections: removedCorrections.length,
+          incomeVouchers: linkedIncome.length,
+          feedbacks: removedFeedbacks.length,
+          notifications: removedNotifications.length,
+          pvcOrders: pvcOrderIdSet.size,
+          rewardEntries: removedCardIds.size + removedRefEarningIds.size + removedLedgerIds.size,
+          vouchers: removedVoucherNos.length
+        };
+        const remainingApps = erp.applications.filter(
+          (a) => a.customerId === removed.customerId && !a.archivedAt && !a.deletedAt && !erp.deletedApplicationNos.has(a.applicationNo)
+        );
+        const remainingPayments = erp.payments.filter((p) => p.customerId === removed.customerId);
+        const remainingRefunds = erp.refunds.filter((r) => r.customerId === removed.customerId);
+        const remainingCorrections = erp.paymentCorrections.filter(
+          (c) => c.customerId === removed.customerId
+        );
+        const customerSummary = computeCustomerBalanceSummary({
+          applications: remainingApps,
+          payments: remainingPayments,
+          refunds: remainingRefunds,
+          corrections: remainingCorrections
+        });
+        erp.addActivity({
+          actorUserId: actor.userId,
+          actorRole: actor.role,
+          action: "DELETE_APPLICATION_PERMANENT",
+          applicationNo: removed.applicationNo,
+          previousValue: `${removed.status} \xB7 ${removed.customerId} \xB7 \u20B9${round23(removed.subtotalAmount ?? removed.serviceSnapshot?.customerChargeSnapshot ?? 0)}`,
+          newValue: `Cleaned ${cleanedCounts.payments} payment(s), ${cleanedCounts.receipts} MCR, ${cleanedCounts.invoices} MCI, ${cleanedCounts.pvcOrders} PVC, ${cleanedCounts.documents} doc(s)`,
+          reason: deleteReason,
+          ipAddress: getClientIp(req)
+        });
+        securityStore.addAuditLog({
+          actorUserId: actor.userId,
+          action: "DELETE_APPLICATION_PERMANENT",
+          targetType: "application",
+          targetId: removed.applicationNo,
+          details: `Permanently deleted ${removed.applicationNo} (${removed.status}) for customer ${removed.customerId}. Cascade cleaned: ${JSON.stringify(cleanedCounts)}. Reason: ${deleteReason}`,
+          ipAddress: getClientIp(req)
+        });
+        securityStore.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: "APPLICATION_DELETED",
+          result: "SUCCESS",
+          ipAddress: getClientIp(req),
+          deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+          summary: `Permanently deleted application ${removed.applicationNo} (${removed.status}) and ${cleanedCounts.receipts} receipt(s)/${cleanedCounts.invoices} invoice ref(s).`
+        });
+        if (phase08Store) {
+          phase08Store.recordBeforeAfterAudit({
+            userId: actor.userId,
+            userRole: actor.role,
+            actionType: "PERMANENT_DELETE_APPLICATION",
+            module: "applications",
+            recordId: removed.applicationNo,
+            beforeValues: {
+              applicationNo: removed.applicationNo,
+              status: removed.status,
+              customerId: removed.customerId,
+              paymentCount: linkedPayments.length,
+              pvcOrderCount: linkedPvcOrders.length
+            },
+            afterValues: {
+              deleted: true,
+              cleaned: cleanedCounts,
+              reason: deleteReason
+            },
+            ipAddress: getClientIp(req),
+            deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+            actionResult: "SUCCESS"
+          });
+        }
+        return {
+          kind: "ok",
+          data: {
+            deleted: true,
+            applicationNo: removed.applicationNo,
+            previousStatus: removed.status,
+            customerId: removed.customerId,
+            cleaned: cleanedCounts,
+            customerSummary
+          }
+        };
+      } catch (err) {
+        if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+          erp.applications = prevApps;
+          erp.deletedApplicationNos = prevDeletedAppNos;
+          erp.documents = prevDocs;
+          erp.notes = prevNotes;
+          erp.followUps = prevFollowUps;
+          erp.deliveries = prevDeliveries;
+          erp.reassignmentRequests = prevReassigns;
+          erp.cancellationRequests = prevCancels;
+          erp.payments = prevPayments;
+          erp.refunds = prevRefunds;
+          erp.paymentCorrections = prevCorrections;
+          erp.incomeVouchers = prevIncome;
+          erp.feedbacks = prevFeedbacks;
+          erp.notifications = prevNotifications;
+          erp.customerPromises = prevPromises;
+          erp.recoveryFollowUps = prevRecoveryFollowUps;
+          erp.reminderEvents = prevReminders;
+          erp.paymentAuditLogs = prevPaymentAuditLogs;
+          erp.scratchCards = prevScratchCards;
+          erp.rewardLedger = prevRewardLedger;
+          erp.referralEarnings = prevReferralEarnings;
+          if (cscStore && prevCscSnap) cscStore.hydrateSnapshot(prevCscSnap);
+          if (financeStore && prevFinSnap) financeStore.hydrateSnapshot(prevFinSnap);
+          if (phase08Store && prevP8Snap) phase08Store.hydrateSnapshot(prevP8Snap);
+        }
+        throw err;
+      }
     });
+    if (outcome.kind === "not_found") return fail(res, "Application not found.", 404);
+    if (outcome.kind === "forbidden") {
+      return fail(res, "Forbidden: you are not authorized to delete this application.", 403);
+    }
+    if (outcome.kind === "conflict") {
+      return fail(res, outcome.message, 409);
+    }
     return ok(
       res,
-      { deleted: true, applicationNo: removed.applicationNo },
-      `Application ${removed.applicationNo} deleted permanently.`
+      outcome.data,
+      `Application ${outcome.data.applicationNo} and linked zero/unconfirmed records deleted permanently.`
     );
-  });
+  }));
   app.get("/api/erp/deliveries", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "applications", "VIEW");
     if (!actor) return;
@@ -70399,6 +70698,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     const appByNo = new Map(erp.applications.map((a) => [a.applicationNo, a]));
     const items = erp.deliveries.filter((d) => {
+      if (d.applicationNo && erp.deletedApplicationNos.has(d.applicationNo)) return false;
       const appItem = appByNo.get(d.applicationNo);
       return appItem ? canAccessApplication(actor, appItem) : true;
     });
@@ -70415,7 +70715,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     ) : null;
     const paidByApp = /* @__PURE__ */ new Map();
     for (const p of erp.payments) {
-      if (p.verificationStatus !== "Confirmed") continue;
+      if (p.applicationNo && erp.deletedApplicationNos.has(p.applicationNo)) continue;
+      if (p.verificationStatus !== "Confirmed" || p.isVoided) continue;
       const entry = paidByApp.get(p.applicationNo);
       if (entry) {
         entry.paidAmount += p.amount;
@@ -70426,7 +70727,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     const byInvoiceNo = /* @__PURE__ */ new Map();
     for (const appItem of erp.applications) {
-      if (appItem.archivedAt) continue;
+      if (appItem.archivedAt || appItem.deletedAt || erp.deletedApplicationNos.has(appItem.applicationNo)) {
+        continue;
+      }
       if (ownCustomerIds && !ownCustomerIds.has(appItem.customerId) && appItem.customerId !== actor.userId) {
         continue;
       }
@@ -70472,7 +70775,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       ).map((c) => c.customerId)
     ) : null;
     const items = erp.payments.filter(
-      (p) => ownCustomerIds ? ownCustomerIds.has(p.customerId) || p.customerId === actor.userId : true
+      (p) => (!p.applicationNo || !erp.deletedApplicationNos.has(p.applicationNo)) && (ownCustomerIds ? ownCustomerIds.has(p.customerId) || p.customerId === actor.userId : true)
     ).map((p) => ({
       receiptNo: p.receiptNo || p.transactionId,
       transactionId: p.transactionId,
@@ -70500,9 +70803,15 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       return fail(res, "Forbidden: Missing transactions.VIEW or receipts.VIEW permission.", 403);
     }
     return ok(res, {
-      payments: erp.payments,
-      refunds: erp.refunds,
-      corrections: erp.paymentCorrections,
+      payments: erp.payments.filter(
+        (p) => !p.applicationNo || !erp.deletedApplicationNos.has(p.applicationNo)
+      ),
+      refunds: erp.refunds.filter(
+        (r) => !r.applicationNo || !erp.deletedApplicationNos.has(r.applicationNo)
+      ),
+      corrections: erp.paymentCorrections.filter(
+        (c) => !c.applicationNo || !erp.deletedApplicationNos.has(c.applicationNo)
+      ),
       expenses: erp.expenses
     });
   });

@@ -648,27 +648,20 @@ export const erpApi = {
     securityRequest<{
       deleted: boolean;
       applicationNo: string;
+      previousStatus?: string;
       customerId?: string;
-      status?: string;
-      deletedInvoices?: string[];
-      deletedReceipts?: string[];
-      deletedPayments?: string[];
-      deletedDocuments?: number;
-      deletedPvcOrders?: string[];
-      deletedVouchers?: string[];
+      cleaned?: Record<string, number>;
       customerSummary?: {
-        activeApplications: number;
-        applicationsWithDue: number;
         totalBilled: number;
         totalPaid: number;
-        totalVoided: number;
-        totalRefunded: number;
         netCollected: number;
         balanceDue: number;
+        activeApplications: number;
+        applicationsWithDue: number;
       };
     }>(`/api/erp/applications/${encodeURIComponent(appNo)}`, {
       method: 'DELETE',
-      ...(reason ? { body: JSON.stringify({ reason }) } : {}),
+      ...(reason && reason.trim() ? { body: JSON.stringify({ reason: reason.trim() }) } : {}),
     }),
 
   // Finance

@@ -926,17 +926,22 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
     lastCustomerIdRef.current = nextCustomerId;
   }, [selectedServicesList, activeFormFields, selectedCustomer]);
 
-  // Check duplicate when customer & any selected service chosen
+  // Check duplicate when customer & any selected service chosen (and refresh if apps are deleted/updated)
   useEffect(() => {
-    const ids = selectedServicesList.map((item) => item.service.serviceId);
-    if (!selectedCustomerId || ids.length === 0) {
-      setDuplicateWarning([]);
-      return;
-    }
-    erpApi
-      .checkDuplicateApplication(selectedCustomerId, ids)
-      .then((res) => setDuplicateWarning(res.data.matches))
-      .catch(() => setDuplicateWarning([]));
+    const runDupCheck = () => {
+      const ids = selectedServicesList.map((item) => item.service.serviceId);
+      if (!selectedCustomerId || ids.length === 0) {
+        setDuplicateWarning([]);
+        return;
+      }
+      erpApi
+        .checkDuplicateApplication(selectedCustomerId, ids)
+        .then((res) => setDuplicateWarning(res.data.matches))
+        .catch(() => setDuplicateWarning([]));
+    };
+    runDupCheck();
+    window.addEventListener('mun:applications-changed', runDupCheck);
+    return () => window.removeEventListener('mun:applications-changed', runDupCheck);
   }, [selectedCustomerId, selectedServicesList]);
 
   const handleInlineCustomerCreate = async () => {
