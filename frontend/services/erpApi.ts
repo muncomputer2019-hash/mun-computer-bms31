@@ -644,11 +644,32 @@ export const erpApi = {
       body: JSON.stringify({ reason }),
     }),
 
-  deleteApplication: (appNo: string) =>
-    securityRequest<{ deleted: boolean; applicationNo: string }>(
-      `/api/erp/applications/${encodeURIComponent(appNo)}`,
-      { method: 'DELETE' }
-    ),
+  deleteApplication: (appNo: string, reason?: string) =>
+    securityRequest<{
+      deleted: boolean;
+      applicationNo: string;
+      customerId?: string;
+      status?: string;
+      deletedInvoices?: string[];
+      deletedReceipts?: string[];
+      deletedPayments?: string[];
+      deletedDocuments?: number;
+      deletedPvcOrders?: string[];
+      deletedVouchers?: string[];
+      customerSummary?: {
+        activeApplications: number;
+        applicationsWithDue: number;
+        totalBilled: number;
+        totalPaid: number;
+        totalVoided: number;
+        totalRefunded: number;
+        netCollected: number;
+        balanceDue: number;
+      };
+    }>(`/api/erp/applications/${encodeURIComponent(appNo)}`, {
+      method: 'DELETE',
+      ...(reason ? { body: JSON.stringify({ reason }) } : {}),
+    }),
 
   // Finance
   getFinanceLedger: () =>

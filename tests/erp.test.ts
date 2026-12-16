@@ -48,6 +48,7 @@ import {
   untombstoneCustomerIds,
   upsertCachedCustomers,
 } from '../frontend/services/customerLocalCache';
+import { buildUnifiedBillAndReceiptRows } from '../shared/billsDedupe';
 
 const BASE_CATEGORY_COUNT = CATALOG_CATEGORIES_21.length;
 const BASE_SUBCATEGORY_COUNT = CATALOG_SUBCATEGORIES.length;
@@ -2923,6 +2924,367 @@ test('PAN Card Reprint & PAN Card Find: Business & Tax catalog placement, collis
     );
     assert.equal(restoreRes.status, 200);
     assert.equal(restoreRes.body.data.servicesCount, BASE_CATALOG_COUNT + 2);
+  } finally {
+    server.close();
+  }
+});
+
+test('Permanent Delete Cascade: removes Draft & Submitted MCA, linked unpaid/₹0 MCI & unconfirmed/voided MCR, clears duplicate lock, recalculates totals, and blocks confirmed non-zero payments', async () => {
+  const securityStore = new SecurityStore();
+  const phase03Store = new Phase03Store();
+  const erpStore = new ErpStore(securityStore, phase03Store);
+  const financeStore = new FinanceStore(securityStore, phase03Store, erpStore);
+  seedTestFixtures({ phase03Store, erpStore });
+  const app = createApp(securityStore, {
+    enableRateLimit: false,
+    phase03Store,
+    erpStore,
+    financeStore,
+  });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, resolve));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    const adminCookies = await loginAs(baseUrl, securityStore, 'MC2627110001', '8101352105');
+
+    // Manager role should be blocked (403) without applications.DELETE
+    const mgrCreds = await createTestUser(baseUrl, securityStore, adminCookies, {
+      fullName: 'Manager Test',
+      role: 'MANAGER',
+      mobile: '9831000111',
+      email: 'mgr-perm-del@muncomputer.test',
+    });
+    const mgrCookies = await loginAs(baseUrl, securityStore, mgrCreds.userId, mgrCreds.password);
+
+    // Register customers (RENTU MONDAL & SENTU SK)
+    const c1Res = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/erp/customers',
+      {
+        fullName: 'RENTU MONDAL',
+        mobile: '9832000101',
+        village: 'Mamudpur',
+        consentGranted: true,
+      },
+      adminCookies
+    );
+    assert.equal(c1Res.status, 201);
+    const rentuId = c1Res.body.data.customerId;
+
+    const c2Res = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/erp/customers',
+      {
+        fullName: 'SENTU SK',
+        mobile: '9832000102',
+        village: 'Domkal',
+        consentGranted: true,
+      },
+      adminCookies
+    );
+    assert.equal(c2Res.status, 201);
+    const sentuId = c2Res.body.data.customerId;
+
+    const svcRes = await requestApi(baseUrl, 'GET', '/api/erp/services', undefined, adminCookies);
+    const activeSvc = svcRes.body.data.find(
+      (s: any) => s.status === 'Active' && s.availability === 'Available'
+    );
+    assert.ok(activeSvc);
+
+    // 1. Create Submitted MCA for RENTU MONDAL with an unconfirmed UPI receipt + rejected ₹0 artifact + linked note + draft GL voucher
+    const app1Res = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/erp/applications',
+      {
+        customerId: rentuId,
+        serviceId: activeSvc.serviceId,
+        submitMode: 'Submitted',
+        formData: { applicant_name: 'RENTU MONDAL' },
+        initialPayment: {
+          amount: 50,
+          paymentMethod: 'UPI',
+          upiReference: 'UPI-UNCONFIRMED-RENTU-001',
+        },
+      },
+      adminCookies
+    );
+    assert.equal(app1Res.status, 201);
+    const app1No = app1Res.body.data.applicationNo;
+
+    // Also add an extra ₹0.00 voided/confirmed-0 receipt & orphan note/followUp/notification/recovery record on app1No
+    erpStore.payments.unshift({
+      id: erpStore.nextNumericId('payment'),
+      transactionId: 'TXN-ZERO-VOID-01',
+      receiptNo: 'MCR-ZERO-VOID-01',
+      invoiceNo: `INV-${app1No}`,
+      applicationNo: app1No,
+      customerId: rentuId,
+      customerName: 'RENTU MONDAL',
+      serviceId: activeSvc.serviceId,
+      serviceName: activeSvc.name,
+      counterCode: 'COUNTER-2',
+      collectedBy: 'MC2627110001',
+      paymentType: 'Full',
+      paymentMethod: 'Cash',
+      amount: 0,
+      verificationStatus: 'Confirmed',
+      isVoided: true,
+      verifiedBy: 'MC2627110001',
+      verifiedAt: new Date().toISOString(),
+      recordedAt: new Date().toISOString(),
+      notes: 'Zero artifact',
+    });
+    erpStore.notes.unshift({
+      id: erpStore.nextNumericId('note'),
+      applicationNo: app1No,
+      noteType: 'Internal',
+      content: 'Cleanup note',
+      createdBy: 'MC2627110001',
+      createdAt: new Date().toISOString(),
+    });
+    erpStore.customerPromises.unshift({
+      promiseId: 'PRM-RENTU-1',
+      applicationNo: app1No,
+      customerId: rentuId,
+      customerName: 'RENTU MONDAL',
+      promisedAmount: 50,
+      promiseDate: '2026-12-20',
+      channel: 'In Person',
+      status: 'Pending',
+      createdBy: 'MC2627110001',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    financeStore.vouchers.unshift({
+      voucherNo: 'JV-DRAFT-RENTU-1',
+      entityCode: 'ENT-MAIN',
+      branchCode: 'BR-01',
+      costCenter: 'CC-GENERAL',
+      fyCode: '2026-27',
+      periodCode: '2026-12',
+      voucherDate: '2026-12-16',
+      voucherType: 'Journal',
+      referenceType: 'ERP_APPLICATION',
+      referenceId: app1No,
+      narration: 'Draft test voucher',
+      currencyCode: 'INR',
+      exchangeRate: 1,
+      totalDebit: 0,
+      totalCredit: 0,
+      status: 'Draft',
+      createdBy: 'MC2627110001',
+      createdAt: new Date().toISOString(),
+      lines: [],
+    });
+
+    // 2. Create Draft MCA for SENTU SK (no payments collected, ₹0.00 collected bill)
+    const app2Res = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/erp/applications',
+      {
+        customerId: sentuId,
+        serviceId: activeSvc.serviceId,
+        submitMode: 'Draft',
+        formData: { applicant_name: 'SENTU SK' },
+      },
+      adminCookies
+    );
+    assert.equal(app2Res.status, 201);
+    const app2No = app2Res.body.data.applicationNo;
+
+    // Duplicate check detects both active applications prior to delete
+    const dupPre1 = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/erp/applications/check-duplicate',
+      { customerId: rentuId, serviceId: activeSvc.serviceId },
+      adminCookies
+    );
+    assert.equal(dupPre1.body.data.hasDuplicate, true);
+
+    const dupPre2 = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/erp/applications/check-duplicate',
+      { customerId: sentuId, serviceId: activeSvc.serviceId },
+      adminCookies
+    );
+    assert.equal(dupPre2.body.data.hasDuplicate, true);
+
+    // Manager without applications.DELETE gets 403
+    const forbidDel = await requestApi(
+      baseUrl,
+      'DELETE',
+      `/api/erp/applications/${app1No}`,
+      { reason: 'Unauthorized attempt' },
+      mgrCookies
+    );
+    assert.equal(forbidDel.status, 403);
+
+    // Admin permanently deletes Submitted RENTU MONDAL app (unconfirmed UPI + ₹0 voided artifact)
+    const del1Res = await requestApi(
+      baseUrl,
+      'DELETE',
+      `/api/erp/applications/${app1No}`,
+      { reason: 'Remove unpaid unconfirmed submitted entry for RENTU MONDAL' },
+      adminCookies
+    );
+    assert.equal(del1Res.status, 200);
+    assert.equal(del1Res.body.data.deleted, true);
+    assert.equal(del1Res.body.data.applicationNo, app1No);
+    assert.ok(del1Res.body.data.deletedInvoices.includes(`INV-${app1No}`));
+    assert.equal(del1Res.body.data.deletedPayments.length, 2);
+    assert.ok(del1Res.body.data.deletedVouchers.includes('JV-DRAFT-RENTU-1'));
+    assert.equal(del1Res.body.data.customerSummary.totalBilled, 0);
+    assert.equal(del1Res.body.data.customerSummary.totalPaid, 0);
+    assert.equal(del1Res.body.data.customerSummary.balanceDue, 0);
+
+    // Admin permanently deletes Draft SENTU SK app
+    const del2Res = await requestApi(
+      baseUrl,
+      'DELETE',
+      `/api/erp/applications/${app2No}`,
+      { reason: 'Remove draft entry for SENTU SK' },
+      adminCookies
+    );
+    assert.equal(del2Res.status, 200);
+    assert.equal(del2Res.body.data.deleted, true);
+    assert.equal(del2Res.body.data.applicationNo, app2No);
+    assert.ok(del2Res.body.data.deletedInvoices.includes(`INV-${app2No}`));
+    assert.equal(del2Res.body.data.customerSummary.totalBilled, 0);
+
+    // Verify neither application, invoice, receipt, note, promise, or draft voucher remains
+    const [appsAfter, invAfter, rcptAfter, payAfter, tombAfter, dashAfter] = await Promise.all([
+      requestApi(baseUrl, 'GET', '/api/erp/applications?includeArchived=true', undefined, adminCookies),
+      requestApi(baseUrl, 'GET', '/api/erp/invoices', undefined, adminCookies),
+      requestApi(baseUrl, 'GET', '/api/erp/receipts', undefined, adminCookies),
+      requestApi(baseUrl, 'GET', '/api/erp/payments', undefined, adminCookies),
+      requestApi(baseUrl, 'GET', '/api/erp/tombstones', undefined, adminCookies),
+      requestApi(baseUrl, 'GET', '/api/erp/dashboard-summary', undefined, adminCookies),
+    ]);
+
+    assert.equal(
+      appsAfter.body.data.some((a: any) => a.applicationNo === app1No || a.applicationNo === app2No),
+      false
+    );
+    assert.equal(
+      invAfter.body.data.some((inv: any) => inv.applicationNo === app1No || inv.applicationNo === app2No),
+      false
+    );
+    assert.equal(
+      rcptAfter.body.data.some((r: any) => r.applicationNo === app1No || r.applicationNo === app2No),
+      false
+    );
+    assert.equal(
+      payAfter.body.data.payments.some((p: any) => p.applicationNo === app1No || p.applicationNo === app2No),
+      false
+    );
+    assert.ok(tombAfter.body.data.deletedApplicationNos.includes(app1No));
+    assert.ok(tombAfter.body.data.deletedApplicationNos.includes(app2No));
+    assert.equal(erpStore.notes.some((n) => n.applicationNo === app1No), false);
+    assert.equal(erpStore.customerPromises.some((p) => p.applicationNo === app1No), false);
+    assert.equal(financeStore.vouchers.some((v) => v.voucherNo === 'JV-DRAFT-RENTU-1'), false);
+
+    // Unified Bills & Receipts helper produces zero orphan ₹0.00 rows
+    const unifiedRows = buildUnifiedBillAndReceiptRows({
+      applications: appsAfter.body.data,
+      payments: payAfter.body.data.payments,
+      filterKind: 'all',
+      query: '',
+    });
+    assert.equal(
+      unifiedRows.some((r) => r.applicationNo === app1No || r.applicationNo === app2No),
+      false
+    );
+
+    // Recalculated Customer 360° profiles & list show zero apps / bills / dues
+    const cust1Profile = await requestApi(
+      baseUrl,
+      'GET',
+      `/api/erp/customers/${rentuId}`,
+      undefined,
+      adminCookies
+    );
+    assert.equal(cust1Profile.body.data.applications.length, 0);
+    assert.equal(cust1Profile.body.data.payments.length, 0);
+    assert.equal(cust1Profile.body.data.summary.totalBilled, 0);
+    assert.equal(cust1Profile.body.data.summary.balanceDue, 0);
+    assert.equal(dashAfter.body.data.kpis.totalCollection, 0);
+
+    // Duplicate warning is completely cleared and fresh creation succeeds without duplicateOverrideReason
+    const dupPost1 = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/erp/applications/check-duplicate',
+      { customerId: rentuId, serviceId: activeSvc.serviceId },
+      adminCookies
+    );
+    assert.equal(dupPost1.body.data.hasDuplicate, false);
+
+    const recreateRes = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/erp/applications',
+      {
+        customerId: sentuId,
+        serviceId: activeSvc.serviceId,
+        submitMode: 'Submitted',
+        formData: { applicant_name: 'SENTU SK RECREATED' },
+      },
+      adminCookies
+    );
+    assert.equal(recreateRes.status, 201);
+    const paidAppNo = recreateRes.body.data.applicationNo;
+
+    // Audit & Security logs captured permanent deletions
+    assert.ok(
+      erpStore.activities.some(
+        (act) => act.action === 'DELETE_APPLICATION_PERMANENT' && act.applicationNo === app1No
+      )
+    );
+    assert.ok(
+      securityStore.securityLogs.some(
+        (log) => log.eventType === 'APPLICATION_DELETED' && log.summary.includes(app1No)
+      )
+    );
+
+    // 3. Confirmed positive payment receipt blocks Permanent Delete with 409 and preserves audit trail
+    const payPosRes = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/erp/payments',
+      {
+        applicationNo: paidAppNo,
+        amount: Math.max(10, Number(activeSvc.customerCharge || 10)),
+        paymentMethod: 'Cash',
+        paymentType: 'Full',
+      },
+      adminCookies
+    );
+    assert.equal(payPosRes.status, 201);
+
+    const blockedPaidDel = await requestApi(
+      baseUrl,
+      'DELETE',
+      `/api/erp/applications/${paidAppNo}`,
+      { reason: 'Should fail due to confirmed cash payment' },
+      adminCookies
+    );
+    assert.equal(blockedPaidDel.status, 409);
+
+    const stillPresentApp = await requestApi(
+      baseUrl,
+      'GET',
+      `/api/erp/applications/${paidAppNo}`,
+      undefined,
+      adminCookies
+    );
+    assert.equal(stillPresentApp.status, 200);
   } finally {
     server.close();
   }

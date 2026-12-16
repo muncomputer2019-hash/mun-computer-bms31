@@ -4,7 +4,9 @@ import http from 'node:http';
 import { AddressInfo } from 'node:net';
 import { createApp } from '../server/app';
 import { SecurityStore } from '../server/securityStore';
-import { Phase03Store } from '../server/phase03Store';
+import { Phase03Store, Phase03ValidationError } from '../server/phase03Store';
+import { ErpStore } from '../server/erpStore';
+import { FinanceStore } from '../server/finance/financeStore';
 import { createTestUser, performFourLayerLogin } from './testAuthHelper';
 import { seedTestFixtures } from '../server/testFixtures';
 
@@ -402,42 +404,56 @@ test('P3-5. Atomic Financial-Year Sequential Numbers (MCR/MCI/MCA) under Concurr
   });
 });
 
-test('P3-6. Daily Cash Closing: formula, mandatory difference reason, variance approval & audit trail', async () => {
+test('P3-6. Daily Cash Closing: Counter-1 variance requires reason & Admin-only approval; Counter-2 requires opening & zero variance', async () => {
   await withServer(async (baseUrl, store) => {
     const admin = await loginAs(baseUrl, store, 'MC2627110001', '8101352105');
+    const manager = await loginAs(baseUrl, store, 'MC2627110002', 'Manager@2026!');
     const createdStaff = await createTestUser(baseUrl, admin.cookies, { role: 'STAFF' });
     const staff = await loginAs(baseUrl, store, createdStaff.userId, createdStaff.password);
 
-    // Missing reason when variance != 0 -> 422
+    const openKiosk = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/daily-cash',
+      {
+        entryType: 'OPENING',
+        counterCode: 'COUNTER-1',
+        closingDate: '2026-11-16',
+        accountBalance: 2000,
+        cashInHand: 1200,
+      },
+      staff.cookies
+    );
+    assert.equal(openKiosk.status, 201);
+
+    // Counter-1 closing with missing reason when variance != 0 -> 422
     const missingReason = await requestApi(
       baseUrl,
       'POST',
       '/api/daily-cash',
       {
-        counterCode: 'COUNTER-2',
-        closingDate: '16/11/2026',
-        openingCash: 1000,
-        cashReceived: 2500,
-        cashExpenses: 300,
-        actualCashCount: 3150,
+        entryType: 'CLOSING',
+        counterCode: 'COUNTER-1',
+        closingDate: '2026-11-16',
+        accountBalance: 2000,
+        cashInHand: 1150,
         differenceReason: '',
       },
       staff.cookies
     );
     assert.equal(missingReason.status, 422);
 
-    // Valid variance submission by Staff -> Pending Admin Approval
+    // Valid Counter-1 variance submission by Staff -> Pending Admin Approval
     const withReason = await requestApi(
       baseUrl,
       'POST',
       '/api/daily-cash',
       {
-        counterCode: 'COUNTER-2',
-        closingDate: '16/11/2026',
-        openingCash: 1000,
-        cashReceived: 2500,
-        cashExpenses: 300,
-        actualCashCount: 3150,
+        entryType: 'CLOSING',
+        counterCode: 'COUNTER-1',
+        closingDate: '2026-11-16',
+        accountBalance: 2000,
+        cashInHand: 1150,
         differenceReason: 'Coin change shortage in drawer',
       },
       staff.cookies
@@ -446,6 +462,25 @@ test('P3-6. Daily Cash Closing: formula, mandatory difference reason, variance a
     assert.equal(withReason.body.data.expectedCash, 3200);
     assert.equal(withReason.body.data.cashDifference, -50);
     assert.equal(withReason.body.data.approvalStatus, 'Pending Admin Approval');
+
+    // Manager & Staff cannot approve -> 403
+    const mgrApprove = await requestApi(
+      baseUrl,
+      'POST',
+      `/api/daily-cash/${withReason.body.data.closingCode}/approve`,
+      { note: 'Manager attempt' },
+      manager.cookies
+    );
+    assert.equal(mgrApprove.status, 403);
+
+    const staffApprove = await requestApi(
+      baseUrl,
+      'POST',
+      `/api/daily-cash/${withReason.body.data.closingCode}/approve`,
+      { note: 'Staff attempt' },
+      staff.cookies
+    );
+    assert.equal(staffApprove.status, 403);
 
     // Admin approves variance and logs audit note
     const approve = await requestApi(
@@ -581,4 +616,308 @@ test('P3-8. Document Upload Validation (Type/10MB Size) & Maintenance Mode (503 
     const admSession = await loginAs(baseUrl, store, 'MC2627110001', '8101352105');
     assert.equal(admSession.user.role, 'ADMIN');
   });
+});
+
+test('P3-9. Step C Backend Enforcement: Counter-2 zero-variance hard block, server expectedCash, Admin-only approve/edit & concurrent approval idempotency', async () => {
+  const securityStore = new SecurityStore();
+  const p3Store = new Phase03Store();
+  const erpStore = new ErpStore(securityStore, p3Store);
+  const financeStore = new FinanceStore(securityStore, p3Store, erpStore);
+  seedTestFixtures({ phase03Store: p3Store });
+  const app = createApp(securityStore, {
+    enableRateLimit: false,
+    phase03Store: p3Store,
+    erpStore,
+    financeStore,
+  });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const admin = await loginAs(baseUrl, securityStore, 'MC2627110001', '8101352105');
+    const manager = await loginAs(baseUrl, securityStore, 'MC2627110002', 'Manager@2026!');
+    const createdStaff = await createTestUser(baseUrl, admin.cookies, { role: 'STAFF' });
+    const staff = await loginAs(baseUrl, securityStore, createdStaff.userId, createdStaff.password);
+
+    // Grant Manager explicit daily_cash.APPROVE override to verify custom permission shortcut is STILL blocked
+    const mgrUser = securityStore.findUserByIdentifier('MC2627110002');
+    assert.ok(mgrUser);
+    mgrUser.customPermissions = {
+      ...(mgrUser.customPermissions || {}),
+      daily_cash: ['VIEW', 'ADD', 'EDIT', 'APPROVE', 'EXPORT'],
+    };
+
+    const dateA = '2026-11-20';
+    // 1. Happy path: Counter-2 Opening created by Staff (₹1,000.10)
+    const openC2 = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/daily-cash',
+      {
+        entryType: 'OPENING',
+        counterCode: 'COUNTER-2',
+        closingDate: dateA,
+        actualCashCount: 1000.1,
+      },
+      staff.cookies
+    );
+    assert.equal(openC2.status, 201);
+    assert.equal(openC2.body.data.approvalStatus, 'Locked');
+    assert.equal(openC2.body.data.isLocked, true);
+
+    // Seed an approved cash income movement (+₹0.20) on COUNTER-2 -> server expectedCash = 1000.30
+    // (0.1 + 0.2 in JS float is 0.30000000000000004; integer paise handles it cleanly)
+    erpStore.incomeVouchers.push({
+      id: 9901,
+      incomeNo: 'MCI-TEST-2026-01',
+      incomeDate: dateA,
+      category: 'Other Income',
+      description: 'Coin change test',
+      amount: 0.2,
+      paymentMethod: 'Cash',
+      counterCode: 'COUNTER-2',
+      referenceNo: 'REF-1',
+      status: 'Verified',
+      recordedBy: admin.userId,
+      createdAt: `${dateA}T10:00:00.000Z`,
+    } as any);
+
+    const closingsBeforeRejections = p3Store.dailyCashClosings.length;
+    const vouchersBeforeRejections = financeStore.vouchers.length;
+
+    // 2. Counter-2 Closing with difference +100 -> rejected (422), nothing saved, no GL voucher
+    const plus100 = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/daily-cash',
+      {
+        entryType: 'CLOSING',
+        counterCode: 'COUNTER-2',
+        closingDate: dateA,
+        actualCashCount: 1100.3,
+      },
+      staff.cookies
+    );
+    assert.equal(plus100.status, 422);
+    assert.match(String(plus100.body.message), /100\.00/);
+    assert.equal(p3Store.dailyCashClosings.length, closingsBeforeRejections);
+    assert.equal(financeStore.vouchers.length, vouchersBeforeRejections);
+
+    // 3. Counter-2 Closing with difference -100 -> rejected (422), nothing saved, no GL voucher
+    const minus100 = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/daily-cash',
+      {
+        entryType: 'CLOSING',
+        counterCode: 'COUNTER-2',
+        closingDate: dateA,
+        actualCashCount: 900.3,
+      },
+      staff.cookies
+    );
+    assert.equal(minus100.status, 422);
+    assert.match(String(minus100.body.message), /-₹100\.00/);
+    assert.equal(p3Store.dailyCashClosings.length, closingsBeforeRejections);
+    assert.equal(financeStore.vouchers.length, vouchersBeforeRejections);
+
+    // 4. Admin tries to override Counter-2 Closing with differenceReason -> STILL rejected (422)
+    const adminOverrideAttempt = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/daily-cash',
+      {
+        entryType: 'CLOSING',
+        counterCode: 'COUNTER-2',
+        closingDate: dateA,
+        actualCashCount: 900.3,
+        differenceReason: 'Admin manual override approved verbally',
+      },
+      admin.cookies
+    );
+    assert.equal(adminOverrideAttempt.status, 422);
+    assert.equal(p3Store.dailyCashClosings.length, closingsBeforeRejections);
+    assert.equal(financeStore.vouchers.length, vouchersBeforeRejections);
+
+    // 5. Client sends fake expectedCash (matching actual 1500.30, while server expected is 1000.30) -> ignored & rejected
+    const fakeExpectedRejected = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/daily-cash',
+      {
+        entryType: 'CLOSING',
+        counterCode: 'COUNTER-2',
+        closingDate: dateA,
+        expectedCash: 1500.3,
+        openingCash: 1500.1,
+        cashReceived: 0.2,
+        actualCashCount: 1500.3,
+      },
+      staff.cookies
+    );
+    assert.equal(fakeExpectedRejected.status, 422);
+    assert.match(String(fakeExpectedRejected.body.message), /500\.00/);
+    assert.equal(p3Store.dailyCashClosings.length, closingsBeforeRejections);
+
+    // 6. Client sends fake expectedCash while actual matches SERVER expected (1000.30) -> fake expected ignored, accepted!
+    const exactZeroDiff = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/daily-cash',
+      {
+        entryType: 'CLOSING',
+        counterCode: 'COUNTER-2',
+        closingDate: dateA,
+        expectedCash: 999999,
+        actualCashCount: 1000.3,
+      },
+      manager.cookies
+    );
+    assert.equal(exactZeroDiff.status, 201);
+    assert.equal(exactZeroDiff.body.data.expectedCash, 1000.3);
+    assert.equal(exactZeroDiff.body.data.actualCashCount, 1000.3);
+    assert.equal(exactZeroDiff.body.data.cashDifference, 0);
+    assert.equal(exactZeroDiff.body.data.approvalStatus, 'Approved');
+    assert.equal(exactZeroDiff.body.data.isLocked, true);
+
+    // 7. Manager edit locked record -> 403 (even with daily_cash.APPROVE/EDIT custom permission)
+    const mgrEditLocked = await requestApi(
+      baseUrl,
+      'PUT',
+      `/api/daily-cash/${openC2.body.data.closingCode}`,
+      { actualCashCount: 1000.1, editReason: 'Manager edit attempt' },
+      manager.cookies
+    );
+    assert.equal(mgrEditLocked.status, 403);
+
+    // Admin edit Counter-2 Closing to non-zero variance -> STILL blocked at 422
+    const adminEditC2Variance = await requestApi(
+      baseUrl,
+      'PUT',
+      `/api/daily-cash/${exactZeroDiff.body.data.closingCode}`,
+      { actualCashCount: 1100.3, editReason: 'Admin trying to set Counter-2 variance' },
+      admin.cookies
+    );
+    assert.equal(adminEditC2Variance.status, 422);
+
+    // 8. Counter-1 Opening + Variance Closing -> Manager approve 403, Staff approve 403, Admin concurrent + double approve -> single approval
+    const openC1 = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/daily-cash',
+      {
+        entryType: 'OPENING',
+        counterCode: 'COUNTER-1',
+        closingDate: dateA,
+        accountBalance: 5000,
+        cashInHand: 1000,
+      },
+      staff.cookies
+    );
+    assert.equal(openC1.status, 201);
+
+    const closeC1Var = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/daily-cash',
+      {
+        entryType: 'CLOSING',
+        counterCode: 'COUNTER-1',
+        closingDate: dateA,
+        accountBalance: 5000,
+        cashInHand: 950,
+        differenceReason: 'Kiosk petty note adjustment',
+      },
+      staff.cookies
+    );
+    assert.equal(closeC1Var.status, 201);
+    assert.equal(closeC1Var.body.data.approvalStatus, 'Pending Admin Approval');
+
+    const c1Code = closeC1Var.body.data.closingCode;
+    const mgrApprove = await requestApi(
+      baseUrl,
+      'POST',
+      `/api/daily-cash/${c1Code}/approve`,
+      { note: 'Manager shortcut check' },
+      manager.cookies
+    );
+    assert.equal(mgrApprove.status, 403);
+
+    const staffApprove = await requestApi(
+      baseUrl,
+      'POST',
+      `/api/daily-cash/${c1Code}/approve`,
+      { note: 'Staff check' },
+      staff.cookies
+    );
+    assert.equal(staffApprove.status, 403);
+
+    const vouchersBeforeApprove = financeStore.vouchers.length;
+    // Concurrent Admin approvals
+    const [conc1, conc2] = await Promise.all([
+      requestApi(baseUrl, 'POST', `/api/daily-cash/${c1Code}/approve`, { note: 'Admin concurrent 1' }, admin.cookies),
+      requestApi(baseUrl, 'POST', `/api/daily-cash/${c1Code}/approve`, { note: 'Admin concurrent 2' }, admin.cookies),
+    ]);
+    assert.equal(conc1.status, 200);
+    assert.equal(conc2.status, 200);
+
+    // Sequential third approve (double-approve check)
+    const seq3 = await requestApi(
+      baseUrl,
+      'POST',
+      `/api/daily-cash/${c1Code}/approve`,
+      { note: 'Admin sequential repeat' },
+      admin.cookies
+    );
+    assert.equal(seq3.status, 200);
+
+    const finalC1 = p3Store.dailyCashClosings.find((c) => c.closingCode === c1Code)!;
+    assert.equal(finalC1.approvalStatus, 'Approved');
+    assert.equal(finalC1.isLocked, true);
+    const approveAudits = finalC1.correctionAudit.filter((a) => a.action === 'ADMIN_APPROVED_VARIANCE');
+    assert.equal(approveAudits.length, 1, 'Concurrent + repeat approve must record exactly ONE approval');
+    const approveSecLogs = securityStore.securityLogs.filter(
+      (l) => l.eventType === 'CASHBOOK_VARIANCE_APPROVED' && l.summary.includes(c1Code)
+    );
+    assert.equal(approveSecLogs.length, 1, 'Concurrent + repeat approve must emit exactly ONE approval security log');
+    assert.equal(
+      financeStore.vouchers.length,
+      vouchersBeforeApprove,
+      'No duplicate or variance GL voucher should be posted'
+    );
+
+    // 9. Direct store-level enforcement check (cannot bypass rules via store methods)
+    assert.throws(
+      () =>
+        p3Store.createDailyCashEntry({
+          counterCode: 'COUNTER-2',
+          closingDateYmd: '2026-11-21',
+          entryType: 'CLOSING',
+          actualCashCount: 550,
+          expectedCash: 500,
+          openingCash: 500,
+          cashReceived: 0,
+          cashExpenses: 0,
+          previousApprovedClosing: null,
+          submittedBy: admin.userId,
+          differenceReason: 'Store bypass attempt',
+        }),
+      (err: unknown) => err instanceof Phase03ValidationError && err.statusCode === 422
+    );
+    assert.throws(
+      () =>
+        p3Store.approveDailyCashEntry({
+          closingCode: c1Code,
+          actorUserId: manager.user.userId,
+          actorRole: 'MANAGER',
+        }),
+      (err: unknown) => err instanceof Phase03ValidationError && err.statusCode === 403
+    );
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve()))
+    );
+  }
 });

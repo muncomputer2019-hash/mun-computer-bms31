@@ -326,7 +326,18 @@ export async function saveApplicationToFirestore(
 export async function deleteApplicationFromFirestore(applicationNo: string): Promise<void> {
   assertAuthenticatedApiSession('delete application');
   recordCloudSyncSuccess();
-  emitApiSyncTopic(API_SYNC_TOPICS.applications, { applicationNo, deleted: true });
+  emitApiSyncTopic(
+    [
+      API_SYNC_TOPICS.applications,
+      API_SYNC_TOPICS.payments,
+      API_SYNC_TOPICS.receipts,
+      API_SYNC_TOPICS.invoices,
+      API_SYNC_TOPICS.customers,
+      API_SYNC_TOPICS.csc,
+      API_SYNC_TOPICS.finance,
+    ],
+    { applicationNo, deleted: true }
+  );
 }
 
 export async function getApplicationFromFirestore(

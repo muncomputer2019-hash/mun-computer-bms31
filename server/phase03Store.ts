@@ -3,6 +3,7 @@ import {
   ApiIntegrationItem,
   BackupRecord,
   BranchItem,
+  CashDenominationBreakdown,
   CompanyProfileSettings,
   CounterItem,
   CustomerPrivacyConfig,
@@ -35,7 +36,8 @@ import {
   parseBlockMunicipalitySeq,
   resolveBlockMunicipalityDisplay,
 } from '../shared/blockMunicipalityMaster.js';
-import { decryptSensitiveField, encryptSensitiveField, sha256 } from './crypto.js';
+import { decryptSensitiveField, encryptSensitiveField, sanitizeText, sha256 } from './crypto.js';
+import { normalizeCounterCode } from './finance/counterMigration.js';
 import { cleanFast2SmsApiKey } from './fast2smsService.js';
 import {
   cleanFast2SmsTemplateId,
@@ -45,6 +47,86 @@ import {
   resolveFast2SmsEnvDefaultTemplateId,
   resolveFast2SmsEnvTemplateId,
 } from './smsDefaults.js';
+
+export class Phase03ValidationError extends Error {
+  public readonly statusCode: number;
+  public readonly errors?: Record<string, string[]>;
+
+  constructor(
+    message: string,
+    statusCode = 422,
+    errors?: Record<string, string[]>
+  ) {
+    super(message);
+    this.name = 'Phase03ValidationError';
+    this.statusCode = statusCode;
+    this.errors = errors;
+  }
+}
+
+export function toCashPaise(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return NaN;
+  return Math.round(num * 100);
+}
+
+export function fromCashPaise(paise: number): number {
+  return Math.round(paise) / 100;
+}
+
+export function formatRupeesFromPaise(paise: number, signed = false): string {
+  const abs = (Math.abs(Math.round(paise)) / 100).toFixed(2);
+  if (!signed) return `₹${abs}`;
+  return paise < 0 ? `-₹${abs}` : `+₹${abs}`;
+}
+
+function normalizeStoreDateYmd(raw: unknown): string {
+  const s = String(raw ?? '').trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const dmy = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(s);
+  if (dmy) return `${dmy[3]}-${dmy[2]}-${dmy[1]}`;
+  return s;
+}
+
+export function validateCounter2ClosingZeroVariance(params: {
+  counterCode: string;
+  entryType: 'OPENING' | 'CLOSING';
+  expectedCash: number;
+  actualCashCount: number;
+}): { expectedPaise: number; actualPaise: number; diffPaise: number } {
+  const counter =
+    normalizeCounterCode(params.counterCode) === 'COUNTER-1' ? 'COUNTER-1' : 'COUNTER-2';
+  const expectedPaise = toCashPaise(params.expectedCash);
+  const actualPaise = toCashPaise(params.actualCashCount);
+  if (!Number.isFinite(actualPaise) || actualPaise < 0) {
+    throw new Phase03ValidationError(
+      'Counted cash amount must be a valid non-negative number.',
+      422
+    );
+  }
+  if (!Number.isFinite(expectedPaise)) {
+    throw new Phase03ValidationError(
+      'Server expected cash could not be computed cleanly.',
+      422
+    );
+  }
+  const diffPaise = actualPaise - expectedPaise;
+  if (counter === 'COUNTER-2' && params.entryType === 'CLOSING' && diffPaise !== 0) {
+    const signedDiff = formatRupeesFromPaise(diffPaise, true);
+    const expectedStr = formatRupeesFromPaise(expectedPaise);
+    const actualStr = formatRupeesFromPaise(actualPaise);
+    throw new Phase03ValidationError(
+      `Counter-2 Closing rejected: Cash difference of ${signedDiff} detected (Expected ${expectedStr}, Counted ${actualStr}). Counter-2 Closing requires exact balance (₹0.00 difference); difference override is disabled for all roles.`,
+      422,
+      {
+        actualCashCount: [
+          `Cash difference ${signedDiff} must be ₹0.00 for Counter-2 Closing.`,
+        ],
+      }
+    );
+  }
+  return { expectedPaise, actualPaise, diffPaise };
+}
 
 export class DocumentSequenceGenerator {
   private counters = new Map<string, number>();
@@ -685,6 +767,7 @@ export class Phase03Store {
   private nextRateId = 4;
   private nextBackupId = 1;
   private nextClosingId = 1;
+  private dailyCashLocks = new Map<string, Promise<void>>();
 
   constructor() {
     this.docSequence.seed('RECEIPT', 'MCR', '2026-27', 0);
@@ -722,6 +805,351 @@ export class Phase03Store {
     const n = this.nextClosingId++;
     const istDate = new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
     return `DCC-${istDate}-${String(n).padStart(2, '0')}`;
+  }
+
+  public async runWithDailyCashLock<T>(lockKey: string, task: () => Promise<T>): Promise<T> {
+    const prior = this.dailyCashLocks.get(lockKey) ?? Promise.resolve();
+    let releaseCurrent!: () => void;
+    const current = new Promise<void>((resolve) => {
+      releaseCurrent = resolve;
+    });
+    const chained = prior.then(
+      () => current,
+      () => current
+    );
+    this.dailyCashLocks.set(lockKey, chained);
+    await prior.catch(() => {});
+    try {
+      return await task();
+    } finally {
+      releaseCurrent();
+      if (this.dailyCashLocks.get(lockKey) === chained) {
+        this.dailyCashLocks.delete(lockKey);
+      }
+    }
+  }
+
+  public createDailyCashEntry(input: {
+    counterCode: 'COUNTER-1' | 'COUNTER-2';
+    closingDateYmd: string;
+    entryType: 'OPENING' | 'CLOSING';
+    actualCashCount: number;
+    expectedCash: number;
+    openingCash: number;
+    cashReceived: number;
+    cashExpenses: number;
+    accountBalance?: number;
+    cashInHand?: number;
+    denominationBreakdown?: CashDenominationBreakdown;
+    differenceReason?: string;
+    previousApprovedClosing: number | null;
+    submittedBy: string;
+  }): DailyCashClosingRecord {
+    const targetCounter: 'COUNTER-1' | 'COUNTER-2' =
+      normalizeCounterCode(input.counterCode) === 'COUNTER-1' ? 'COUNTER-1' : 'COUNTER-2';
+    const normDate = normalizeStoreDateYmd(input.closingDateYmd);
+
+    const existingDup = this.dailyCashClosings.find(
+      (r) =>
+        (normalizeCounterCode(r.counterCode) === 'COUNTER-1' ? 'COUNTER-1' : 'COUNTER-2') ===
+          targetCounter &&
+        normalizeStoreDateYmd(r.closingDate) === normDate &&
+        (input.entryType === 'OPENING'
+          ? r.entryType === 'OPENING'
+          : r.entryType === 'CLOSING' || !r.entryType)
+    );
+    if (existingDup) {
+      throw new Phase03ValidationError(
+        `${input.entryType === 'OPENING' ? 'Opening' : 'Closing'} cash is already recorded for ${targetCounter} on ${normDate}. Duplicate entries are blocked; Admin can edit with a mandatory reason.`,
+        409
+      );
+    }
+
+    const { expectedPaise, actualPaise, diffPaise } = validateCounter2ClosingZeroVariance({
+      counterCode: targetCounter,
+      entryType: input.entryType,
+      expectedCash: input.expectedCash,
+      actualCashCount: input.actualCashCount,
+    });
+    const actual = fromCashPaise(actualPaise);
+    const expected = fromCashPaise(expectedPaise);
+    const diff = fromCashPaise(diffPaise);
+    const cleanReason = sanitizeText(String(input.differenceReason || ''));
+
+    if (
+      ((input.entryType === 'OPENING' &&
+        input.previousApprovedClosing !== null &&
+        diffPaise !== 0) ||
+        (input.entryType === 'CLOSING' && diffPaise !== 0)) &&
+      !cleanReason
+    ) {
+      throw new Phase03ValidationError(
+        'Reason is mandatory whenever Counted Cash differs from Expected Cash.',
+        422,
+        { differenceReason: ['Provide an explanation for the cash difference.'] }
+      );
+    }
+
+    const approvalStatus: 'Approved' | 'Pending Admin Approval' | 'Locked' =
+      input.entryType === 'OPENING'
+        ? 'Locked'
+        : diffPaise !== 0
+          ? 'Pending Admin Approval'
+          : 'Approved';
+    const isLocked = input.entryType === 'OPENING' || diffPaise === 0;
+    const now = new Date().toISOString();
+
+    const record: DailyCashClosingRecord = {
+      id: this.dailyCashClosings.length + 1,
+      closingCode: this.nextClosingCode(),
+      branchId: 1,
+      counterCode: targetCounter,
+      closingDate: normDate,
+      entryType: input.entryType,
+      ...(targetCounter === 'COUNTER-1'
+        ? {
+            accountBalance: fromCashPaise(toCashPaise(input.accountBalance ?? 0)),
+            cashInHand: fromCashPaise(toCashPaise(input.cashInHand ?? 0)),
+          }
+        : {}),
+      ...(input.denominationBreakdown ? { denominationBreakdown: input.denominationBreakdown } : {}),
+      openingCash: fromCashPaise(toCashPaise(input.openingCash)),
+      cashReceived: fromCashPaise(toCashPaise(input.cashReceived)),
+      cashExpenses: fromCashPaise(toCashPaise(input.cashExpenses)),
+      expectedCash: expected,
+      actualCashCount: actual,
+      cashDifference: diff,
+      differenceReason:
+        cleanReason ||
+        (diffPaise === 0
+          ? targetCounter === 'COUNTER-1' && input.entryType === 'CLOSING'
+            ? 'Matched'
+            : 'Balanced'
+          : 'No prior closing'),
+      submittedBy: input.submittedBy,
+      approvedBy: approvalStatus === 'Pending Admin Approval' ? null : input.submittedBy,
+      approvalStatus,
+      isLocked,
+      createdAt: now,
+      correctionAudit: [
+        {
+          action:
+            input.entryType === 'OPENING'
+              ? diffPaise === 0
+                ? 'OPENING_LOCKED'
+                : 'OPENING_LOCKED_WITH_DIFFERENCE'
+              : diffPaise === 0
+                ? 'CLOSING_APPROVED_BALANCED'
+                : 'CLOSING_PENDING_VARIANCE',
+          actor: input.submittedBy,
+          note:
+            diffPaise === 0
+              ? `${input.entryType} Counted ₹${actual} (Expected ₹${expected})`
+              : `${input.entryType} Difference ₹${diff}: ${cleanReason}`,
+          at: now,
+        },
+      ],
+    };
+
+    this.dailyCashClosings.unshift(record);
+    return record;
+  }
+
+  public editDailyCashEntry(input: {
+    closingCode: string;
+    actorUserId: string;
+    actorRole: string;
+    editReason: string;
+    nextActualCashCount: number;
+    nextAccountBalance?: number;
+    nextCashInHand?: number;
+    denominationBreakdown?: CashDenominationBreakdown;
+    differenceReason?: string;
+    previousApprovedClosing: number | null;
+    serverCashIn: number;
+    serverCashOut: number;
+    serverExpectedClosing: number;
+    recomputeSiblingExpectedClosing?: (nextOpeningCash: number) => number;
+  }): {
+    record: DailyCashClosingRecord;
+    siblingClosing: DailyCashClosingRecord | null;
+    prevActual: number;
+  } {
+    if (input.actorRole !== 'ADMIN') {
+      throw new Phase03ValidationError(
+        'Forbidden: Only Admin role can edit locked Daily Cash Counting records.',
+        403
+      );
+    }
+
+    const record = this.dailyCashClosings.find((c) => c.closingCode === input.closingCode);
+    if (!record) {
+      throw new Phase03ValidationError('Cash counting record not found.', 404);
+    }
+
+    const cleanEditReason = sanitizeText(String(input.editReason || ''));
+    if (cleanEditReason.length < 3) {
+      throw new Phase03ValidationError(
+        'Edit reason (minimum 3 characters) is mandatory to modify a locked cash record.',
+        422,
+        { editReason: ['Provide an audit reason for modifying this locked cash record.'] }
+      );
+    }
+
+    const targetCounter: 'COUNTER-1' | 'COUNTER-2' =
+      normalizeCounterCode(record.counterCode) === 'COUNTER-1' ? 'COUNTER-1' : 'COUNTER-2';
+    const normDate = normalizeStoreDateYmd(record.closingDate);
+    const entryType: 'OPENING' | 'CLOSING' =
+      record.entryType === 'OPENING' ? 'OPENING' : 'CLOSING';
+    const nextActual = fromCashPaise(toCashPaise(input.nextActualCashCount));
+    if (!Number.isFinite(nextActual) || nextActual < 0) {
+      throw new Phase03ValidationError(
+        'Counted cash amount must be a valid non-negative number.',
+        422
+      );
+    }
+
+    const nextExpected =
+      entryType === 'OPENING'
+        ? input.previousApprovedClosing !== null
+          ? fromCashPaise(toCashPaise(input.previousApprovedClosing))
+          : nextActual
+        : fromCashPaise(toCashPaise(input.serverExpectedClosing));
+
+    const { diffPaise } = validateCounter2ClosingZeroVariance({
+      counterCode: targetCounter,
+      entryType,
+      expectedCash: nextExpected,
+      actualCashCount: nextActual,
+    });
+
+    let siblingClosing: DailyCashClosingRecord | null = null;
+    let projectedSiblingExpected = 0;
+    let siblingDiffPaise = 0;
+    if (entryType === 'OPENING') {
+      siblingClosing =
+        this.dailyCashClosings.find(
+          (c) =>
+            c.closingCode !== record.closingCode &&
+            (normalizeCounterCode(c.counterCode) === 'COUNTER-1' ? 'COUNTER-1' : 'COUNTER-2') ===
+              targetCounter &&
+            normalizeStoreDateYmd(c.closingDate) === normDate &&
+            (c.entryType === 'CLOSING' || !c.entryType)
+        ) || null;
+      if (siblingClosing) {
+        projectedSiblingExpected = input.recomputeSiblingExpectedClosing
+          ? fromCashPaise(toCashPaise(input.recomputeSiblingExpectedClosing(nextActual)))
+          : nextActual;
+        const siblingCheck = validateCounter2ClosingZeroVariance({
+          counterCode: targetCounter,
+          entryType: 'CLOSING',
+          expectedCash: projectedSiblingExpected,
+          actualCashCount: siblingClosing.actualCashCount,
+        });
+        siblingDiffPaise = siblingCheck.diffPaise;
+      }
+    }
+
+    const now = new Date().toISOString();
+    const prevActual = record.actualCashCount;
+    if (input.denominationBreakdown) {
+      record.denominationBreakdown = input.denominationBreakdown;
+    }
+    if (targetCounter === 'COUNTER-1') {
+      record.accountBalance = fromCashPaise(toCashPaise(input.nextAccountBalance ?? 0));
+      record.cashInHand = fromCashPaise(toCashPaise(input.nextCashInHand ?? 0));
+    }
+    record.actualCashCount = nextActual;
+
+    if (entryType === 'OPENING') {
+      record.openingCash = nextActual;
+      record.expectedCash = nextExpected;
+      record.cashDifference = fromCashPaise(diffPaise);
+      record.approvalStatus = 'Locked';
+      record.isLocked = true;
+    } else {
+      record.cashReceived = fromCashPaise(toCashPaise(input.serverCashIn));
+      record.cashExpenses = fromCashPaise(toCashPaise(input.serverCashOut));
+      record.expectedCash = nextExpected;
+      record.cashDifference = fromCashPaise(diffPaise);
+      record.approvalStatus = diffPaise !== 0 ? 'Pending Admin Approval' : 'Approved';
+      record.isLocked = diffPaise === 0;
+      record.approvedBy = diffPaise !== 0 ? null : input.actorUserId;
+    }
+
+    if (typeof input.differenceReason === 'string' && input.differenceReason.trim()) {
+      record.differenceReason = sanitizeText(input.differenceReason);
+    } else if (diffPaise === 0) {
+      record.differenceReason =
+        targetCounter === 'COUNTER-1' && entryType !== 'OPENING' ? 'Matched' : 'Balanced';
+    } else {
+      record.differenceReason = cleanEditReason;
+    }
+
+    record.editedBy = input.actorUserId;
+    record.editedAt = now;
+    record.editReason = cleanEditReason;
+    record.correctionAudit.push({
+      action: `ADMIN_EDITED_${record.entryType || 'CLOSING'}`,
+      actor: input.actorUserId,
+      note: `₹${prevActual} -> ₹${nextActual} | Reason: ${cleanEditReason}`,
+      at: now,
+    });
+
+    if (siblingClosing) {
+      siblingClosing.openingCash = nextActual;
+      siblingClosing.expectedCash = projectedSiblingExpected;
+      siblingClosing.cashDifference = fromCashPaise(siblingDiffPaise);
+      siblingClosing.approvalStatus =
+        siblingDiffPaise !== 0 ? 'Pending Admin Approval' : 'Approved';
+      siblingClosing.isLocked = siblingDiffPaise === 0;
+      siblingClosing.approvedBy = siblingDiffPaise !== 0 ? null : input.actorUserId;
+      siblingClosing.correctionAudit.push({
+        action: 'RECOMPUTED_FROM_OPENING_EDIT',
+        actor: input.actorUserId,
+        note: `Opening updated to ₹${nextActual}; Expected Closing recalculated to ₹${siblingClosing.expectedCash}`,
+        at: now,
+      });
+    }
+
+    return { record, siblingClosing, prevActual };
+  }
+
+  public approveDailyCashEntry(input: {
+    closingCode: string;
+    actorUserId: string;
+    actorRole: string;
+    note?: string;
+  }): { record: DailyCashClosingRecord; alreadyApproved: boolean } {
+    if (input.actorRole !== 'ADMIN') {
+      throw new Phase03ValidationError(
+        'Forbidden: Only Admin role can approve Daily Cash Counting records.',
+        403
+      );
+    }
+    const record = this.dailyCashClosings.find((c) => c.closingCode === input.closingCode);
+    if (!record) {
+      throw new Phase03ValidationError('Closing record not found.', 404);
+    }
+    if (record.entryType === 'OPENING') {
+      throw new Phase03ValidationError(
+        'Opening cash entries are already locked and do not require approval.',
+        422
+      );
+    }
+    if (record.approvalStatus === 'Approved') {
+      return { record, alreadyApproved: true };
+    }
+    record.approvalStatus = 'Approved';
+    record.isLocked = true;
+    record.approvedBy = input.actorUserId;
+    record.correctionAudit.push({
+      action: 'ADMIN_APPROVED_VARIANCE',
+      actor: input.actorUserId,
+      note: sanitizeText(String(input.note || 'Variance approved by Admin')),
+      at: new Date().toISOString(),
+    });
+    return { record, alreadyApproved: false };
   }
 
   public nextBlockMunicipalityId(): string {

@@ -2256,6 +2256,194 @@ export async function deleteDocInFirestore(collection: string, rawId: string): P
   );
 }
 
+export async function deleteApplicationCascadeFromFirestore(params: {
+  applicationNo: string;
+  paymentTxnIds?: string[];
+  receiptNos?: string[];
+  invoiceNos?: string[];
+  documentIds?: string[];
+  deliveryDocIds?: string[];
+  notificationDocIds?: string[];
+  pvcOrderIds?: string[];
+  voucherNos?: string[];
+  stores?: StoreBundle;
+}): Promise<{
+  deletedDocs: Array<{ collection: string; id: string }>;
+}> {
+  const {
+    applicationNo,
+    paymentTxnIds = [],
+    receiptNos = [],
+    invoiceNos = [],
+    documentIds = [],
+    deliveryDocIds = [],
+    notificationDocIds = [],
+    pvcOrderIds = [],
+    voucherNos = [],
+    stores,
+  } = params;
+
+  const cleanAppNo = sanitizeKey(applicationNo);
+  if (!isFirebaseAdminActive()) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError(`applications/${cleanAppNo} cascade delete`);
+    }
+    return { deletedDocs: [] };
+  }
+
+  const firestore = await requireAdminFirestore(`applications/${cleanAppNo} cascade delete`);
+  const targets = new Map<string, { collection: string; id: string }>();
+  const addTarget = (collection: string, rawId: string) => {
+    const cleanId = sanitizeKey(String(rawId || '').trim());
+    if (!cleanId) return;
+    targets.set(`${collection}::${cleanId}`, { collection, id: cleanId });
+  };
+
+  addTarget('applications', cleanAppNo);
+  for (const id of paymentTxnIds) addTarget('payments', id);
+  for (const id of receiptNos) addTarget('receipts', id);
+  for (const id of invoiceNos) addTarget('invoices', id);
+  addTarget('invoices', `INV-${cleanAppNo}`);
+  for (const id of documentIds) addTarget('uploadedDocuments', id);
+  for (const id of deliveryDocIds) addTarget('deliveryRecords', id);
+  for (const id of notificationDocIds) addTarget('notifications', id);
+  for (const id of pvcOrderIds) addTarget('pvcOrders', id);
+  for (const id of voucherNos) addTarget('financeVouchers', id);
+
+  const knownPaymentSet = new Set(paymentTxnIds);
+  const knownReceiptSet = new Set(receiptNos);
+  const knownInvoiceSet = new Set([...invoiceNos, `INV-${cleanAppNo}`]);
+  const knownPvcOrderSet = new Set(pvcOrderIds);
+
+  // Also query Firestore directly so orphaned zero/unconfirmed invoices, receipts, payments, docs,
+  // notifications, deliveries, or PVC orders for this applicationNo are never left behind.
+  const [
+    invSnap,
+    rcptSnap,
+    paySnap,
+    docSnap,
+    delivSnap,
+    notifSnap,
+    pvcSnap,
+  ] = await Promise.all([
+    firestore.collection('invoices').where('applicationNo', '==', applicationNo).get().catch(() => null),
+    firestore.collection('receipts').where('applicationNo', '==', applicationNo).get().catch(() => null),
+    firestore.collection('payments').where('applicationNo', '==', applicationNo).get().catch(() => null),
+    firestore.collection('uploadedDocuments').where('applicationNo', '==', applicationNo).get().catch(() => null),
+    firestore.collection('deliveryRecords').where('applicationNo', '==', applicationNo).get().catch(() => null),
+    firestore.collection('notifications').where('applicationNo', '==', applicationNo).get().catch(() => null),
+    firestore.collection('pvcOrders').where('parentApplicationNo', '==', applicationNo).get().catch(() => null),
+  ]);
+
+  if (invSnap) {
+    invSnap.forEach((doc) => {
+      const d = doc.data() as Record<string, unknown>;
+      const paidAmt = Number(d.paidAmount ?? 0);
+      const totalAmt = Number(d.totalAmount ?? d.amount ?? 0);
+      const st = String(d.status ?? '').trim();
+      const invNo = String(d.invoiceNo || doc.id);
+      if (
+        knownInvoiceSet.has(invNo) ||
+        knownInvoiceSet.has(doc.id) ||
+        paidAmt <= 0 ||
+        totalAmt <= 0 ||
+        (st !== 'Paid' && st !== 'Confirmed')
+      ) {
+        addTarget('invoices', doc.id);
+      }
+    });
+  }
+
+  if (rcptSnap) {
+    rcptSnap.forEach((doc) => {
+      const d = doc.data() as Record<string, unknown>;
+      const amt = Number(d.amount ?? 0);
+      const st = String(d.status ?? '').trim();
+      const voided = Boolean(d.isVoided);
+      const rcptNo = String(d.receiptNo || doc.id);
+      if (
+        knownReceiptSet.has(rcptNo) ||
+        knownReceiptSet.has(doc.id) ||
+        voided ||
+        amt <= 0 ||
+        (st !== 'Confirmed' && st !== 'Issued')
+      ) {
+        addTarget('receipts', doc.id);
+      }
+    });
+  }
+
+  if (paySnap) {
+    paySnap.forEach((doc) => {
+      const d = doc.data() as Record<string, unknown>;
+      const amt = Number(d.amount ?? 0);
+      const st = String(d.verificationStatus ?? '').trim();
+      const voided = Boolean(d.isVoided);
+      const txnId = String(d.transactionId || doc.id);
+      if (
+        knownPaymentSet.has(txnId) ||
+        knownPaymentSet.has(doc.id) ||
+        voided ||
+        amt <= 0 ||
+        st !== 'Confirmed'
+      ) {
+        addTarget('payments', doc.id);
+      }
+    });
+  }
+
+  if (docSnap) {
+    docSnap.forEach((doc) => addTarget('uploadedDocuments', doc.id));
+  }
+  if (delivSnap) {
+    delivSnap.forEach((doc) => addTarget('deliveryRecords', doc.id));
+  }
+  if (notifSnap) {
+    notifSnap.forEach((doc) => addTarget('notifications', doc.id));
+  }
+  if (pvcSnap) {
+    pvcSnap.forEach((doc) => {
+      const d = doc.data() as Record<string, unknown>;
+      const paidAmt = Number(d.paidAmount ?? 0);
+      const oid = String(d.orderId || doc.id);
+      if (knownPvcOrderSet.has(oid) || knownPvcOrderSet.has(doc.id) || paidAmt <= 0) {
+        addTarget('pvcOrders', doc.id);
+      }
+    });
+  }
+
+  const ops: PendingDocOp[] = Array.from(targets.values()).map((t) => ({
+    collection: t.collection,
+    id: t.id,
+    delete: true,
+  }));
+
+  if (ops.length > 0) {
+    const CHUNK = 400;
+    await assertRequiredAdminFirestoreWrite(`applications/${cleanAppNo} cascade delete`, async () => {
+      for (let i = 0; i < ops.length; i += CHUNK) {
+        await writeOpsSliceBatch(firestore, ops.slice(i, i + CHUNK));
+      }
+    });
+  }
+
+  if (stores) {
+    const hashMap = getHashMap(stores);
+    const rawSigMap = getRawSigMap(stores);
+    const colIdMap = getCollectionIdMap(stores);
+    for (const t of targets.values()) {
+      const key = makeDocKey(t.collection, t.id);
+      hashMap.delete(key);
+      rawSigMap.delete(key);
+      colIdMap.get(t.collection)?.delete(t.id);
+    }
+  }
+
+  return {
+    deletedDocs: Array.from(targets.values()),
+  };
+}
+
 async function writeOpsSliceBatch(
   firestore: Firestore,
   slice: PendingDocOp[]
@@ -6714,6 +6902,9 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
     clean === '/api/erp/customers/verify-reservation'
   ) {
     return [];
+  }
+  if (upper === 'DELETE' && clean.startsWith('/api/erp/applications/')) {
+    return ['erp', 'csc', 'finance', 'rewards', 'phase08'];
   }
   if (clean.startsWith('/api/erp/')) {
     return ['erp', 'phase08'];

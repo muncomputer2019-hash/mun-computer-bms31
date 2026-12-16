@@ -784,7 +784,9 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
               </Button>
             )}
 
-            {currentUser.role === 'ADMIN' &&
+            {(currentUser.role === 'ADMIN' ||
+              Boolean(currentUser.isMasterAdmin) ||
+              Boolean(currentUser.permissions?.['applications.DELETE'] || currentUser.permissions?.['applications:DELETE'])) &&
               (!confirmPermanentDelete ? (
                 <Button
                   size="sm"
@@ -803,15 +805,19 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                     onClick={async () => {
                       setDeletingApp(true);
                       try {
-                        try {
-                          await erpApi.deleteApplication(app.applicationNo);
-                        } catch (err) {
-                          const msg = err instanceof Error ? err.message.toLowerCase() : '';
-                          if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-                        }
+                        await erpApi.deleteApplication(
+                          app.applicationNo,
+                          'Permanently deleted from Application Profile'
+                        );
                         await deleteApplicationFromFirestore(app.applicationNo);
                         onShowToast('success', 'Application Permanently Deleted', app.applicationNo);
-                        window.dispatchEvent(new CustomEvent('mun:applications-changed'));
+                        window.dispatchEvent(
+                          new CustomEvent('mun:applications-changed', {
+                            detail: { applicationNo: app.applicationNo, deleted: true },
+                          })
+                        );
+                        window.dispatchEvent(new CustomEvent('mun:finance-changed'));
+                        window.dispatchEvent(new CustomEvent('mun:customers-changed'));
                         onUpdated();
                         onClose();
                       } catch (err) {

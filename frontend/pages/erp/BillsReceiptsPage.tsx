@@ -77,6 +77,27 @@ export const BillsReceiptsPage: React.FC<BillsReceiptsPageProps> = ({
   }, [loadData]);
 
   useEffect(() => {
+    const handleSyncChange = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ applicationNo?: string; deleted?: boolean }>).detail;
+      if (detail?.deleted && detail.applicationNo) {
+        const deletedNo = detail.applicationNo;
+        setDeletedAppNos((prev) => Array.from(new Set([...prev, deletedNo])));
+        setApiApplications((prev) => prev.filter((a) => a.applicationNo !== deletedNo));
+        setFsApplications((prev) => prev.filter((a) => a.applicationNo !== deletedNo));
+        setApiPayments((prev) => prev.filter((p) => p.applicationNo !== deletedNo));
+        setFsPayments((prev) => prev.filter((p) => p.applicationNo !== deletedNo));
+      }
+      void loadData();
+    };
+    window.addEventListener('mun:applications-changed', handleSyncChange);
+    window.addEventListener('mun:finance-changed', handleSyncChange);
+    return () => {
+      window.removeEventListener('mun:applications-changed', handleSyncChange);
+      window.removeEventListener('mun:finance-changed', handleSyncChange);
+    };
+  }, [loadData]);
+
+  useEffect(() => {
     if (!activeSessionUid) {
       setFsApplications([]);
       setFsPayments([]);

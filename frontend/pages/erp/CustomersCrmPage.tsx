@@ -483,12 +483,42 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     const handleCustomersChanged = () => {
       setCachedCustomers(loadCachedCustomers());
       void loadCustomers({ silent: true });
+      const currentProfileCustomerId = profileDataRef.current?.customer.customerId;
+      if (currentProfileCustomerId) {
+        void openProfileRef.current(currentProfileCustomerId);
+      }
+    };
+    const handleApplicationsOrFinanceChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ applicationNo?: string; deleted?: boolean }>).detail;
+      if (detail?.deleted && detail.applicationNo) {
+        const deletedNo = detail.applicationNo;
+        setFirestoreApps((prev) => prev.filter((a) => a.applicationNo !== deletedNo));
+        setFirestorePayments((prev) => prev.filter((p) => p.applicationNo !== deletedNo));
+        setProfileData((prev) =>
+          prev
+            ? {
+                ...prev,
+                applications: prev.applications.filter((a) => a.applicationNo !== deletedNo),
+                payments: prev.payments.filter((p) => p.applicationNo !== deletedNo),
+              }
+            : prev
+        );
+      }
+      void loadCustomers({ silent: true });
+      const currentProfileCustomerId = profileDataRef.current?.customer.customerId;
+      if (currentProfileCustomerId) {
+        void openProfileRef.current(currentProfileCustomerId);
+      }
     };
     window.addEventListener('mun:customer-created', handleCustomerCreated);
     window.addEventListener('mun:customers-changed', handleCustomersChanged);
+    window.addEventListener('mun:applications-changed', handleApplicationsOrFinanceChanged);
+    window.addEventListener('mun:finance-changed', handleApplicationsOrFinanceChanged);
     return () => {
       window.removeEventListener('mun:customer-created', handleCustomerCreated);
       window.removeEventListener('mun:customers-changed', handleCustomersChanged);
+      window.removeEventListener('mun:applications-changed', handleApplicationsOrFinanceChanged);
+      window.removeEventListener('mun:finance-changed', handleApplicationsOrFinanceChanged);
     };
   }, [activeFirebaseUid, loadCustomers]);
 
@@ -807,12 +837,19 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
         });
       }
 
+      const tombRes = await erpApi.getTombstones().catch(() => null);
+      const deletedAppSet = new Set(tombRes?.data?.deletedApplicationNos ?? []);
+
       // Merge API + Firestore apps/payments for this customer so repeat visits always appear immediately
       const appMap = new Map<string, ErpApplicationItem>();
-      for (const a of firestoreApps.filter((x) => x.customerId === customerId && !x.archivedAt)) {
+      for (const a of firestoreApps.filter(
+        (x) => x.customerId === customerId && !x.archivedAt && !deletedAppSet.has(x.applicationNo)
+      )) {
         appMap.set(a.applicationNo, a);
       }
-      for (const a of (apiRes?.data.applications ?? []).filter((x) => !x.archivedAt)) {
+      for (const a of (apiRes?.data.applications ?? []).filter(
+        (x) => !x.archivedAt && !deletedAppSet.has(x.applicationNo)
+      )) {
         const fsMatch = appMap.get(a.applicationNo);
         const fsTs = fsMatch ? Date.parse(fsMatch.updatedAt || fsMatch.createdAt || '') || 0 : 0;
         const apiTs = Date.parse(a.updatedAt || a.createdAt || '') || 0;
@@ -820,10 +857,14 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
       }
 
       const payMap = new Map<string, ErpPaymentItem>();
-      for (const p of firestorePayments.filter((x) => x.customerId === customerId)) {
+      for (const p of firestorePayments.filter(
+        (x) => x.customerId === customerId && (!x.applicationNo || !deletedAppSet.has(x.applicationNo))
+      )) {
         payMap.set(p.transactionId, p);
       }
-      for (const p of apiRes?.data.payments ?? []) {
+      for (const p of (apiRes?.data.payments ?? []).filter(
+        (x) => !x.applicationNo || !deletedAppSet.has(x.applicationNo)
+      )) {
         payMap.set(p.transactionId, p);
       }
 
@@ -847,6 +888,8 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
 
   const openProfileRef = useRef(openProfile);
   openProfileRef.current = openProfile;
+  const profileDataRef = useRef(profileData);
+  profileDataRef.current = profileData;
 
   useEffect(() => {
     if (initialCustomerId) {

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Plus, Printer, Search, Settings2, UserCheck } from 'lucide-react';
+import { Plus, Printer, Search, Settings2, Trash2, UserCheck } from 'lucide-react';
 import {
   ErpApplicationItem,
   ErpApplicationStatus,
@@ -9,13 +9,17 @@ import {
 import { erpApi } from '../../services/erpApi';
 import { Button } from '../../components/Button';
 import { DataTable, TableColumn } from '../../components/DataTable';
+import { Modal } from '../../components/Modal';
 import { formatCurrency, paginateArray } from '../../services/apiClient';
 import { formatDateIST } from '../../services/formatters';
 import { ApplicationCreateWizard } from './ApplicationCreateWizard';
 import { ApplicationProfileView } from './ApplicationProfileView';
 import { useCloudSync } from '../../services/cloudSync';
 import { extractFriendlyErrorMessage } from '../../services/firebase';
-import { subscribeApplicationsFromFirestore } from '../../services/erpFirestore';
+import {
+  deleteApplicationFromFirestore,
+  subscribeApplicationsFromFirestore,
+} from '../../services/erpFirestore';
 
 interface ApplicationsWorkspacePageProps {
   currentUser: UserProfile;
@@ -77,6 +81,17 @@ export const ApplicationsWorkspacePage: React.FC<ApplicationsWorkspacePageProps>
   const [selectedAppNo, setSelectedAppNo] = useState<string | null>(null);
   const [selectedAppTab, setSelectedAppTab] = useState<'overview' | 'print'>(initialSelectedTab);
   const [reviewingCode, setReviewingCode] = useState<string | null>(null);
+  const [permanentDeleteTarget, setPermanentDeleteTarget] = useState<ErpApplicationItem | null>(null);
+  const [permanentDeleteReason, setPermanentDeleteReason] = useState('');
+  const [deletingPermanent, setDeletingPermanent] = useState(false);
+
+  const canPermanentDelete =
+    currentUser.role === 'ADMIN' ||
+    Boolean(currentUser.isMasterAdmin) ||
+    Boolean(
+      currentUser.permissions?.['applications.DELETE'] ||
+        currentUser.permissions?.['applications:DELETE']
+    );
 
   // Admin custom reference field creation
   const [newRefForm, setNewRefForm] = useState({
@@ -164,6 +179,65 @@ export const ApplicationsWorkspacePage: React.FC<ApplicationsWorkspacePageProps>
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    const handleAppsChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ applicationNo?: string; deleted?: boolean }>).detail;
+      if (detail?.deleted && detail.applicationNo) {
+        const deletedNo = detail.applicationNo;
+        setDeletedAppNos((prev) => Array.from(new Set([...prev, deletedNo])));
+        setApiApplications((prev) => prev.filter((a) => a.applicationNo !== deletedNo));
+        setFsApplications((prev) => prev.filter((a) => a.applicationNo !== deletedNo));
+      }
+      void loadData();
+      void loadMeta();
+    };
+    window.addEventListener('mun:applications-changed', handleAppsChanged);
+    return () => window.removeEventListener('mun:applications-changed', handleAppsChanged);
+  }, [loadData, loadMeta]);
+
+  const handleConfirmPermanentDelete = async () => {
+    if (!permanentDeleteTarget || deletingPermanent) return;
+    setDeletingPermanent(true);
+    const target = permanentDeleteTarget;
+    const reason =
+      permanentDeleteReason.trim() ||
+      `Permanent cleanup from Applications Queue (${target.status})`;
+    try {
+      const res = await erpApi.deleteApplication(target.applicationNo, reason);
+      await deleteApplicationFromFirestore(target.applicationNo);
+
+      setDeletedAppNos((prev) => Array.from(new Set([...prev, target.applicationNo])));
+      setApiApplications((prev) => prev.filter((a) => a.applicationNo !== target.applicationNo));
+      setFsApplications((prev) => prev.filter((a) => a.applicationNo !== target.applicationNo));
+      if (selectedAppNo === target.applicationNo) {
+        setSelectedAppNo(null);
+      }
+      setPermanentDeleteTarget(null);
+      setPermanentDeleteReason('');
+
+      window.dispatchEvent(
+        new CustomEvent('mun:applications-changed', {
+          detail: { applicationNo: target.applicationNo, deleted: true },
+        })
+      );
+      window.dispatchEvent(new CustomEvent('mun:finance-changed'));
+      window.dispatchEvent(new CustomEvent('mun:customers-changed'));
+
+      const invCount = res.data?.deletedInvoices?.length ?? 0;
+      const payCount = res.data?.deletedPayments?.length ?? 0;
+      onShowToast(
+        'success',
+        'Application Permanently Deleted',
+        `${target.applicationNo} (${target.customerSnapshot?.fullName || target.customerId}) removed with ${invCount} bill ref(s) and ${payCount} unpaid/voided receipt(s).`
+      );
+      await Promise.all([loadData(), loadMeta()]);
+    } catch (err) {
+      onShowToast('error', 'Permanent Delete Blocked', extractFriendlyErrorMessage(err));
+    } finally {
+      setDeletingPermanent(false);
+    }
+  };
 
   const activeSessionUid =
     cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
@@ -354,10 +428,10 @@ export const ApplicationsWorkspacePage: React.FC<ApplicationsWorkspacePageProps>
     },
     {
       key: 'actions',
-      header: 'Bill / Print',
+      header: 'Actions',
       align: 'right',
       render: (r) => (
-        <div className="flex justify-end">
+        <div className="flex items-center justify-end gap-1.5">
           <Button
             size="sm"
             variant="outline"
@@ -370,6 +444,21 @@ export const ApplicationsWorkspacePage: React.FC<ApplicationsWorkspacePageProps>
           >
             View / Print Bill
           </Button>
+          {canPermanentDelete && (
+            <Button
+              size="sm"
+              variant="danger"
+              icon={<Trash2 className="h-3 w-3" />}
+              title={`Permanently delete ${r.applicationNo}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setPermanentDeleteReason('');
+                setPermanentDeleteTarget(r);
+              }}
+            >
+              Permanent Delete
+            </Button>
+          )}
         </div>
       ),
     },
@@ -630,6 +719,83 @@ export const ApplicationsWorkspacePage: React.FC<ApplicationsWorkspacePageProps>
           onUpdated={loadData}
           onShowToast={onShowToast}
         />
+      )}
+
+      {permanentDeleteTarget && (
+        <Modal
+          isOpen={Boolean(permanentDeleteTarget)}
+          onClose={() => {
+            if (!deletingPermanent) setPermanentDeleteTarget(null);
+          }}
+          title={`Permanent Delete: ${permanentDeleteTarget.applicationNo}`}
+          subtitle="Irreversible cleanup of application, linked unpaid/₹0 MCI bills, unconfirmed/₹0 MCR receipts, and queue entries"
+          maxWidthClass="max-w-lg"
+          footer={
+            <div className="flex items-center justify-end gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={deletingPermanent}
+                onClick={() => setPermanentDeleteTarget(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                size="sm"
+                variant="danger"
+                loading={deletingPermanent}
+                icon={<Trash2 className="h-3.5 w-3.5" />}
+                onClick={() => void handleConfirmPermanentDelete()}
+              >
+                Confirm Permanent Delete
+              </Button>
+            </div>
+          }
+        >
+          <div className="space-y-4 text-xs">
+            <div className="p-3 rounded-md border border-red-200 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30 text-red-900 dark:text-red-200 space-y-1">
+              <div className="font-semibold">
+                This will permanently remove application {permanentDeleteTarget.applicationNo} ({permanentDeleteTarget.status}).
+              </div>
+              <p>
+                Linked unpaid/₹0.00 service bills (MCI), unconfirmed/voided/₹0.00 payment receipts (MCR), documents, follow-ups, notifications, and active duplicate locks will also be deleted. Applications with confirmed positive payment receipts remain protected and cannot be deleted.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 p-3 rounded border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900/50">
+              <div>
+                <div className="text-neutral-500">Customer</div>
+                <div className="font-semibold">
+                  {permanentDeleteTarget.customerSnapshot?.fullName || permanentDeleteTarget.customerId}
+                </div>
+                <div className="font-mono text-[11px] text-neutral-500">
+                  {permanentDeleteTarget.customerId}
+                </div>
+              </div>
+              <div>
+                <div className="text-neutral-500">Service &amp; Collection</div>
+                <div className="font-semibold">{permanentDeleteTarget.serviceSnapshot?.name}</div>
+                <div className="font-mono text-[11px] text-neutral-500">
+                  Collected {formatCurrency(permanentDeleteTarget.financialSummary?.netCollected ?? 0)} / Fee {formatCurrency(permanentDeleteTarget.financialSummary?.serviceCharge ?? 0)}
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label className="block font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                Audit Reason (optional)
+              </label>
+              <input
+                type="text"
+                value={permanentDeleteReason}
+                onChange={(e) => setPermanentDeleteReason(e.target.value)}
+                placeholder="e.g. Duplicate draft or ₹0.00 cleanup"
+                maxLength={200}
+                className="w-full h-9 px-3 rounded border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950"
+              />
+            </div>
+          </div>
+        </Modal>
       )}
     </div>
   );
