@@ -302,7 +302,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   );
 
   const pendingPaymentsTotal = useMemo(() => {
-    if (erpSummary?.recentApplications) {
+    if (typeof erpSummary?.kpis?.totalOutstanding === 'number') {
+      return Math.max(0, erpSummary.kpis.totalOutstanding);
+    }
+    if (erpSummary?.recentApplications && erpSummary.kpis.totalApplications <= erpSummary.recentApplications.length) {
       return erpSummary.recentApplications.reduce(
         (sum, app) => sum + Math.max(0, app.financialSummary.balanceDue),
         0

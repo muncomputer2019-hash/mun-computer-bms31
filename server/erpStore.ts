@@ -29,6 +29,7 @@ import {
   ErpPaymentRecord,
   ErpRefundRecord,
   ErpService,
+  PaymentCorrectionRecord,
   ReassignmentRequest,
   ReferenceFieldDefinition,
   RoleName,
@@ -226,6 +227,7 @@ export interface ErpSnapshot {
   deliveries: ApplicationDeliveryRecord[];
   cancellationRequests: CancellationRequestRecord[];
   payments: ErpPaymentRecord[];
+  paymentCorrections?: PaymentCorrectionRecord[];
   refunds: ErpRefundRecord[];
   expenses: ErpExpenseRecord[];
   incomeVouchers?: ErpIncomeRecord[];
@@ -299,6 +301,7 @@ export class ErpStore {
   public deliveries: ApplicationDeliveryRecord[] = [];
   public cancellationRequests: CancellationRequestRecord[] = [];
   public payments: ErpPaymentRecord[] = [];
+  public paymentCorrections: PaymentCorrectionRecord[] = [];
   public refunds: ErpRefundRecord[] = [];
   public expenses: ErpExpenseRecord[] = [];
   public incomeVouchers: ErpIncomeRecord[] = [];
@@ -368,6 +371,7 @@ export class ErpStore {
     delivery: 1,
     cancelReq: 1,
     payment: 1,
+    paymentCorrection: 1,
     refund: 1,
     expense: 1,
     income: 1,
@@ -794,6 +798,7 @@ export class ErpStore {
       deliveries: this.deliveries,
       cancellationRequests: this.cancellationRequests,
       payments: this.payments,
+      paymentCorrections: this.paymentCorrections,
       refunds: this.refunds,
       expenses: this.expenses,
       incomeVouchers: this.incomeVouchers,
@@ -967,6 +972,9 @@ export class ErpStore {
       this.cancellationRequests = snapshot.cancellationRequests;
     }
     if (Array.isArray(snapshot.payments)) this.payments = snapshot.payments;
+    if (Array.isArray(snapshot.paymentCorrections)) {
+      this.paymentCorrections = snapshot.paymentCorrections;
+    }
     if (Array.isArray(snapshot.refunds)) this.refunds = snapshot.refunds;
     if (Array.isArray(snapshot.expenses)) this.expenses = snapshot.expenses;
     if (Array.isArray(snapshot.incomeVouchers)) this.incomeVouchers = snapshot.incomeVouchers;
@@ -1133,6 +1141,10 @@ export class ErpStore {
     for (const ref of this.refunds) {
       const mRef = parsePrefixSeq(ref.refundId, 'MCRF');
       if (mRef) this.phase03Store.docSequence.seed('REFUND', 'MCRF', mRef.fy, mRef.seq);
+    }
+    for (const corr of this.paymentCorrections) {
+      const mCorr = parsePrefixSeq(corr.correctionId, 'MCPC');
+      if (mCorr) this.phase03Store.docSequence.seed('PAYMENT_CORRECTION', 'MCPC', mCorr.fy, mCorr.seq);
     }
     const aptPrefix = this.phase03Store.globalConfig.prefixes.APPOINTMENT || 'MAP';
     for (const apt of this.appointments) {

@@ -3,6 +3,15 @@ import type {
   ServiceAppointmentSetting,
 } from '../../shared/appointmentHelpers';
 export type { AppointmentHolidayRecord, ServiceAppointmentSetting };
+export type {
+  CanonicalPaymentStatus,
+  PaymentStatusDisplay,
+  PaymentCorrectionType,
+  PaymentAdjustmentDirection,
+  PaymentCorrectionStatus,
+  PaymentCorrectionRecord as PaymentCorrectionItem,
+} from '../../shared/paymentLedger';
+import type { PaymentCorrectionRecord } from '../../shared/paymentLedger';
 
 export type RoleName = 'ADMIN' | 'MANAGER' | 'STAFF' | 'AUDITOR' | 'CUSTOMER' | 'EMPLOYEE';
 
@@ -1104,6 +1113,12 @@ export interface ErpPaymentItem {
   verifiedBy: string | null;
   recordedAt: string;
   notes: string;
+  isVoided?: boolean;
+  voidedAt?: string | null;
+  voidedBy?: string | null;
+  voidCorrectionId?: string | null;
+  voidReason?: string;
+  ledgerStatus?: 'ACTIVE' | 'VOIDED' | 'ADJUSTED' | 'REFUNDED';
   editedAt?: string;
   editedBy?: string;
   editHistory?: PaymentEditHistoryItem[];
@@ -1265,13 +1280,16 @@ export interface ErpApplicationItem {
     serviceCost: number;
     profitAmount: number;
     totalPaid: number;
+    totalVoided?: number;
     totalRefunded: number;
     netCollected: number;
     balanceDue: number;
     paymentStatus: string;
+    paymentStatusDisplay?: string;
   };
   payments: ErpPaymentItem[];
   refunds: ErpRefundItem[];
+  paymentCorrections?: PaymentCorrectionRecord[];
   followUps: Array<{
     id: number;
     applicationNo: string;
@@ -1380,6 +1398,7 @@ export interface ErpDashboardSummary {
     rejectedOrCancelled: number;
     todayCollection: number;
     totalCollection: number;
+    totalOutstanding?: number;
     totalExpenses: number;
     netCashBalance: number;
   };

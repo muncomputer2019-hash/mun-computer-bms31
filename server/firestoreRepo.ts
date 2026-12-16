@@ -4070,7 +4070,8 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
               customerId: p.customerId,
               amount: p.amount,
               method: p.paymentMethod,
-              status: p.verificationStatus,
+              status: p.isVoided ? 'Voided' : p.verificationStatus,
+              isVoided: Boolean(p.isVoided),
               date: p.recordedAt,
               createdBy: p.collectedBy,
             },
@@ -4111,6 +4112,7 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
           followUps: erp.followUps,
           notes: erp.notes,
           cancellationRequests: erp.cancellationRequests,
+          paymentCorrections: erp.paymentCorrections,
           activities: erp.activities,
           exportLogs: erp.exportLogs,
           deletedCategoryCodes: Array.from(erp.deletedCategoryCodes),
@@ -4120,6 +4122,14 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
         },
         anchor: stores,
       });
+      for (const corr of erp.paymentCorrections) {
+        if (!corr || !corr.correctionId) continue;
+        ops.push({
+          collection: 'masterSettings',
+          id: `paymentCorrection:${corr.correctionId}`,
+          data: { ...(corr as unknown as Record<string, unknown>) },
+        });
+      }
       ops.push({
         collection: 'sequences',
         id: 'erpSequences',
@@ -5748,6 +5758,38 @@ export async function hydrateAllStoresFromFirestore(
     ...(Array.isArray(erpAux.cancellationRequests)
       ? { cancellationRequests: erpAux.cancellationRequests as never }
       : {}),
+    ...(() => {
+      const mergedCorrections = new Map<string, Record<string, unknown>>();
+      const auxList = Array.isArray(erpAux.paymentCorrections) ? erpAux.paymentCorrections : [];
+      for (const item of auxList) {
+        if (item && typeof item === 'object' && typeof (item as { correctionId?: unknown }).correctionId === 'string') {
+          mergedCorrections.set((item as { correctionId: string }).correctionId, item as Record<string, unknown>);
+        }
+      }
+      for (const d of masterSettingsDocs) {
+        if (!d.id.startsWith('paymentCorrection:')) continue;
+        const cid = typeof d.data?.correctionId === 'string'
+          ? d.data.correctionId
+          : d.id.replace(/^paymentCorrection:/, '');
+        if (!cid) continue;
+        const prev = mergedCorrections.get(cid);
+        if (!prev) {
+          mergedCorrections.set(cid, d.data);
+          continue;
+        }
+        const prevRev = Number(prev._rev ?? 0);
+        const nextRev = Number(d.data?._rev ?? 0);
+        const prevUpd = String(prev.updatedAt ?? '');
+        const nextUpd = String(d.data?.updatedAt ?? '');
+        if (nextRev > prevRev || (nextRev === prevRev && nextUpd >= prevUpd)) {
+          mergedCorrections.set(cid, d.data);
+        }
+      }
+      const list = Array.from(mergedCorrections.values()).sort((a, b) =>
+        String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? ''))
+      );
+      return list.length > 0 ? { paymentCorrections: list as never } : {};
+    })(),
     ...(Array.isArray(erpAux.activities) ? { activities: erpAux.activities as never } : {}),
     ...(Array.isArray(erpAux.exportLogs) ? { exportLogs: erpAux.exportLogs as never } : {}),
     ...(Array.isArray(erpAux.deletedCategoryCodes)

@@ -185,36 +185,45 @@ test('Workflow 1 & 2: Repeat-visit Customer 360 profile + Receipt Edit + GL Sync
     const app2Payment = erpStore.payments.find((p) => p.applicationNo === app2.applicationNo);
     assert.ok(app2Payment, 'Expected initial payment on app2');
 
-    // 5. Receipt Edit validation & RBAC checks
+    // 5. Receipt Edit validation, Metadata-Only enforcement & RBAC checks
     const auditorAttempt = await requestApi(
       baseUrl,
       'PUT',
       `/api/erp/payments/${app2Payment.transactionId}`,
-      { amount: 80, editReason: 'Unauthorized' },
+      { notes: 'Unauthorized metadata edit', editReason: 'Unauthorized' },
       auditorCookies
     );
     assert.equal(auditorAttempt.status, 403);
+
+    const amountMutationAttempt = await requestApi(
+      baseUrl,
+      'PUT',
+      `/api/erp/payments/${app2Payment.transactionId}`,
+      { amount: 80, editReason: 'Blocked in-place amount edit' },
+      adminCookies
+    );
+    assert.equal(amountMutationAttempt.status, 422);
 
     const invalidUpiAttempt = await requestApi(
       baseUrl,
       'PUT',
       `/api/erp/payments/${app2Payment.transactionId}`,
-      { paymentMethod: 'UPI', upiReference: '12', amount: 100, editReason: 'Missing ref' },
+      { paymentMethod: 'UPI', upiReference: '12', editReason: 'Missing ref' },
       adminCookies
     );
     assert.equal(invalidUpiAttempt.status, 422);
 
-    const overpayAttempt = await requestApi(
+    const statusMutationAttempt = await requestApi(
       baseUrl,
       'PUT',
       `/api/erp/payments/${app2Payment.transactionId}`,
-      { amount: Number(activeService.customerCharge) + 999, editReason: 'Overpay test' },
+      { verificationStatus: 'Pending Verification', editReason: 'Blocked status edit' },
       adminCookies
     );
-    assert.equal(overpayAttempt.status, 422);
+    assert.equal(statusMutationAttempt.status, 422);
 
-    // 6. Valid Admin edit: update payment mode to UPI, increase amount, apply Rs 10 discount
-    const newAmt = Math.max(50, Math.min(Number(activeService.customerCharge) - 10, 110));
+    // 6. Valid Admin metadata edit: update payment mode to UPI, UPI ref, counter & notes (amount unchanged)
+    const originalAmt = app2Payment.amount;
     const editRes = await requestApi(
       baseUrl,
       'PUT',
@@ -222,13 +231,9 @@ test('Workflow 1 & 2: Repeat-visit Customer 360 profile + Receipt Edit + GL Sync
       {
         paymentMethod: 'UPI',
         upiReference: 'UPI-REF-884422',
-        amount: newAmt,
         notes: 'Customer settled via UPI at counter',
-        discountType: 'FLAT',
-        discountValue: 10,
-        discountReason: 'Counter concession',
         counterCode: 'CTR-02',
-        editReason: 'Corrected payment mode & amount after counter review',
+        editReason: 'Corrected payment mode & counter metadata after review',
       },
       adminCookies
     );
@@ -238,41 +243,43 @@ test('Workflow 1 & 2: Repeat-visit Customer 360 profile + Receipt Edit + GL Sync
 
     assert.equal(updatedPayment.paymentMethod, 'UPI');
     assert.equal(updatedPayment.upiReference, 'UPI-REF-884422');
-    assert.equal(updatedPayment.amount, newAmt);
+    assert.equal(updatedPayment.amount, originalAmt);
     assert.equal(updatedPayment.counterCode, 'CTR-02');
     assert.ok(Array.isArray(updatedPayment.editHistory) && updatedPayment.editHistory.length === 1);
     assert.equal(updatedPayment.editHistory[0].editedBy, 'MC2627110001');
-    assert.equal(updatedPayment.editHistory[0].reason, 'Corrected payment mode & amount after counter review');
+    assert.equal(updatedPayment.editHistory[0].reason, 'Corrected payment mode & counter metadata after review');
+    assert.equal(updatedApp.financialSummary.totalPaid, originalAmt);
 
-    assert.equal(updatedApp.financialSummary.discountAmount, 10);
-    assert.equal(updatedApp.financialSummary.totalPaid, newAmt);
-
-    // Verify FinanceStore voucher synced to new amount & counter
+    // Verify FinanceStore voucher kept amount & synced cost center
     const linkedVoucher = financeStore.vouchers.find(
       (v) => v.referenceType === 'ERP_PAYMENT' && v.referenceId === app2Payment.transactionId
     );
     assert.ok(linkedVoucher, 'Expected linked GL voucher in FinanceStore');
-    assert.equal(linkedVoucher.lines[0].debitAmount, newAmt);
-    assert.equal(linkedVoucher.lines[1].creditAmount, newAmt);
+    assert.equal(linkedVoucher.lines[0].debitAmount, originalAmt);
+    assert.equal(linkedVoucher.lines[1].creditAmount, originalAmt);
     assert.equal(linkedVoucher.costCenter, 'HARDWARE_DESK');
 
-    // 7. Reversal check: mark Pending Verification -> GL voucher reversed & app totalPaid becomes 0
-    const pendingRes = await requestApi(
+    // 7. Linked VOID correction check: creates MCPC-* contra entry, marks receipt isVoided, posts balanced GL contra voucher & app totalPaid becomes 0
+    const voidRes = await requestApi(
       baseUrl,
-      'PUT',
-      `/api/erp/payments/${app2Payment.transactionId}`,
+      'POST',
+      '/api/erp/payments/corrections',
       {
-        verificationStatus: 'Pending Verification',
-        editReason: 'Hold pending bank check',
+        linkedTransactionId: app2Payment.transactionId,
+        correctionType: 'VOID',
+        reason: 'Void receipt after bank check',
       },
       adminCookies
     );
-    assert.equal(pendingRes.status, 200);
-    assert.equal(pendingRes.body.data.application.financialSummary.totalPaid, 0);
-    const reversedVoucher = financeStore.vouchers.find(
-      (v) => v.referenceType === 'ERP_PAYMENT' && v.referenceId === app2Payment.transactionId
+    assert.equal(voidRes.status, 201, JSON.stringify(voidRes.body));
+    assert.equal(voidRes.body.data.payment.isVoided, true);
+    assert.equal(voidRes.body.data.application.financialSummary.totalPaid, 0);
+    const correctionId = voidRes.body.data.correction.correctionId as string;
+    const contraVoucher = financeStore.vouchers.find(
+      (v) => v.idempotencyKey === `erp-correction:${correctionId}`
     );
-    assert.equal(reversedVoucher?.status, 'Reversed');
+    assert.ok(contraVoucher, 'Expected linked contra GL voucher in FinanceStore');
+    assert.equal(contraVoucher.status, 'Posted');
 
     assert.equal(app1.customerId, customerId);
   } finally {

@@ -158,6 +158,7 @@ export const BillsReceiptsPage: React.FC<BillsReceiptsPageProps> = ({
     let totalDueAmount = 0;
     for (const a of mergedApplications) {
       appNoSet.add(a.applicationNo);
+      if (a.status === 'Cancelled' || a.status === 'Rejected') continue;
       const due = Math.max(0, Number(a.financialSummary?.balanceDue ?? 0));
       if (due > 0) {
         dueCount += 1;

@@ -290,16 +290,20 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
             ? txn.recordedAt.startsWith(todayPrefix)
             : true
         );
-        const total = list.filter((p) => p.verificationStatus === 'Confirmed').reduce((s, r) => s + r.amount, 0);
+        const total = list
+          .filter((p) => p.verificationStatus === 'Confirmed' && !p.isVoided)
+          .reduce((s, r) => s + r.amount, 0);
         return {
           headers: ['Receipt / App No', 'Customer', 'Method', 'Date (IST)', 'Amount (INR)'],
           rows: list.map((txn) => ({
             id: txn.transactionId,
             col1: `${txn.receiptNo} (${txn.applicationNo})`,
             col2: txn.customerName,
-            col3: `${txn.paymentMethod} · ${txn.verificationStatus}`,
+            col3: txn.isVoided
+              ? `${txn.paymentMethod} · VOIDED`
+              : `${txn.paymentMethod} · ${txn.verificationStatus}`,
             col4: formatDateIST(txn.recordedAt.slice(0, 10)),
-            amount: formatCurrency(txn.amount),
+            amount: txn.isVoided ? `${formatCurrency(0)} (VOID)` : formatCurrency(txn.amount),
           })),
           summaryTotal: formatCurrency(total),
         };
@@ -400,7 +404,9 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
           if (selectedReport === 'Rejected & Cancelled Report') {
             return a.status === 'Rejected' || a.status === 'Cancelled';
           }
-          if (selectedReport === 'Pending Payment Report') return a.financialSummary.balanceDue > 0;
+          if (selectedReport === 'Pending Payment Report') {
+            return a.status !== 'Cancelled' && a.status !== 'Rejected' && a.financialSummary.balanceDue > 0;
+          }
           return true;
         });
         const balance = list.reduce((s, a) => s + a.financialSummary.balanceDue, 0);
@@ -520,7 +526,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
       case 'Payment Method Report': {
         const groups = new Map<string, { count: number; total: number }>();
         livePayments.forEach((txn) => {
-          if (txn.verificationStatus !== 'Confirmed') return;
+          if (txn.verificationStatus !== 'Confirmed' || txn.isVoided) return;
           const prev = groups.get(txn.paymentMethod) ?? { count: 0, total: 0 };
           groups.set(txn.paymentMethod, { count: prev.count + 1, total: prev.total + txn.amount });
         });
@@ -601,7 +607,9 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
             summaryTotal: formatCurrency(pnl.netProfit),
           };
         }
-        const totalRev = livePayments.filter((p) => p.verificationStatus === 'Confirmed').reduce((s, p) => s + p.amount, 0);
+        const totalRev = livePayments
+          .filter((p) => p.verificationStatus === 'Confirmed' && !p.isVoided)
+          .reduce((s, p) => s + p.amount, 0);
         const totalRef = (liveSummary?.refunds ?? []).filter((r) => r.status === 'Processed').reduce((s, r) => s + r.refundAmount, 0);
         const totalExp = liveExpenses.reduce((s, e) => s + e.amount, 0);
         const net = totalRev - totalRef - totalExp;

@@ -38409,6 +38409,7 @@ var ErpStore = class {
     this.deliveries = [];
     this.cancellationRequests = [];
     this.payments = [];
+    this.paymentCorrections = [];
     this.refunds = [];
     this.expenses = [];
     this.incomeVouchers = [];
@@ -38474,6 +38475,7 @@ var ErpStore = class {
       delivery: 1,
       cancelReq: 1,
       payment: 1,
+      paymentCorrection: 1,
       refund: 1,
       expense: 1,
       income: 1,
@@ -38794,6 +38796,7 @@ var ErpStore = class {
       deliveries: this.deliveries,
       cancellationRequests: this.cancellationRequests,
       payments: this.payments,
+      paymentCorrections: this.paymentCorrections,
       refunds: this.refunds,
       expenses: this.expenses,
       incomeVouchers: this.incomeVouchers,
@@ -38944,6 +38947,9 @@ var ErpStore = class {
       this.cancellationRequests = snapshot.cancellationRequests;
     }
     if (Array.isArray(snapshot.payments)) this.payments = snapshot.payments;
+    if (Array.isArray(snapshot.paymentCorrections)) {
+      this.paymentCorrections = snapshot.paymentCorrections;
+    }
     if (Array.isArray(snapshot.refunds)) this.refunds = snapshot.refunds;
     if (Array.isArray(snapshot.expenses)) this.expenses = snapshot.expenses;
     if (Array.isArray(snapshot.incomeVouchers)) this.incomeVouchers = snapshot.incomeVouchers;
@@ -39089,6 +39095,10 @@ var ErpStore = class {
     for (const ref of this.refunds) {
       const mRef = parsePrefixSeq(ref.refundId, "MCRF");
       if (mRef) this.phase03Store.docSequence.seed("REFUND", "MCRF", mRef.fy, mRef.seq);
+    }
+    for (const corr of this.paymentCorrections) {
+      const mCorr = parsePrefixSeq(corr.correctionId, "MCPC");
+      if (mCorr) this.phase03Store.docSequence.seed("PAYMENT_CORRECTION", "MCPC", mCorr.fy, mCorr.seq);
     }
     const aptPrefix = this.phase03Store.globalConfig.prefixes.APPOINTMENT || "MAP";
     for (const apt of this.appointments) {
@@ -49554,7 +49564,8 @@ function buildDomainOps(domain, stores) {
               customerId: p.customerId,
               amount: p.amount,
               method: p.paymentMethod,
-              status: p.verificationStatus,
+              status: p.isVoided ? "Voided" : p.verificationStatus,
+              isVoided: Boolean(p.isVoided),
               date: p.recordedAt,
               createdBy: p.collectedBy
             }
@@ -49598,6 +49609,7 @@ function buildDomainOps(domain, stores) {
           followUps: erp.followUps,
           notes: erp.notes,
           cancellationRequests: erp.cancellationRequests,
+          paymentCorrections: erp.paymentCorrections,
           activities: erp.activities,
           exportLogs: erp.exportLogs,
           deletedCategoryCodes: Array.from(erp.deletedCategoryCodes),
@@ -49607,6 +49619,14 @@ function buildDomainOps(domain, stores) {
         },
         anchor: stores
       });
+      for (const corr of erp.paymentCorrections) {
+        if (!corr || !corr.correctionId) continue;
+        ops.push({
+          collection: "masterSettings",
+          id: `paymentCorrection:${corr.correctionId}`,
+          data: { ...corr }
+        });
+      }
       ops.push({
         collection: "sequences",
         id: "erpSequences",
@@ -51042,6 +51062,36 @@ async function hydrateAllStoresFromFirestore(stores, opts) {
     ...Array.isArray(erpAux.followUps) ? { followUps: erpAux.followUps } : {},
     ...Array.isArray(erpAux.notes) ? { notes: erpAux.notes } : {},
     ...Array.isArray(erpAux.cancellationRequests) ? { cancellationRequests: erpAux.cancellationRequests } : {},
+    ...(() => {
+      const mergedCorrections = /* @__PURE__ */ new Map();
+      const auxList = Array.isArray(erpAux.paymentCorrections) ? erpAux.paymentCorrections : [];
+      for (const item of auxList) {
+        if (item && typeof item === "object" && typeof item.correctionId === "string") {
+          mergedCorrections.set(item.correctionId, item);
+        }
+      }
+      for (const d of masterSettingsDocs) {
+        if (!d.id.startsWith("paymentCorrection:")) continue;
+        const cid = typeof d.data?.correctionId === "string" ? d.data.correctionId : d.id.replace(/^paymentCorrection:/, "");
+        if (!cid) continue;
+        const prev = mergedCorrections.get(cid);
+        if (!prev) {
+          mergedCorrections.set(cid, d.data);
+          continue;
+        }
+        const prevRev = Number(prev._rev ?? 0);
+        const nextRev = Number(d.data?._rev ?? 0);
+        const prevUpd = String(prev.updatedAt ?? "");
+        const nextUpd = String(d.data?.updatedAt ?? "");
+        if (nextRev > prevRev || nextRev === prevRev && nextUpd >= prevUpd) {
+          mergedCorrections.set(cid, d.data);
+        }
+      }
+      const list = Array.from(mergedCorrections.values()).sort(
+        (a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? ""))
+      );
+      return list.length > 0 ? { paymentCorrections: list } : {};
+    })(),
     ...Array.isArray(erpAux.activities) ? { activities: erpAux.activities } : {},
     ...Array.isArray(erpAux.exportLogs) ? { exportLogs: erpAux.exportLogs } : {},
     ...Array.isArray(erpAux.deletedCategoryCodes) ? { deletedCategoryCodes: erpAux.deletedCategoryCodes } : {},
@@ -57446,6 +57496,7 @@ var Phase03Store = class {
     this.docSequence.seed("DELIVERY", "MCD", "2026-27", 0);
     this.docSequence.seed("REFUND", "MCRF", "2026-27", 0);
     this.docSequence.seed("APPOINTMENT", "MAP", "2026-27", 0);
+    this.docSequence.seed("PAYMENT_CORRECTION", "MCPC", "2026-27", 0);
   }
   addHistory(entry) {
     const rec = {
@@ -59346,14 +59397,281 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
 // server/erpRoutes.ts
 var import_node_crypto12 = __toESM(require("node:crypto"), 1);
 
+// shared/paymentLedger.ts
+function roundCurrency2(n) {
+  return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+}
+function formatPaymentStatusLabel(rawStatus) {
+  const clean = String(rawStatus ?? "").trim().toLowerCase();
+  if (clean === "refunded") return "Refunded";
+  if (clean === "fully paid" || clean === "paid") return "Fully Paid";
+  if (clean === "partially paid" || clean === "partial" || clean === "partial paid") {
+    return "Partial Paid";
+  }
+  return "Due";
+}
+function isPaymentVoided(payment, approvedCorrections = []) {
+  if (payment.isVoided) return true;
+  if (!payment.transactionId) return false;
+  return approvedCorrections.some(
+    (c) => c.status === "Approved" && c.correctionType === "VOID" && c.linkedTransactionId === payment.transactionId
+  );
+}
+function computeApplicationPaymentState(params) {
+  const {
+    application,
+    payments = [],
+    refunds = [],
+    corrections = []
+  } = params;
+  const appNo = application.applicationNo;
+  const appPayments = payments.filter((p) => !p.applicationNo || p.applicationNo === appNo);
+  const appRefunds = refunds.filter((r) => !r.applicationNo || r.applicationNo === appNo);
+  const approvedCorrections = corrections.filter(
+    (c) => (!c.applicationNo || c.applicationNo === appNo) && c.status === "Approved"
+  );
+  const subtotalAmount = roundCurrency2(
+    application.subtotalAmount ?? application.serviceSnapshot?.customerChargeSnapshot ?? 0
+  );
+  const serviceCharge = roundCurrency2(
+    application.serviceSnapshot?.customerChargeSnapshot ?? subtotalAmount
+  );
+  const govtFeeAmount = roundCurrency2(Math.max(0, Number(application.govtFeeAmount ?? 0) || 0));
+  const otherChargesAmount = roundCurrency2(
+    Math.max(0, Number(application.otherChargesAmount ?? 0) || 0)
+  );
+  const grossBillAmount = roundCurrency2(
+    application.grossBillAmount ?? Math.max(subtotalAmount, serviceCharge + govtFeeAmount + otherChargesAmount)
+  );
+  const discountAmount = roundCurrency2(
+    Math.min(grossBillAmount, Math.max(0, Number(application.discountAmount ?? 0) || 0))
+  );
+  const scratchDiscountAmount = roundCurrency2(
+    Math.max(0, Number(application.scratchDiscountAmount ?? 0) || 0)
+  );
+  const referralDiscountAmount = roundCurrency2(
+    Math.max(0, Number(application.referralDiscountAmount ?? 0) || 0)
+  );
+  const totalRewardDiscountAmount = roundCurrency2(
+    application.totalRewardDiscountAmount ?? scratchDiscountAmount + referralDiscountAmount
+  );
+  const manualDiscountAmount = roundCurrency2(
+    application.manualDiscountAmount ?? Math.max(0, discountAmount - totalRewardDiscountAmount)
+  );
+  const netPayable = roundCurrency2(Math.max(0, grossBillAmount - discountAmount));
+  const serviceCost = roundCurrency2(Math.max(0, Number(application.serviceSnapshot?.serviceCostSnapshot ?? 0)));
+  const isCancelledOrRejected = application.status === "Cancelled" || application.status === "Rejected";
+  const voidedSet = /* @__PURE__ */ new Set();
+  for (const c of approvedCorrections) {
+    if (c.correctionType === "VOID" && c.linkedTransactionId) {
+      voidedSet.add(c.linkedTransactionId);
+    }
+  }
+  for (const p of appPayments) {
+    if (p.isVoided && p.transactionId) {
+      voidedSet.add(p.transactionId);
+    }
+  }
+  let confirmedGrossPaid = 0;
+  let confirmedActivePaid = 0;
+  let totalVoided = 0;
+  let pendingVerificationAmount = 0;
+  for (const p of appPayments) {
+    const amt = Math.max(0, Number(p.amount || 0));
+    const voided = p.transactionId ? voidedSet.has(p.transactionId) : Boolean(p.isVoided);
+    if (p.verificationStatus === "Confirmed") {
+      confirmedGrossPaid += amt;
+      if (voided) {
+        totalVoided += amt;
+      } else {
+        confirmedActivePaid += amt;
+      }
+    } else if (p.verificationStatus === "Pending Verification" && !voided) {
+      pendingVerificationAmount += amt;
+    }
+  }
+  let adjustmentNet = 0;
+  let correctionRefundSum = 0;
+  for (const c of approvedCorrections) {
+    const amt = Math.max(0, Number(c.amount || 0));
+    if (c.correctionType === "ADJUSTMENT") {
+      if (c.adjustmentDirection === "INCREASE") {
+        adjustmentNet += amt;
+      } else {
+        adjustmentNet -= amt;
+      }
+    } else if (c.correctionType === "REFUND") {
+      correctionRefundSum += amt;
+    }
+  }
+  let legacyRefundSum = 0;
+  for (const r of appRefunds) {
+    if (r.status === "Processed") {
+      legacyRefundSum += Math.max(0, Number(r.refundAmount || 0));
+    }
+  }
+  const totalPaid = roundCurrency2(Math.max(0, confirmedActivePaid + adjustmentNet));
+  const totalRefunded = roundCurrency2(legacyRefundSum + correctionRefundSum);
+  const netCollected = roundCurrency2(Math.max(0, totalPaid - totalRefunded));
+  const balanceDue = isCancelledOrRejected ? 0 : roundCurrency2(Math.max(0, netPayable - netCollected));
+  let paymentStatus;
+  if (netPayable === 0 && totalRewardDiscountAmount > 0 && totalRefunded === 0) {
+    paymentStatus = "Fully Paid";
+  } else if (isCancelledOrRejected) {
+    if (totalRefunded > 0) {
+      paymentStatus = "Refunded";
+    } else if (netPayable > 0 && netCollected >= netPayable) {
+      paymentStatus = "Fully Paid";
+    } else if (netCollected > 0) {
+      paymentStatus = "Partially Paid";
+    } else {
+      paymentStatus = "Unpaid";
+    }
+  } else if (totalRefunded > 0 && netCollected <= 0) {
+    paymentStatus = "Refunded";
+  } else if (netPayable === 0) {
+    paymentStatus = totalRefunded > 0 && netCollected <= 0 ? "Refunded" : "Fully Paid";
+  } else if (balanceDue <= 0) {
+    paymentStatus = "Fully Paid";
+  } else if (netCollected > 0) {
+    paymentStatus = "Partially Paid";
+  } else {
+    paymentStatus = "Unpaid";
+  }
+  return {
+    serviceCharge,
+    govtFeeAmount,
+    otherChargesAmount,
+    grossBillAmount,
+    subtotalAmount: grossBillAmount,
+    manualDiscountAmount,
+    scratchDiscountAmount,
+    referralDiscountAmount,
+    totalRewardDiscountAmount,
+    discountType: application.discountType ?? "FLAT",
+    discountValue: application.discountValue ?? discountAmount,
+    discountAmount,
+    discountReason: application.discountReason ?? void 0,
+    netPayable,
+    serviceCost,
+    profitAmount: roundCurrency2(netPayable - serviceCost),
+    confirmedGrossPaid: roundCurrency2(confirmedGrossPaid),
+    totalVoided: roundCurrency2(totalVoided),
+    adjustmentNet: roundCurrency2(adjustmentNet),
+    totalPaid,
+    totalRefunded,
+    netCollected,
+    pendingVerificationAmount: roundCurrency2(pendingVerificationAmount),
+    balanceDue,
+    isCancelledOrRejected,
+    paymentStatus,
+    paymentStatusDisplay: formatPaymentStatusLabel(paymentStatus),
+    voidedTransactionIds: Array.from(voidedSet)
+  };
+}
+function computeTransactionRemainingReversible(params) {
+  const { payment, refunds = [], corrections = [] } = params;
+  if (payment.verificationStatus !== "Confirmed" || payment.isVoided) {
+    return 0;
+  }
+  const hasVoid = corrections.some(
+    (c) => c.linkedTransactionId === payment.transactionId && c.correctionType === "VOID" && (c.status === "Approved" || c.status === "Pending")
+  );
+  if (hasVoid) return 0;
+  let reduced = 0;
+  for (const r of refunds) {
+    if (r.originalTransactionId === payment.transactionId && (r.status === "Approved" || r.status === "Processed" || r.status === "Pending")) {
+      reduced += Math.max(0, Number(r.refundAmount || 0));
+    }
+  }
+  for (const c of corrections) {
+    if (c.linkedTransactionId !== payment.transactionId || c.status !== "Approved" && c.status !== "Pending") {
+      continue;
+    }
+    if (c.correctionType === "REFUND") {
+      reduced += Math.max(0, Number(c.amount || 0));
+    } else if (c.correctionType === "ADJUSTMENT") {
+      if (c.adjustmentDirection === "INCREASE") {
+        reduced -= Math.max(0, Number(c.amount || 0));
+      } else {
+        reduced += Math.max(0, Number(c.amount || 0));
+      }
+    }
+  }
+  return roundCurrency2(Math.max(0, Number(payment.amount || 0) - reduced));
+}
+function computeCustomerBalanceSummary(params) {
+  const { applications, payments = [], refunds = [], corrections = [] } = params;
+  const paymentsByApp = /* @__PURE__ */ new Map();
+  const refundsByApp = /* @__PURE__ */ new Map();
+  const correctionsByApp = /* @__PURE__ */ new Map();
+  for (const p of payments) {
+    if (!p.applicationNo) continue;
+    const list = paymentsByApp.get(p.applicationNo);
+    if (list) list.push(p);
+    else paymentsByApp.set(p.applicationNo, [p]);
+  }
+  for (const r of refunds) {
+    if (!r.applicationNo) continue;
+    const list = refundsByApp.get(r.applicationNo);
+    if (list) list.push(r);
+    else refundsByApp.set(r.applicationNo, [r]);
+  }
+  for (const c of corrections) {
+    if (!c.applicationNo) continue;
+    const list = correctionsByApp.get(c.applicationNo);
+    if (list) list.push(c);
+    else correctionsByApp.set(c.applicationNo, [c]);
+  }
+  let activeApplications = 0;
+  let applicationsWithDue = 0;
+  let totalBilled = 0;
+  let totalPaid = 0;
+  let totalVoided = 0;
+  let totalRefunded = 0;
+  let netCollected = 0;
+  let balanceDue = 0;
+  for (const app of applications) {
+    const st = computeApplicationPaymentState({
+      application: app,
+      payments: paymentsByApp.get(app.applicationNo) ?? [],
+      refunds: refundsByApp.get(app.applicationNo) ?? [],
+      corrections: correctionsByApp.get(app.applicationNo) ?? []
+    });
+    if (!st.isCancelledOrRejected) {
+      activeApplications += 1;
+      totalBilled += st.netPayable;
+    }
+    if (st.balanceDue > 0) {
+      applicationsWithDue += 1;
+    }
+    totalPaid += st.totalPaid;
+    totalVoided += st.totalVoided;
+    totalRefunded += st.totalRefunded;
+    netCollected += st.netCollected;
+    balanceDue += st.balanceDue;
+  }
+  return {
+    totalApplications: applications.length,
+    activeApplications,
+    applicationsWithDue,
+    totalBilled: roundCurrency2(totalBilled),
+    totalPaid: roundCurrency2(totalPaid),
+    totalVoided: roundCurrency2(totalVoided),
+    totalRefunded: roundCurrency2(totalRefunded),
+    netCollected: roundCurrency2(netCollected),
+    balanceDue: roundCurrency2(balanceDue)
+  };
+}
+
 // shared/billingDiscount.ts
-function roundCurrency2(amount) {
+function roundCurrency22(amount) {
   return Math.round((Number.isFinite(amount) ? amount : 0) * 100) / 100;
 }
 function calculateDiscountedBilling(input) {
-  const subtotal = roundCurrency2(Math.max(0, Number(input.subtotal || 0)));
+  const subtotal = roundCurrency22(Math.max(0, Number(input.subtotal || 0)));
   const maxAllowedPercent = input.maxDiscountPercent !== void 0 && Number.isFinite(Number(input.maxDiscountPercent)) ? Math.max(0, Math.min(100, Number(input.maxDiscountPercent))) : 100;
-  const maxAllowedDiscountAmount = roundCurrency2(subtotal * maxAllowedPercent / 100);
+  const maxAllowedDiscountAmount = roundCurrency22(subtotal * maxAllowedPercent / 100);
   let discountType = input.discountType === "PERCENT" ? "PERCENT" : "FLAT";
   let rawValue = input.discountValue !== void 0 && Number.isFinite(Number(input.discountValue)) ? Math.max(0, Number(input.discountValue)) : void 0;
   if (rawValue === void 0 && input.flatDiscountAmount !== void 0) {
@@ -59364,16 +59682,16 @@ function calculateDiscountedBilling(input) {
   let discountValue = 0;
   let computedDiscountAmount = 0;
   if (discountType === "PERCENT") {
-    discountValue = roundCurrency2(Math.min(100, rawValue));
-    computedDiscountAmount = roundCurrency2(subtotal * discountValue / 100);
+    discountValue = roundCurrency22(Math.min(100, rawValue));
+    computedDiscountAmount = roundCurrency22(subtotal * discountValue / 100);
   } else {
-    discountValue = roundCurrency2(Math.min(subtotal, rawValue));
-    computedDiscountAmount = roundCurrency2(Math.min(subtotal, discountValue));
+    discountValue = roundCurrency22(Math.min(subtotal, rawValue));
+    computedDiscountAmount = roundCurrency22(Math.min(subtotal, discountValue));
   }
   const exceedsMaxCap = subtotal > 0 && maxAllowedPercent < 100 && computedDiscountAmount > maxAllowedDiscountAmount + 9e-3;
-  const discountAmount = roundCurrency2(Math.max(0, Math.min(subtotal, computedDiscountAmount)));
-  const netPayable = roundCurrency2(Math.max(0, subtotal - discountAmount));
-  const effectiveDiscountPercent = subtotal > 0 ? roundCurrency2(discountAmount / subtotal * 100) : 0;
+  const discountAmount = roundCurrency22(Math.max(0, Math.min(subtotal, computedDiscountAmount)));
+  const netPayable = roundCurrency22(Math.max(0, subtotal - discountAmount));
+  const effectiveDiscountPercent = subtotal > 0 ? roundCurrency22(discountAmount / subtotal * 100) : 0;
   return {
     subtotal,
     discountType,
@@ -61280,6 +61598,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       docsByApp: groupArrayByAppNo(erp.documents, (d) => !d.deletedAt),
       paymentsByApp: groupArrayByAppNo(erp.payments),
       refundsByApp: groupArrayByAppNo(erp.refunds),
+      correctionsByApp: groupArrayByAppNo(erp.paymentCorrections),
       followUpsByApp: groupArrayByAppNo(erp.followUps),
       notesByApp: groupArrayByAppNo(
         erp.notes,
@@ -61299,42 +61618,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const docs = rawDocs.map((d) => erp.sanitizePublicDocument(d));
     const appPayments = lookups ? lookups.paymentsByApp.get(application.applicationNo) ?? [] : erp.payments.filter((p) => p.applicationNo === application.applicationNo);
     const appRefunds = lookups ? lookups.refundsByApp.get(application.applicationNo) ?? [] : erp.refunds.filter((r) => r.applicationNo === application.applicationNo);
-    let paidSum = 0;
-    for (const p of appPayments) {
-      if (p.verificationStatus === "Confirmed") paidSum += p.amount;
-    }
-    const totalPaid = round22(paidSum);
-    let refundSum = 0;
-    for (const r of appRefunds) {
-      if (r.status === "Processed") refundSum += r.refundAmount;
-    }
-    const totalRefunded = round22(refundSum);
-    const subtotalAmount = round22(
-      application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot
-    );
-    const serviceCharge = round22(application.serviceSnapshot.customerChargeSnapshot ?? subtotalAmount);
-    const govtFeeAmount = round22(Math.max(0, Number(application.govtFeeAmount ?? 0) || 0));
-    const otherChargesAmount = round22(Math.max(0, Number(application.otherChargesAmount ?? 0) || 0));
-    const grossBillAmount = round22(
-      application.grossBillAmount ?? Math.max(subtotalAmount, serviceCharge + govtFeeAmount + otherChargesAmount)
-    );
-    const discountAmount = round22(
-      Math.min(grossBillAmount, Math.max(0, Number(application.discountAmount ?? 0) || 0))
-    );
-    const scratchDiscountAmount = round22(
-      Math.max(0, Number(application.scratchDiscountAmount ?? 0) || 0)
-    );
-    const referralDiscountAmount = round22(
-      Math.max(0, Number(application.referralDiscountAmount ?? 0) || 0)
-    );
-    const totalRewardDiscountAmount = round22(
-      application.totalRewardDiscountAmount ?? scratchDiscountAmount + referralDiscountAmount
-    );
-    const manualDiscountAmount = round22(
-      application.manualDiscountAmount ?? Math.max(0, discountAmount - totalRewardDiscountAmount)
-    );
-    const netPayable = round22(Math.max(0, grossBillAmount - discountAmount));
-    const totalDue = round22(Math.max(0, netPayable - totalPaid));
+    const appCorrections = lookups ? lookups.correctionsByApp.get(application.applicationNo) ?? [] : erp.paymentCorrections.filter((c) => c.applicationNo === application.applicationNo);
+    const payState = computeApplicationPaymentState({
+      application,
+      payments: appPayments,
+      refunds: appRefunds,
+      corrections: appCorrections
+    });
     const appFollowUps = lookups ? lookups.followUpsByApp.get(application.applicationNo) ?? [] : erp.followUps.filter((f) => f.applicationNo === application.applicationNo);
     const appNotes = lookups ? lookups.notesByApp.get(application.applicationNo) ?? [] : erp.notes.filter(
       (n) => n.applicationNo === application.applicationNo && (includeInternalNotes ? true : n.noteType === "CUSTOMER_REMARK")
@@ -61346,46 +61636,49 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const appActivities = lookups ? lookups.activitiesByApp.get(application.applicationNo) ?? [] : erp.activities.filter((a) => a.applicationNo === application.applicationNo);
     return {
       ...application,
-      subtotalAmount: grossBillAmount,
-      govtFeeAmount,
-      otherChargesAmount,
-      grossBillAmount,
-      manualDiscountAmount,
-      scratchDiscountAmount,
-      referralDiscountAmount,
-      totalRewardDiscountAmount,
-      discountType: application.discountType ?? "FLAT",
-      discountValue: application.discountValue ?? discountAmount,
-      discountAmount,
-      discountReason: application.discountReason ?? void 0,
+      subtotalAmount: payState.grossBillAmount,
+      govtFeeAmount: payState.govtFeeAmount,
+      otherChargesAmount: payState.otherChargesAmount,
+      grossBillAmount: payState.grossBillAmount,
+      manualDiscountAmount: payState.manualDiscountAmount,
+      scratchDiscountAmount: payState.scratchDiscountAmount,
+      referralDiscountAmount: payState.referralDiscountAmount,
+      totalRewardDiscountAmount: payState.totalRewardDiscountAmount,
+      discountType: payState.discountType,
+      discountValue: payState.discountValue,
+      discountAmount: payState.discountAmount,
+      discountReason: payState.discountReason,
       checklistSummary: checklist,
       slaStatus: sla,
       documents: docs,
       financialSummary: {
-        serviceCharge,
-        govtFeeAmount,
-        otherChargesAmount,
-        grossBillAmount,
-        subtotalAmount: grossBillAmount,
-        manualDiscountAmount,
-        scratchDiscountAmount,
-        referralDiscountAmount,
-        totalRewardDiscountAmount,
-        discountType: application.discountType ?? "FLAT",
-        discountValue: application.discountValue ?? discountAmount,
-        discountAmount,
-        discountReason: application.discountReason ?? void 0,
-        netPayable,
-        serviceCost: application.serviceSnapshot.serviceCostSnapshot,
-        profitAmount: round22(netPayable - application.serviceSnapshot.serviceCostSnapshot),
-        totalPaid,
-        totalRefunded,
-        netCollected: round22(Math.max(0, totalPaid - totalRefunded)),
-        balanceDue: totalDue,
-        paymentStatus: netPayable === 0 && totalRewardDiscountAmount > 0 ? "Fully Paid" : totalPaid === 0 ? "Unpaid" : totalDue <= 0 ? totalRefunded > 0 ? "Refunded" : "Fully Paid" : "Partially Paid"
+        serviceCharge: payState.serviceCharge,
+        govtFeeAmount: payState.govtFeeAmount,
+        otherChargesAmount: payState.otherChargesAmount,
+        grossBillAmount: payState.grossBillAmount,
+        subtotalAmount: payState.grossBillAmount,
+        manualDiscountAmount: payState.manualDiscountAmount,
+        scratchDiscountAmount: payState.scratchDiscountAmount,
+        referralDiscountAmount: payState.referralDiscountAmount,
+        totalRewardDiscountAmount: payState.totalRewardDiscountAmount,
+        discountType: payState.discountType,
+        discountValue: payState.discountValue,
+        discountAmount: payState.discountAmount,
+        discountReason: payState.discountReason,
+        netPayable: payState.netPayable,
+        serviceCost: payState.serviceCost,
+        profitAmount: payState.profitAmount,
+        totalPaid: payState.totalPaid,
+        totalVoided: payState.totalVoided,
+        totalRefunded: payState.totalRefunded,
+        netCollected: payState.netCollected,
+        balanceDue: payState.balanceDue,
+        paymentStatus: payState.paymentStatus,
+        paymentStatusDisplay: payState.paymentStatusDisplay
       },
       payments: appPayments,
       refunds: appRefunds,
+      paymentCorrections: appCorrections,
       followUps: appFollowUps,
       notes: appNotes,
       delivery,
@@ -61753,16 +62046,18 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const custDocs = erp.documents.filter((d) => d.customerId === customer.customerId && !d.deletedAt).map((d) => erp.sanitizePublicDocument(d));
     const custPayments = erp.payments.filter((p) => p.customerId === customer.customerId);
     const custRefunds = erp.refunds.filter((r) => r.customerId === customer.customerId);
+    const custCorrections = erp.paymentCorrections.filter(
+      (c) => c.customerId === customer.customerId || custAppNos.has(c.applicationNo)
+    );
     const custDeliveries = erp.deliveries.filter((d) => d.customerId === customer.customerId);
     const custFollowUps = erp.followUps.filter((f) => custAppNos.has(f.applicationNo));
     const custNotifs = erp.notifications.filter((n) => n.customerId === customer.customerId);
-    const totalBilled = round22(
-      custApps.reduce((s2, a) => s2 + Number(a.financialSummary?.netPayable ?? a.financialSummary?.serviceCharge ?? 0), 0)
-    );
-    const totalPaid = round22(
-      custPayments.filter((p) => p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + Number(p.amount || 0), 0)
-    );
-    const balanceDue = round22(Math.max(0, totalBilled - totalPaid));
+    const custBalance = computeCustomerBalanceSummary({
+      applications: matchedApps.filter((a) => !a.archivedAt),
+      payments: custPayments,
+      refunds: custRefunds,
+      corrections: custCorrections
+    });
     const uniqueVisitDates = new Set(
       custApps.map((a) => String(a.submissionDate || a.createdAt || "").slice(0, 10)).filter(Boolean)
     );
@@ -61772,15 +62067,21 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       documents: custDocs,
       payments: custPayments,
       refunds: custRefunds,
+      paymentCorrections: custCorrections,
       deliveries: custDeliveries,
       followUps: custFollowUps,
       notifications: custNotifs,
       summary: {
         totalVisits: uniqueVisitDates.size,
         totalApplications: custApps.length,
-        totalBilled,
-        totalPaid,
-        balanceDue
+        activeApplications: custBalance.activeApplications,
+        applicationsWithDue: custBalance.applicationsWithDue,
+        totalBilled: custBalance.totalBilled,
+        totalPaid: custBalance.totalPaid,
+        totalVoided: custBalance.totalVoided,
+        totalRefunded: custBalance.totalRefunded,
+        netCollected: custBalance.netCollected,
+        balanceDue: custBalance.balanceDue
       }
     });
   });
@@ -65351,16 +65652,51 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const unassignedApps = visibleApps.filter((a) => !a.assignedStaffId);
     const overdueApps = visibleApps.filter((a) => erp.computeSlaStatus(a).label === "Overdue");
     const todayStr = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+    const approvedCorrections = erp.paymentCorrections.filter((c) => c.status === "Approved");
     let totalRevenue = 0;
     let todayRevenue = 0;
     for (const p of erp.payments) {
       if (p.verificationStatus !== "Confirmed") continue;
+      if (isPaymentVoided(p, approvedCorrections)) continue;
       totalRevenue += p.amount;
       if (p.recordedAt.startsWith(todayStr)) {
         todayRevenue += p.amount;
       }
     }
+    for (const c of approvedCorrections) {
+      const dateStr = (c.approvedAt || c.createdAt || "").slice(0, 10);
+      if (c.correctionType === "ADJUSTMENT") {
+        const delta = c.adjustmentDirection === "INCREASE" ? c.amount : -c.amount;
+        totalRevenue += delta;
+        if (dateStr === todayStr) todayRevenue += delta;
+      } else if (c.correctionType === "REFUND") {
+        totalRevenue -= c.amount;
+        if (dateStr === todayStr) todayRevenue -= c.amount;
+      }
+    }
+    for (const r of erp.refunds) {
+      if (r.status !== "Processed") continue;
+      totalRevenue -= r.refundAmount;
+      if ((r.processedAt || r.createdAt || "").startsWith(todayStr)) {
+        todayRevenue -= r.refundAmount;
+      }
+    }
+    totalRevenue = round22(Math.max(0, totalRevenue));
+    todayRevenue = round22(Math.max(0, todayRevenue));
     const totalExpenses = erp.expenses.reduce((s2, e) => s2 + e.amount, 0);
+    const paymentsByApp = groupArrayByAppNo(erp.payments);
+    const refundsByApp = groupArrayByAppNo(erp.refunds);
+    const correctionsByApp = groupArrayByAppNo(erp.paymentCorrections);
+    let totalOutstanding = 0;
+    for (const appItem of visibleApps) {
+      const st = computeApplicationPaymentState({
+        application: appItem,
+        payments: paymentsByApp.get(appItem.applicationNo) ?? [],
+        refunds: refundsByApp.get(appItem.applicationNo) ?? [],
+        corrections: correctionsByApp.get(appItem.applicationNo) ?? []
+      });
+      totalOutstanding = round22(totalOutstanding + st.balanceDue);
+    }
     return ok(res, {
       kpis: {
         totalCustomers: erp.customers.filter((c) => !c.deletedAt && c.isArchived !== true).length,
@@ -65375,6 +65711,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         rejectedOrCancelled: visibleApps.filter((a) => ["Rejected", "Cancelled"].includes(a.status)).length,
         todayCollection: todayRevenue,
         totalCollection: totalRevenue,
+        totalOutstanding,
         totalExpenses,
         netCashBalance: totalRevenue - totalExpenses
       },
@@ -67319,7 +67656,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       amount: p.amount,
       collectedBy: p.collectedBy,
       issuedAt: p.recordedAt,
-      status: p.verificationStatus === "Rejected" ? "Voided" : "Issued",
+      isVoided: Boolean(p.isVoided),
+      status: p.isVoided || p.verificationStatus === "Rejected" ? "Voided" : "Issued",
       notes: p.notes,
       createdAt: p.recordedAt,
       updatedAt: p.editedAt || p.verifiedAt || p.recordedAt
@@ -67335,6 +67673,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     return ok(res, {
       payments: erp.payments,
       refunds: erp.refunds,
+      corrections: erp.paymentCorrections,
       expenses: erp.expenses
     });
   });
@@ -67344,6 +67683,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const { applicationNo, amount, paymentType, paymentMethod, upiReference, counterCode, notes, clientTxnRef, externalRef } = req.body ?? {};
     const application = erp.applications.find((a) => a.applicationNo === applicationNo);
     if (!application) return fail(res, "Application not found.", 404);
+    if (application.status === "Cancelled" || application.status === "Rejected") {
+      return fail(res, `Cannot record payment for ${application.status} application ${application.applicationNo}.`, 422);
+    }
     const amt = round22(Number(amount));
     if (!Number.isFinite(amt) || amt <= 0) {
       return fail(res, "Payment amount must be greater than zero.", 422);
@@ -67392,17 +67734,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
               );
             }
           }
-          const alreadyPaid = round22(
-            erp.payments.filter((p) => p.applicationNo === application.applicationNo && p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0)
-          );
-          const appSubtotal = round22(
-            application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot
-          );
-          const appDiscount = round22(
-            Math.min(appSubtotal, Math.max(0, Number(application.discountAmount ?? 0) || 0))
-          );
-          const appNetPayable = round22(Math.max(0, appSubtotal - appDiscount));
-          const maxPayable = round22(appNetPayable - alreadyPaid);
+          const appState = computeApplicationPaymentState({
+            application,
+            payments: erp.payments,
+            refunds: erp.refunds,
+            corrections: erp.paymentCorrections
+          });
+          const maxPayable = appState.balanceDue;
           if (amt > maxPayable) {
             throw new HttpValidationError(
               `Payment \u20B9${amt} exceeds remaining application balance \u20B9${Math.max(0, maxPayable)}.`,
@@ -67411,7 +67749,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           }
           const now = (/* @__PURE__ */ new Date()).toISOString();
           const receiptNo = await p3.docSequence.allocateNext("RECEIPT", p3.globalConfig.prefixes.RECEIPT);
-          const becomesFull = round22(alreadyPaid + amt) >= appNetPayable;
+          const becomesFull = amt >= maxPayable;
           const invoiceNo = becomesFull ? await p3.docSequence.allocateNext("INVOICE", p3.globalConfig.prefixes.INVOICE) : void 0;
           const customer = erp.customers.find((c) => c.customerId === application.customerId);
           const paymentNumId = erp.nextNumericId("payment");
@@ -67706,25 +68044,57 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   }));
   app.put("/api/erp/payments/:transactionId", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = req.authUser;
-    if (!securityStore.hasPermission(actor, "transactions", "FINANCIAL") && !securityStore.hasPermission(actor, "approvals", "APPROVE")) {
-      return fail(res, "Forbidden: editing payment receipts requires transactions.FINANCIAL or approvals.APPROVE permission.", 403);
+    const canEditMetadata = actor.role === "ADMIN" || actor.role === "MANAGER" || securityStore.hasPermission(actor, "transactions", "FINANCIAL") || securityStore.hasPermission(actor, "approvals", "APPROVE");
+    if (!canEditMetadata) {
+      return fail(res, "Forbidden: only Admin or Manager can edit payment receipt metadata.", 403);
     }
     const txnId = decodeURIComponent(req.params.transactionId);
     const payment = erp.payments.find(
       (p) => p.transactionId === txnId || p.receiptNo === txnId
     );
     if (!payment) return fail(res, "Transaction / Receipt not found.", 404);
+    if (payment.isVoided) {
+      return fail(res, `Receipt ${payment.receiptNo} has been voided and is locked against edits.`, 422);
+    }
     const b = req.body ?? {};
-    const nextAmount = b.amount !== void 0 ? round22(Number(b.amount)) : payment.amount;
-    if (!Number.isFinite(nextAmount) || nextAmount <= 0 || nextAmount > 1e7) {
-      return fail(res, "Receipt amount must be greater than zero and within valid range.", 422);
+    if (b.amount !== void 0 && round22(Number(b.amount)) !== round22(Number(payment.amount))) {
+      return fail(
+        res,
+        "PUT /api/erp/payments/:transactionId is metadata-only. Amount cannot be edited in place; create a linked Payment Correction via POST /api/erp/payments/corrections.",
+        422
+      );
+    }
+    if (b.verificationStatus !== void 0 && String(b.verificationStatus) !== payment.verificationStatus) {
+      return fail(
+        res,
+        "PUT /api/erp/payments/:transactionId is metadata-only. Verification status cannot be edited in place; use /verify or POST /api/erp/payments/corrections.",
+        422
+      );
+    }
+    if (b.discountType !== void 0 || b.discountValue !== void 0 || b.discountAmount !== void 0) {
+      return fail(
+        res,
+        "PUT /api/erp/payments/:transactionId is metadata-only and cannot modify application discounts. Use Application Billing adjustments instead.",
+        422
+      );
     }
     const nextMethod = ["Cash", "UPI", "Card", "Bank Transfer", "Other"].includes(String(b.paymentMethod)) ? b.paymentMethod : payment.paymentMethod;
     const nextUpiRef = nextMethod === "UPI" ? sanitizeText(String(b.upiReference ?? payment.upiReference ?? "")).slice(0, 80) : void 0;
     if (nextMethod === "UPI" && (!nextUpiRef || nextUpiRef.trim().length < 4)) {
       return fail(res, "UPI Transaction Reference ID (min 4 chars) is required for UPI receipts.", 422);
     }
-    const nextVerificationStatus = ["Confirmed", "Pending Verification", "Rejected"].includes(String(b.verificationStatus)) ? b.verificationStatus : payment.verificationStatus;
+    if (nextMethod === "UPI" && nextUpiRef) {
+      const dupUpi = erp.payments.find(
+        (p) => p.transactionId !== payment.transactionId && p.verificationStatus !== "Rejected" && !p.isVoided && String(p.upiReference || "").trim().toLowerCase() === nextUpiRef.trim().toLowerCase()
+      );
+      if (dupUpi) {
+        return fail(
+          res,
+          `Duplicate UPI Reference (${nextUpiRef}) already recorded on ${dupUpi.receiptNo}.`,
+          409
+        );
+      }
+    }
     const nextCounterCode = typeof b.counterCode === "string" && b.counterCode.trim() ? sanitizeText(b.counterCode.trim()).slice(0, 40) : payment.counterCode;
     let nextRecordedAt = payment.recordedAt;
     if (typeof b.recordedAt === "string" && b.recordedAt.trim()) {
@@ -67737,103 +68107,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     const nextServiceName = typeof b.serviceName === "string" && b.serviceName.trim() ? sanitizeText(b.serviceName.trim()).slice(0, 160) : payment.serviceName;
     const nextNotes = b.notes !== void 0 ? sanitizeText(String(b.notes)).slice(0, 400) : payment.notes;
-    const editReason = sanitizeText(String(b.editReason ?? "Post-bill receipt correction")).slice(0, 200) || "Post-bill receipt correction";
+    const editReason = sanitizeText(String(b.editReason ?? "Receipt metadata update")).slice(0, 200) || "Receipt metadata update";
     const application = erp.applications.find((a) => a.applicationNo === payment.applicationNo) || null;
-    const prevAppDiscountState = application ? {
-      subtotalAmount: application.subtotalAmount,
-      discountType: application.discountType,
-      discountValue: application.discountValue,
-      discountAmount: application.discountAmount,
-      discountReason: application.discountReason,
-      profitSnapshot: application.serviceSnapshot.profitSnapshot,
-      updatedAt: application.updatedAt
-    } : null;
-    let targetNetPayable = application ? round22(
-      Math.max(
-        0,
-        Number(application.grossBillAmount ?? application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot) - Math.min(
-          Number(application.grossBillAmount ?? application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot),
-          Math.max(0, Number(application.discountAmount ?? 0))
-        )
-      )
-    ) : nextAmount;
-    if (application && (b.discountType !== void 0 || b.discountValue !== void 0 || b.discountAmount !== void 0)) {
-      const subtotalAmount = round22(
-        application.grossBillAmount ?? application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot
-      );
-      const maxDiscountPercent = p3.globalConfig?.maxDiscountPercent;
-      const requestedDiscountType = String(b.discountType || application.discountType || "").toUpperCase() === "PERCENT" ? "PERCENT" : "FLAT";
-      const requestedDiscountValue = b.discountValue !== void 0 ? Number(b.discountValue) : b.discountAmount !== void 0 ? Number(b.discountAmount) : Number(application.discountValue ?? application.manualDiscountAmount ?? application.discountAmount ?? 0);
-      const billing = calculateDiscountedBilling({
-        subtotal: subtotalAmount,
-        discountType: requestedDiscountType,
-        discountValue: requestedDiscountValue,
-        flatDiscountAmount: b.discountAmount !== void 0 && b.discountValue === void 0 ? Number(b.discountAmount) : void 0,
-        maxDiscountPercent
-      });
-      if (billing.exceedsMaxCap) {
-        return fail(
-          res,
-          `Discount of ${billing.effectiveDiscountPercent}% exceeds maximum allowed discount cap (${maxDiscountPercent}%).`,
-          422
-        );
-      }
-      const rewardTotal = round22(
-        Math.max(
-          0,
-          Number(
-            application.totalRewardDiscountAmount ?? Number(application.scratchDiscountAmount ?? 0) + Number(application.referralDiscountAmount ?? 0)
-          )
-        )
-      );
-      const combinedDiscount = round22(Math.min(subtotalAmount, billing.discountAmount + rewardTotal));
-      targetNetPayable = round22(Math.max(0, subtotalAmount - combinedDiscount));
-      application.grossBillAmount = subtotalAmount;
-      application.subtotalAmount = subtotalAmount;
-      application.manualDiscountAmount = billing.discountAmount;
-      application.discountType = billing.discountType;
-      application.discountValue = billing.discountValue;
-      application.discountAmount = combinedDiscount;
-      if (typeof b.discountReason === "string") {
-        application.discountReason = sanitizeText(b.discountReason).slice(0, 200) || void 0;
-      }
-      application.serviceSnapshot.profitSnapshot = round22(
-        targetNetPayable - application.serviceSnapshot.serviceCostSnapshot
-      );
-    }
-    if (application) {
-      const otherConfirmedPaid = round22(
-        erp.payments.filter(
-          (p) => p.applicationNo === application.applicationNo && p.transactionId !== payment.transactionId && p.verificationStatus === "Confirmed"
-        ).reduce((s2, p) => s2 + p.amount, 0)
-      );
-      const resultingConfirmedPaid = round22(
-        otherConfirmedPaid + (nextVerificationStatus === "Confirmed" ? nextAmount : 0)
-      );
-      if (resultingConfirmedPaid > targetNetPayable) {
-        if (prevAppDiscountState) {
-          application.subtotalAmount = prevAppDiscountState.subtotalAmount;
-          application.discountType = prevAppDiscountState.discountType;
-          application.discountValue = prevAppDiscountState.discountValue;
-          application.discountAmount = prevAppDiscountState.discountAmount;
-          application.discountReason = prevAppDiscountState.discountReason;
-          application.serviceSnapshot.profitSnapshot = prevAppDiscountState.profitSnapshot;
-          application.updatedAt = prevAppDiscountState.updatedAt;
-        }
-        return fail(
-          res,
-          `Confirmed paid total \u20B9${resultingConfirmedPaid} would exceed net payable \u20B9${targetNetPayable}. Adjust amount or discount consistently.`,
-          422
-        );
-      }
-    }
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const prevSnapshot = fastCloneSnapshotValue(payment);
-    const prevAppFull = application ? fastCloneSnapshotValue(application) : null;
     const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
-    const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
-    const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
-    const prevDocSeqState = fastCloneSnapshotValue(p3.docSequence.exportState());
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -67848,45 +68126,18 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             const n = String(newVal ?? "");
             if (o !== n) changes.push({ field, oldValue: o, newValue: n });
           };
-          recordDiff("amount", payment.amount, nextAmount);
           recordDiff("paymentMethod", payment.paymentMethod, nextMethod);
           recordDiff("upiReference", payment.upiReference || "", nextUpiRef || "");
-          recordDiff("verificationStatus", payment.verificationStatus, nextVerificationStatus);
           recordDiff("counterCode", payment.counterCode, nextCounterCode);
           recordDiff("recordedAt", payment.recordedAt.slice(0, 10), nextRecordedAt.slice(0, 10));
           recordDiff("serviceName", payment.serviceName, nextServiceName);
           recordDiff("notes", payment.notes, nextNotes);
-          if (application && prevAppDiscountState && prevAppDiscountState.discountAmount !== application.discountAmount) {
-            recordDiff("discountAmount", prevAppDiscountState.discountAmount ?? 0, application.discountAmount ?? 0);
-          }
-          payment.amount = nextAmount;
           payment.paymentMethod = nextMethod;
           payment.upiReference = nextUpiRef;
-          payment.verificationStatus = nextVerificationStatus;
           payment.counterCode = nextCounterCode;
           payment.recordedAt = nextRecordedAt;
           payment.serviceName = nextServiceName;
           payment.notes = nextNotes;
-          if (nextVerificationStatus === "Confirmed") {
-            payment.verifiedBy = payment.verifiedBy || actor.userId;
-            payment.verifiedAt = payment.verifiedAt || now;
-          } else if (nextVerificationStatus === "Rejected") {
-            payment.verifiedBy = actor.userId;
-            payment.verifiedAt = now;
-          } else {
-            payment.verifiedBy = null;
-            payment.verifiedAt = null;
-          }
-          if (application) {
-            const confirmedAfter = round22(
-              erp.payments.filter((p) => p.applicationNo === application.applicationNo && p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0)
-            );
-            payment.paymentType = confirmedAfter >= targetNetPayable ? "Full" : payment.paymentType === "Advance" ? "Advance" : "Partial";
-            if (confirmedAfter >= targetNetPayable && !payment.invoiceNo) {
-              payment.invoiceNo = await p3.docSequence.allocateNext("INVOICE", p3.globalConfig.prefixes.INVOICE);
-            }
-            application.updatedAt = now;
-          }
           payment.editedAt = now;
           payment.editedBy = actor.userId;
           payment.editHistory = [
@@ -67899,86 +68150,39 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             },
             ...payment.editHistory ?? []
           ];
-          if (financeStore) {
+          if (financeStore && payment.verificationStatus === "Confirmed" && !payment.isVoided) {
             try {
               financeStore.resyncErpPaymentToGl(payment.transactionId, actor.userId);
             } catch (err) {
               throw new HttpValidationError(
-                err instanceof Error ? err.message : "GL Period Lock blocked receipt edit.",
+                err instanceof Error ? err.message : "GL Period Lock blocked metadata update.",
                 422
               );
             }
           }
-          if (application) {
-            await commitRecordRevisionsAtomic({
-              req,
-              actorUserId: actor.userId,
-              entries: [
-                {
-                  collection: "payments",
-                  docId: payment.transactionId,
-                  record: payment
-                },
-                {
-                  collection: "applications",
-                  docId: application.applicationNo,
-                  record: application
-                }
-              ]
-            });
-          } else {
-            await commitRecordRevision({
-              req,
-              collection: "payments",
-              docId: payment.transactionId,
-              record: payment,
-              actorUserId: actor.userId
-            });
-          }
-          if (application) {
-            if (nextVerificationStatus === "Confirmed") {
-              const prevRedeemedApplied = Boolean(application.rewardsRedeemedApplied);
-              await resolveApplicationPaymentAndRewardsHooks({
-                erp,
-                application,
-                actorUserId: actor.userId,
-                paymentTxnId: payment.transactionId,
-                invoiceNo: payment.invoiceNo
-              });
-              if (!prevRedeemedApplied && application.rewardsRedeemedApplied) {
-                application.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-                await commitRecordRevision({
-                  req,
-                  collection: "applications",
-                  docId: application.applicationNo,
-                  record: application,
-                  actorUserId: actor.userId
-                });
-              }
-            } else if (nextVerificationStatus === "Rejected" && prevSnapshot.verificationStatus === "Confirmed") {
-              await reverseRewardsForInvoice(erp, {
-                invoiceRef: application.applicationNo,
-                reason: `Payment ${payment.transactionId} edited to Rejected`,
-                actorUserId: actor.userId
-              });
-            }
-          }
+          await commitRecordRevision({
+            req,
+            collection: "payments",
+            docId: payment.transactionId,
+            record: payment,
+            actorUserId: actor.userId
+          });
           erp.addActivity({
             actorUserId: actor.userId,
             actorRole: actor.role,
-            action: "EDIT_PAYMENT_RECEIPT",
+            action: "EDIT_PAYMENT_METADATA",
             applicationNo: payment.applicationNo,
-            previousValue: `${prevSnapshot.receiptNo} \xB7 \u20B9${prevSnapshot.amount} (${prevSnapshot.paymentMethod}, ${prevSnapshot.verificationStatus})`,
-            newValue: `${payment.receiptNo} \xB7 \u20B9${payment.amount} (${payment.paymentMethod}, ${payment.verificationStatus})`,
+            previousValue: `${prevSnapshot.receiptNo} (${prevSnapshot.paymentMethod}, ${prevSnapshot.counterCode})`,
+            newValue: `${payment.receiptNo} (${payment.paymentMethod}, ${payment.counterCode})`,
             reason: editReason,
             ipAddress: getClientIp(req)
           });
           securityStore.addAuditLog({
             actorUserId: actor.userId,
-            action: "EDIT_PAYMENT_RECEIPT",
+            action: "EDIT_PAYMENT_METADATA",
             targetType: "payment_receipt",
             targetId: payment.transactionId,
-            details: `Edited ${payment.receiptNo} (${changes.map((c) => `${c.field}: ${c.oldValue} -> ${c.newValue}`).join("; ") || "metadata"}). Reason: ${editReason}`,
+            details: `Updated metadata on ${payment.receiptNo} (${changes.map((c) => `${c.field}: ${c.oldValue} -> ${c.newValue}`).join("; ") || "notes"}). Reason: ${editReason}`,
             ipAddress: getClientIp(req)
           });
           return {
@@ -67990,21 +68194,15 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       return ok(
         res,
         result,
-        duplicate ? `Receipt ${payment.receiptNo} already updated (idempotent replay).` : `Receipt ${payment.receiptNo} updated and synced across ledger.`,
+        duplicate ? `Receipt ${payment.receiptNo} metadata already updated (idempotent replay).` : `Receipt ${payment.receiptNo} metadata updated.`,
         200
       );
     } catch (err) {
       if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
         Object.assign(payment, prevSnapshot);
-        if (application && prevAppFull) {
-          Object.assign(application, prevAppFull);
-        }
         if (financeStore && prevFinSnap) {
           financeStore.hydrateSnapshot(prevFinSnap);
         }
-        erp.scratchCards = prevScratchCards;
-        erp.rewardLedger = prevRewardLedger;
-        p3.docSequence.restoreState(prevDocSeqState);
       }
       throw err;
     }
@@ -68023,10 +68221,10 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!application || !payment) {
       return fail(res, "Valid application and original payment transaction are required.", 404);
     }
-    if (payment.verificationStatus !== "Confirmed") {
+    if (payment.verificationStatus !== "Confirmed" || payment.isVoided) {
       return fail(
         res,
-        `Cannot initiate refund on ${payment.transactionId}: payment status is ${payment.verificationStatus} (only Confirmed payments can be refunded).`,
+        payment.isVoided ? `Cannot initiate refund on ${payment.transactionId}: payment receipt has already been voided.` : `Cannot initiate refund on ${payment.transactionId}: payment status is ${payment.verificationStatus} (only Confirmed payments can be refunded).`,
         422
       );
     }
@@ -68064,12 +68262,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
               );
             }
           }
-          const priorRefunded = round22(
-            erp.refunds.filter(
-              (r) => r.originalTransactionId === payment.transactionId && (r.status === "Approved" || r.status === "Processed" || r.status === "Pending")
-            ).reduce((s2, r) => s2 + r.refundAmount, 0)
-          );
-          const remainingRefundable = round22(Math.max(0, payment.amount - priorRefunded));
+          const remainingRefundable = computeTransactionRemainingReversible({
+            payment,
+            refunds: erp.refunds,
+            corrections: erp.paymentCorrections
+          });
           if (amt > remainingRefundable) {
             throw new HttpValidationError(
               `Refund amount \u20B9${amt} exceeds refundable balance \u20B9${remainingRefundable} on ${payment.transactionId}.`,
@@ -68250,6 +68447,503 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     } catch (err) {
       if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
         Object.assign(refund, prevRefund);
+        if (financeStore && prevFinSnap) {
+          financeStore.hydrateSnapshot(prevFinSnap);
+        }
+        erp.scratchCards = prevScratchCards;
+        erp.rewardLedger = prevRewardLedger;
+      }
+      throw err;
+    }
+  }));
+  app.get("/api/erp/payments/corrections", requireAuth, (req, res) => {
+    const actor = req.authUser;
+    const canSeeCorrections = actor.role !== "CUSTOMER" && actor.role !== "EMPLOYEE" && (securityStore.hasPermission(actor, "transactions", "VIEW") || securityStore.hasPermission(actor, "receipts", "VIEW"));
+    if (!canSeeCorrections) {
+      return fail(res, "Forbidden: Missing transactions.VIEW or receipts.VIEW permission.", 403);
+    }
+    const appNoFilter = typeof req.query.applicationNo === "string" ? req.query.applicationNo.trim() : "";
+    const statusFilter = typeof req.query.status === "string" ? req.query.status.trim() : "";
+    const list = erp.paymentCorrections.filter((c) => {
+      if (appNoFilter && c.applicationNo !== appNoFilter) return false;
+      if (statusFilter && c.status !== statusFilter) return false;
+      return true;
+    });
+    return ok(res, list);
+  });
+  app.post("/api/erp/payments/corrections", requireAuth, safeAsyncHandler(async (req, res) => {
+    const actor = req.authUser;
+    const canApproveDirectly = actor.role === "ADMIN" && (securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "transactions", "FINANCIAL"));
+    const canRequestCorrection = canApproveDirectly || actor.role === "MANAGER";
+    if (!canRequestCorrection) {
+      return fail(
+        res,
+        "Forbidden: Only Admin or Manager can initiate linked payment corrections.",
+        403
+      );
+    }
+    const b = req.body ?? {};
+    const linkedTransactionId = String(b.linkedTransactionId || "").trim();
+    const correctionTypeRaw = String(b.correctionType || "").trim().toUpperCase();
+    const directionRaw = b.adjustmentDirection ? String(b.adjustmentDirection).trim().toUpperCase() : "DECREASE";
+    const reason = sanitizeText(String(b.reason || "")).trim().slice(0, 400);
+    const refundMethodRaw = String(b.refundMethod || "Original Mode").trim();
+    const cleanExtRef = sanitizeText(String(b.clientTxnRef ?? b.externalRef ?? "")).trim().slice(0, 120);
+    if (!linkedTransactionId) {
+      return fail(res, "linkedTransactionId is required.", 422);
+    }
+    if (!["VOID", "REFUND", "ADJUSTMENT"].includes(correctionTypeRaw)) {
+      return fail(res, "correctionType must be VOID, REFUND, or ADJUSTMENT.", 422);
+    }
+    const correctionType = correctionTypeRaw;
+    const adjustmentDirection = correctionType === "ADJUSTMENT" ? directionRaw === "INCREASE" ? "INCREASE" : "DECREASE" : void 0;
+    if (reason.length < 4) {
+      return fail(res, "Correction reason (minimum 4 characters) is mandatory.", 422);
+    }
+    const payment = erp.payments.find(
+      (p) => p.transactionId === linkedTransactionId || p.receiptNo === linkedTransactionId
+    );
+    if (!payment) {
+      return fail(res, "Linked payment transaction not found.", 404);
+    }
+    const application = erp.applications.find((a) => a.applicationNo === payment.applicationNo);
+    if (!application) {
+      return fail(res, "Linked application not found.", 404);
+    }
+    const prevDocSeqState = fastCloneSnapshotValue(p3.docSequence.exportState());
+    const prevPayment = fastCloneSnapshotValue(payment);
+    const prevApp = fastCloneSnapshotValue(application);
+    const prevCorrectionsLen = erp.paymentCorrections.length;
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
+    const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
+    const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
+    let createdCorrectionId = "";
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: "erp:payments:correction:create",
+        actorUserId: actor.userId,
+        lockKey: `erp:payments:${application.applicationNo}`,
+        run: async () => {
+          if (cleanExtRef) {
+            const dupExt = erp.paymentCorrections.find(
+              (c) => String(c.clientTxnRef || "").trim().toLowerCase() === cleanExtRef.toLowerCase()
+            );
+            if (dupExt) {
+              throw new HttpValidationError(
+                `Duplicate payment correction reference (${cleanExtRef}) already recorded on ${dupExt.correctionId}.`,
+                409
+              );
+            }
+          }
+          if (payment.verificationStatus !== "Confirmed") {
+            throw new HttpValidationError(
+              `Cannot apply ${correctionType} on ${payment.receiptNo}: payment status is ${payment.verificationStatus} (only Confirmed payments can be corrected via linked entries).`,
+              422
+            );
+          }
+          if (payment.isVoided) {
+            throw new HttpValidationError(
+              `Payment receipt ${payment.receiptNo} is already voided.`,
+              422
+            );
+          }
+          const remainingReversible = computeTransactionRemainingReversible({
+            payment,
+            refunds: erp.refunds,
+            corrections: erp.paymentCorrections
+          });
+          const requestedAmt = correctionType === "VOID" ? round22(payment.amount) : round22(Number(b.amount));
+          if (!Number.isFinite(requestedAmt) || requestedAmt <= 0) {
+            throw new HttpValidationError("Correction amount must be greater than zero.", 422);
+          }
+          if (correctionType === "VOID") {
+            if (remainingReversible < round22(payment.amount)) {
+              throw new HttpValidationError(
+                `Cannot VOID ${payment.receiptNo}: partial refunds or downward adjustments have already been applied (remaining \u20B9${remainingReversible} of \u20B9${payment.amount}). Use REFUND or ADJUSTMENT for the remaining balance.`,
+                422
+              );
+            }
+          } else if (correctionType === "REFUND" || adjustmentDirection === "DECREASE") {
+            if (requestedAmt > remainingReversible) {
+              throw new HttpValidationError(
+                `${correctionType} amount \u20B9${requestedAmt} exceeds remaining reversible balance \u20B9${remainingReversible} on ${payment.receiptNo}.`,
+                422
+              );
+            }
+          } else if (adjustmentDirection === "INCREASE") {
+            const appState = computeApplicationPaymentState({
+              application,
+              payments: erp.payments,
+              refunds: erp.refunds,
+              corrections: erp.paymentCorrections
+            });
+            if (appState.isCancelledOrRejected) {
+              throw new HttpValidationError(
+                `Cannot increase collected payment on ${application.status} application ${application.applicationNo}.`,
+                422
+              );
+            }
+            if (requestedAmt > appState.balanceDue) {
+              throw new HttpValidationError(
+                `Upward adjustment \u20B9${requestedAmt} exceeds remaining application balance \u20B9${appState.balanceDue}.`,
+                422
+              );
+            }
+          }
+          const now = (/* @__PURE__ */ new Date()).toISOString();
+          const correctionId = await p3.docSequence.allocateNext("PAYMENT_CORRECTION", "MCPC");
+          createdCorrectionId = correctionId;
+          const refundMethod = ["Cash", "UPI", "Bank Transfer", "Original Mode"].includes(refundMethodRaw) ? refundMethodRaw : "Original Mode";
+          const status = canApproveDirectly ? "Approved" : "Pending";
+          const correction = {
+            id: erp.nextNumericId("paymentCorrection"),
+            correctionId,
+            applicationNo: application.applicationNo,
+            customerId: application.customerId,
+            customerName: application.customerSnapshot.fullName,
+            linkedTransactionId: payment.transactionId,
+            linkedReceiptNo: payment.receiptNo,
+            correctionType,
+            ...adjustmentDirection ? { adjustmentDirection } : {},
+            amount: requestedAmt,
+            ...correctionType === "REFUND" ? { refundMethod } : {},
+            reason,
+            status,
+            requestedBy: actor.userId,
+            requestedByRole: actor.role,
+            approvedBy: status === "Approved" ? actor.userId : null,
+            approvedAt: status === "Approved" ? now : null,
+            rejectedBy: null,
+            rejectedAt: null,
+            ...cleanExtRef ? { clientTxnRef: cleanExtRef } : {},
+            createdAt: now,
+            updatedAt: now
+          };
+          erp.paymentCorrections.unshift(correction);
+          if (status === "Approved") {
+            if (correctionType === "VOID") {
+              payment.isVoided = true;
+              payment.voidedAt = now;
+              payment.voidedBy = actor.userId;
+              payment.voidCorrectionId = correction.correctionId;
+              payment.voidReason = reason;
+              payment.ledgerStatus = "VOIDED";
+            } else if (correctionType === "REFUND") {
+              payment.ledgerStatus = computeTransactionRemainingReversible({
+                payment,
+                refunds: erp.refunds,
+                corrections: erp.paymentCorrections
+              }) <= 0 ? "REFUNDED" : "ADJUSTED";
+            } else {
+              payment.ledgerStatus = "ADJUSTED";
+            }
+            if (financeStore) {
+              try {
+                financeStore.syncErpPaymentCorrectionToGl(correction.correctionId, actor.userId);
+              } catch (err) {
+                throw new HttpValidationError(
+                  err instanceof Error ? err.message : "GL Period Lock blocked payment correction posting.",
+                  422
+                );
+              }
+            }
+            if (correctionType === "VOID" || correctionType === "REFUND") {
+              await reverseRewardsForInvoice(erp, {
+                invoiceRef: application.applicationNo,
+                reason: `Payment correction ${correction.correctionId} (${correctionType}): ${reason}`,
+                actorUserId: actor.userId
+              });
+            }
+          }
+          payment.updatedAt = now;
+          application.updatedAt = now;
+          await commitRecordRevisionsAtomic({
+            req,
+            actorUserId: actor.userId,
+            entries: [
+              {
+                collection: "applications",
+                docId: application.applicationNo,
+                record: application
+              },
+              {
+                collection: "payments",
+                docId: payment.transactionId,
+                record: payment
+              },
+              {
+                collection: "masterSettings",
+                docId: `paymentCorrection:${correction.correctionId}`,
+                record: correction,
+                requireExpectedIfExisting: false
+              }
+            ]
+          });
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: status === "Approved" ? `PAYMENT_CORRECTION_${correctionType}` : "REQUEST_PAYMENT_CORRECTION",
+            applicationNo: application.applicationNo,
+            previousValue: `${payment.receiptNo} \xB7 \u20B9${payment.amount}`,
+            newValue: `${correction.correctionId} (${correctionType}${adjustmentDirection ? `:${adjustmentDirection}` : ""} \xB7 \u20B9${requestedAmt} \xB7 ${status})`,
+            reason,
+            ipAddress: getClientIp(req)
+          });
+          securityStore.addAuditLog({
+            actorUserId: actor.userId,
+            action: status === "Approved" ? `PAYMENT_CORRECTION_${correctionType}` : "REQUEST_PAYMENT_CORRECTION",
+            targetType: "payment_correction",
+            targetId: correction.correctionId,
+            details: `${status} ${correctionType} on ${payment.receiptNo} (${application.applicationNo}) for \u20B9${requestedAmt}. Reason: ${reason}`,
+            ipAddress: getClientIp(req)
+          });
+          return {
+            correction,
+            payment,
+            application: enrichApplication(application, true)
+          };
+        }
+      });
+      if (duplicate) {
+        return ok(
+          res,
+          result,
+          `Payment correction ${result.correction.correctionId} already recorded (idempotent replay).`,
+          200
+        );
+      }
+      return ok(
+        res,
+        result,
+        result.correction.status === "Approved" ? `Payment correction ${result.correction.correctionId} applied.` : `Payment correction ${result.correction.correctionId} submitted for Admin approval.`,
+        201
+      );
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        if (erp.paymentCorrections.length > prevCorrectionsLen && createdCorrectionId) {
+          erp.paymentCorrections = erp.paymentCorrections.filter(
+            (c) => c.correctionId !== createdCorrectionId
+          );
+        }
+        Object.assign(payment, prevPayment);
+        Object.assign(application, prevApp);
+        if (financeStore && prevFinSnap) {
+          financeStore.hydrateSnapshot(prevFinSnap);
+        }
+        erp.scratchCards = prevScratchCards;
+        erp.rewardLedger = prevRewardLedger;
+        p3.docSequence.restoreState(prevDocSeqState);
+      }
+      throw err;
+    }
+  }));
+  app.post("/api/erp/payments/corrections/:correctionId/review", requireAuth, safeAsyncHandler(async (req, res) => {
+    const actor = req.authUser;
+    const canApprove = actor.role === "ADMIN" && (securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "transactions", "FINANCIAL"));
+    if (!canApprove) {
+      return fail(
+        res,
+        "Forbidden: Only Admin with transactions.FINANCIAL permission can approve or reject payment corrections.",
+        403
+      );
+    }
+    const correction = erp.paymentCorrections.find(
+      (c) => c.correctionId === req.params.correctionId
+    );
+    if (!correction) {
+      return fail(res, "Payment correction record not found.", 404);
+    }
+    const decisionRaw = String(req.body?.decision || "").trim();
+    if (!["Approved", "Rejected"].includes(decisionRaw)) {
+      return fail(res, "Decision must be Approved or Rejected.", 422);
+    }
+    const decision = decisionRaw;
+    const rejectionReason = sanitizeText(String(req.body?.reason || "")).trim().slice(0, 300);
+    const payment = erp.payments.find(
+      (p) => p.transactionId === correction.linkedTransactionId
+    );
+    const application = erp.applications.find(
+      (a) => a.applicationNo === correction.applicationNo
+    );
+    if (!payment || !application) {
+      return fail(res, "Linked payment or application not found.", 404);
+    }
+    const prevCorrection = fastCloneSnapshotValue(correction);
+    const prevPayment = fastCloneSnapshotValue(payment);
+    const prevApp = fastCloneSnapshotValue(application);
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
+    const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
+    const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `erp:payments:correction:review:${correction.correctionId}`,
+        actorUserId: actor.userId,
+        lockKey: `erp:payments:${application.applicationNo}`,
+        run: async () => {
+          if (correction.status !== "Pending") {
+            throw new HttpValidationError(
+              `Payment correction ${correction.correctionId} has already been reviewed (${correction.status}).`,
+              409
+            );
+          }
+          const now = (/* @__PURE__ */ new Date()).toISOString();
+          if (decision === "Approved") {
+            if (payment.isVoided) {
+              throw new HttpValidationError(
+                `Payment receipt ${payment.receiptNo} was already voided before approval.`,
+                422
+              );
+            }
+            const remainingExcludingSelf = computeTransactionRemainingReversible({
+              payment,
+              refunds: erp.refunds,
+              corrections: erp.paymentCorrections.filter(
+                (c) => c.correctionId !== correction.correctionId
+              )
+            });
+            if (correction.correctionType === "VOID") {
+              if (remainingExcludingSelf < round22(payment.amount)) {
+                throw new HttpValidationError(
+                  `Cannot approve VOID on ${payment.receiptNo}: partial refunds/adjustments already applied.`,
+                  422
+                );
+              }
+            } else if (correction.correctionType === "REFUND" || correction.adjustmentDirection === "DECREASE") {
+              if (correction.amount > remainingExcludingSelf) {
+                throw new HttpValidationError(
+                  `Correction \u20B9${correction.amount} exceeds remaining reversible balance \u20B9${remainingExcludingSelf}.`,
+                  422
+                );
+              }
+            } else if (correction.adjustmentDirection === "INCREASE") {
+              const appState = computeApplicationPaymentState({
+                application,
+                payments: erp.payments,
+                refunds: erp.refunds,
+                corrections: erp.paymentCorrections.filter(
+                  (c) => c.correctionId !== correction.correctionId
+                )
+              });
+              if (appState.isCancelledOrRejected || correction.amount > appState.balanceDue) {
+                throw new HttpValidationError(
+                  `Upward adjustment \u20B9${correction.amount} exceeds remaining balance \u20B9${appState.balanceDue}.`,
+                  422
+                );
+              }
+            }
+            correction.status = "Approved";
+            correction.approvedBy = actor.userId;
+            correction.approvedAt = now;
+            correction.updatedAt = now;
+            if (correction.correctionType === "VOID") {
+              payment.isVoided = true;
+              payment.voidedAt = now;
+              payment.voidedBy = actor.userId;
+              payment.voidCorrectionId = correction.correctionId;
+              payment.voidReason = correction.reason;
+              payment.ledgerStatus = "VOIDED";
+            } else if (correction.correctionType === "REFUND") {
+              payment.ledgerStatus = computeTransactionRemainingReversible({
+                payment,
+                refunds: erp.refunds,
+                corrections: erp.paymentCorrections
+              }) <= 0 ? "REFUNDED" : "ADJUSTED";
+            } else {
+              payment.ledgerStatus = "ADJUSTED";
+            }
+            if (financeStore) {
+              try {
+                financeStore.syncErpPaymentCorrectionToGl(correction.correctionId, actor.userId);
+              } catch (err) {
+                throw new HttpValidationError(
+                  err instanceof Error ? err.message : "GL Period Lock blocked correction approval.",
+                  422
+                );
+              }
+            }
+            if (correction.correctionType === "VOID" || correction.correctionType === "REFUND") {
+              await reverseRewardsForInvoice(erp, {
+                invoiceRef: application.applicationNo,
+                reason: `Payment correction ${correction.correctionId} approved`,
+                actorUserId: actor.userId
+              });
+            }
+          } else {
+            correction.status = "Rejected";
+            correction.rejectedBy = actor.userId;
+            correction.rejectedAt = now;
+            correction.rejectionReason = rejectionReason || "Rejected by Admin";
+            correction.updatedAt = now;
+          }
+          payment.updatedAt = now;
+          application.updatedAt = now;
+          await commitRecordRevisionsAtomic({
+            req,
+            actorUserId: actor.userId,
+            entries: [
+              {
+                collection: "applications",
+                docId: application.applicationNo,
+                record: application
+              },
+              {
+                collection: "payments",
+                docId: payment.transactionId,
+                record: payment
+              },
+              {
+                collection: "masterSettings",
+                docId: `paymentCorrection:${correction.correctionId}`,
+                record: correction
+              }
+            ]
+          });
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: `REVIEW_PAYMENT_CORRECTION_${decision.toUpperCase()}`,
+            applicationNo: application.applicationNo,
+            newValue: `${correction.correctionId} \xB7 ${decision}`,
+            reason: rejectionReason || correction.reason,
+            ipAddress: getClientIp(req)
+          });
+          securityStore.addAuditLog({
+            actorUserId: actor.userId,
+            action: `REVIEW_PAYMENT_CORRECTION_${decision.toUpperCase()}`,
+            targetType: "payment_correction",
+            targetId: correction.correctionId,
+            details: `${decision} payment correction ${correction.correctionId} (${correction.correctionType} \u20B9${correction.amount} on ${payment.receiptNo}).`,
+            ipAddress: getClientIp(req)
+          });
+          return {
+            correction,
+            payment,
+            application: enrichApplication(application, true)
+          };
+        }
+      });
+      if (duplicate) {
+        return ok(
+          res,
+          result,
+          `Payment correction ${result.correction.correctionId} already reviewed (idempotent replay).`,
+          200
+        );
+      }
+      return ok(
+        res,
+        result,
+        `Payment correction ${result.correction.correctionId} ${decision}.`
+      );
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        Object.assign(correction, prevCorrection);
+        Object.assign(payment, prevPayment);
+        Object.assign(application, prevApp);
         if (financeStore && prevFinSnap) {
           financeStore.hydrateSnapshot(prevFinSnap);
         }
@@ -68740,16 +69434,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!actor) return;
     const apps = erp.applications.filter((a) => !a.archivedAt);
     const docsByApp = groupArrayByAppNo(erp.documents, (d) => !d.deletedAt);
-    const paidByApp = /* @__PURE__ */ new Map();
-    for (const p of erp.payments) {
-      if (p.verificationStatus !== "Confirmed") continue;
-      paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
-    }
-    const refundedByApp = /* @__PURE__ */ new Map();
-    for (const r of erp.refunds) {
-      if (r.status !== "Processed") continue;
-      refundedByApp.set(r.applicationNo, (refundedByApp.get(r.applicationNo) ?? 0) + r.refundAmount);
-    }
+    const paymentsByApp = groupArrayByAppNo(erp.payments);
+    const refundsByApp = groupArrayByAppNo(erp.refunds);
+    const correctionsByApp = groupArrayByAppNo(erp.paymentCorrections);
     const staffMap = /* @__PURE__ */ new Map();
     const svcMap = /* @__PURE__ */ new Map();
     const statusMap = {};
@@ -68780,12 +69467,15 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         profit: 0
       };
       vEntry.count += 1;
-      if (appItem.status !== "Cancelled") {
-        const netCollected = round22(
-          Math.max(0, (paidByApp.get(appItem.applicationNo) ?? 0) - (refundedByApp.get(appItem.applicationNo) ?? 0))
-        );
-        vEntry.revenue += netCollected;
-        vEntry.profit += appItem.serviceSnapshot.profitSnapshot;
+      if (appItem.status !== "Cancelled" && appItem.status !== "Rejected") {
+        const payState = computeApplicationPaymentState({
+          application: appItem,
+          payments: paymentsByApp.get(appItem.applicationNo) ?? [],
+          refunds: refundsByApp.get(appItem.applicationNo) ?? [],
+          corrections: correctionsByApp.get(appItem.applicationNo) ?? []
+        });
+        vEntry.revenue = round22(vEntry.revenue + payState.netCollected);
+        vEntry.profit = round22(vEntry.profit + payState.profitAmount);
       }
       svcMap.set(appItem.serviceId, vEntry);
     }
@@ -73403,51 +74093,70 @@ var ReportDataEngine = class _ReportDataEngine {
     return apps;
   }
   getScopedPayments(user) {
-    const valid = this.erp.payments.filter((p) => p.verificationStatus !== "Rejected");
+    const approvedCorr = this.erp.paymentCorrections.filter((c) => c.status === "Approved");
+    const valid = this.erp.payments.filter(
+      (p) => p.verificationStatus !== "Rejected" && !isPaymentVoided(p, approvedCorr)
+    );
     if (user.role === "STAFF") {
       const myApps = new Set(this.getScopedApps(user).map((a) => a.applicationNo));
       return valid.filter((p) => myApps.has(p.applicationNo) || p.collectedBy === user.userId);
     }
     return valid;
   }
+  getAppPaymentState(app) {
+    return computeApplicationPaymentState({
+      application: app,
+      payments: this.erp.payments.filter((p) => p.applicationNo === app.applicationNo),
+      refunds: this.erp.refunds.filter((r) => r.applicationNo === app.applicationNo),
+      corrections: this.erp.paymentCorrections.filter((c) => c.applicationNo === app.applicationNo)
+    });
+  }
   buildCustomerFinancialStatsMap() {
-    const raw = /* @__PURE__ */ new Map();
-    const ensure = (cid) => {
-      let entry = raw.get(cid);
-      if (!entry) {
-        entry = { appCount: 0, totalBilled: 0, totalPaid: 0, totalRefunded: 0 };
-        raw.set(cid, entry);
-      }
-      return entry;
-    };
+    const appsByCustomer = /* @__PURE__ */ new Map();
     for (const a of this.erp.applications) {
-      if (a.archivedAt || a.status === "Cancelled" || a.status === "Rejected") continue;
-      const entry = ensure(a.customerId);
-      entry.appCount += 1;
-      entry.totalBilled += a.serviceSnapshot.customerChargeSnapshot;
+      if (a.archivedAt) continue;
+      const list = appsByCustomer.get(a.customerId);
+      if (list) list.push(a);
+      else appsByCustomer.set(a.customerId, [a]);
     }
+    const paymentsByCustomer = /* @__PURE__ */ new Map();
     for (const p of this.erp.payments) {
-      if (p.verificationStatus !== "Confirmed") continue;
-      ensure(p.customerId).totalPaid += p.amount;
+      const list = paymentsByCustomer.get(p.customerId);
+      if (list) list.push(p);
+      else paymentsByCustomer.set(p.customerId, [p]);
     }
+    const refundsByCustomer = /* @__PURE__ */ new Map();
     for (const r of this.erp.refunds) {
-      if (r.status !== "Processed") continue;
-      ensure(r.customerId).totalRefunded += r.refundAmount;
+      const list = refundsByCustomer.get(r.customerId);
+      if (list) list.push(r);
+      else refundsByCustomer.set(r.customerId, [r]);
+    }
+    const correctionsByCustomer = /* @__PURE__ */ new Map();
+    for (const c of this.erp.paymentCorrections) {
+      const list = correctionsByCustomer.get(c.customerId);
+      if (list) list.push(c);
+      else correctionsByCustomer.set(c.customerId, [c]);
     }
     const out = /* @__PURE__ */ new Map();
-    for (const [cid, v] of raw.entries()) {
-      const totalBilled = round24(v.totalBilled);
-      const totalPaid = round24(v.totalPaid);
-      const totalRefunded = round24(v.totalRefunded);
-      const netCollected = round24(Math.max(0, totalPaid - totalRefunded));
-      const due = round24(Math.max(0, totalBilled - netCollected));
+    const allCustomerIds = /* @__PURE__ */ new Set([
+      ...appsByCustomer.keys(),
+      ...paymentsByCustomer.keys(),
+      ...refundsByCustomer.keys()
+    ]);
+    for (const cid of allCustomerIds) {
+      const summary = computeCustomerBalanceSummary({
+        applications: appsByCustomer.get(cid) ?? [],
+        payments: paymentsByCustomer.get(cid) ?? [],
+        refunds: refundsByCustomer.get(cid) ?? [],
+        corrections: correctionsByCustomer.get(cid) ?? []
+      });
       out.set(cid, {
-        appCount: v.appCount,
-        totalBilled,
-        totalPaid,
-        totalRefunded,
-        netCollected,
-        due
+        appCount: summary.activeApplications,
+        totalBilled: summary.totalBilled,
+        totalPaid: summary.totalPaid,
+        totalRefunded: summary.totalRefunded,
+        netCollected: summary.netCollected,
+        due: summary.balanceDue
       });
     }
     return out;
@@ -73464,20 +74173,25 @@ var ReportDataEngine = class _ReportDataEngine {
   }
   getCustomerFinancialStats(customerId) {
     const apps = this.erp.applications.filter(
-      (a) => !a.archivedAt && a.customerId === customerId && a.status !== "Cancelled" && a.status !== "Rejected"
+      (a) => !a.archivedAt && a.customerId === customerId
     );
-    const payments = this.erp.payments.filter(
-      (p) => p.customerId === customerId && p.verificationStatus === "Confirmed"
-    );
-    const refunds = this.erp.refunds.filter(
-      (r) => r.customerId === customerId && r.status === "Processed"
-    );
-    const totalBilled = round24(apps.reduce((s2, a) => s2 + a.serviceSnapshot.customerChargeSnapshot, 0));
-    const totalPaid = round24(payments.reduce((s2, p) => s2 + p.amount, 0));
-    const totalRefunded = round24(refunds.reduce((s2, r) => s2 + r.refundAmount, 0));
-    const netCollected = round24(Math.max(0, totalPaid - totalRefunded));
-    const due = round24(Math.max(0, totalBilled - netCollected));
-    return { appCount: apps.length, totalBilled, totalPaid, totalRefunded, netCollected, due };
+    const payments = this.erp.payments.filter((p) => p.customerId === customerId);
+    const refunds = this.erp.refunds.filter((r) => r.customerId === customerId);
+    const corrections = this.erp.paymentCorrections.filter((c) => c.customerId === customerId);
+    const summary = computeCustomerBalanceSummary({
+      applications: apps,
+      payments,
+      refunds,
+      corrections
+    });
+    return {
+      appCount: summary.activeApplications,
+      totalBilled: summary.totalBilled,
+      totalPaid: summary.totalPaid,
+      totalRefunded: summary.totalRefunded,
+      netCollected: summary.netCollected,
+      due: summary.balanceDue
+    };
   }
   getPostedVouchers(filters) {
     return this.finance.vouchers.filter((v) => {
@@ -73520,32 +74234,26 @@ var ReportDataEngine = class _ReportDataEngine {
       entityCode: "ENT-MAIN",
       eliminateIntercompany: true
     });
-    const grossCollections = round24(payments.reduce((s2, p) => s2 + p.amount, 0));
-    const refundedAmt = round24(refunds.reduce((s2, r) => s2 + r.refundAmount, 0));
+    const approvedAdjustmentsAndRefunds = this.erp.paymentCorrections.filter(
+      (c) => c.status === "Approved" && inDateRange(c.approvedAt ?? c.createdAt, filters)
+    );
+    const adjustmentDelta = round24(
+      approvedAdjustmentsAndRefunds.filter((c) => c.correctionType === "ADJUSTMENT").reduce((s2, c) => s2 + (c.adjustmentDirection === "INCREASE" ? c.amount : -c.amount), 0)
+    );
+    const correctionRefundAmt = round24(
+      approvedAdjustmentsAndRefunds.filter((c) => c.correctionType === "REFUND").reduce((s2, c) => s2 + c.amount, 0)
+    );
+    const grossCollections = round24(Math.max(0, payments.reduce((s2, p) => s2 + p.amount, 0) + adjustmentDelta));
+    const refundedAmt = round24(refunds.reduce((s2, r) => s2 + r.refundAmount, 0) + correctionRefundAmt);
     const totalCollections = round24(Math.max(0, grossCollections - refundedAmt));
     const cashCol = round24(payments.filter((p) => p.paymentMethod === "Cash").reduce((s2, p) => s2 + p.amount, 0));
     const upiCol = round24(payments.filter((p) => p.paymentMethod === "UPI").reduce((s2, p) => s2 + p.amount, 0));
     const otherCol = round24(
       payments.filter((p) => p.paymentMethod !== "Cash" && p.paymentMethod !== "UPI").reduce((s2, p) => s2 + p.amount, 0)
     );
-    const confirmedPaidByApp = /* @__PURE__ */ new Map();
-    for (const p of this.erp.payments) {
-      if (p.verificationStatus !== "Confirmed") continue;
-      confirmedPaidByApp.set(p.applicationNo, (confirmedPaidByApp.get(p.applicationNo) ?? 0) + p.amount);
-    }
-    const processedRefundByApp = /* @__PURE__ */ new Map();
-    for (const r of this.erp.refunds) {
-      if (r.status !== "Processed") continue;
-      processedRefundByApp.set(r.applicationNo, (processedRefundByApp.get(r.applicationNo) ?? 0) + r.refundAmount);
-    }
     let outstandingCustomerDues = 0;
     for (const app of apps) {
-      if (app.status === "Cancelled" || app.status === "Rejected") continue;
-      const appPaid = confirmedPaidByApp.get(app.applicationNo) ?? 0;
-      const appRef = processedRefundByApp.get(app.applicationNo) ?? 0;
-      outstandingCustomerDues = round24(
-        outstandingCustomerDues + Math.max(0, app.serviceSnapshot.customerChargeSnapshot - Math.max(0, appPaid - appRef))
-      );
+      outstandingCustomerDues = round24(outstandingCustomerDues + this.getAppPaymentState(app).balanceDue);
     }
     const staffBuckets = /* @__PURE__ */ new Map();
     const nowIso = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
@@ -73849,18 +74557,21 @@ var ReportDataEngine = class _ReportDataEngine {
           { key: "serviceCharge", label: "Fee (\u20B9)", type: "currency", align: "right" },
           { key: "submittedDate", label: "Submitted (IST)", type: "date" }
         ],
-        rows: list.map((a) => ({
-          customerId: a.customerId,
-          customerName: a.customerSnapshot.fullName,
-          applicationNo: a.applicationNo,
-          serviceName: a.serviceSnapshot.name,
-          status: a.status,
-          serviceCharge: a.serviceSnapshot.customerChargeSnapshot,
-          submittedDate: formatDateISTServer(a.submissionDate ?? a.createdAt)
-        })),
+        rows: list.map((a) => {
+          const st = this.getAppPaymentState(a);
+          return {
+            customerId: a.customerId,
+            customerName: a.customerSnapshot.fullName,
+            applicationNo: a.applicationNo,
+            serviceName: a.serviceSnapshot.name,
+            status: a.status,
+            serviceCharge: st.netPayable,
+            submittedDate: formatDateISTServer(a.submissionDate ?? a.createdAt)
+          };
+        }),
         totals: {
           applicationCount: list.length,
-          totalCharges: round24(list.reduce((s2, a) => s2 + a.serviceSnapshot.customerChargeSnapshot, 0))
+          totalCharges: round24(list.reduce((s2, a) => s2 + this.getAppPaymentState(a).netPayable, 0))
         }
       };
     }
@@ -74001,28 +74712,15 @@ var ReportDataEngine = class _ReportDataEngine {
         if (reportKey === "APP_COMPLETED_REPORT") return a.status === "Completed";
         return true;
       });
-      const paidByApp = /* @__PURE__ */ new Map();
-      for (const p of this.erp.payments) {
-        if (p.verificationStatus !== "Confirmed") continue;
-        paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
-      }
-      const refundedByApp = /* @__PURE__ */ new Map();
-      for (const r of this.erp.refunds) {
-        if (r.status !== "Processed") continue;
-        refundedByApp.set(r.applicationNo, (refundedByApp.get(r.applicationNo) ?? 0) + r.refundAmount);
-      }
       let sumFee = 0;
       let sumCol = 0;
       let sumDue = 0;
       const rows2 = filtered.map((a) => {
-        const paid = paidByApp.get(a.applicationNo) ?? 0;
-        const ref = refundedByApp.get(a.applicationNo) ?? 0;
-        const netCol = round24(Math.max(0, paid - ref));
-        const activeBill = a.status === "Cancelled" || a.status === "Rejected" ? 0 : a.serviceSnapshot.customerChargeSnapshot;
-        const due = round24(Math.max(0, activeBill - netCol));
+        const st = this.getAppPaymentState(a);
+        const activeBill = st.isCancelledOrRejected ? 0 : st.netPayable;
         sumFee += activeBill;
-        sumCol += netCol;
-        sumDue += due;
+        sumCol += st.netCollected;
+        sumDue += st.balanceDue;
         return {
           applicationNo: a.applicationNo,
           customerName: a.customerSnapshot.fullName,
@@ -74030,8 +74728,8 @@ var ReportDataEngine = class _ReportDataEngine {
           assignedStaffId: a.assignedStaffId || "Unassigned",
           status: a.status,
           serviceCharge: activeBill,
-          netCollected: netCol,
-          balanceDue: due,
+          netCollected: st.netCollected,
+          balanceDue: st.balanceDue,
           createdDate: formatDateISTServer(a.submissionDate ?? a.createdAt)
         };
       });
@@ -74053,14 +74751,10 @@ var ReportDataEngine = class _ReportDataEngine {
       };
     }
     if (reportKey === "SVC_REVENUE_REPORT") {
-      const paidByApp = /* @__PURE__ */ new Map();
-      for (const p of this.erp.payments) {
-        if (p.verificationStatus !== "Confirmed") continue;
-        paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
-      }
       const map = /* @__PURE__ */ new Map();
       for (const a of apps) {
         if (!inDateRange(a.createdAt, filters) || a.status === "Cancelled" || a.status === "Rejected") continue;
+        const st = this.getAppPaymentState(a);
         const cur = map.get(a.serviceId) ?? {
           serviceId: a.serviceId,
           serviceName: a.serviceSnapshot.name,
@@ -74069,9 +74763,8 @@ var ReportDataEngine = class _ReportDataEngine {
           cost: 0,
           profit: 0
         };
-        const paid = paidByApp.get(a.applicationNo) ?? 0;
         cur.count += 1;
-        cur.revenue = round24(cur.revenue + paid);
+        cur.revenue = round24(cur.revenue + st.netCollected);
         cur.cost = round24(cur.cost + a.serviceSnapshot.serviceCostSnapshot);
         cur.profit = round24(cur.revenue - cur.cost);
         map.set(a.serviceId, cur);
@@ -74217,14 +74910,10 @@ var ReportDataEngine = class _ReportDataEngine {
       };
     }
     if (reportKey === "APP_CUSTOMER_WISE") {
-      const paidByApp = /* @__PURE__ */ new Map();
-      for (const p of this.erp.payments) {
-        if (p.verificationStatus !== "Confirmed") continue;
-        paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
-      }
       const map = /* @__PURE__ */ new Map();
       for (const a of apps) {
         if (!inDateRange(a.createdAt, filters)) continue;
+        const st = this.getAppPaymentState(a);
         const cur = map.get(a.customerId) ?? {
           customerId: a.customerId,
           customerName: a.customerSnapshot.fullName,
@@ -74237,10 +74926,10 @@ var ReportDataEngine = class _ReportDataEngine {
         cur.totalApps += 1;
         if (a.status === "Completed") cur.completed += 1;
         else if (!["Cancelled", "Rejected"].includes(a.status)) cur.active += 1;
-        if (a.status !== "Cancelled" && a.status !== "Rejected") {
-          cur.totalFee = round24(cur.totalFee + a.serviceSnapshot.customerChargeSnapshot);
+        if (!st.isCancelledOrRejected) {
+          cur.totalFee = round24(cur.totalFee + st.netPayable);
         }
-        cur.totalPaid = round24(cur.totalPaid + (paidByApp.get(a.applicationNo) ?? 0));
+        cur.totalPaid = round24(cur.totalPaid + st.netCollected);
         map.set(a.customerId, cur);
       }
       const rows2 = Array.from(map.values());
@@ -74622,22 +75311,16 @@ var ReportDataEngine = class _ReportDataEngine {
       };
     }
     if (reportKey === "FIN_OUTSTANDING_DUE") {
-      const paidByApp = /* @__PURE__ */ new Map();
-      for (const p of this.erp.payments) {
-        if (p.verificationStatus !== "Confirmed") continue;
-        paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
-      }
       const rows2 = apps.filter((a) => a.status !== "Cancelled" && a.status !== "Rejected").map((a) => {
-        const paid = paidByApp.get(a.applicationNo) ?? 0;
-        const due = round24(Math.max(0, a.serviceSnapshot.customerChargeSnapshot - paid));
+        const st = this.getAppPaymentState(a);
         return {
           applicationNo: a.applicationNo,
           customerId: a.customerId,
           customerName: a.customerSnapshot.fullName,
           serviceName: a.serviceSnapshot.name,
-          totalFee: a.serviceSnapshot.customerChargeSnapshot,
-          confirmedPaid: round24(paid),
-          dueAmount: due,
+          totalFee: st.netPayable,
+          confirmedPaid: st.netCollected,
+          dueAmount: st.balanceDue,
           status: a.status
         };
       }).filter((r) => r.dueAmount > 0);
@@ -74710,7 +75393,10 @@ var ReportDataEngine = class _ReportDataEngine {
           eliminateIntercompany: true
         });
         const fyApps = this.erp.applications.filter((a) => !a.archivedAt && a.financialYear === fyCodeShort);
-        const fyCollections = this.erp.payments.filter((p) => p.verificationStatus === "Confirmed" && getFyFromIsoDate(p.recordedAt) === fyCodeShort).reduce((s2, p) => s2 + p.amount, 0);
+        const approvedCorr = this.erp.paymentCorrections.filter((c) => c.status === "Approved");
+        const fyCollections = this.erp.payments.filter(
+          (p) => p.verificationStatus === "Confirmed" && !isPaymentVoided(p, approvedCorr) && getFyFromIsoDate(p.recordedAt) === fyCodeShort
+        ).reduce((s2, p) => s2 + p.amount, 0);
         return {
           fyCode: fyRow.fyCode,
           periodSpan: `${formatDateISTServer(fyRow.startDate)} \u2013 ${formatDateISTServer(fyRow.endDate)}`,
@@ -75063,13 +75749,10 @@ var ReportDataEngine = class _ReportDataEngine {
       count,
       pct: round24(count / totalAppsCount * 100)
     }));
-    const paidByAppMap = /* @__PURE__ */ new Map();
-    for (const p of payments) {
-      paidByAppMap.set(p.applicationNo, (paidByAppMap.get(p.applicationNo) ?? 0) + p.amount);
-    }
     const svcAgg = /* @__PURE__ */ new Map();
     for (const a of apps) {
       if (a.status === "Cancelled" || a.status === "Rejected") continue;
+      const st = this.getAppPaymentState(a);
       const s2 = svcAgg.get(a.serviceId) ?? {
         serviceId: a.serviceId,
         serviceName: a.serviceSnapshot.name,
@@ -75077,10 +75760,9 @@ var ReportDataEngine = class _ReportDataEngine {
         profit: 0,
         count: 0
       };
-      const paid = paidByAppMap.get(a.applicationNo) ?? 0;
       s2.count += 1;
-      s2.revenue = round24(s2.revenue + paid);
-      s2.profit = round24(s2.profit + Math.max(0, paid - a.serviceSnapshot.serviceCostSnapshot));
+      s2.revenue = round24(s2.revenue + st.netCollected);
+      s2.profit = round24(s2.profit + Math.max(0, st.netCollected - st.serviceCost));
       svcAgg.set(a.serviceId, s2);
     }
     const serviceWiseRevenue = Array.from(svcAgg.values()).sort((a, b) => b.revenue - a.revenue);
@@ -75222,14 +75904,9 @@ var ReportDataEngine = class _ReportDataEngine {
         };
       });
     } else if (reqBody.dataSource === "APPLICATIONS") {
-      const paidByApp = /* @__PURE__ */ new Map();
-      for (const p of this.erp.payments) {
-        if (p.verificationStatus !== "Confirmed") continue;
-        paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
-      }
       rawRows = this.getScopedApps(user).map((a) => {
-        const paid = paidByApp.get(a.applicationNo) ?? 0;
-        const charge = a.status === "Cancelled" || a.status === "Rejected" ? 0 : a.serviceSnapshot.customerChargeSnapshot;
+        const st = this.getAppPaymentState(a);
+        const charge = st.isCancelledOrRejected ? 0 : st.netPayable;
         return {
           applicationNo: a.applicationNo,
           financialYear: a.financialYear,
@@ -75240,9 +75917,9 @@ var ReportDataEngine = class _ReportDataEngine {
           counterCode: a.assignedCounterCode ?? "CTR-01",
           status: a.status,
           serviceCharge: charge,
-          serviceCost: isStaff ? 0 : a.serviceSnapshot.serviceCostSnapshot,
-          netCollected: round24(paid),
-          balanceDue: round24(Math.max(0, charge - paid)),
+          serviceCost: isStaff ? 0 : st.serviceCost,
+          netCollected: st.netCollected,
+          balanceDue: st.balanceDue,
           createdAt: normalizeToIsoDate(a.createdAt)
         };
       });
@@ -79768,7 +80445,7 @@ var FinanceStore = class {
   }
   syncErpPaymentToGl(paymentId, actorUserId) {
     const payment = this.erpStore.payments.find((p) => p.transactionId === paymentId);
-    if (!payment || payment.verificationStatus !== "Confirmed") return null;
+    if (!payment || payment.verificationStatus !== "Confirmed" || payment.isVoided) return null;
     const targetAccount = payment.paymentMethod === "Cash" ? payment.counterCode === "CTR-02" ? "1002" : "1001" : "1010";
     const voucher = this.postSystemVoucher({
       idempotencyKey: `erp-payment:${payment.transactionId}`,
@@ -79808,6 +80485,9 @@ var FinanceStore = class {
     if (!payment) return null;
     const key = `erp-payment:${payment.transactionId}`;
     const existingIdx = this.vouchers.findIndex((v) => v.idempotencyKey === key);
+    if (payment.isVoided) {
+      return existingIdx !== -1 ? this.vouchers[existingIdx] : null;
+    }
     if (payment.verificationStatus !== "Confirmed") {
       if (existingIdx !== -1) {
         const existing2 = this.vouchers[existingIdx];
@@ -79901,6 +80581,73 @@ var FinanceStore = class {
         }
       ]
     });
+    this.recomputeCounterBalances();
+    return voucher;
+  }
+  syncErpPaymentCorrectionToGl(correctionId, actorUserId) {
+    const correction = (this.erpStore.paymentCorrections ?? []).find(
+      (c) => c.correctionId === correctionId
+    );
+    if (!correction || correction.status !== "Approved" || correction.amount <= 0) {
+      return null;
+    }
+    const payment = this.erpStore.payments.find(
+      (p) => p.transactionId === correction.linkedTransactionId
+    );
+    const baseMethod = correction.correctionType === "REFUND" && correction.refundMethod && correction.refundMethod !== "Original Mode" ? correction.refundMethod : payment?.paymentMethod || "Cash";
+    const counterAccount = baseMethod === "Cash" ? payment?.counterCode === "CTR-02" ? "1002" : "1001" : "1010";
+    const voucherDate = (correction.approvedAt || correction.createdAt).slice(0, 10);
+    const isIncrease = correction.correctionType === "ADJUSTMENT" && correction.adjustmentDirection === "INCREASE";
+    const voucher = this.postSystemVoucher({
+      idempotencyKey: `erp-correction:${correction.correctionId}`,
+      entityCode: "ENT-MAIN",
+      costCenter: payment?.counterCode === "CTR-02" ? "HARDWARE_DESK" : "FRONT_DESK",
+      voucherDate,
+      voucherType: isIncrease ? "Receipt" : correction.correctionType === "REFUND" ? "Payment" : "Reversal",
+      referenceType: "ERP_PAYMENT_CORRECTION",
+      referenceId: correction.correctionId,
+      narration: sanitizeText(
+        `${correction.correctionType} ${correction.correctionId} for ${correction.linkedReceiptNo || correction.linkedTransactionId} (${correction.applicationNo}): ${correction.reason}`
+      ),
+      createdBy: correction.requestedBy || actorUserId,
+      approvedBy: correction.approvedBy || actorUserId,
+      lines: isIncrease ? [
+        {
+          accountCode: counterAccount,
+          partyType: "CUSTOMER",
+          partyId: correction.customerId,
+          debitAmount: correction.amount,
+          creditAmount: 0,
+          description: `Upward payment adjustment via ${baseMethod}`
+        },
+        {
+          accountCode: "4001",
+          partyType: "CUSTOMER",
+          partyId: correction.customerId,
+          debitAmount: 0,
+          creditAmount: correction.amount,
+          description: `Additional service revenue for ${correction.applicationNo}`
+        }
+      ] : [
+        {
+          accountCode: "4090",
+          partyType: "CUSTOMER",
+          partyId: correction.customerId,
+          debitAmount: correction.amount,
+          creditAmount: 0,
+          description: `Payment ${correction.correctionType.toLowerCase()} contra (${correction.linkedReceiptNo || correction.linkedTransactionId})`
+        },
+        {
+          accountCode: counterAccount,
+          partyType: "CUSTOMER",
+          partyId: correction.customerId,
+          debitAmount: 0,
+          creditAmount: correction.amount,
+          description: `Counter/Bank reversal via ${baseMethod}`
+        }
+      ]
+    });
+    correction.glVoucherNo = voucher.voucherNo;
     this.recomputeCounterBalances();
     return voucher;
   }
@@ -82870,21 +83617,44 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
       if (list) list.push(p);
       else custPaymentsByApp.set(p.applicationNo, [p]);
     }
+    const custRefundsByApp = /* @__PURE__ */ new Map();
+    for (const r of finance.erpStore.refunds) {
+      if (r.customerId !== cust.customerId && !r.applicationNo) continue;
+      const list = custRefundsByApp.get(r.applicationNo);
+      if (list) list.push(r);
+      else custRefundsByApp.set(r.applicationNo, [r]);
+    }
+    const custCorrectionsByApp = /* @__PURE__ */ new Map();
+    for (const c of finance.erpStore.paymentCorrections) {
+      if (c.customerId !== cust.customerId && !c.applicationNo) continue;
+      const list = custCorrectionsByApp.get(c.applicationNo);
+      if (list) list.push(c);
+      else custCorrectionsByApp.set(c.applicationNo, [c]);
+    }
     const apps = finance.erpStore.applications.filter((a) => a.customerId === cust.customerId && !a.archivedAt).map((a) => {
       const payments = custPaymentsByApp.get(a.applicationNo) ?? [];
-      const paid = payments.filter((p) => p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0);
+      const refunds = custRefundsByApp.get(a.applicationNo) ?? [];
+      const corrections = custCorrectionsByApp.get(a.applicationNo) ?? [];
+      const st = computeApplicationPaymentState({
+        application: a,
+        payments,
+        refunds,
+        corrections
+      });
       return {
         applicationNo: a.applicationNo,
         serviceName: a.serviceSnapshot.name,
         status: a.status,
-        fee: a.serviceSnapshot.customerChargeSnapshot,
-        paid,
-        balanceDue: Math.max(0, a.serviceSnapshot.customerChargeSnapshot - paid),
+        fee: st.netPayable,
+        paid: st.netCollected,
+        balanceDue: st.balanceDue,
+        paymentStatus: st.paymentStatusDisplay,
         receipts: payments.map((p) => ({
           receiptNo: p.receiptNo,
           amount: p.amount,
           method: p.paymentMethod,
-          status: p.verificationStatus,
+          status: p.isVoided ? "Voided" : p.verificationStatus,
+          isVoided: Boolean(p.isVoided),
           recordedAt: p.recordedAt
         }))
       };
@@ -99570,19 +100340,6 @@ var UnifiedServicesStore = class {
     const todayIso = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
     const monthPrefix = todayIso.slice(0, 7);
     const cscKpis = this.csc.getDashboardKpis({ fromDate, toDate });
-    const paidByApp = /* @__PURE__ */ new Map();
-    for (const p of this.erp.payments) {
-      if (p.verificationStatus !== "Confirmed") continue;
-      paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + Number(p.amount || 0));
-    }
-    const refundedByApp = /* @__PURE__ */ new Map();
-    for (const r of this.erp.refunds) {
-      if (r.status !== "Processed") continue;
-      refundedByApp.set(
-        r.applicationNo,
-        (refundedByApp.get(r.applicationNo) ?? 0) + Number(r.refundAmount || 0)
-      );
-    }
     const activeErpApps = this.erp.applications.filter(
       (a) => !a.archivedAt && inRange(a.submissionDate || a.createdAt)
     );
@@ -99592,20 +100349,19 @@ var UnifiedServicesStore = class {
     let erpTodaysSales = 0;
     let erpMonthlySales = 0;
     for (const appItem of activeErpApps) {
-      if (appItem.status === "Cancelled") continue;
-      const gross = appItem.grossBillAmount !== void 0 ? Number(appItem.grossBillAmount) : Number(appItem.serviceSnapshot?.customerChargeSnapshot ?? 0) + Number(appItem.govtFeeAmount ?? 0) + Number(appItem.otherChargesAmount ?? 0);
-      const disc = Number(appItem.discountAmount ?? 0);
-      const netBill = round24(Math.max(0, gross - disc));
-      const netPaid = round24(
-        Math.max(
-          0,
-          (paidByApp.get(appItem.applicationNo) ?? 0) - (refundedByApp.get(appItem.applicationNo) ?? 0)
-        )
-      );
+      const st = computeApplicationPaymentState({
+        application: appItem,
+        payments: this.erp.payments.filter((p) => p.applicationNo === appItem.applicationNo),
+        refunds: this.erp.refunds.filter((r) => r.applicationNo === appItem.applicationNo),
+        corrections: this.erp.paymentCorrections.filter((c) => c.applicationNo === appItem.applicationNo)
+      });
+      if (st.isCancelledOrRejected) continue;
+      const netBill = st.netPayable;
+      const netPaid = st.netCollected;
       const appDate = String(appItem.submissionDate || appItem.createdAt || "").slice(0, 10);
       erpSales = round24(erpSales + netBill);
       erpCollection = round24(erpCollection + netPaid);
-      erpDue = round24(erpDue + Math.max(0, netBill - netPaid));
+      erpDue = round24(erpDue + st.balanceDue);
       if (appDate === todayIso) erpTodaysSales = round24(erpTodaysSales + netBill);
       if (appDate.startsWith(monthPrefix)) erpMonthlySales = round24(erpMonthlySales + netBill);
     }

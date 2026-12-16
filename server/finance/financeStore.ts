@@ -281,7 +281,7 @@ export class FinanceStore {
     actorUserId: string
   ): JournalVoucherRecord | null {
     const payment = this.erpStore.payments.find((p) => p.transactionId === paymentId);
-    if (!payment || payment.verificationStatus !== 'Confirmed') return null;
+    if (!payment || payment.verificationStatus !== 'Confirmed' || payment.isVoided) return null;
 
     const targetAccount =
       payment.paymentMethod === 'Cash'
@@ -333,6 +333,10 @@ export class FinanceStore {
 
     const key = `erp-payment:${payment.transactionId}`;
     const existingIdx = this.vouchers.findIndex((v) => v.idempotencyKey === key);
+
+    if (payment.isVoided) {
+      return existingIdx !== -1 ? this.vouchers[existingIdx] : null;
+    }
 
     if (payment.verificationStatus !== 'Confirmed') {
       if (existingIdx !== -1) {
@@ -441,6 +445,96 @@ export class FinanceStore {
         },
       ],
     });
+    this.recomputeCounterBalances();
+    return voucher;
+  }
+
+  public syncErpPaymentCorrectionToGl(
+    correctionId: string,
+    actorUserId: string
+  ): JournalVoucherRecord | null {
+    const correction = (this.erpStore.paymentCorrections ?? []).find(
+      (c) => c.correctionId === correctionId
+    );
+    if (!correction || correction.status !== 'Approved' || correction.amount <= 0) {
+      return null;
+    }
+    const payment = this.erpStore.payments.find(
+      (p) => p.transactionId === correction.linkedTransactionId
+    );
+    const baseMethod =
+      correction.correctionType === 'REFUND' &&
+      correction.refundMethod &&
+      correction.refundMethod !== 'Original Mode'
+        ? correction.refundMethod
+        : payment?.paymentMethod || 'Cash';
+    const counterAccount =
+      baseMethod === 'Cash'
+        ? payment?.counterCode === 'CTR-02'
+          ? '1002'
+          : '1001'
+        : '1010';
+    const voucherDate = (correction.approvedAt || correction.createdAt).slice(0, 10);
+    const isIncrease =
+      correction.correctionType === 'ADJUSTMENT' &&
+      correction.adjustmentDirection === 'INCREASE';
+
+    const voucher = this.postSystemVoucher({
+      idempotencyKey: `erp-correction:${correction.correctionId}`,
+      entityCode: 'ENT-MAIN',
+      costCenter: payment?.counterCode === 'CTR-02' ? 'HARDWARE_DESK' : 'FRONT_DESK',
+      voucherDate,
+      voucherType: isIncrease
+        ? 'Receipt'
+        : correction.correctionType === 'REFUND'
+          ? 'Payment'
+          : 'Reversal',
+      referenceType: 'ERP_PAYMENT_CORRECTION',
+      referenceId: correction.correctionId,
+      narration: sanitizeText(
+        `${correction.correctionType} ${correction.correctionId} for ${correction.linkedReceiptNo || correction.linkedTransactionId} (${correction.applicationNo}): ${correction.reason}`
+      ),
+      createdBy: correction.requestedBy || actorUserId,
+      approvedBy: correction.approvedBy || actorUserId,
+      lines: isIncrease
+        ? [
+            {
+              accountCode: counterAccount,
+              partyType: 'CUSTOMER',
+              partyId: correction.customerId,
+              debitAmount: correction.amount,
+              creditAmount: 0,
+              description: `Upward payment adjustment via ${baseMethod}`,
+            },
+            {
+              accountCode: '4001',
+              partyType: 'CUSTOMER',
+              partyId: correction.customerId,
+              debitAmount: 0,
+              creditAmount: correction.amount,
+              description: `Additional service revenue for ${correction.applicationNo}`,
+            },
+          ]
+        : [
+            {
+              accountCode: '4090',
+              partyType: 'CUSTOMER',
+              partyId: correction.customerId,
+              debitAmount: correction.amount,
+              creditAmount: 0,
+              description: `Payment ${correction.correctionType.toLowerCase()} contra (${correction.linkedReceiptNo || correction.linkedTransactionId})`,
+            },
+            {
+              accountCode: counterAccount,
+              partyType: 'CUSTOMER',
+              partyId: correction.customerId,
+              debitAmount: 0,
+              creditAmount: correction.amount,
+              description: `Counter/Bank reversal via ${baseMethod}`,
+            },
+          ],
+    });
+    correction.glVoucherNo = voucher.voucherNo;
     this.recomputeCounterBalances();
     return voucher;
   }

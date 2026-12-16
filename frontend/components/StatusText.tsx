@@ -103,7 +103,13 @@ const STATUS_MAP: Record<
   NEVER_RUN: { colorClass: 'text-neutral-500 dark:text-neutral-400', Icon: Clock },
   Unpaid: { colorClass: 'text-red-600 dark:text-red-400', Icon: AlertTriangle },
   Partial: { colorClass: 'text-amber-700 dark:text-amber-400', Icon: Clock },
+  'Partial Paid': { colorClass: 'text-amber-700 dark:text-amber-400', Icon: Clock },
+  'Partially Paid': { colorClass: 'text-amber-700 dark:text-amber-400', Icon: Clock },
+  'Fully Paid': { colorClass: 'text-emerald-700 dark:text-emerald-400', Icon: CheckCircle2 },
   Due: { colorClass: 'text-amber-700 dark:text-amber-400', Icon: AlertTriangle },
+  VOID: { colorClass: 'text-red-600 dark:text-red-400', Icon: XCircle },
+  VOIDED: { colorClass: 'text-red-600 dark:text-red-400', Icon: XCircle },
+  Voided: { colorClass: 'text-red-600 dark:text-red-400', Icon: XCircle },
 };
 
 export const StatusText: React.FC<StatusTextProps> = ({ status }) => {
