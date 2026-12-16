@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { Dropdown, DropdownMenuItem } from '../components/Dropdown';
 import { Button } from '../components/Button';
+import { HeaderBrightnessControl } from '../components/ScreenBrightnessControl';
 import {
   ApplicationRecord,
   CustomerRecord,
@@ -426,6 +427,9 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
             );
           })}
         </div>
+
+        {/* Screen Brightness Control */}
+        <HeaderBrightnessControl />
 
         {/* Light/Dark Mode Toggle */}
         <button

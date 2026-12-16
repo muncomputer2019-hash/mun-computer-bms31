@@ -21,6 +21,7 @@ import { extractFriendlyErrorMessage } from '../../services/firebase';
 import { broadcastCompanyBrandingUpdated } from '../../services/companyBranding';
 import { PaymentQrBox } from '../../components/PaymentQrBox';
 import { AmPmTimePicker } from '../../components/annapurna/AmPmTimePicker';
+import { ScreenBrightnessPanelContent } from '../../components/ScreenBrightnessControl';
 
 const inputCls =
   'w-full h-9 px-3 text-xs bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md text-neutral-950 dark:text-neutral-100 focus:outline-none focus:border-blue-800';
@@ -908,6 +909,10 @@ export const DashboardAndReportsConfigPanel: React.FC<{
             </div>
             <p className="text-[11px] mt-1 opacity-80">Deep charcoal surface with high-contrast white typography.</p>
           </button>
+        </div>
+
+        <div className="pt-5 mt-5 border-t border-neutral-200 dark:border-neutral-800 max-w-lg">
+          <ScreenBrightnessPanelContent />
         </div>
       </div>
     );

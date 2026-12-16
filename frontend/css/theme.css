@@ -39,6 +39,12 @@
   font-variant-numeric: tabular-nums;
 }
 
+.mun-brightness-overlay {
+  background-color: transparent;
+  backdrop-filter: brightness(var(--mun-screen-brightness, 1));
+  -webkit-backdrop-filter: brightness(var(--mun-screen-brightness, 1));
+}
+
 @page {
   size: A4;
   margin: 14mm 12mm 18mm 12mm;
@@ -79,7 +85,8 @@
     print-color-adjust: exact !important;
   }
 
-  .no-print {
+  .no-print,
+  .mun-brightness-overlay {
     display: none !important;
   }
   .print-only {

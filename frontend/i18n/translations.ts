@@ -18,6 +18,12 @@ export interface TranslationDictionary {
   signOut: string;
   lightMode: string;
   darkMode: string;
+  brightness: string;
+  screenBrightness: string;
+  brightnessReset: string;
+  brightnessDecrease: string;
+  brightnessIncrease: string;
+  brightnessSavedHint: string;
   saveChanges: string;
   cancel: string;
   confirm: string;
@@ -57,6 +63,12 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     signOut: 'Sign Out',
     lightMode: 'Light',
     darkMode: 'Dark',
+    brightness: 'Brightness',
+    screenBrightness: 'Screen Brightness',
+    brightnessReset: 'Reset',
+    brightnessDecrease: 'Decrease brightness',
+    brightnessIncrease: 'Increase brightness',
+    brightnessSavedHint: 'Applies cleanly across pages, modals & themes · Saved locally',
     saveChanges: 'Save Changes',
     cancel: 'Cancel',
     confirm: 'Confirm',
@@ -171,6 +183,12 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     signOut: 'লগ আউট',
     lightMode: 'লাইট',
     darkMode: 'ডার্ক',
+    brightness: 'উজ্জ্বলতা',
+    screenBrightness: 'স্ক্রিনের উজ্জ্বলতা',
+    brightnessReset: 'রিসেট',
+    brightnessDecrease: 'উজ্জ্বলতা কমান',
+    brightnessIncrease: 'উজ্জ্বলতা বাড়ান',
+    brightnessSavedHint: 'সমস্ত পেজ, মোডাল ও থিমে প্রযোজ্য · ব্রাউজারে সংরক্ষিত',
     saveChanges: 'সংরক্ষণ করুন',
     cancel: 'বাতিল',
     confirm: 'নিশ্চিত করুন',
@@ -285,6 +303,12 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     signOut: 'लॉग आउट',
     lightMode: 'लाइट',
     darkMode: 'डार्क',
+    brightness: 'ब्राइटनेस',
+    screenBrightness: 'स्क्रीन ब्राइटनेस',
+    brightnessReset: 'रीसेट',
+    brightnessDecrease: 'ब्राइटनेस कम करें',
+    brightnessIncrease: 'ब्राइटनेस बढ़ाएं',
+    brightnessSavedHint: 'सभी पेज, मोडल और थीम पर लागू · ब्राउज़र में सहेजा गया',
     saveChanges: 'परिवर्तन सहेजें',
     cancel: 'रद्द करें',
     confirm: 'पुष्टि करें',
