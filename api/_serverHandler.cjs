@@ -47042,7 +47042,13 @@ function pushShardedBundleOps(ops, opts) {
     }
   });
 }
-function reconstructShardedBundle(legacyDoc, manifestDoc, shardDocs) {
+var SELF_HEALING_TOMBSTONE_ARRAY_SECTIONS = /* @__PURE__ */ new Set([
+  "deletedServiceNames",
+  "deletedCategoryCodes",
+  "deletedSubcategoryCodes",
+  "deletedApplicationNos"
+]);
+function reconstructShardedBundle(legacyDoc, manifestDoc, shardDocs, opts) {
   const base = legacyDoc ? { ...legacyDoc } : {};
   if (!manifestDoc || manifestDoc.sharded !== true) {
     return manifestDoc ? { ...base, ...manifestDoc } : base;
@@ -47098,6 +47104,29 @@ function reconstructShardedBundle(legacyDoc, manifestDoc, shardDocs) {
         merged.push(...sData.items);
       }
       if (typeof ref.count === "number" && merged.length !== ref.count) {
+        if (opts?.selfHealArraySections?.has(key) && merged.every((item) => typeof item === "string")) {
+          const seen = /* @__PURE__ */ new Set();
+          const repairedItems = [];
+          for (const rawItem of merged) {
+            const normalized = key === "deletedServiceNames" ? rawItem.trim().replace(/\s+/g, " ").toLowerCase() : rawItem.trim();
+            if (!normalized || seen.has(normalized)) continue;
+            seen.add(normalized);
+            repairedItems.push(normalized);
+          }
+          console.warn(
+            `[FirestoreRepo] Self-healed tombstone array count mismatch for section ${key}: manifest expected ${ref.count}, reconstructed ${merged.length} (${repairedItems.length} unique preserved).`
+          );
+          opts.onArrayCountRepaired?.({
+            sectionKey: key,
+            expectedCount: ref.count,
+            actualCount: repairedItems.length,
+            rawReconstructedCount: merged.length,
+            shardIds: [...ids],
+            repairedItems
+          });
+          base[key] = repairedItems;
+          continue;
+        }
         throw new FirestorePersistenceError(
           `Array item count mismatch for section ${key}: expected ${ref.count}, reconstructed ${merged.length}.`,
           503,
@@ -50192,6 +50221,74 @@ async function commitDomainToFirestore(domain, stores, opts) {
       );
     }
   }
+  const erpAuxManifestIdx = changedOps.findIndex(
+    (op) => !op.delete && op.collection === "masterSettings" && sanitizeKey(op.id) === "erpWorkflowAux"
+  );
+  if (erpAuxManifestIdx !== -1) {
+    const manifestOp = changedOps[erpAuxManifestIdx];
+    const tombstoneShardIds = /* @__PURE__ */ new Set();
+    const manifestShardRefs = manifestOp.data?.shardRefs ?? {};
+    for (const secKey of SELF_HEALING_TOMBSTONE_ARRAY_SECTIONS) {
+      const refIds = manifestShardRefs[secKey]?.shardIds;
+      if (Array.isArray(refIds)) {
+        for (const sid of refIds) {
+          tombstoneShardIds.add(sanitizeKey(sid));
+        }
+      }
+    }
+    if (tombstoneShardIds.size > 0) {
+      const companionOps = [];
+      for (const op of ops) {
+        if (!op.delete && op.collection === "masterSettingsShards" && tombstoneShardIds.has(sanitizeKey(op.id))) {
+          const cleanId = sanitizeKey(op.id);
+          const alreadyIncluded = changedOps.some(
+            (c) => !c.delete && c.collection === "masterSettingsShards" && sanitizeKey(c.id) === cleanId
+          );
+          if (!alreadyIncluded) {
+            companionOps.push({
+              ...op,
+              data: stripUndefinedDeep(op.data ?? {})
+            });
+          }
+        }
+      }
+      if (companionOps.length > 0) {
+        changedOps.splice(erpAuxManifestIdx, 0, ...companionOps);
+      }
+      const groupKeys = /* @__PURE__ */ new Set([makeDocKey("masterSettings", "erpWorkflowAux")]);
+      for (const sid of tombstoneShardIds) {
+        groupKeys.add(makeDocKey("masterSettingsShards", sid));
+      }
+      const groupOps = [];
+      const nonGroupOps = [];
+      for (const op of changedOps) {
+        const k = makeDocKey(op.collection, sanitizeKey(op.id));
+        if (groupKeys.has(k)) {
+          groupOps.push(op);
+        } else {
+          nonGroupOps.push(op);
+        }
+      }
+      if (groupOps.length > 0 && groupOps.length <= MAX_BATCH_OPS) {
+        const manifestFirst = groupOps.filter(
+          (op) => !(op.collection === "masterSettings" && sanitizeKey(op.id) === "erpWorkflowAux")
+        );
+        const manifestOnly = groupOps.filter(
+          (op) => op.collection === "masterSettings" && sanitizeKey(op.id) === "erpWorkflowAux"
+        );
+        const orderedGroup = [...manifestFirst, ...manifestOnly];
+        const remainder = nonGroupOps.length % MAX_BATCH_OPS;
+        if (remainder > 0 && remainder + orderedGroup.length > MAX_BATCH_OPS) {
+          const padIdx = Math.max(0, nonGroupOps.length - remainder);
+          changedOps.length = 0;
+          changedOps.push(...nonGroupOps.slice(0, padIdx), ...orderedGroup, ...nonGroupOps.slice(padIdx));
+        } else {
+          changedOps.length = 0;
+          changedOps.push(...nonGroupOps, ...orderedGroup);
+        }
+      }
+    }
+  }
   const activeDomains = domain === "all" ? Object.keys(DOMAIN_SYNCED_COLLECTIONS) : [domain];
   const deletedKeys = [];
   if (isHydrated) {
@@ -51009,11 +51106,66 @@ async function hydrateAllStoresFromFirestore(stores, opts) {
   if (masterMap.get("integrationsConfig")) {
     stores.phase03Store.hydrateIntegrationsSnapshot(masterMap.get("integrationsConfig"));
   }
+  const repairedErpAuxSections = [];
   const erpAux = reconstructShardedBundle(
     void 0,
     masterMap.get("erpWorkflowAux"),
-    masterSettingsShardDocs
+    masterSettingsShardDocs,
+    {
+      selfHealArraySections: SELF_HEALING_TOMBSTONE_ARRAY_SECTIONS,
+      onArrayCountRepaired: (info) => repairedErpAuxSections.push(info)
+    }
   );
+  if (repairedErpAuxSections.length > 0) {
+    const manifestKey = makeDocKey("masterSettings", "erpWorkflowAux");
+    hashMap.delete(manifestKey);
+    rawSigMap.delete(manifestKey);
+    getShardedManifestMetaMap(stores).delete(manifestKey);
+    const patchShardRefs = {};
+    const repairOps = [];
+    for (const rep of repairedErpAuxSections) {
+      patchShardRefs[rep.sectionKey] = { count: rep.actualCount };
+      for (const sid of rep.shardIds) {
+        const shardKey = makeDocKey("masterSettingsShards", sanitizeKey(sid));
+        hashMap.delete(shardKey);
+        rawSigMap.delete(shardKey);
+      }
+      if (rep.shardIds.length === 1 && rep.actualCount !== rep.rawReconstructedCount) {
+        repairOps.push({
+          collection: "masterSettingsShards",
+          id: sanitizeKey(rep.shardIds[0]),
+          data: {
+            manifestId: "erpWorkflowAux",
+            sectionKey: rep.sectionKey,
+            kind: "array",
+            chunkIndex: 0,
+            chunkCount: 1,
+            items: rep.repairedItems
+          }
+        });
+      }
+    }
+    const nowRepairIso = (/* @__PURE__ */ new Date()).toISOString();
+    repairOps.push({
+      collection: "masterSettings",
+      id: "erpWorkflowAux",
+      data: {
+        shardRefs: patchShardRefs,
+        updatedAt: nowRepairIso
+      }
+    });
+    try {
+      await writeOpsSliceBatch(firestore, repairOps);
+      console.warn(
+        `[FirestoreRepo] Persisted atomic self-heal repair for masterSettings/erpWorkflowAux (${repairedErpAuxSections.map((r) => `${r.sectionKey}:${r.expectedCount}->${r.actualCount}`).join(", ")}).`
+      );
+    } catch (repairErr) {
+      console.warn(
+        "[FirestoreRepo] Non-fatal tombstone manifest self-heal write skipped:",
+        repairErr instanceof Error ? repairErr.message : String(repairErr)
+      );
+    }
+  }
   const erpSeq = seqMap.get("erpSequences") ?? {};
   const rawAppSettingsDoc = appSettingsDocs.find((d) => d.id === "appointmentSettings")?.data;
   const appSettingsDoc = rawAppSettingsDoc ? (({ settingKey: _sk, updatedByUid: _ub, createdAt: _ca, ...rest }) => rest)(rawAppSettingsDoc) : void 0;
