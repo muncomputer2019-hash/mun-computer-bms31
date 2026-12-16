@@ -265,10 +265,6 @@ export function splitStringChunks(serialized: string, maxBytes = BLOB_SHARD_LIMI
   return chunks;
 }
 
-export function createShardGenerationId(): string {
-  return `g_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
-}
-
 export interface ChunkedBlobDocSpec {
   collection: string;
   id: string;
@@ -286,8 +282,6 @@ export function buildChunkedBlobOps(params: {
   maxTotalBytes?: number;
   shardBytes?: number;
   extraParentFields?: Record<string, unknown>;
-  anchor?: object;
-  generationId?: string;
 }): ChunkedBlobDocSpec[] {
   const maxAllowed = params.maxTotalBytes ?? MAX_FIRESTORE_CHUNKED_BLOB_BYTES;
   const totalBytes = Buffer.byteLength(params.payload, 'utf8');
@@ -300,32 +294,11 @@ export function buildChunkedBlobOps(params: {
   }
   const shardLimit = params.shardBytes ?? BLOB_SHARD_LIMIT;
   const bundleSha256 = crypto.createHash('sha256').update(params.payload, 'utf8').digest('hex');
+  const now = new Date().toISOString();
   const safeParent = sanitizeKey(params.parentId);
-  const blobKey = makeDocKey(params.parentCollection, params.parentId);
-  const prevMeta = params.anchor ? getBlobManifestMetaMap(params.anchor).get(blobKey) : undefined;
   const ops: ChunkedBlobDocSpec[] = [];
 
   if (totalBytes <= shardLimit) {
-    const canReuseInline =
-      !params.generationId &&
-      prevMeta &&
-      prevMeta.chunkIds.length === 0 &&
-      prevMeta.bundleSha256 === bundleSha256 &&
-      prevMeta.updatedAt;
-    const now = canReuseInline ? prevMeta.updatedAt : new Date().toISOString();
-    if (params.anchor) {
-      getPendingBlobManifestMetaMap(params.anchor).set(blobKey, {
-        parentCollection: params.parentCollection,
-        chunkCollection: params.chunkCollection,
-        parentId: params.parentId,
-        safeParent,
-        bundleSha256,
-        shardLimit,
-        generationId: prevMeta?.generationId ?? '',
-        updatedAt: now,
-        chunkIds: [],
-      });
-    }
     ops.push({
       collection: params.parentCollection,
       id: params.parentId,
@@ -344,33 +317,14 @@ export function buildChunkedBlobOps(params: {
     return ops;
   }
 
-  const canReuseChunked =
-    !params.generationId &&
-    Boolean(
-      prevMeta &&
-        prevMeta.generationId &&
-        prevMeta.bundleSha256 === bundleSha256 &&
-        prevMeta.shardLimit === shardLimit &&
-        prevMeta.chunkIds.length > 0 &&
-        prevMeta.updatedAt
-    );
-  const blobGen =
-    params.generationId || (canReuseChunked ? prevMeta!.generationId : createShardGenerationId());
-  const now = canReuseChunked ? prevMeta!.updatedAt : new Date().toISOString();
-
   const chunks = splitStringChunks(params.payload, shardLimit);
-  const chunkIds =
-    canReuseChunked && prevMeta!.chunkIds.length === chunks.length
-      ? [...prevMeta!.chunkIds]
-      : chunks.map((_, idx) => `${safeParent}__${blobGen}__chunk_${String(idx).padStart(4, '0')}`);
-
+  const chunkIds = chunks.map((_, idx) => `${safeParent}__chunk_${String(idx).padStart(4, '0')}`);
   chunks.forEach((chunkData, idx) => {
     ops.push({
       collection: params.chunkCollection,
       id: chunkIds[idx],
       data: {
         parentId: safeParent,
-        generationId: blobGen,
         [params.idFieldName]: params.rawKey,
         chunkIndex: idx,
         chunkCount: chunks.length,
@@ -380,21 +334,6 @@ export function buildChunkedBlobOps(params: {
       },
     });
   });
-
-  if (params.anchor) {
-    getPendingBlobManifestMetaMap(params.anchor).set(blobKey, {
-      parentCollection: params.parentCollection,
-      chunkCollection: params.chunkCollection,
-      parentId: params.parentId,
-      safeParent,
-      bundleSha256,
-      shardLimit,
-      generationId: blobGen,
-      updatedAt: now,
-      chunkIds: [...chunkIds],
-    });
-  }
-
   ops.push({
     collection: params.parentCollection,
     id: params.parentId,
@@ -403,7 +342,6 @@ export function buildChunkedBlobOps(params: {
       [params.idFieldName]: params.rawKey,
       [params.blobFieldName]: null,
       sharded: true,
-      generationId: blobGen,
       chunkCollection: params.chunkCollection,
       chunkCount: chunks.length,
       chunkIds,
@@ -477,19 +415,6 @@ export function reconstructChunkedBlobFromDocs(params: {
           'FIRESTORE_CHUNK_MISSING'
         );
       }
-      if (
-        typeof manifest.generationId === 'string' &&
-        manifest.generationId &&
-        typeof chunkDoc.generationId === 'string' &&
-        chunkDoc.generationId &&
-        chunkDoc.generationId !== manifest.generationId
-      ) {
-        throw new FirestorePersistenceError(
-          `Chunk generation mismatch for ${chunkIds[i]} in ${parentCollection}/${parentId}: expected ${manifest.generationId}, got ${chunkDoc.generationId}.`,
-          503,
-          'FIRESTORE_CHUNK_CORRUPT'
-        );
-      }
       if (typeof chunkDoc.chunkIndex === 'number') {
         if (seenIndices.has(chunkDoc.chunkIndex) || chunkDoc.chunkIndex !== i) {
           throw new FirestorePersistenceError(
@@ -545,8 +470,6 @@ export function pushShardedBundleOps(
     shardCollection: string;
     bundle: Record<string, unknown>;
     anchor?: object;
-    generationId?: string;
-    sectionGenerations?: Record<string, string>;
   }
 ): void {
   const inlineFields: Record<string, unknown> = {};
@@ -555,37 +478,23 @@ export function pushShardedBundleOps(
     {
       type: 'array' | 'object';
       shardIds: string[];
-      generationId?: string;
       count?: number;
       chunkCount?: number;
       totalBytes?: number;
       bundleSha256?: string;
     }
   > = {};
-  const manifestKey = makeDocKey(opts.manifestCollection, opts.manifestId);
-  const prevMeta = opts.anchor ? getShardedManifestMetaMap(opts.anchor).get(manifestKey) : undefined;
-  const nextSectionsMeta = new Map<string, ShardedSectionMeta>();
-  const allShardIds: string[] = [];
 
   for (const [key, val] of Object.entries(opts.bundle)) {
     if (val === undefined) continue;
     if (Array.isArray(val)) {
-      const sectionContentHash = stableHash(val);
-      const prevSec = prevMeta?.sections.get(key);
-      const explicitGen = opts.sectionGenerations?.[key] ?? opts.generationId;
-      const canReuseSection =
-        !explicitGen &&
-        Boolean(prevSec && prevSec.generationId && prevSec.contentHash === sectionContentHash);
-      const sectionGen =
-        explicitGen || (canReuseSection ? prevSec!.generationId : createShardGenerationId());
-
       const shardIds: string[] = [];
       let currentChunk: unknown[] = [];
       let currentBytes = 2;
       const chunkOps: PendingDocOp[] = [];
       const flushChunk = () => {
         const idx = shardIds.length;
-        const shardId = `${opts.manifestId}__${key}__${sectionGen}__${String(idx).padStart(4, '0')}`;
+        const shardId = `${opts.manifestId}__${key}__${String(idx).padStart(4, '0')}`;
         shardIds.push(shardId);
         chunkOps.push({
           collection: opts.shardCollection,
@@ -593,7 +502,6 @@ export function pushShardedBundleOps(
           data: {
             manifestId: opts.manifestId,
             sectionKey: key,
-            generationId: sectionGen,
             kind: 'array',
             chunkIndex: idx,
             items: currentChunk,
@@ -632,19 +540,7 @@ export function pushShardedBundleOps(
         }
         ops.push(op);
       }
-      shardRefs[key] = {
-        type: 'array',
-        shardIds,
-        generationId: sectionGen,
-        count: val.length,
-        chunkCount: chunkOps.length,
-      };
-      nextSectionsMeta.set(key, {
-        contentHash: sectionContentHash,
-        generationId: sectionGen,
-        shardIds: [...shardIds],
-      });
-      allShardIds.push(...shardIds);
+      shardRefs[key] = { type: 'array', shardIds, count: val.length, chunkCount: chunkOps.length };
     } else if (val && typeof val === 'object') {
       const valJson = JSON.stringify(val) ?? 'null';
       const valBytes = Buffer.byteLength(valJson, 'utf8');
@@ -657,20 +553,9 @@ export function pushShardedBundleOps(
             'STORAGE_NOT_ENABLED'
           );
         }
-        const sectionContentHash = stableHash(val);
-        const prevSec = prevMeta?.sections.get(key);
-        const explicitGen = opts.sectionGenerations?.[key] ?? opts.generationId;
-        const canReuseSection =
-          !explicitGen &&
-          Boolean(prevSec && prevSec.generationId && prevSec.contentHash === sectionContentHash);
-        const sectionGen =
-          explicitGen || (canReuseSection ? prevSec!.generationId : createShardGenerationId());
-
         const bundleSha256 = crypto.createHash('sha256').update(serialized, 'utf8').digest('hex');
         const chunks = splitStringChunks(serialized, SHARD_TARGET_BYTES);
-        const shardIds = chunks.map(
-          (_, idx) => `${opts.manifestId}__${key}__${sectionGen}__${String(idx).padStart(4, '0')}`
-        );
+        const shardIds = chunks.map((_, idx) => `${opts.manifestId}__${key}__${String(idx).padStart(4, '0')}`);
         chunks.forEach((chunkData, idx) => {
           ops.push({
             collection: opts.shardCollection,
@@ -678,7 +563,6 @@ export function pushShardedBundleOps(
             data: {
               manifestId: opts.manifestId,
               sectionKey: key,
-              generationId: sectionGen,
               kind: 'json',
               chunkIndex: idx,
               chunkCount: chunks.length,
@@ -690,17 +574,10 @@ export function pushShardedBundleOps(
         shardRefs[key] = {
           type: 'object',
           shardIds,
-          generationId: sectionGen,
           chunkCount: chunks.length,
           totalBytes: valBytes,
           bundleSha256,
         };
-        nextSectionsMeta.set(key, {
-          contentHash: sectionContentHash,
-          generationId: sectionGen,
-          shardIds: [...shardIds],
-        });
-        allShardIds.push(...shardIds);
       } else {
         inlineFields[key] = val;
       }
@@ -709,6 +586,7 @@ export function pushShardedBundleOps(
     }
   }
 
+  const manifestKey = makeDocKey(opts.manifestCollection, opts.manifestId);
   const contentHash = stableHash({
     manifestId: opts.manifestId,
     sharded: true,
@@ -716,35 +594,22 @@ export function pushShardedBundleOps(
     inlineFields,
     shardRefs,
   });
-  const canReuseManifest =
-    !opts.generationId &&
-    Boolean(prevMeta && prevMeta.generationId && prevMeta.contentHash === contentHash && prevMeta.updatedAt);
-  const manifestGenerationId =
-    opts.generationId || (canReuseManifest ? prevMeta!.generationId : createShardGenerationId());
-  const updatedAt = canReuseManifest ? prevMeta!.updatedAt : new Date().toISOString();
-
-  if (opts.anchor && !canReuseManifest) {
-    getPendingShardedManifestMetaMap(opts.anchor).set(manifestKey, {
-      manifestCollection: opts.manifestCollection,
-      manifestId: opts.manifestId,
-      shardCollection: opts.shardCollection,
-      contentHash,
-      generationId: manifestGenerationId,
-      updatedAt,
-      sections: nextSectionsMeta,
-      allShardIds,
-    });
+  let updatedAt = new Date().toISOString();
+  if (opts.anchor) {
+    const prevMeta = getShardedManifestMetaMap(opts.anchor).get(manifestKey);
+    if (prevMeta && prevMeta.contentHash === contentHash && prevMeta.updatedAt) {
+      updatedAt = prevMeta.updatedAt;
+    } else {
+      getPendingShardedManifestMetaMap(opts.anchor).set(manifestKey, { contentHash, updatedAt });
+    }
   }
 
-  // Manifest MUST always be pushed AFTER all of its shard ops so readers never observe a manifest
-  // pointing to uncommitted new-generation shards.
   ops.push({
     collection: opts.manifestCollection,
     id: opts.manifestId,
     data: {
       manifestId: opts.manifestId,
       sharded: true,
-      generationId: manifestGenerationId,
       shardCollection: opts.shardCollection,
       inlineFields,
       shardRefs,
@@ -843,7 +708,6 @@ export function reconstructShardedBundle(
     {
       type?: 'array' | 'object';
       shardIds?: string[];
-      generationId?: string;
       count?: number;
       chunkCount?: number;
       totalBytes?: number;
@@ -871,19 +735,6 @@ export function reconstructShardedBundle(
             `Missing array shard ${sid} for section ${key}.`,
             503,
             'FIRESTORE_CHUNK_MISSING'
-          );
-        }
-        if (
-          typeof ref.generationId === 'string' &&
-          ref.generationId &&
-          typeof sData.generationId === 'string' &&
-          sData.generationId &&
-          sData.generationId !== ref.generationId
-        ) {
-          throw new FirestorePersistenceError(
-            `Array shard generation mismatch for ${sid} in section ${key}: expected ${ref.generationId}, got ${sData.generationId}.`,
-            503,
-            'FIRESTORE_CHUNK_CORRUPT'
           );
         }
         if (typeof sData.chunkIndex === 'number') {
@@ -939,19 +790,6 @@ export function reconstructShardedBundle(
             'FIRESTORE_CHUNK_MISSING'
           );
         }
-        if (
-          typeof ref.generationId === 'string' &&
-          ref.generationId &&
-          typeof sData.generationId === 'string' &&
-          sData.generationId &&
-          sData.generationId !== ref.generationId
-        ) {
-          throw new FirestorePersistenceError(
-            `Object shard generation mismatch for ${sid} in section ${key}: expected ${ref.generationId}, got ${sData.generationId}.`,
-            503,
-            'FIRESTORE_CHUNK_CORRUPT'
-          );
-        }
         if (typeof sData.chunkIndex === 'number') {
           if (seenIdx.has(sData.chunkIndex) || sData.chunkIndex !== i) {
             throw new FirestorePersistenceError(
@@ -1003,233 +841,6 @@ export function reconstructShardedBundle(
   return base;
 }
 
-const SHARD_RETRY_ERROR_CODES = new Set<string>([
-  'FIRESTORE_CHUNK_CORRUPT',
-  'FIRESTORE_CHUNK_MISSING',
-  'FIRESTORE_CHUNK_ORDER_INVALID',
-]);
-
-function extractShardIdsFromManifest(manifest: Record<string, unknown> | undefined): string[] {
-  if (!manifest || manifest.sharded !== true) return [];
-  const shardRefs = (manifest.shardRefs ?? {}) as Record<string, { shardIds?: unknown }>;
-  const ids: string[] = [];
-  const seen = new Set<string>();
-  for (const ref of Object.values(shardRefs)) {
-    if (!ref || !Array.isArray(ref.shardIds)) continue;
-    for (const rawId of ref.shardIds) {
-      const clean = sanitizeKey(String(rawId ?? ''));
-      if (clean && !seen.has(clean)) {
-        seen.add(clean);
-        ids.push(clean);
-      }
-    }
-  }
-  return ids;
-}
-
-export async function reconstructShardedBundleFromFirestoreWithRetry(params: {
-  firestore: Firestore;
-  manifestCollection: string;
-  manifestId: string;
-  shardCollection: string;
-  legacyCollection?: string;
-  initialLegacyDoc?: Record<string, unknown>;
-  initialManifestDoc?: Record<string, unknown>;
-  initialShardDocs?: Array<{ id: string; data: Record<string, unknown> }>;
-  maxRetries?: number;
-  retryDelayMs?: number;
-  selfHealArraySections?: ReadonlySet<string>;
-  onArrayCountRepaired?: (info: ReconstructShardedBundleArrayRepair) => void;
-  onRetry?: (attempt: number, error: FirestorePersistenceError) => void;
-}): Promise<{
-  bundle: Record<string, unknown>;
-  manifestDoc: Record<string, unknown> | undefined;
-  legacyDoc: Record<string, unknown> | undefined;
-  shardDocs: Array<{ id: string; data: Record<string, unknown> }>;
-  attempts: number;
-  repaired: boolean;
-  repairedSections: Set<string>;
-}> {
-  let curLegacy = params.initialLegacyDoc;
-  let curManifest = params.initialManifestDoc;
-  let curShards = params.initialShardDocs ?? [];
-  const maxRetries = Math.max(0, Math.floor(params.maxRetries ?? 3));
-  const retryDelayMs = Math.max(0, Math.floor(params.retryDelayMs ?? 40));
-  let lastErr: FirestorePersistenceError | null = null;
-
-  for (let attempt = 1; attempt <= 1 + maxRetries; attempt += 1) {
-    try {
-      const bundle = reconstructShardedBundle(curLegacy, curManifest, curShards);
-      return {
-        bundle,
-        manifestDoc: curManifest,
-        legacyDoc: curLegacy,
-        shardDocs: curShards,
-        attempts: attempt,
-        repaired: false,
-        repairedSections: new Set<string>(),
-      };
-    } catch (err) {
-      if (!(err instanceof FirestorePersistenceError) || !SHARD_RETRY_ERROR_CODES.has(err.code)) {
-        throw err;
-      }
-      lastErr = err;
-      if (attempt <= maxRetries) {
-        params.onRetry?.(attempt, err);
-        if (retryDelayMs > 0) {
-          await new Promise((r) => setTimeout(r, retryDelayMs * attempt));
-        }
-        const cleanManifestId = sanitizeKey(params.manifestId);
-        const manifestSnaps = await batchGetDocsWithTimeout(
-          params.firestore,
-          [{ collection: params.manifestCollection, id: cleanManifestId }],
-          `shardRetryManifest(${params.manifestCollection}/${cleanManifestId})#${attempt}`
-        );
-        const mSnap = manifestSnaps[0];
-        curManifest = mSnap?.exists ? (mSnap.data || {}) : undefined;
-
-        if (!curManifest && params.legacyCollection) {
-          const legacySnaps = await batchGetDocsWithTimeout(
-            params.firestore,
-            [{ collection: params.legacyCollection, id: cleanManifestId }],
-            `shardRetryLegacy(${params.legacyCollection}/${cleanManifestId})#${attempt}`
-          );
-          const lSnap = legacySnaps[0];
-          curLegacy = lSnap?.exists ? (lSnap.data || {}) : undefined;
-        }
-
-        if (curManifest?.sharded === true) {
-          const shardIds = extractShardIdsFromManifest(curManifest);
-          if (shardIds.length > 0) {
-            const shardSnaps = await batchGetDocsWithTimeout(
-              params.firestore,
-              shardIds.map((sid) => ({ collection: params.shardCollection, id: sid })),
-              `shardRetryShards(${params.shardCollection}/${cleanManifestId})#${attempt}`
-            );
-            curShards = shardSnaps
-              .filter((s) => s.exists && s.data)
-              .map((s) => ({ id: s.id, data: s.data || {} }));
-          } else {
-            curShards = [];
-          }
-        }
-      }
-    }
-  }
-
-  if (params.selfHealArraySections && params.selfHealArraySections.size > 0) {
-    const repairedSections = new Set<string>();
-    const bundle = reconstructShardedBundle(curLegacy, curManifest, curShards, {
-      selfHealArraySections: params.selfHealArraySections,
-      onArrayCountRepaired: (info) => {
-        repairedSections.add(info.sectionKey);
-        params.onArrayCountRepaired?.(info);
-      },
-    });
-    return {
-      bundle,
-      manifestDoc: curManifest,
-      legacyDoc: curLegacy,
-      shardDocs: curShards,
-      attempts: 1 + maxRetries,
-      repaired: repairedSections.size > 0,
-      repairedSections,
-    };
-  }
-
-  throw lastErr!;
-}
-
-export async function reconstructChunkedBlobFromFirestoreWithRetry(params: {
-  firestore: Firestore;
-  parentCollection: string;
-  chunkCollection: string;
-  parentId: string;
-  manifest: Record<string, unknown>;
-  blobFieldName: 'encryptedBlob' | 'serializedBundle';
-  chunkDocsById: Map<string, Record<string, unknown>>;
-  maxRetries?: number;
-  retryDelayMs?: number;
-  onRetry?: (attempt: number, error: FirestorePersistenceError) => void;
-}): Promise<{
-  payload: string | null;
-  manifest: Record<string, unknown>;
-  fetchedChunkDocs: Array<{ id: string; data: Record<string, unknown> }>;
-  attempts: number;
-}> {
-  let curManifest = params.manifest;
-  let curChunkMap = params.chunkDocsById;
-  let fetchedChunkDocs: Array<{ id: string; data: Record<string, unknown> }> = [];
-  const maxRetries = Math.max(0, Math.floor(params.maxRetries ?? 3));
-  const retryDelayMs = Math.max(0, Math.floor(params.retryDelayMs ?? 40));
-
-  for (let attempt = 1; attempt <= 1 + maxRetries; attempt += 1) {
-    try {
-      const payload = reconstructChunkedBlobFromDocs({
-        parentCollection: params.parentCollection,
-        parentId: params.parentId,
-        manifest: curManifest,
-        blobFieldName: params.blobFieldName,
-        chunkDocsById: curChunkMap,
-      });
-      return {
-        payload,
-        manifest: curManifest,
-        fetchedChunkDocs,
-        attempts: attempt,
-      };
-    } catch (err) {
-      if (
-        !(err instanceof FirestorePersistenceError) ||
-        !SHARD_RETRY_ERROR_CODES.has(err.code) ||
-        attempt > maxRetries
-      ) {
-        throw err;
-      }
-      params.onRetry?.(attempt, err);
-      if (retryDelayMs > 0) {
-        await new Promise((r) => setTimeout(r, retryDelayMs * attempt));
-      }
-      const cleanParentId = sanitizeKey(params.parentId);
-      const parentSnaps = await batchGetDocsWithTimeout(
-        params.firestore,
-        [{ collection: params.parentCollection, id: cleanParentId }],
-        `blobRetryManifest(${params.parentCollection}/${cleanParentId})#${attempt}`
-      );
-      if (!parentSnaps[0]?.exists || !parentSnaps[0].data) {
-        return {
-          payload: null,
-          manifest: curManifest,
-          fetchedChunkDocs,
-          attempts: attempt,
-        };
-      }
-      curManifest = parentSnaps[0].data;
-      if (curManifest.sharded === true && Array.isArray(curManifest.chunkIds)) {
-        const chunkIds = curManifest.chunkIds
-          .map((cid) => sanitizeKey(String(cid ?? '')))
-          .filter(Boolean);
-        const chunkSnaps =
-          chunkIds.length > 0
-            ? await batchGetDocsWithTimeout(
-                params.firestore,
-                chunkIds.map((cid) => ({ collection: params.chunkCollection, id: cid })),
-                `blobRetryChunks(${params.chunkCollection}/${cleanParentId})#${attempt}`
-              )
-            : [];
-        fetchedChunkDocs = chunkSnaps
-          .filter((s) => s.exists && s.data)
-          .map((s) => ({ id: s.id, data: s.data || {} }));
-        curChunkMap = new Map<string, Record<string, unknown>>(curChunkMap);
-        for (const cd of fetchedChunkDocs) {
-          curChunkMap.set(sanitizeKey(cd.id), cd.data);
-        }
-      }
-    }
-  }
-  return { payload: null, manifest: curManifest, fetchedChunkDocs, attempts: 1 + maxRetries };
-}
-
 export function validateBatchOpsSizes(ops: PendingDocOp[]): void {
   for (const op of ops) {
     if (op.delete || !op.data) continue;
@@ -1248,42 +859,16 @@ const committedCscCustomerIds = new WeakMap<object, Set<string>>();
 const quarantinedCustomerDocs = new WeakMap<object, CustomerQuarantineRecord[]>();
 const quarantinedDocIdsByAnchor = new WeakMap<object, Map<string, Set<string>>>();
 const lastMultiBatchFailures = new WeakMap<object, MultiBatchFailureInfo>();
-interface ShardedSectionMeta {
-  contentHash: string;
-  generationId: string;
-  shardIds: string[];
-}
-
-interface ShardedManifestMeta {
-  manifestCollection: string;
-  manifestId: string;
-  shardCollection: string;
-  contentHash: string;
-  generationId: string;
-  updatedAt: string;
-  sections: Map<string, ShardedSectionMeta>;
-  allShardIds: string[];
-}
-
-interface BlobManifestMeta {
-  parentCollection: string;
-  chunkCollection: string;
-  parentId: string;
-  safeParent: string;
-  bundleSha256: string;
-  shardLimit: number;
-  generationId: string;
-  updatedAt: string;
-  chunkIds: string[];
-}
-
 const tombstoneDeletedAtByAnchor = new WeakMap<object, Map<string, string>>();
 const deletedServiceCodeByAnchor = new WeakMap<object, Map<string, string>>();
-const shardedManifestMetaByAnchor = new WeakMap<object, Map<string, ShardedManifestMeta>>();
-const pendingShardedManifestMetaByAnchor = new WeakMap<object, Map<string, ShardedManifestMeta>>();
-const blobManifestMetaByAnchor = new WeakMap<object, Map<string, BlobManifestMeta>>();
-const pendingBlobManifestMetaByAnchor = new WeakMap<object, Map<string, BlobManifestMeta>>();
-const shardOwnerByAnchor = new WeakMap<object, Map<string, string>>();
+const shardedManifestMetaByAnchor = new WeakMap<
+  object,
+  Map<string, { contentHash: string; updatedAt: string }>
+>();
+const pendingShardedManifestMetaByAnchor = new WeakMap<
+  object,
+  Map<string, { contentHash: string; updatedAt: string }>
+>();
 const hydratedAnchors = new WeakSet<object>();
 
 export interface CacheConsistencyState {
@@ -1477,139 +1062,26 @@ function getDeletedServiceCodeMap(anchor: object): Map<string, string> {
   return map;
 }
 
-function getShardedManifestMetaMap(anchor: object): Map<string, ShardedManifestMeta> {
+function getShardedManifestMetaMap(
+  anchor: object
+): Map<string, { contentHash: string; updatedAt: string }> {
   let map = shardedManifestMetaByAnchor.get(anchor);
   if (!map) {
-    map = new Map<string, ShardedManifestMeta>();
+    map = new Map<string, { contentHash: string; updatedAt: string }>();
     shardedManifestMetaByAnchor.set(anchor, map);
   }
   return map;
 }
 
-function getPendingShardedManifestMetaMap(anchor: object): Map<string, ShardedManifestMeta> {
+function getPendingShardedManifestMetaMap(
+  anchor: object
+): Map<string, { contentHash: string; updatedAt: string }> {
   let map = pendingShardedManifestMetaByAnchor.get(anchor);
   if (!map) {
-    map = new Map<string, ShardedManifestMeta>();
+    map = new Map<string, { contentHash: string; updatedAt: string }>();
     pendingShardedManifestMetaByAnchor.set(anchor, map);
   }
   return map;
-}
-
-function getBlobManifestMetaMap(anchor: object): Map<string, BlobManifestMeta> {
-  let map = blobManifestMetaByAnchor.get(anchor);
-  if (!map) {
-    map = new Map<string, BlobManifestMeta>();
-    blobManifestMetaByAnchor.set(anchor, map);
-  }
-  return map;
-}
-
-function getPendingBlobManifestMetaMap(anchor: object): Map<string, BlobManifestMeta> {
-  let map = pendingBlobManifestMetaByAnchor.get(anchor);
-  if (!map) {
-    map = new Map<string, BlobManifestMeta>();
-    pendingBlobManifestMetaByAnchor.set(anchor, map);
-  }
-  return map;
-}
-
-function getShardOwnerMap(anchor: object): Map<string, string> {
-  let map = shardOwnerByAnchor.get(anchor);
-  if (!map) {
-    map = new Map<string, string>();
-    shardOwnerByAnchor.set(anchor, map);
-  }
-  return map;
-}
-
-function recordHydratedShardedManifestMeta(
-  anchor: object,
-  manifestCollection: string,
-  manifestId: string,
-  manifestDoc: Record<string, unknown> | undefined,
-  reconstructedBundle: Record<string, unknown>,
-  opts?: { repairedSections?: ReadonlySet<string> }
-): void {
-  if (!manifestDoc || manifestDoc.sharded !== true) return;
-  const shardCollection =
-    typeof manifestDoc.shardCollection === 'string' ? manifestDoc.shardCollection : '';
-  if (!shardCollection) return;
-  const manifestKey = makeDocKey(manifestCollection, manifestId);
-  const shardRefs = (manifestDoc.shardRefs ?? {}) as Record<
-    string,
-    {
-      type?: 'array' | 'object';
-      shardIds?: string[];
-      generationId?: string;
-    }
-  >;
-  const sections = new Map<string, ShardedSectionMeta>();
-  const allShardIds: string[] = [];
-  for (const [secKey, ref] of Object.entries(shardRefs)) {
-    const shardIds = Array.isArray(ref?.shardIds) ? ref.shardIds.map((s) => String(s)) : [];
-    allShardIds.push(...shardIds);
-    // If this section was self-healed during hydration, omit it from sections meta so the next
-    // write mints a fresh generation and rewrites an accurate manifest + shards.
-    if (opts?.repairedSections?.has(secKey)) continue;
-    const secVal = reconstructedBundle[secKey];
-    if (secVal === undefined) continue;
-    sections.set(secKey, {
-      contentHash: stableHash(secVal),
-      generationId: typeof ref?.generationId === 'string' ? ref.generationId.trim() : '',
-      shardIds,
-    });
-  }
-  const contentHash = stableHash({
-    manifestId,
-    sharded: true,
-    shardCollection,
-    inlineFields: manifestDoc.inlineFields ?? {},
-    shardRefs: manifestDoc.shardRefs ?? {},
-  });
-  const manifestGen =
-    opts?.repairedSections && opts.repairedSections.size > 0
-      ? ''
-      : typeof manifestDoc.generationId === 'string'
-        ? manifestDoc.generationId.trim()
-        : '';
-  getShardedManifestMetaMap(anchor).set(manifestKey, {
-    manifestCollection,
-    manifestId,
-    shardCollection,
-    contentHash,
-    generationId: manifestGen,
-    updatedAt: typeof manifestDoc.updatedAt === 'string' ? manifestDoc.updatedAt.trim() : '',
-    sections,
-    allShardIds,
-  });
-}
-
-function recordHydratedBlobManifestMeta(
-  anchor: object,
-  parentCollection: string,
-  chunkCollection: string,
-  parentId: string,
-  manifest: Record<string, unknown> | undefined
-): void {
-  if (!manifest) return;
-  const safeParent = sanitizeKey(parentId);
-  const blobKey = makeDocKey(parentCollection, parentId);
-  const chunkIds =
-    manifest.sharded === true && Array.isArray(manifest.chunkIds)
-      ? manifest.chunkIds.map((c) => sanitizeKey(String(c ?? ''))).filter(Boolean)
-      : [];
-  getBlobManifestMetaMap(anchor).set(blobKey, {
-    parentCollection,
-    chunkCollection:
-      typeof manifest.chunkCollection === 'string' ? manifest.chunkCollection : chunkCollection,
-    parentId,
-    safeParent,
-    bundleSha256: typeof manifest.bundleSha256 === 'string' ? manifest.bundleSha256 : '',
-    shardLimit: BLOB_SHARD_LIMIT,
-    generationId: typeof manifest.generationId === 'string' ? manifest.generationId.trim() : '',
-    updatedAt: typeof manifest.updatedAt === 'string' ? manifest.updatedAt.trim() : '',
-    chunkIds,
-  });
 }
 
 function getTombstoneTimestampMap(anchor: object): Map<string, string> {
@@ -5023,7 +4495,6 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
         blobFieldName: 'encryptedBlob',
         rawKey: k,
         payload: v,
-        anchor: stores,
       });
       ops.push(...blobOps);
     }
@@ -5079,7 +4550,6 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
         rawKey: k,
         payload: v,
         maxTotalBytes: 25_000_000,
-        anchor: stores,
       });
       ops.push(...blobOps);
     }
@@ -5207,8 +4677,6 @@ export async function commitDomainToFirestore(
 
   clearLastMultiBatchFailure(stores);
   const firestore = await requireAdminFirestore(`commit/${domain}`);
-  getPendingShardedManifestMetaMap(stores).clear();
-  getPendingBlobManifestMetaMap(stores).clear();
   const ops = buildDomainOps(domain, stores);
   const hashMap = getHashMap(stores);
   const rawSigMap = getRawSigMap(stores);
@@ -5249,10 +4717,6 @@ export async function commitDomainToFirestore(
   const nextRawSigs = new Map<string, string | null>();
   const currentIdsByCol = new Map<string, Set<string>>();
   const curCscCustIds = new Set<string>();
-  const emittedManifestKeys = new Set<string>();
-  const emittedBlobKeys = new Set<string>();
-  const pendingManifestMetaAll = getPendingShardedManifestMetaMap(stores);
-  const pendingBlobMetaAll = getPendingBlobManifestMetaMap(stores);
 
   for (const op of ops) {
     if (domain !== 'all' && (op.collection === 'auth_users' || op.collection === 'auth_sessions')) {
@@ -5303,12 +4767,6 @@ export async function commitDomainToFirestore(
           ? op
           : { ...op, data: stripUndefinedDeep(op.data ?? {}) as Record<string, unknown> }
       );
-      if (pendingManifestMetaAll.has(key)) {
-        emittedManifestKeys.add(key);
-      }
-      if (pendingBlobMetaAll.has(key)) {
-        emittedBlobKeys.add(key);
-      }
     }
   }
   const activeDomains: Array<Exclude<RepoDomain, 'all'>> =
@@ -5395,77 +4853,8 @@ export async function commitDomainToFirestore(
   }
 
   if (changedOps.length === 0) {
-    pendingManifestMetaAll.clear();
-    pendingBlobMetaAll.clear();
+    getPendingShardedManifestMetaMap(stores).clear();
     return 0;
-  }
-
-  // Stage superseded shard/chunk deletions BEFORE mutating committed maps, and execute them ONLY
-  // AFTER flushOpsInBatches succeeds so old-generation shards remain intact until the new manifest commits.
-  const committedManifestMeta = getShardedManifestMetaMap(stores);
-  const committedBlobMeta = getBlobManifestMetaMap(stores);
-  const shardOwnerMap = getShardOwnerMap(stores);
-  const postCommitCleanupOps: PendingDocOp[] = [];
-  const queuedCleanupKeys = new Set<string>();
-
-  const queueCleanupOp = (collection: string, rawId: string) => {
-    const cleanId = sanitizeKey(rawId);
-    if (!cleanId) return;
-    const ck = makeDocKey(collection, cleanId);
-    if (queuedCleanupKeys.has(ck)) return;
-    queuedCleanupKeys.add(ck);
-    postCommitCleanupOps.push({ collection, id: cleanId, delete: true });
-  };
-
-  for (const mk of emittedManifestKeys) {
-    const nextMeta = pendingManifestMetaAll.get(mk);
-    if (!nextMeta) continue;
-    const prevMeta = committedManifestMeta.get(mk);
-    const activeSet = new Set(nextMeta.allShardIds.map((s) => sanitizeKey(s)));
-    for (const prevShardId of prevMeta?.allShardIds ?? []) {
-      const cleanSid = sanitizeKey(prevShardId);
-      if (cleanSid && !activeSet.has(cleanSid)) {
-        queueCleanupOp(nextMeta.shardCollection, cleanSid);
-      }
-    }
-    const knownColIds = colIdMap.get(nextMeta.shardCollection);
-    if (knownColIds) {
-      const cleanManifestId = sanitizeKey(nextMeta.manifestId);
-      for (const knownId of knownColIds) {
-        if (knownId === cleanManifestId || activeSet.has(knownId)) continue;
-        const owner = shardOwnerMap.get(makeDocKey(nextMeta.shardCollection, knownId));
-        const belongsToManifest =
-          owner === nextMeta.manifestId || knownId.startsWith(`${nextMeta.manifestId}__`);
-        if (belongsToManifest) {
-          queueCleanupOp(nextMeta.shardCollection, knownId);
-        }
-      }
-    }
-  }
-
-  for (const bk of emittedBlobKeys) {
-    const nextBlob = pendingBlobMetaAll.get(bk);
-    if (!nextBlob) continue;
-    const prevBlob = committedBlobMeta.get(bk);
-    const activeSet = new Set(nextBlob.chunkIds.map((s) => sanitizeKey(s)));
-    for (const prevCid of prevBlob?.chunkIds ?? []) {
-      const cleanCid = sanitizeKey(prevCid);
-      if (cleanCid && !activeSet.has(cleanCid)) {
-        queueCleanupOp(nextBlob.chunkCollection, cleanCid);
-      }
-    }
-    const knownChunkIds = colIdMap.get(nextBlob.chunkCollection);
-    if (knownChunkIds) {
-      for (const knownCid of knownChunkIds) {
-        if (activeSet.has(knownCid)) continue;
-        const owner = shardOwnerMap.get(makeDocKey(nextBlob.chunkCollection, knownCid));
-        const belongsToBlob =
-          owner === nextBlob.safeParent || knownCid.startsWith(`${nextBlob.safeParent}__`);
-        if (belongsToBlob) {
-          queueCleanupOp(nextBlob.chunkCollection, knownCid);
-        }
-      }
-    }
   }
 
   await flushOpsInBatches(firestore, changedOps, `commitDomain(${domain})`, {
@@ -5474,27 +4863,12 @@ export async function commitDomainToFirestore(
     skipAutoCompensate: opts?.skipAutoCompensate,
   });
 
-  for (const mk of emittedManifestKeys) {
-    const mv = pendingManifestMetaAll.get(mk);
-    if (mv) {
-      committedManifestMeta.set(mk, mv);
-      for (const sid of mv.allShardIds) {
-        shardOwnerMap.set(makeDocKey(mv.shardCollection, sid), mv.manifestId);
-      }
-    }
+  const committedManifestMeta = getShardedManifestMetaMap(stores);
+  const pendingManifestMeta = getPendingShardedManifestMetaMap(stores);
+  for (const [mk, mv] of pendingManifestMeta.entries()) {
+    committedManifestMeta.set(mk, mv);
   }
-  pendingManifestMetaAll.clear();
-
-  for (const bk of emittedBlobKeys) {
-    const bv = pendingBlobMetaAll.get(bk);
-    if (bv) {
-      committedBlobMeta.set(bk, bv);
-      for (const cid of bv.chunkIds) {
-        shardOwnerMap.set(makeDocKey(bv.chunkCollection, cid), bv.safeParent);
-      }
-    }
-  }
-  pendingBlobMetaAll.clear();
+  pendingManifestMeta.clear();
 
   for (const [k, h] of nextHashes.entries()) {
     hashMap.set(k, h);
@@ -5529,18 +4903,6 @@ export async function commitDomainToFirestore(
           for (const id of curCscCustIds) cscCustIds.add(id);
         }
       }
-    } else if (
-      col === 'masterSettingsShards' ||
-      col === 'financeConfigChunks' ||
-      col === 'systemSecurityChunks' ||
-      col === 'qaRegistryShards' ||
-      col === 'reportArchiveBlobChunks' ||
-      col === 'phase08_backup_bundle_chunks'
-    ) {
-      // Preserve sibling manifests' shard IDs inside shared shard collections
-      const existing = colIdMap.get(col) ?? new Set<string>();
-      for (const id of ids) existing.add(id);
-      colIdMap.set(col, existing);
     } else {
       colIdMap.set(col, ids);
     }
@@ -5553,47 +4915,10 @@ export async function commitDomainToFirestore(
       cscCustIds.delete(d.id);
     }
   }
-
-  // Delete superseded old-generation / legacy shards ONLY AFTER the new manifest commit succeeded.
-  if (postCommitCleanupOps.length > 0) {
-    try {
-      await cleanupSupersededShards(firestore, postCommitCleanupOps, `cleanupShards(${domain})`);
-      for (const delOp of postCommitCleanupOps) {
-        const dKey = makeDocKey(delOp.collection, delOp.id);
-        hashMap.delete(dKey);
-        rawSigMap.delete(dKey);
-        colIdMap.get(delOp.collection)?.delete(delOp.id);
-        shardOwnerMap.delete(dKey);
-      }
-    } catch (cleanupErr) {
-      console.warn(
-        `[FirestoreRepo ShardCleanup Warning][${domain}] Superseded shard cleanup deferred:`,
-        cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
-      );
-    }
-  }
-
   const cacheState = getInternalCacheConsistency(stores);
   cacheState.cacheGeneration += 1;
   cacheState.lastCommittedAt = new Date().toISOString();
   return changedOps.length;
-}
-
-export async function cleanupSupersededShards(
-  firestore: Firestore,
-  cleanupOps: PendingDocOp[],
-  context = 'cleanupSupersededShards'
-): Promise<number> {
-  if (!cleanupOps || cleanupOps.length === 0) return 0;
-  let deleted = 0;
-  for (let i = 0; i < cleanupOps.length; i += MAX_BATCH_OPS) {
-    const slice = cleanupOps.slice(i, i + MAX_BATCH_OPS);
-    await assertRequiredAdminFirestoreWrite(`${context}[${i}:${i + slice.length}]`, () =>
-      writeOpsSliceBatch(firestore, slice)
-    );
-    deleted += slice.length;
-  }
-  return deleted;
 }
 
 export async function commitErpCustomerRecord(
@@ -5904,10 +5229,24 @@ export async function hydrateAllStoresFromFirestore(
             );
           }
         }
-        if (typeof d.data.manifestId === 'string' && d.data.manifestId && d.data.sharded !== true) {
-          getShardOwnerMap(stores).set(key, d.data.manifestId);
-        } else if (typeof d.data.parentId === 'string' && d.data.parentId && d.data.sharded !== true) {
-          getShardOwnerMap(stores).set(key, d.data.parentId);
+        if (
+          d.data.sharded === true &&
+          typeof d.data.manifestId === 'string' &&
+          typeof d.data.shardCollection === 'string' &&
+          typeof d.data.updatedAt === 'string' &&
+          d.data.updatedAt.trim()
+        ) {
+          const contentHash = stableHash({
+            manifestId: d.data.manifestId,
+            sharded: true,
+            shardCollection: d.data.shardCollection,
+            inlineFields: d.data.inlineFields ?? {},
+            shardRefs: d.data.shardRefs ?? {},
+          });
+          getShardedManifestMetaMap(stores).set(makeDocKey(col, cleanId), {
+            contentHash,
+            updatedAt: d.data.updatedAt.trim(),
+          });
         }
       }
       if (docs.length > 0) hydratedAny = true;
@@ -6386,113 +5725,6 @@ export async function hydrateAllStoresFromFirestore(
       delete copy._phase03VaultDoc;
       return copy as never;
     });
-  const syncRetriedBundleToStage = (
-    manifestCollection: string,
-    manifestId: string,
-    shardCollection: string,
-    res: {
-      manifestDoc?: Record<string, unknown>;
-      shardDocs: Array<{ id: string; data: Record<string, unknown> }>;
-      attempts: number;
-    }
-  ) => {
-    if (res.attempts <= 1) return;
-    if (res.manifestDoc) {
-      const mKey = makeDocKey(manifestCollection, sanitizeKey(manifestId));
-      const { hash, isPlainJson } = stableHashWithPlainCheck(res.manifestDoc);
-      stagedHashes.set(mKey, hash);
-      stagedRawSigs.set(mKey, isPlainJson ? computeRawJsonFastSig(res.manifestDoc) : null);
-      recordCommittedId(stagedColIds, manifestCollection, sanitizeKey(manifestId));
-    }
-    for (const sd of res.shardDocs) {
-      const cleanSid = sanitizeKey(sd.id);
-      const sKey = makeDocKey(shardCollection, cleanSid);
-      const { hash, isPlainJson } = stableHashWithPlainCheck(sd.data);
-      stagedHashes.set(sKey, hash);
-      stagedRawSigs.set(sKey, isPlainJson ? computeRawJsonFastSig(sd.data) : null);
-      recordCommittedId(stagedColIds, shardCollection, cleanSid);
-      getShardOwnerMap(stores).set(sKey, manifestId);
-    }
-  };
-  const syncRetriedBlobToStage = (
-    parentCollection: string,
-    chunkCollection: string,
-    parentId: string,
-    res: {
-      manifest: Record<string, unknown>;
-      fetchedChunkDocs: Array<{ id: string; data: Record<string, unknown> }>;
-      attempts: number;
-    }
-  ) => {
-    if (res.attempts <= 1) return;
-    const cleanParent = sanitizeKey(parentId);
-    const pKey = makeDocKey(parentCollection, cleanParent);
-    const { hash: mHash, isPlainJson: mPlain } = stableHashWithPlainCheck(res.manifest);
-    stagedHashes.set(pKey, mHash);
-    stagedRawSigs.set(pKey, mPlain ? computeRawJsonFastSig(res.manifest) : null);
-    recordCommittedId(stagedColIds, parentCollection, cleanParent);
-    for (const cd of res.fetchedChunkDocs) {
-      const cleanCid = sanitizeKey(cd.id);
-      const cKey = makeDocKey(chunkCollection, cleanCid);
-      const { hash, isPlainJson } = stableHashWithPlainCheck(cd.data);
-      stagedHashes.set(cKey, hash);
-      stagedRawSigs.set(cKey, isPlainJson ? computeRawJsonFastSig(cd.data) : null);
-      recordCommittedId(stagedColIds, chunkCollection, cleanCid);
-      getShardOwnerMap(stores).set(cKey, cleanParent);
-    }
-  };
-
-  const settingsHistoryRes = await reconstructShardedBundleFromFirestoreWithRetry({
-    firestore,
-    manifestCollection: 'masterSettings',
-    manifestId: 'settingsHistory',
-    shardCollection: 'masterSettingsShards',
-    initialManifestDoc: masterMap.get('settingsHistory'),
-    initialShardDocs: masterSettingsShardDocs,
-  });
-  syncRetriedBundleToStage('masterSettings', 'settingsHistory', 'masterSettingsShards', settingsHistoryRes);
-  recordHydratedShardedManifestMeta(
-    stores,
-    'masterSettings',
-    'settingsHistory',
-    settingsHistoryRes.manifestDoc,
-    settingsHistoryRes.bundle
-  );
-
-  const bmAuditLogsRes = await reconstructShardedBundleFromFirestoreWithRetry({
-    firestore,
-    manifestCollection: 'masterSettings',
-    manifestId: 'blockMunicipalityAuditLogs',
-    shardCollection: 'masterSettingsShards',
-    initialManifestDoc: masterMap.get('blockMunicipalityAuditLogs'),
-    initialShardDocs: masterSettingsShardDocs,
-  });
-  syncRetriedBundleToStage('masterSettings', 'blockMunicipalityAuditLogs', 'masterSettingsShards', bmAuditLogsRes);
-  recordHydratedShardedManifestMeta(
-    stores,
-    'masterSettings',
-    'blockMunicipalityAuditLogs',
-    bmAuditLogsRes.manifestDoc,
-    bmAuditLogsRes.bundle
-  );
-
-  const completedRateSnapsRes = await reconstructShardedBundleFromFirestoreWithRetry({
-    firestore,
-    manifestCollection: 'masterSettings',
-    manifestId: 'completedRateSnapshots',
-    shardCollection: 'masterSettingsShards',
-    initialManifestDoc: masterMap.get('completedRateSnapshots'),
-    initialShardDocs: masterSettingsShardDocs,
-  });
-  syncRetriedBundleToStage('masterSettings', 'completedRateSnapshots', 'masterSettingsShards', completedRateSnapsRes);
-  recordHydratedShardedManifestMeta(
-    stores,
-    'masterSettings',
-    'completedRateSnapshots',
-    completedRateSnapsRes.manifestDoc,
-    completedRateSnapsRes.bundle
-  );
-
   const bmMasterDoc = masterMap.get('blockMunicipalityMaster') as
     | { items?: unknown[]; seeded?: boolean; nextSeq?: number }
     | undefined;
@@ -6525,14 +5757,14 @@ export async function hydrateAllStoresFromFirestore(
     ...(masterMap.get('userUiPrefs')?.prefs
       ? { userUiPrefs: masterMap.get('userUiPrefs')!.prefs as never }
       : {}),
-    ...(Array.isArray(settingsHistoryRes.bundle.items)
-      ? { settingsHistory: settingsHistoryRes.bundle.items as never }
+    ...(Array.isArray(reconstructShardedBundle(undefined, masterMap.get('settingsHistory'), masterSettingsShardDocs).items)
+      ? { settingsHistory: reconstructShardedBundle(undefined, masterMap.get('settingsHistory'), masterSettingsShardDocs).items as never }
       : {}),
-    ...(Array.isArray(bmAuditLogsRes.bundle.items)
-      ? { blockMunicipalityAuditLogs: bmAuditLogsRes.bundle.items as never }
+    ...(Array.isArray(reconstructShardedBundle(undefined, masterMap.get('blockMunicipalityAuditLogs'), masterSettingsShardDocs).items)
+      ? { blockMunicipalityAuditLogs: reconstructShardedBundle(undefined, masterMap.get('blockMunicipalityAuditLogs'), masterSettingsShardDocs).items as never }
       : {}),
-    ...(Array.isArray(completedRateSnapsRes.bundle.items)
-      ? { completedRateSnapshots: completedRateSnapsRes.bundle.items as never }
+    ...(Array.isArray(reconstructShardedBundle(undefined, masterMap.get('completedRateSnapshots'), masterSettingsShardDocs).items)
+      ? { completedRateSnapshots: reconstructShardedBundle(undefined, masterMap.get('completedRateSnapshots'), masterSettingsShardDocs).items as never }
       : {}),
     ...(Array.isArray(bmMasterDoc?.items)
       ? { blockMunicipalityMaster: bmMasterDoc!.items as never }
@@ -6574,34 +5806,23 @@ export async function hydrateAllStoresFromFirestore(
     stores.phase03Store.hydrateIntegrationsSnapshot(masterMap.get('integrationsConfig') as never);
   }
 
-  // Hydrate ERP Core + Appointments + Rewards (retry on torn read before controlled self-healing)
-  const erpAuxRes = await reconstructShardedBundleFromFirestoreWithRetry({
-    firestore,
-    manifestCollection: 'masterSettings',
-    manifestId: 'erpWorkflowAux',
-    shardCollection: 'masterSettingsShards',
-    initialManifestDoc: masterMap.get('erpWorkflowAux'),
-    initialShardDocs: masterSettingsShardDocs,
-    selfHealArraySections: new Set<string>([
-      ...SELF_HEAL_TOMBSTONE_SECTIONS,
-      ...SELF_HEAL_LOG_SECTIONS,
-    ]),
-    onArrayCountRepaired: (info) => {
-      console.warn(
-        `[firestore-shard-self-heal] erpWorkflowAux.${info.sectionKey}: manifest expected ${info.expectedCount}, shards held ${info.rawReconstructedCount}, healed to ${info.actualCount}. No data dropped except exact duplicates.`
-      );
-    },
-  });
-  syncRetriedBundleToStage('masterSettings', 'erpWorkflowAux', 'masterSettingsShards', erpAuxRes);
-  recordHydratedShardedManifestMeta(
-    stores,
-    'masterSettings',
-    'erpWorkflowAux',
-    erpAuxRes.manifestDoc,
-    erpAuxRes.bundle,
-    { repairedSections: erpAuxRes.repairedSections }
+  // Hydrate ERP Core + Appointments + Rewards
+  const erpAux = reconstructShardedBundle(
+    undefined,
+    masterMap.get('erpWorkflowAux'),
+    masterSettingsShardDocs,
+    {
+      selfHealArraySections: new Set<string>([
+        ...SELF_HEAL_TOMBSTONE_SECTIONS,
+        ...SELF_HEAL_LOG_SECTIONS,
+      ]),
+      onArrayCountRepaired: (info) => {
+        console.warn(
+          `[firestore-shard-self-heal] erpWorkflowAux.${info.sectionKey}: manifest expected ${info.expectedCount}, shards held ${info.rawReconstructedCount}, healed to ${info.actualCount}. No data dropped except exact duplicates.`
+        );
+      },
+    }
   );
-  const erpAux = erpAuxRes.bundle;
   const erpSeq = seqMap.get('erpSequences') ?? {};
   const rawAppSettingsDoc = appSettingsDocs.find((d) => d.id === 'appointmentSettings')?.data;
   const appSettingsDoc = rawAppSettingsDoc
@@ -6915,28 +6136,10 @@ export async function hydrateAllStoresFromFirestore(
     });
   }
 
-  // Hydrate Finance (sharded bundle + legacy FIN_CONFIG_BUNDLE fallback + read retry)
+  // Hydrate Finance (sharded bundle + legacy FIN_CONFIG_BUNDLE fallback)
   const legacyFinConfig = finAcctsDocs.find((d) => d.id === 'FIN_CONFIG_BUNDLE')?.data;
   const finConfigManifest = finConfigDocs.find((d) => d.id === 'FIN_CONFIG_BUNDLE')?.data;
-  const finConfigRes = await reconstructShardedBundleFromFirestoreWithRetry({
-    firestore,
-    manifestCollection: 'financeConfig',
-    manifestId: 'FIN_CONFIG_BUNDLE',
-    shardCollection: 'financeConfigChunks',
-    legacyCollection: 'financeAccounts',
-    initialLegacyDoc: legacyFinConfig,
-    initialManifestDoc: finConfigManifest,
-    initialShardDocs: finConfigChunkDocs,
-  });
-  syncRetriedBundleToStage('financeConfig', 'FIN_CONFIG_BUNDLE', 'financeConfigChunks', finConfigRes);
-  recordHydratedShardedManifestMeta(
-    stores,
-    'financeConfig',
-    'FIN_CONFIG_BUNDLE',
-    finConfigRes.manifestDoc,
-    finConfigRes.bundle
-  );
-  const finConfig = finConfigRes.bundle;
+  const finConfig = reconstructShardedBundle(legacyFinConfig, finConfigManifest, finConfigChunkDocs);
   const finCoaDocs = finAcctsDocs.filter((d) => d.id !== 'FIN_CONFIG_BUNDLE');
   const finSeq = seqMap.get('financeSequences') ?? {};
   stores.financeStore.hydrateSnapshot({
@@ -6986,7 +6189,7 @@ export async function hydrateAllStoresFromFirestore(
     ...(finSeq.seqCounters ? { seqCounters: finSeq.seqCounters as never } : {}),
   } as never);
 
-  // Hydrate Reports (sharded blobs + legacy single-doc fallback + retry)
+  // Hydrate Reports (sharded blobs + legacy single-doc fallback)
   const repSeq = seqMap.get('reportSequences') ?? {};
   const repBlobChunkMap = new Map<string, Record<string, unknown>>(
     repBlobChunksDocs.map((d) => [sanitizeKey(d.id), d.data])
@@ -6994,25 +6197,15 @@ export async function hydrateAllStoresFromFirestore(
   const repBlobMap: Record<string, string> = {};
   for (const b of repBlobsDocs) {
     const fname = String(b.data.storageFileName || b.id);
-    const reconstructedRes = await reconstructChunkedBlobFromFirestoreWithRetry({
-      firestore,
+    const reconstructed = reconstructChunkedBlobFromDocs({
       parentCollection: 'reportArchiveBlobs',
-      chunkCollection: 'reportArchiveBlobChunks',
       parentId: fname,
       manifest: b.data,
       blobFieldName: 'encryptedBlob',
       chunkDocsById: repBlobChunkMap,
     });
-    syncRetriedBlobToStage('reportArchiveBlobs', 'reportArchiveBlobChunks', fname, reconstructedRes);
-    recordHydratedBlobManifestMeta(
-      stores,
-      'reportArchiveBlobs',
-      'reportArchiveBlobChunks',
-      fname,
-      reconstructedRes.manifest
-    );
-    if (reconstructedRes.payload) {
-      repBlobMap[fname] = reconstructedRes.payload;
+    if (reconstructed) {
+      repBlobMap[fname] = reconstructed;
     }
   }
   stores.reportStore.hydrateSnapshot({
@@ -7025,53 +6218,25 @@ export async function hydrateAllStoresFromFirestore(
     ...(typeof repSeq === 'object' && repSeq ? (repSeq as Record<string, unknown>) : {}),
   } as never);
 
-  // Hydrate Phase 08 (sharded bundles + legacy single-doc fallback + read retry)
+  // Hydrate Phase 08 (sharded bundles + legacy single-doc fallback)
   const legacyP8Core = sysSecurityDocs.find((d) => d.id === 'phase08CoreConfig')?.data;
   const p8CoreManifest = sysSecurityConfigDocs.find((d) => d.id === 'phase08CoreConfig')?.data;
-  const p8CoreRes = await reconstructShardedBundleFromFirestoreWithRetry({
-    firestore,
-    manifestCollection: 'systemSecurityConfig',
-    manifestId: 'phase08CoreConfig',
-    shardCollection: 'systemSecurityChunks',
-    legacyCollection: 'systemSecurity',
-    initialLegacyDoc: legacyP8Core,
-    initialManifestDoc: p8CoreManifest,
-    initialShardDocs: sysSecurityChunkDocs,
-  });
-  syncRetriedBundleToStage('systemSecurityConfig', 'phase08CoreConfig', 'systemSecurityChunks', p8CoreRes);
-  recordHydratedShardedManifestMeta(
-    stores,
-    'systemSecurityConfig',
-    'phase08CoreConfig',
-    p8CoreRes.manifestDoc,
-    p8CoreRes.bundle
-  );
-  const p8Core = p8CoreRes.bundle;
+  const p8Core = reconstructShardedBundle(legacyP8Core, p8CoreManifest, sysSecurityChunkDocs);
   const p8ChunkMap = new Map<string, Record<string, unknown>>(
     p8BundleChunksDocs.map((d) => [sanitizeKey(d.id), d.data])
   );
   const p8Payloads: Array<[string, string]> = [];
   for (const d of p8BundlesDocs) {
     const code = String(d.data.backupCode || d.id);
-    const reconstructedRes = await reconstructChunkedBlobFromFirestoreWithRetry({
-      firestore,
+    const reconstructed = reconstructChunkedBlobFromDocs({
       parentCollection: 'phase08_backup_bundles',
-      chunkCollection: 'phase08_backup_bundle_chunks',
       parentId: code,
       manifest: d.data,
       blobFieldName: 'serializedBundle',
       chunkDocsById: p8ChunkMap,
     });
-    syncRetriedBlobToStage('phase08_backup_bundles', 'phase08_backup_bundle_chunks', code, reconstructedRes);
-    recordHydratedBlobManifestMeta(
-      stores,
-      'phase08_backup_bundles',
-      'phase08_backup_bundle_chunks',
-      code,
-      reconstructedRes.manifest
-    );
-    if (reconstructedRes.payload) {
-      p8Payloads.push([code, reconstructedRes.payload]);
+    if (reconstructed) {
+      p8Payloads.push([code, reconstructed]);
     }
   }
   const isPhase08BackupDoc = (d: { id: string; data: Record<string, unknown> }) =>
@@ -7129,25 +6294,7 @@ export async function hydrateAllStoresFromFirestore(
   if (includeDeferredArchives) {
     const legacyQaReg = qaRegDocs.find((d) => d.id === 'qaRegistryState')?.data;
     const qaRegManifest = qaRegShardDocs.find((d) => d.id === 'qaRegistryState')?.data;
-    const qaRegRes = await reconstructShardedBundleFromFirestoreWithRetry({
-      firestore,
-      manifestCollection: 'qaRegistryShards',
-      manifestId: 'qaRegistryState',
-      shardCollection: 'qaRegistryShards',
-      legacyCollection: 'qaRegistry',
-      initialLegacyDoc: legacyQaReg,
-      initialManifestDoc: qaRegManifest,
-      initialShardDocs: qaRegShardDocs,
-    });
-    syncRetriedBundleToStage('qaRegistryShards', 'qaRegistryState', 'qaRegistryShards', qaRegRes);
-    recordHydratedShardedManifestMeta(
-      stores,
-      'qaRegistryShards',
-      'qaRegistryState',
-      qaRegRes.manifestDoc,
-      qaRegRes.bundle
-    );
-    const qaReg = qaRegRes.bundle;
+    const qaReg = reconstructShardedBundle(legacyQaReg, qaRegManifest, qaRegShardDocs);
     stores.qaStore.hydrateSnapshot({
       ...qaReg,
       ...(qaCasesDocs.length > 0 ? { testCases: qaCasesDocs.map((d) => d.data as never) } : {}),
@@ -7349,24 +6496,15 @@ export async function hydrateLazyGroupFromFirestore(
       };
       for (const b of repBlobsDocs) {
         const fname = String(b.data.storageFileName || b.id);
-        const reconstructedRes = await reconstructChunkedBlobFromFirestoreWithRetry({
-          firestore,
+        const reconstructed = reconstructChunkedBlobFromDocs({
           parentCollection: 'reportArchiveBlobs',
-          chunkCollection: 'reportArchiveBlobChunks',
           parentId: fname,
           manifest: b.data,
           blobFieldName: 'encryptedBlob',
           chunkDocsById: repBlobChunkMap,
         });
-        recordHydratedBlobManifestMeta(
-          stores,
-          'reportArchiveBlobs',
-          'reportArchiveBlobChunks',
-          fname,
-          reconstructedRes.manifest
-        );
-        if (reconstructedRes.payload) {
-          repBlobMap[fname] = reconstructedRes.payload;
+        if (reconstructed) {
+          repBlobMap[fname] = reconstructed;
         }
       }
       if (Object.keys(repBlobMap).length > 0) {
@@ -7385,24 +6523,15 @@ export async function hydrateLazyGroupFromFirestore(
       );
       for (const d of p8BundlesDocs) {
         const code = String(d.data.backupCode || d.id);
-        const reconstructedRes = await reconstructChunkedBlobFromFirestoreWithRetry({
-          firestore,
+        const reconstructed = reconstructChunkedBlobFromDocs({
           parentCollection: 'phase08_backup_bundles',
-          chunkCollection: 'phase08_backup_bundle_chunks',
           parentId: code,
           manifest: d.data,
           blobFieldName: 'serializedBundle',
           chunkDocsById: p8ChunkMap,
         });
-        recordHydratedBlobManifestMeta(
-          stores,
-          'phase08_backup_bundles',
-          'phase08_backup_bundle_chunks',
-          code,
-          reconstructedRes.manifest
-        );
-        if (reconstructedRes.payload) {
-          mergedPayloads.set(code, reconstructedRes.payload);
+        if (reconstructed) {
+          mergedPayloads.set(code, reconstructed);
         }
       }
       if (mergedPayloads.size > 0) {
@@ -7422,24 +6551,7 @@ export async function hydrateLazyGroupFromFirestore(
       const qaRegShardDocs = loadedByCol.get('qaRegistryShards') ?? [];
       const legacyQaReg = qaRegDocs.find((d) => d.id === 'qaRegistryState')?.data;
       const qaRegManifest = qaRegShardDocs.find((d) => d.id === 'qaRegistryState')?.data;
-      const qaRegRes = await reconstructShardedBundleFromFirestoreWithRetry({
-        firestore,
-        manifestCollection: 'qaRegistryShards',
-        manifestId: 'qaRegistryState',
-        shardCollection: 'qaRegistryShards',
-        legacyCollection: 'qaRegistry',
-        initialLegacyDoc: legacyQaReg,
-        initialManifestDoc: qaRegManifest,
-        initialShardDocs: qaRegShardDocs,
-      });
-      recordHydratedShardedManifestMeta(
-        stores,
-        'qaRegistryShards',
-        'qaRegistryState',
-        qaRegRes.manifestDoc,
-        qaRegRes.bundle
-      );
-      const qaReg = qaRegRes.bundle;
+      const qaReg = reconstructShardedBundle(legacyQaReg, qaRegManifest, qaRegShardDocs);
       stores.qaStore.hydrateSnapshot({
         ...qaReg,
         ...(qaCasesDocs.length > 0 ? { testCases: qaCasesDocs.map((d) => d.data as never) } : {}),
