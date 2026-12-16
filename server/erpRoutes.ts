@@ -2416,24 +2416,6 @@ export function registerErpRoutes(
         if (allocatedReserved && requestedReservedId) {
           reservedCustomerIds.add(requestedReservedId);
         }
-        if (cscStore && prevCscSnap) {
-          cscStore.hydrateSnapshot(prevCscSnap);
-        }
-        if (financeStore && prevFinSnap) {
-          financeStore.hydrateSnapshot(prevFinSnap);
-        }
-        if (cscStore && prevCscSnap) {
-          cscStore.hydrateSnapshot(prevCscSnap);
-        }
-        if (cscStore && prevCscSnap) {
-          cscStore.hydrateSnapshot(prevCscSnap);
-        }
-        if (cscStore && prevCscSnap) {
-          cscStore.hydrateSnapshot(prevCscSnap);
-        }
-        if (cscStore && prevCscSnap) {
-          cscStore.hydrateSnapshot(prevCscSnap);
-        }
         p3.docSequence.restoreState(prevDocSeqState);
       }
       throw err;
@@ -6353,7 +6335,6 @@ export function registerErpRoutes(
     const prevNotificationsLen = erp.notifications.length;
     const prevCscSnap = cscStore ? fastCloneSnapshotValue(cscStore.exportSnapshot()) : null;
     const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
-    const prevCscSnap = cscStore ? fastCloneSnapshotValue(cscStore.exportSnapshot()) : null;
     const prevCorrectionsLen = erp.paymentCorrections.length;
     let createdAppNo = '';
     let createdPaymentTxnId = '';

@@ -455,7 +455,7 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
   const [shopGstNumber, setShopGstNumber] = useState('');
   const [shopRegDate, setShopRegDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [shopCustomRate, setShopCustomRate] = useState('');
-  const [shopApprovalStatus, setShopApprovalStatus] = useState<'Approved' | 'Pending' | 'Suspended'>('Approved');
+  const [shopApprovalStatus, setShopApprovalStatus] = useState<NonNullable<WholesaleShop['approvalStatus']>>('Approved');
   const [shopRemarks, setShopRemarks] = useState('');
   const [savingShop, setSavingShop] = useState(false);
   const [shopError, setShopError] = useState<string | null>(null);
@@ -2168,6 +2168,7 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
                           >
                             <option value="Approved">Approved</option>
                             <option value="Pending">Pending</option>
+                            <option value="Rejected">Rejected</option>
                             <option value="Suspended">Suspended</option>
                           </select>
                         </td>
@@ -2858,11 +2859,12 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
                 <label className="block font-medium mb-1">Approval Status — Admin</label>
                 <select
                   value={shopApprovalStatus}
-                  onChange={(e) => setShopApprovalStatus(e.target.value as 'Approved' | 'Pending' | 'Suspended')}
+                  onChange={(e) => setShopApprovalStatus(e.target.value as NonNullable<WholesaleShop['approvalStatus']>)}
                   className="w-full h-9 px-2 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded"
                 >
                   <option value="Approved">Approved</option>
                   <option value="Pending">Pending</option>
+                  <option value="Rejected">Rejected</option>
                   <option value="Suspended">Suspended</option>
                 </select>
               </div>

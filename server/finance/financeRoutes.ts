@@ -2736,14 +2736,15 @@ export function registerFinanceRoutes(
         allowClosedPeriodOverride: Boolean(req.body?.allowClosedPeriodOverride ?? true),
       });
       if (result.vouchers.length > 0) {
-        await commitRecordRevisionsAtomic(
-          result.vouchers.map((v) => ({
+        await commitRecordRevisionsAtomic({
+          req,
+          actorUserId: actor.userId,
+          entries: result.vouchers.map((v) => ({
             collection: 'vouchers',
             docId: v.voucherNo,
             record: v as unknown as Record<string, unknown>,
           })),
-          { actorUserId: actor.userId, req }
-        );
+        });
       }
       finance.securityStore.addAuditLog({
         actorUserId: actor.userId,
