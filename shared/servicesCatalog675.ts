@@ -1,4 +1,10 @@
-import { RAW_CSC_CATALOG, RAW_PMJAY_SERVICES, INITIAL_PVC_CARD_TYPE_NAMES } from './cscCatalogSeed.js';
+import {
+  RAW_CSC_CATALOG,
+  RAW_PMJAY_SERVICES,
+  INITIAL_PVC_CARD_TYPE_NAMES,
+  buildInitialPvcCardTypeNameMap,
+  normalizePvcCardTypeName,
+} from './cscCatalogSeed.js';
 import { GRIEVANCE_SERVICE_TYPES } from './cscTypes.js';
 
 import {
@@ -72,6 +78,7 @@ export interface SeedServiceDef {
     category: string;
     required: boolean;
   }>;
+  pvcCardTypeId?: string;
   formFields?: SeedFormFieldDef[];
   serviceInstructions: string;
 }
@@ -817,6 +824,8 @@ export const CATALOG_SERVICES_675: SeedServiceDef[] = [];
         const orderNum = srvSeq++;
         const serviceId = `MCS-2026-27-${String(orderNum).padStart(6, '0')}`;
         const serviceCode = `MC2627SRV-${String(orderNum).padStart(3, '0')}`;
+        const pvcTypeMap = subcategoryCode === 'SUB-08-03' ? buildInitialPvcCardTypeNameMap() : null;
+        const pvcCardTypeId = pvcTypeMap?.get(normalizePvcCardTypeName(serviceName));
         CATALOG_SERVICES_675.push({
           id: orderNum,
           serviceId,
@@ -831,6 +840,7 @@ export const CATALOG_SERVICES_675: SeedServiceDef[] = [];
           description: `${rawCat.name} · ${rawSub.name} — ${serviceName}`,
           displayOrder: orderNum,
           expectedDays: rawCat.expectedDays ?? 3,
+          ...(pvcCardTypeId ? { pvcCardTypeId } : {}),
           requiredDocuments: [
             {
               docKey: 'applicant_id_proof',

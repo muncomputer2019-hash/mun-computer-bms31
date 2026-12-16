@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { SecurityStore } from '../securityStore.js';
 import { Phase03Store } from '../phase03Store.js';
 import { ErpStore } from '../erpStore.js';
+import type { CscStore } from '../cscStore.js';
 import { decryptSensitiveField, encryptSensitiveField, sanitizeText, sha256 } from '../crypto.js';
 import {
   computeFinancialStatements,
@@ -166,13 +167,20 @@ export class FinanceStore {
 
   private voucherCounter = 1;
   private seqCounters: Record<string, number> = {};
+  public cscStore?: CscStore;
 
   constructor(
     public readonly securityStore: SecurityStore,
     public readonly phase03Store: Phase03Store,
-    public readonly erpStore: ErpStore
+    public readonly erpStore: ErpStore,
+    cscStore?: CscStore
   ) {
+    this.cscStore = cscStore;
     this.seedInitialFinancialEngine();
+  }
+
+  public setCscStore(cscStore: CscStore): void {
+    this.cscStore = cscStore;
   }
 
   public nextCode(prefix: string): string {
@@ -281,6 +289,104 @@ export class FinanceStore {
     return voucher;
   }
 
+  private buildErpRevenueCreditLines(
+    applicationNo: string,
+    customerId: string,
+    amount: number,
+    baseDescription: string
+  ): JournalLineInput[] {
+    const cleanAmt = round2(Math.max(0, Number(amount || 0)));
+    const app = this.erpStore.applications.find((a) => a.applicationNo === applicationNo);
+    const items = app?.serviceSnapshot?.serviceItems;
+
+    const isPvcServiceItem = (it: {
+      serviceId: string;
+      pvcCardTypeId?: string;
+      pvcMode?: string;
+    }): boolean => {
+      if (it.pvcCardTypeId || it.pvcMode) return true;
+      const svc = this.erpStore.services.find((s) => s.serviceId === it.serviceId);
+      if (!svc) return false;
+      if (svc.pvcCardTypeId) return true;
+      return Boolean(this.cscStore?.resolvePvcCardTypeForService(svc));
+    };
+
+    if (Array.isArray(items) && items.length > 0) {
+      let totalLineSum = 0;
+      let pvcLineSum = 0;
+      for (const it of items) {
+        const lt = round2(Math.max(0, Number(it.lineTotal ?? Number(it.unitCharge || 0) * Number(it.quantity || 1))));
+        totalLineSum = round2(totalLineSum + lt);
+        if (isPvcServiceItem(it)) {
+          pvcLineSum = round2(pvcLineSum + lt);
+        }
+      }
+      if (totalLineSum > 0 && pvcLineSum > 0) {
+        if (pvcLineSum >= totalLineSum) {
+          return [
+            {
+              accountCode: '4002',
+              partyType: 'CUSTOMER',
+              partyId: customerId,
+              debitAmount: 0,
+              creditAmount: cleanAmt,
+              description: `PVC card printing revenue for ${applicationNo}`,
+            },
+          ];
+        }
+        const pvcShare = round2((cleanAmt * pvcLineSum) / totalLineSum);
+        const nonPvcShare = round2(cleanAmt - pvcShare);
+        const creditLines: JournalLineInput[] = [];
+        if (pvcShare > 0) {
+          creditLines.push({
+            accountCode: '4002',
+            partyType: 'CUSTOMER',
+            partyId: customerId,
+            debitAmount: 0,
+            creditAmount: pvcShare,
+            description: `PVC card printing revenue for ${applicationNo}`,
+          });
+        }
+        if (nonPvcShare > 0) {
+          creditLines.push({
+            accountCode: '4001',
+            partyType: 'CUSTOMER',
+            partyId: customerId,
+            debitAmount: 0,
+            creditAmount: nonPvcShare,
+            description: baseDescription,
+          });
+        }
+        if (creditLines.length > 0) return creditLines;
+      }
+    } else if (app?.serviceSnapshot?.serviceId) {
+      const svc = this.erpStore.services.find((s) => s.serviceId === app.serviceSnapshot.serviceId);
+      if (svc && (svc.pvcCardTypeId || this.cscStore?.resolvePvcCardTypeForService(svc))) {
+        return [
+          {
+            accountCode: '4002',
+            partyType: 'CUSTOMER',
+            partyId: customerId,
+            debitAmount: 0,
+            creditAmount: cleanAmt,
+            description: `PVC card printing revenue for ${applicationNo}`,
+          },
+        ];
+      }
+    }
+
+    return [
+      {
+        accountCode: '4001',
+        partyType: 'CUSTOMER',
+        partyId: customerId,
+        debitAmount: 0,
+        creditAmount: cleanAmt,
+        description: baseDescription,
+      },
+    ];
+  }
+
   public syncErpPaymentToGl(
     paymentId: string,
     actorUserId: string
@@ -289,6 +395,12 @@ export class FinanceStore {
     if (!payment || payment.verificationStatus !== 'Confirmed' || payment.isVoided) return null;
 
     const targetAccount = payment.paymentMethod === 'Cash' ? '1001' : '1010';
+    const creditLines = this.buildErpRevenueCreditLines(
+      payment.applicationNo,
+      payment.customerId,
+      payment.amount,
+      `Service revenue for ${payment.applicationNo}`
+    );
 
     const voucher = this.postSystemVoucher({
       idempotencyKey: `erp-payment:${payment.transactionId}`,
@@ -310,18 +422,184 @@ export class FinanceStore {
           creditAmount: 0,
           description: `Collection received via ${payment.paymentMethod}`,
         },
-        {
-          accountCode: '4001',
-          partyType: 'CUSTOMER',
-          partyId: payment.customerId,
-          debitAmount: 0,
-          creditAmount: payment.amount,
-          description: `Service revenue for ${payment.applicationNo}`,
-        },
+        ...creditLines,
       ],
     });
     this.recomputeCounterBalances();
     return voucher;
+  }
+
+  public syncPvcPaymentToGl(
+    orderId: string,
+    receiptNumber: string,
+    actorUserId: string,
+    options?: { allowClosedPeriodOverride?: boolean }
+  ): JournalVoucherRecord | null {
+    if (!this.cscStore) return null;
+    const order = this.cscStore.pvcOrders.find((o) => o.orderId === orderId || o.id === orderId);
+    if (!order || order.deliveryStatus === 'Cancelled') return null;
+
+    const payment = order.payments.find((p) => p.receiptNumber === receiptNumber);
+    if (!payment || payment.amount <= 0) return null;
+
+    // Never double-post mirrored application receipts or receipts already in erpStore.payments
+    if (payment.isMirrored || this.erpStore.payments.some((ep) => ep.receiptNo === payment.receiptNumber)) {
+      return null;
+    }
+
+    const targetAccount = payment.paymentMethod === 'Cash' ? '1001' : '1010';
+    const rawDate = String(payment.paymentDate || payment.createdAt || '').slice(0, 10);
+    const voucherDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+      ? rawDate
+      : new Date().toISOString().slice(0, 10);
+
+    const voucher = this.postSystemVoucher({
+      idempotencyKey: `pvc-payment:${payment.receiptNumber}`,
+      entityCode: 'ENT-MAIN',
+      costCenter: 'FRONT_DESK',
+      voucherDate,
+      voucherType: 'Receipt',
+      referenceType: 'PVC_DIRECT_PAYMENT',
+      referenceId: payment.receiptNumber,
+      narration: `${payment.receiptNumber} · PVC Order ${order.orderId} (${order.customerName}) via ${payment.paymentMethod}`,
+      createdBy: actorUserId,
+      approvedBy: actorUserId,
+      allowClosedPeriodOverride: options?.allowClosedPeriodOverride,
+      lines: [
+        {
+          accountCode: targetAccount,
+          partyType: 'CUSTOMER',
+          partyId: order.customerId || order.shopId,
+          debitAmount: round2(Number(payment.amount)),
+          creditAmount: 0,
+          description: `PVC collection received via ${payment.paymentMethod}`,
+        },
+        {
+          accountCode: '4002',
+          partyType: 'CUSTOMER',
+          partyId: order.customerId || order.shopId,
+          debitAmount: 0,
+          creditAmount: round2(Number(payment.amount)),
+          description: `PVC card printing income for ${order.orderId}`,
+        },
+      ],
+    });
+    payment.glVoucherNo = voucher.voucherNo;
+    this.recomputeCounterBalances();
+    return voucher;
+  }
+
+  public reversePvcOrderGl(
+    orderId: string,
+    reason: string,
+    actorUserId: string
+  ): JournalVoucherRecord[] {
+    if (!this.cscStore) return [];
+    const order = this.cscStore.pvcOrders.find((o) => o.orderId === orderId || o.id === orderId);
+    if (!order || order.parentApplicationId) {
+      // Application-linked PVC orders reverse via ERP refund / correction flow
+      return [];
+    }
+    const reversals: JournalVoucherRecord[] = [];
+    for (const p of order.payments) {
+      if (p.isMirrored) continue;
+      const revKey = `pvc-payment-reversal:${p.receiptNumber}`;
+      const existingRev = this.vouchers.find((v) => v.idempotencyKey === revKey);
+      if (existingRev) {
+        reversals.push(existingRev);
+        continue;
+      }
+      const orig = this.vouchers.find(
+        (v) =>
+          (v.idempotencyKey === `pvc-payment:${p.receiptNumber}` ||
+            (p.glVoucherNo && v.voucherNo === p.glVoucherNo)) &&
+          v.status === 'Posted'
+      );
+      if (!orig) continue;
+
+      const reversalLines = orig.lines.map((l) => ({
+        accountCode: l.accountCode,
+        partyType: l.partyType,
+        partyId: l.partyId,
+        debitAmount: round2(Number(l.creditAmount || 0)),
+        creditAmount: round2(Number(l.debitAmount || 0)),
+        description: `Reversal (${sanitizeText(reason)}): ${l.description}`,
+      }));
+
+      const reversal = this.postSystemVoucher({
+        idempotencyKey: revKey,
+        entityCode: orig.entityCode || 'ENT-MAIN',
+        costCenter: orig.costCenter || 'FRONT_DESK',
+        voucherDate: new Date().toISOString().slice(0, 10),
+        voucherType: 'Reversal',
+        referenceType: 'PVC_ORDER_REVERSAL',
+        referenceId: p.receiptNumber,
+        narration: `Reversal of PVC ${order.orderId} receipt ${p.receiptNumber} (${orig.voucherNo}): ${sanitizeText(reason)}`,
+        createdBy: actorUserId,
+        approvedBy: actorUserId,
+        lines: reversalLines,
+      });
+      orig.status = 'Reversed';
+      orig.reversedVoucherNo = reversal.voucherNo;
+      reversals.push(reversal);
+    }
+    if (reversals.length > 0) {
+      this.recomputeCounterBalances();
+    }
+    return reversals;
+  }
+
+  public backfillPvcPaymentsToGl(
+    actorUserId = 'SYSTEM_BACKFILL',
+    options?: { allowClosedPeriodOverride?: boolean }
+  ): {
+    candidatesCount: number;
+    postedCount: number;
+    skippedCount: number;
+    vouchers: JournalVoucherRecord[];
+  } {
+    if (!this.cscStore) {
+      return { candidatesCount: 0, postedCount: 0, skippedCount: 0, vouchers: [] };
+    }
+    const candidates: Array<{ orderId: string; receiptNumber: string }> = [];
+    for (const order of this.cscStore.pvcOrders) {
+      if (order.deliveryStatus === 'Cancelled') continue;
+      for (const p of order.payments) {
+        if (!p || p.amount <= 0) continue;
+        if (p.isMirrored) continue;
+        if (this.erpStore.payments.some((ep) => ep.receiptNo === p.receiptNumber)) continue;
+        const key = `pvc-payment:${p.receiptNumber}`;
+        if (this.vouchers.some((v) => v.idempotencyKey === key)) continue;
+        candidates.push({ orderId: order.orderId, receiptNumber: p.receiptNumber });
+      }
+    }
+
+    console.info(
+      `[Finance Backfill] Candidate direct PVC receipts to post to GL: ${candidates.length}`
+    );
+
+    const posted: JournalVoucherRecord[] = [];
+    let skippedCount = 0;
+    for (const cand of candidates) {
+      try {
+        const v = this.syncPvcPaymentToGl(cand.orderId, cand.receiptNumber, actorUserId, {
+          allowClosedPeriodOverride: options?.allowClosedPeriodOverride ?? true,
+        });
+        if (v) {
+          posted.push(v);
+        } else {
+          skippedCount += 1;
+        }
+      } catch {
+        skippedCount += 1;
+      }
+    }
+    return {
+      candidatesCount: candidates.length,
+      postedCount: posted.length,
+      skippedCount,
+      vouchers: posted,
+    };
   }
 
   public reverseErpExpenseGl(
@@ -464,6 +742,13 @@ export class FinanceStore {
     const existing = this.vouchers[existingIdx];
     const targetAccount = payment.paymentMethod === 'Cash' ? '1001' : '1010';
 
+    const creditLines = this.buildErpRevenueCreditLines(
+      payment.applicationNo,
+      payment.customerId,
+      payment.amount,
+      `Service revenue for ${payment.applicationNo}`
+    );
+
     const validated = validateAndBuildVoucher({
       voucherNo: existing.voucherNo,
       idempotencyKey: key,
@@ -489,14 +774,7 @@ export class FinanceStore {
           creditAmount: 0,
           description: `Collection received via ${payment.paymentMethod}`,
         },
-        {
-          accountCode: '4001',
-          partyType: 'CUSTOMER',
-          partyId: payment.customerId,
-          debitAmount: 0,
-          creditAmount: payment.amount,
-          description: `Service revenue for ${payment.applicationNo}`,
-        },
+        ...creditLines,
       ],
       accounts: this.chartOfAccounts,
       periods: this.fiscalPeriods,
@@ -1049,6 +1327,7 @@ export class FinanceStore {
 
       { accountCode: '4000', accountName: 'Revenue & Income (Root Group)', accountType: 'Income', subType: 'Group', parentCode: null, normalBalance: 'Credit', isGroup: true, isSystemLocked: true, entityScope: 'ALL', gstApplicable: false, openingBalance: 0, openingSide: 'Credit', status: 'active' },
       { accountCode: '4001', accountName: 'CSC & Cyber Cafe Service Fees', accountType: 'Income', subType: 'Operating Revenue', parentCode: '4000', normalBalance: 'Credit', isGroup: false, isSystemLocked: true, entityScope: 'ALL', gstApplicable: true, openingBalance: 0, openingSide: 'Credit', status: 'active' },
+      { accountCode: '4002', accountName: 'PVC Card Printing Income', accountType: 'Income', subType: 'Operating Revenue', parentCode: '4000', normalBalance: 'Credit', isGroup: false, isSystemLocked: true, entityScope: 'ALL', gstApplicable: true, openingBalance: 0, openingSide: 'Credit', status: 'active' },
       { accountCode: '4010', accountName: 'Hardware & POS Product Sales', accountType: 'Income', subType: 'Sales Revenue', parentCode: '4000', normalBalance: 'Credit', isGroup: false, isSystemLocked: true, entityScope: 'ALL', gstApplicable: true, openingBalance: 0, openingSide: 'Credit', status: 'active' },
       { accountCode: '4105', accountName: 'PNB CSP Verified Commission Income', accountType: 'Income', subType: 'CSP Commission', parentCode: '4000', normalBalance: 'Credit', isGroup: false, isSystemLocked: true, entityScope: 'ENT-MAIN', gstApplicable: false, openingBalance: 0, openingSide: 'Credit', status: 'active' },
       { accountCode: '4120', accountName: 'Subscription & AMC Revenue', accountType: 'Income', subType: 'Recurring Revenue', parentCode: '4000', normalBalance: 'Credit', isGroup: false, isSystemLocked: false, entityScope: 'ALL', gstApplicable: true, openingBalance: 0, openingSide: 'Credit', status: 'active' },
@@ -1471,7 +1750,34 @@ export class FinanceStore {
         }
       }
     }
+    this.ensureSystemCoaAccounts();
     this.recomputeCounterBalances();
+  }
+
+  public ensureSystemCoaAccounts(): void {
+    if (!this.chartOfAccounts.some((a) => a.accountCode === '4002')) {
+      const idx4001 = this.chartOfAccounts.findIndex((a) => a.accountCode === '4001');
+      const pvcAcc: ChartOfAccount = {
+        accountCode: '4002',
+        accountName: 'PVC Card Printing Income',
+        accountType: 'Income',
+        subType: 'Operating Revenue',
+        parentCode: '4000',
+        normalBalance: 'Credit',
+        isGroup: false,
+        isSystemLocked: true,
+        entityScope: 'ALL',
+        gstApplicable: true,
+        openingBalance: 0,
+        openingSide: 'Credit',
+        status: 'active',
+      };
+      if (idx4001 !== -1) {
+        this.chartOfAccounts.splice(idx4001 + 1, 0, pvcAcc);
+      } else {
+        this.chartOfAccounts.push(pvcAcc);
+      }
+    }
   }
 
   public purgeDemoData(demoOnly = false): void {

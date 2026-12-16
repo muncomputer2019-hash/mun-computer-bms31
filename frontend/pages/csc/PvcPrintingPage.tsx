@@ -1057,110 +1057,26 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
 
       const computedDiscAmount = localQuoteForBilling?.discountAmount ?? quoteDiscount;
 
-      let createdOrder: PvcOrder;
-      try {
-        const res = await cscApi.createPvcOrder({
-          orderMode,
-          customerId: orderMode === 'INDIVIDUAL' ? resolvedCustomerId : undefined,
-          customerName: orderMode === 'INDIVIDUAL' ? custName : undefined,
-          mobile: orderMode === 'INDIVIDUAL' ? custMobile : undefined,
-          shopId: orderMode === 'WHOLESALE' ? selectedShopId : undefined,
-          address: effectiveAddress,
-          country: effectiveCountry,
-          pinCode: effectivePin || undefined,
-          items: validLines,
-          discountType,
-          discountValue: discVal,
-          discountAmount: computedDiscAmount,
-          discountReason: computedDiscAmount > 0 ? discountReason.trim() || 'Counter Discount' : undefined,
-          advancePayment: adv,
-          paymentMethod,
-          paymentReference,
-          remarks: orderRemarks,
-        });
-        createdOrder = res.data;
-      } catch (apiErr) {
-        const apiMsg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
-        const localQuote = localQuoteForBilling;
-        const shopObj = orderMode === 'WHOLESALE' ? shops.find((s) => s.id === selectedShopId) : undefined;
-        const canFallback =
-          Boolean(localQuote) &&
-          (orderMode === 'INDIVIDUAL' ? Boolean(custName.trim() && custMobile.trim().length >= 8) : Boolean(shopObj)) &&
-          (apiMsg.includes('not found') ||
-            apiMsg.includes('slab') ||
-            apiMsg.includes('shop') ||
-            apiMsg.includes('404'));
-        if (!canFallback || !localQuote) throw apiErr;
-        const nowIso = new Date().toISOString();
-        const orderId = `PVC-${Date.now().toString(36).toUpperCase()}`;
-        const paidNow = Math.min(localQuote.grandTotal, adv);
-        const remainingDue = Math.max(0, localQuote.grandTotal - paidNow);
-        const partyName = shopObj ? shopObj.ownerName : custName.trim();
-        const partyMobile = shopObj ? shopObj.mobile : custMobile.trim();
-        createdOrder = {
-          id: orderId,
-          orderId,
-          orderMode,
-          customerId: orderMode === 'INDIVIDUAL' ? resolvedCustomerId : undefined,
-          customerName: partyName,
-          mobile: partyMobile,
-          shopId: shopObj?.id,
-          shopName: shopObj?.shopName,
-          shopOwnerName: shopObj?.ownerName,
-          address: effectiveAddress,
-          country: effectiveCountry,
-          pinCode: effectivePin || undefined,
-          items: localQuote.items,
-          totalCards: localQuote.totalCards,
-          subtotalAmount: localQuote.subtotalAmount,
-          discountType: localQuote.discountType,
-          discountValue: localQuote.discountValue,
-          discountAmount: localQuote.discountAmount,
-          discountReason: localQuote.discountAmount > 0 ? discountReason.trim() || 'Counter Discount' : undefined,
-          appliedRateType:
-            localQuote.items[0]?.slabId === 'SHOP_CUSTOM'
-              ? 'SHOP_CUSTOM_RATE'
-              : orderMode === 'WHOLESALE'
-              ? 'WHOLESALE_SLAB'
-              : 'INDIVIDUAL_SLAB',
-          grandTotal: localQuote.grandTotal,
-          advancePayment: paidNow,
-          additionalPayments: 0,
-          totalPaid: paidNow,
-          remainingDue,
-          paymentStatus: paidNow >= localQuote.grandTotal ? 'Paid' : paidNow > 0 ? 'Partial' : 'Unpaid',
-          deliveryStatus: 'Pending',
-          orderDate: nowIso.slice(0, 10),
-          operatorId: currentUser.userId,
-          operatorName: currentUser.fullName,
-          remarks: orderRemarks,
-          payments:
-            paidNow > 0
-              ? [
-                  {
-                    receiptNumber: `PVCR-${Date.now().toString(36).toUpperCase()}`,
-                    orderId,
-                    orderType: 'PVC_ORDER',
-                    customerId: shopObj?.id || resolvedCustomerId || `WALKIN-${partyMobile.slice(-4)}`,
-                    customerName: shopObj?.shopName || partyName,
-                    mobile: partyMobile,
-                    amount: paidNow,
-                    paymentType: paidNow >= localQuote.grandTotal ? 'Full' : 'Advance',
-                    paymentMethod,
-                    paymentReference,
-                    paymentDate: nowIso.slice(0, 10),
-                    operatorId: currentUser.userId,
-                    operatorName: currentUser.fullName,
-                    remarks: orderRemarks,
-                    reprintCount: 0,
-                    createdAt: nowIso,
-                  },
-                ]
-              : [],
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
-      }
+      const res = await cscApi.createPvcOrder({
+        orderMode,
+        customerId: orderMode === 'INDIVIDUAL' ? resolvedCustomerId : undefined,
+        customerName: orderMode === 'INDIVIDUAL' ? custName : undefined,
+        mobile: orderMode === 'INDIVIDUAL' ? custMobile : undefined,
+        shopId: orderMode === 'WHOLESALE' ? selectedShopId : undefined,
+        address: effectiveAddress,
+        country: effectiveCountry,
+        pinCode: effectivePin || undefined,
+        items: validLines,
+        discountType,
+        discountValue: discVal,
+        discountAmount: computedDiscAmount,
+        discountReason: computedDiscAmount > 0 ? discountReason.trim() || 'Counter Discount' : undefined,
+        advancePayment: adv,
+        paymentMethod,
+        paymentReference,
+        remarks: orderRemarks,
+      });
+      const createdOrder: PvcOrder = res.data;
 
       const savedOrder = await savePvcOrderToFirestore(createdOrder);
       setCloudOrders((prev) => [savedOrder, ...prev.filter((o) => o.orderId !== savedOrder.orderId)]);
@@ -1557,6 +1473,12 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
   const handleCollectPayment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!payOrder) return;
+    if (payOrder.parentApplicationId) {
+      setPaymentError(
+        `Direct PVC payment collection is disabled for application-linked order ${payOrder.orderId}. Collect payments via Parent Application ${payOrder.parentApplicationNo || payOrder.parentApplicationId}.`
+      );
+      return;
+    }
     setPaymentError(null);
     const amt = Number(payAmount);
     if (!Number.isFinite(amt) || amt <= 0) {
@@ -1631,12 +1553,13 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
     const shopObj = o.shopId ? shops.find((s) => s.id === o.shopId) : undefined;
     const lastPayment = o.payments?.length ? o.payments[o.payments.length - 1] : null;
     const subtotal = o.subtotalAmount ?? o.items.reduce((s, it) => s + it.lineTotal, 0);
+    const resolvedInvoiceNo = o.invoiceNo || `INV-${o.orderId}`;
     return {
       receipt: lastPayment || {
-        receiptNumber: `INV-${o.orderId}`,
+        receiptNumber: resolvedInvoiceNo,
         orderId: o.orderId,
         orderType: 'PVC_ORDER',
-        customerId: o.shopId || o.customerId || 'WALKIN',
+        customerId: o.shopId || o.customerId || '',
         customerName: o.shopName || o.customerName,
         mobile: o.mobile,
         amount: 0,
@@ -1650,6 +1573,8 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
         reprintCount: 0,
         createdAt: o.createdAt || new Date().toISOString(),
       },
+      invoiceNo: resolvedInvoiceNo,
+      parentApplicationNo: o.parentApplicationNo,
       center: {
         name: companyProfile.companyName || 'MUN COMPUTER',
         address:
@@ -1668,6 +1593,8 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
       },
       orderSummary: {
         orderId: o.orderId,
+        invoiceNo: resolvedInvoiceNo,
+        parentApplicationNo: o.parentApplicationNo,
         customerName: o.shopName ? `${o.shopName} (${o.customerName})` : o.customerName,
         mobile: o.mobile,
         address: o.address || shopObj?.address,
@@ -1759,463 +1686,30 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
         </div>
       </div>
 
-      {/* TAB 1: ORDERS DESK */}
+      {/* TAB 1: ORDERS DESK (Application-Linked Production Queue) */}
       {tab === 'orders' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Order Creation Panel */}
-          <form
-            onSubmit={handleCreateOrder}
-            className="lg:col-span-5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4 space-y-3.5 text-xs"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-neutral-950 dark:text-white flex items-center gap-1.5">
-                <CreditCard className="h-4 w-4 text-blue-800 dark:text-blue-400" />
-                New PVC Print Order
-              </h3>
-              <div className="inline-flex rounded border border-neutral-200 dark:border-neutral-700 overflow-hidden">
-                {(['INDIVIDUAL', 'WHOLESALE'] as const).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setOrderMode(m)}
-                    className={`px-2.5 h-7 text-[11px] font-semibold cursor-pointer ${
-                      orderMode === m
-                        ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
-                        : 'text-neutral-600 dark:text-neutral-300'
-                    }`}
-                  >
-                    {m}
-                  </button>
-                ))}
-              </div>
+        <div className="space-y-4">
+          <div className="px-4 py-3 rounded-lg border border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/20 text-xs text-neutral-700 dark:text-neutral-200 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <strong className="text-neutral-950 dark:text-white">
+                New PVC Card orders are created via Customers → Add Service
+              </strong>{' '}
+              with automatic combined-quantity slab and approved wholesale pricing. Direct standalone order creation here is disabled; manage delivery status, mirrored receipts, and A4 invoices below.
             </div>
-
-            {orderMode === 'INDIVIDUAL' && (
-              <div className="p-2 rounded bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 text-[11px] text-blue-900 dark:text-blue-200">
-                <span className="font-semibold">Individual Automatic Slabs:</span>{' '}
-                {individualSlabs.map((s) => `${s.minQty === s.maxQty ? `${s.minQty} PC` : `${s.minQty}–${s.maxQty} PC`} = ${formatINR(s.ratePerCard)}`).join(' · ')}
-              </div>
-            )}
-
-            {orderMode === 'INDIVIDUAL' ? (
-              <div className="space-y-2 relative">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-medium text-neutral-700 dark:text-neutral-300">
-                    Customer Lookup &amp; Profile Link
-                  </span>
-                  {matchedCustomerByIdOrMobile ? (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
-                      <UserCheck className="h-3 w-3" />
-                      Existing Customer Linked ({matchedCustomerByIdOrMobile.customerId})
-                      {selectedCustomerId && (
-                        <button
-                          type="button"
-                          onClick={() => setSelectedCustomerId(null)}
-                          className="ml-1 underline text-emerald-800 dark:text-emerald-200 cursor-pointer"
-                        >
-                          Clear
-                        </button>
-                      )}
-                    </span>
-                  ) : (custName.trim() || custMobile.replace(/\D/g, '').length >= 4) ? (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-800 text-[11px] font-semibold text-sky-700 dark:text-sky-300">
-                      New Customer
-                    </span>
-                  ) : null}
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div className="relative">
-                    <label className="block font-medium mb-1">Customer Name *</label>
-                    <input
-                      type="text"
-                      required
-                      value={custName}
-                      onFocus={() => setLookupField('name')}
-                      onBlur={() => window.setTimeout(() => setLookupField((f) => (f === 'name' ? null : f)), 180)}
-                      onChange={(e) => {
-                        setCustName(e.target.value);
-                        setLookupField('name');
-                      }}
-                      placeholder="Search existing or enter walk-in name"
-                      className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
-                    />
-                  </div>
-                  <div className="relative">
-                    <label className="block font-medium mb-1">Mobile (+91) *</label>
-                    <MobileNumberInput
-                      required
-                      value={custMobile}
-                      onFocus={() => setLookupField('mobile')}
-                      onBlur={() => window.setTimeout(() => setLookupField((f) => (f === 'mobile' ? null : f)), 180)}
-                      onChange={(val) => {
-                        setCustMobile(val);
-                        setLookupField('mobile');
-                        if (selectedCustomerId) {
-                          const linked = mainCustomers.find((c) => c.customerId === selectedCustomerId);
-                          const linkedDigits = String(linked?.mobile || '').replace(/\D/g, '').slice(-10);
-                          if (linkedDigits && val.replace(/\D/g, '').slice(-10) !== linkedDigits) {
-                            setSelectedCustomerId(null);
-                          }
-                        }
-                      }}
-                      aria-label="Customer mobile number"
-                    />
-                  </div>
-                </div>
-
-                {customerLookupMatches.length > 0 && (
-                  <div
-                    role="listbox"
-                    aria-label="Matching existing customers"
-                    className="absolute z-30 left-0 right-0 mt-1 max-h-56 overflow-y-auto bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md shadow-lg divide-y divide-neutral-100 dark:divide-neutral-800"
-                  >
-                    {customerLookupMatches.map((c) => (
-                      <button
-                        key={c.customerId}
-                        type="button"
-                        onMouseDown={(evt) => {
-                          evt.preventDefault();
-                          handleSelectMainCustomer(c);
-                        }}
-                        className="w-full text-left px-3 py-2 hover:bg-blue-50 dark:hover:bg-blue-950/40 flex items-center justify-between gap-2 cursor-pointer"
-                      >
-                        <div className="min-w-0">
-                          <div className="font-semibold text-neutral-950 dark:text-white truncate">
-                            {c.fullName}{' '}
-                            <span className="font-mono text-[10px] text-neutral-500">
-                              ({c.customerId})
-                            </span>
-                          </div>
-                          <div className="text-[11px] text-neutral-500 truncate">
-                            {c.presentAddress || c.village || '—'}
-                            {c.pinCode ? ` · PIN ${c.pinCode}` : ''}
-                          </div>
-                        </div>
-                        <div className="text-right shrink-0">
-                          <div className="font-mono font-semibold text-neutral-800 dark:text-neutral-200">
-                            {formatIndianMobile(c.mobile)}
-                          </div>
-                          <div
-                            className={`text-[10px] font-semibold ${
-                              c.status === 'Active' ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'
-                            }`}
-                          >
-                            {c.status}
-                          </div>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label className="font-medium">Select Wholesale Shop *</label>
-                  <button
-                    type="button"
-                    onClick={() => openShopModal()}
-                    className="text-blue-800 dark:text-blue-400 hover:underline cursor-pointer"
-                  >
-                    + Register Shop
-                  </button>
-                </div>
-                <select
-                  required
-                  value={selectedShopId}
-                  onChange={(e) => {
-                    const nextId = e.target.value;
-                    setSelectedShopId(nextId);
-                    const sh = shops.find((x) => x.id === nextId);
-                    if (sh) {
-                      if (!orderAddress.trim() && sh.address) setOrderAddress(sh.address);
-                      if (!orderPinCode.trim() && sh.pinCode) setOrderPinCode(sh.pinCode);
-                      setOrderCountry(sh.country || 'India');
-                    }
-                  }}
-                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
-                >
-                  <option value="">-- Choose Registered Shop --</option>
-                  {shops.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.shopCode} · {s.shopName} ({s.ownerName} · {formatIndianMobile(s.mobile)})
-                      {s.customRatePerCard !== null && s.customRatePerCard !== undefined
-                        ? ` · Custom ₹${s.customRatePerCard}/card`
-                        : ' · Wholesale Slab'}
-                      {s.approvalStatus && s.approvalStatus !== 'Approved' ? ` [${s.approvalStatus}]` : ''}
-                    </option>
-                  ))}
-                </select>
-                {selectedShop && (
-                  <div className="text-[11px] text-neutral-500 flex flex-wrap items-center justify-between gap-2">
-                    <span>
-                      Rate Mode:{' '}
-                      <strong className="text-neutral-900 dark:text-neutral-100">
-                        {selectedShop.customRatePerCard !== null && selectedShop.customRatePerCard !== undefined
-                          ? `Shop Custom Rate (${formatINR(selectedShop.customRatePerCard)}/card)`
-                          : 'Admin Wholesale Slabs'}
-                      </strong>
-                    </span>
-                    <span
-                      className={`font-mono font-semibold ${
-                        (selectedShop.approvalStatus || 'Approved') === 'Approved'
-                          ? 'text-emerald-700 dark:text-emerald-400'
-                          : 'text-amber-700 dark:text-amber-400'
-                      }`}
-                    >
-                      Status: {selectedShop.approvalStatus || 'Approved'}
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Multi Card-Type Items */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <label className="font-medium">Card Types &amp; Quantities</label>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setDraftLines((prev) => [
-                      ...prev,
-                      { cardTypeId: cardTypes[0]?.id || 'PVC-01', quantity: 1 },
-                    ])
-                  }
-                  className="text-blue-800 dark:text-blue-400 hover:underline cursor-pointer"
-                >
-                  + Add Card Line
-                </button>
-              </div>
-
-              {draftLines.map((line, idx) => (
-                <div key={idx} className="flex items-center gap-2">
-                  <select
-                    value={line.cardTypeId}
-                    onChange={(e) =>
-                      setDraftLines((prev) =>
-                        prev.map((p, i) => (i === idx ? { ...p, cardTypeId: e.target.value } : p))
-                      )
-                    }
-                    className="flex-1 h-9 px-2 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
-                  >
-                    {cardTypes.filter((c) => c.active).map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="number"
-                    min="1"
-                    value={line.quantity}
-                    onChange={(e) =>
-                      setDraftLines((prev) =>
-                        prev.map((p, i) =>
-                          i === idx ? { ...p, quantity: Math.max(1, Number(e.target.value)) } : p
-                        )
-                      )
-                    }
-                    className="w-20 h-9 px-2 font-mono text-right bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
-                  />
-                  {draftLines.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={() => setDraftLines((prev) => prev.filter((_, i) => i !== idx))}
-                      className="p-2 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 rounded cursor-pointer"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                </div>
-              ))}
-            </div>
-
-            {/* Configurable Discount Inputs */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <label className="font-medium">
-                  Discount {maxDiscountPercent < 100 ? `(Max ${maxDiscountPercent}%)` : ''}
-                </label>
-                <div className="inline-flex rounded border border-neutral-200 dark:border-neutral-700 overflow-hidden">
-                  {(['FLAT', 'PERCENT'] as const).map((dt) => (
-                    <button
-                      key={dt}
-                      type="button"
-                      onClick={() => setDiscountType(dt)}
-                      className={`px-2 py-0.5 text-[11px] font-semibold cursor-pointer ${
-                        discountType === dt
-                          ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
-                          : 'text-neutral-600 dark:text-neutral-300'
-                      }`}
-                    >
-                      {dt === 'FLAT' ? '₹ Flat' : '% Percent'}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <input
-                  type="number"
-                  min="0"
-                  step="0.5"
-                  max={discountType === 'PERCENT' ? 100 : undefined}
-                  value={discountValue}
-                  onChange={(e) => setDiscountValue(e.target.value)}
-                  placeholder={discountType === 'PERCENT' ? 'Discount %' : 'Discount ₹'}
-                  className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
-                />
-                <input
-                  type="text"
-                  value={discountReason}
-                  onChange={(e) => setDiscountReason(e.target.value)}
-                  placeholder="Discount Reason / Note (optional)..."
-                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
-                />
-              </div>
-            </div>
-
-            {quoteError ? (
-              <div className="p-3 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 flex items-start gap-2">
-                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                <div>
-                  <div className="font-semibold">Billing / Slab Validation</div>
-                  <div className="mt-0.5">{quoteError}</div>
-                </div>
-              </div>
-            ) : (
-              quoteItems.length > 0 && (
-                <div className="p-3 rounded bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-1.5">
-                  {quoteMeta && (
-                    <div className="text-[11px] font-medium text-blue-900 dark:text-blue-300 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 rounded px-2 py-1 font-mono">
-                      {quoteMeta.appliedRateType === 'SHOP_CUSTOM_RATE'
-                        ? `Combined quantity: ${quoteMeta.totalCards} cards, Shop Custom Rate, rate ${formatINR(quoteMeta.appliedRatePerCard ?? quoteItems[0]?.ratePerCard ?? 0)}`
-                        : `Combined quantity: ${quoteMeta.totalCards} cards, slab ${quoteMeta.appliedSlabRange ?? '—'}, rate ${formatINR(quoteMeta.appliedRatePerCard ?? quoteItems[0]?.ratePerCard ?? 0)}`}
-                    </div>
-                  )}
-                  {quoteItems.map((q, i) => (
-                    <div key={i} className="flex justify-between font-mono tabular-nums">
-                      <span className="truncate">
-                        {q.cardTypeName} ({q.quantity} × {formatINR(q.ratePerCard)})
-                      </span>
-                      <span className="font-semibold">{formatINR(q.lineTotal)}</span>
-                    </div>
-                  ))}
-                  {quoteDiscount > 0 && (
-                    <>
-                      <div className="border-t border-neutral-200 dark:border-neutral-800 pt-1 flex justify-between font-mono text-neutral-600 dark:text-neutral-400">
-                        <span>Subtotal</span>
-                        <span>{formatINR(quoteSubtotal)}</span>
-                      </div>
-                      <div className="flex justify-between font-mono text-rose-700 dark:text-rose-400">
-                        <span>
-                          Discount{discountType === 'PERCENT' ? ` (${discountValue}%)` : ''}
-                        </span>
-                        <span>-{formatINR(quoteDiscount)}</span>
-                      </div>
-                    </>
-                  )}
-                  <div className="border-t border-neutral-200 dark:border-neutral-800 pt-1.5 flex justify-between font-bold text-sm">
-                    <span>Net Payable Total</span>
-                    <span className="font-mono text-emerald-700 dark:text-emerald-400">
-                      {formatINR(quoteGrandTotal)}
-                    </span>
-                  </div>
-                  {(Number(advancePayment) || 0) > 0 && (
-                    <div className="flex justify-between font-mono text-[11px] text-neutral-600 dark:text-neutral-400">
-                      <span>Paid: {formatINR(Math.min(quoteGrandTotal, Math.max(0, Number(advancePayment) || 0)))}</span>
-                      <span>Due: {formatINR(Math.max(0, quoteGrandTotal - Math.max(0, Number(advancePayment) || 0)))}</span>
-                    </div>
-                  )}
-                </div>
-              )
-            )}
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <div>
-                <label className="block font-medium mb-1">Advance / Paid Now (₹)</label>
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  value={advancePayment}
-                  onChange={(e) => setAdvancePayment(e.target.value)}
-                  className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
-                />
-              </div>
-              <div>
-                <label className="block font-medium mb-1">Payment Method</label>
-                <select
-                  value={paymentMethod}
-                  onChange={(e) => setPaymentMethod(e.target.value)}
-                  className="w-full h-9 px-2 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
-                >
-                  {paymentMethods.map((m) => (
-                    <option key={m.id} value={m.name}>
-                      {m.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <input
-                type="text"
-                value={orderAddress}
-                onChange={(e) => setOrderAddress(e.target.value)}
-                placeholder="Address (India)"
-                className="sm:col-span-2 h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
-              />
-              <input
-                type="text"
-                maxLength={6}
-                value={orderPinCode}
-                onChange={(e) => setOrderPinCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                placeholder="PIN (6 digits)"
-                className="h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <input
-                type="text"
-                value={orderCountry}
-                onChange={(e) => setOrderCountry(e.target.value)}
-                placeholder="Country (India)"
-                className="h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
-              />
-              <input
-                type="text"
-                value={paymentReference}
-                onChange={(e) => setPaymentReference(e.target.value)}
-                placeholder="UTR / Reference"
-                className="h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
-              />
-              <input
-                type="text"
-                value={orderRemarks}
-                onChange={(e) => setOrderRemarks(e.target.value)}
-                placeholder="Remarks..."
-                className="h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
-              />
-            </div>
-
-            <Button type="submit" variant="primary" size="md" loading={submittingOrder} className="w-full" disabled={Boolean(quoteError)}>
-              Create PVC Order
-            </Button>
-          </form>
+            <span className="font-mono text-[11px] text-blue-800 dark:text-blue-300">
+              Sequential IDs: PVC-&lt;YYYY&gt;-&lt;6-digit&gt;
+            </span>
+          </div>
 
           {/* PVC Orders List */}
-          <div className="lg:col-span-7 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg overflow-hidden">
+          <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg overflow-hidden">
             <div className="px-4 py-3 border-b border-neutral-200 dark:border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-semibold text-neutral-950 dark:text-white">
                   Recent PVC Card Orders ({filteredOrders.length})
                 </h3>
                 <span className="text-[11px] font-mono text-neutral-500">
-                  A4 Invoice / Receipt available on every order
+                  A4 Invoice / Receipt available on every order · Application-linked collections sync automatically
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -2244,7 +1738,7 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
               <table className="w-full text-left border-collapse text-xs">
                 <thead className="bg-neutral-50 dark:bg-neutral-950 border-b border-neutral-200 dark:border-neutral-800 text-neutral-500">
                   <tr>
-                    <th className="px-3 py-2.5">Order / Party</th>
+                    <th className="px-3 py-2.5">Order / Invoice / Party</th>
                     <th className="px-3 py-2.5">Mode &amp; Cards</th>
                     <th className="px-3 py-2.5 text-right">Total</th>
                     <th className="px-3 py-2.5 text-right">Due</th>
@@ -2253,115 +1747,136 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-neutral-100 dark:divide-neutral-800">
-                  {filteredOrders.map((o) => (
-                    <tr key={o.orderId}>
-                      <td className="px-3 py-2.5">
-                        <div className="font-mono font-semibold text-neutral-950 dark:text-white">
-                          {o.orderId}
-                        </div>
-                        <div className="text-neutral-700 dark:text-neutral-300">
-                          {o.shopName ? `${o.shopName} (${o.customerName})` : o.customerName}
-                        </div>
-                        <div className="text-[11px] font-mono text-neutral-500">
-                          {formatIndianMobile(o.mobile)}
-                          {o.pinCode ? ` · PIN ${o.pinCode}` : ''}
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <div className="font-mono text-[11px] font-semibold">
-                          {o.orderMode}
-                          {o.appliedRateType === 'SHOP_CUSTOM_RATE' ? ' · CUSTOM' : ''}
-                        </div>
-                        <div className="text-neutral-500">
-                          {o.totalCards} cards · {o.items.map((it) => it.cardTypeName).join(', ')}
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono tabular-nums">
-                        <div>{formatINR(o.grandTotal)}</div>
-                        {(o.discountAmount ?? 0) > 0 && (
-                          <div className="text-[10px] text-rose-600 dark:text-rose-400">
-                            Disc -{formatINR(o.discountAmount ?? 0)}
+                  {filteredOrders.map((o) => {
+                    const isAppLinked = Boolean(o.parentApplicationId || o.parentApplicationNo);
+                    const resolvedInvoiceNo = o.invoiceNo || `INV-${o.orderId}`;
+                    return (
+                      <tr key={o.orderId}>
+                        <td className="px-3 py-2.5">
+                          <div className="font-mono font-semibold text-neutral-950 dark:text-white">
+                            {o.orderId}
                           </div>
-                        )}
-                        <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
-                          Paid {formatINR(o.totalPaid)}
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono tabular-nums font-semibold">
-                        <span className={o.remainingDue > 0 ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-700 dark:text-emerald-400'}>
-                          {formatINR(o.remainingDue)}
-                        </span>
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <select
-                          value={o.deliveryStatus}
-                          onChange={async (e) => {
-                            const nextDelivery = e.target.value as PvcOrder['deliveryStatus'];
-                            try {
-                              let updatedOrder: PvcOrder;
-                              try {
-                                const res = await cscApi.updatePvcDelivery(o.orderId, nextDelivery);
-                                updatedOrder = res.data;
-                              } catch (apiErr) {
-                                const apiMsg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
-                                if (!apiMsg.includes('not found') && !apiMsg.includes('404')) throw apiErr;
-                                updatedOrder = {
-                                  ...o,
-                                  deliveryStatus: nextDelivery,
-                                  updatedAt: new Date().toISOString(),
-                                };
-                              }
-                              const savedOrder = await savePvcOrderToFirestore(updatedOrder);
-                              setCloudOrders((prev) => [
-                                savedOrder,
-                                ...prev.filter((item) => item.orderId !== savedOrder.orderId),
-                              ]);
-                              onShowToast('success', 'Delivery Status Saved', `${savedOrder.orderId} → ${nextDelivery}`);
-                              void loadAll();
-                            } catch (err) {
-                              onShowToast('error', 'Update Failed', extractFriendlyErrorMessage(err));
-                            }
-                          }}
-                          className="h-7 px-1.5 text-[11px] bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
-                        >
-                          {(['Pending', 'Printing', 'Ready for Delivery', 'Delivered', 'Cancelled'] as const).map((st) => (
-                            <option key={st} value={st}>
-                              {st}
-                            </option>
-                          ))}
-                        </select>
-                      </td>
-                      <td className="px-3 py-2.5 text-right">
-                        <div className="inline-flex items-center gap-1">
-                          {o.remainingDue > 0 && (
-                            <Button
-                              variant="primary"
-                              size="sm"
-                              icon={<Wallet className="h-3 w-3" />}
-                              onClick={() => {
-                                setPayOrder(o);
-                                setPayAmount(String(o.remainingDue));
-                              }}
-                            >
-                              Collect
-                            </Button>
+                          <div className="text-[11px] font-mono text-neutral-500">
+                            {resolvedInvoiceNo}
+                            {isAppLinked
+                              ? ` · Parent App ${o.parentApplicationNo || o.parentApplicationId}`
+                              : ' · Legacy standalone'}
+                          </div>
+                          <div className="text-neutral-700 dark:text-neutral-300">
+                            {o.shopName ? `${o.shopName} (${o.customerName})` : o.customerName}
+                          </div>
+                          <div className="text-[11px] font-mono text-neutral-500">
+                            {formatIndianMobile(o.mobile)}
+                            {o.pinCode ? ` · PIN ${o.pinCode}` : ''}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <div className="font-mono text-[11px] font-semibold">
+                            {o.orderMode}
+                            {o.appliedRateType === 'SHOP_CUSTOM_RATE' ? ' · CUSTOM' : ''}
+                          </div>
+                          <div className="text-neutral-500">
+                            {o.totalCards} cards · {o.items.map((it) => it.cardTypeName).join(', ')}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono tabular-nums">
+                          <div>{formatINR(o.grandTotal)}</div>
+                          {(o.discountAmount ?? 0) > 0 && (
+                            <div className="text-[10px] text-rose-600 dark:text-rose-400">
+                              Disc -{formatINR(o.discountAmount ?? 0)}
+                            </div>
                           )}
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            icon={<Printer className="h-3 w-3" />}
-                            onClick={() => void handleOpenOrderInvoice(o)}
+                          <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                            Paid {formatINR(o.totalPaid)} ({o.payments.length} rcpt{o.payments.length === 1 ? '' : 's'})
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono tabular-nums font-semibold">
+                          <span className={o.remainingDue > 0 ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-700 dark:text-emerald-400'}>
+                            {formatINR(o.remainingDue)}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <select
+                            value={o.deliveryStatus}
+                            onChange={async (e) => {
+                              const nextDelivery = e.target.value as PvcOrder['deliveryStatus'];
+                              try {
+                                let updatedOrder: PvcOrder;
+                                try {
+                                  const res = await cscApi.updatePvcDelivery(o.orderId, nextDelivery);
+                                  updatedOrder = res.data;
+                                } catch (apiErr) {
+                                  const apiMsg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
+                                  if (!apiMsg.includes('not found') && !apiMsg.includes('404')) throw apiErr;
+                                  updatedOrder = {
+                                    ...o,
+                                    deliveryStatus: nextDelivery,
+                                    updatedAt: new Date().toISOString(),
+                                  };
+                                }
+                                const savedOrder = await savePvcOrderToFirestore(updatedOrder);
+                                setCloudOrders((prev) => [
+                                  savedOrder,
+                                  ...prev.filter((item) => item.orderId !== savedOrder.orderId),
+                                ]);
+                                onShowToast('success', 'Delivery Status Saved', `${savedOrder.orderId} → ${nextDelivery}`);
+                                void loadAll();
+                              } catch (err) {
+                                onShowToast('error', 'Update Failed', extractFriendlyErrorMessage(err));
+                              }
+                            }}
+                            className="h-7 px-1.5 text-[11px] bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
                           >
-                            {o.payments.length > 0 ? 'Receipt' : 'A4 Invoice'}
-                          </Button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                            {(['Pending', 'Printing', 'Ready for Delivery', 'Delivered', 'Cancelled'] as const).map((st) => (
+                              <option key={st} value={st}>
+                                {st}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                        <td className="px-3 py-2.5 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            {isAppLinked ? (
+                              o.remainingDue > 0 && (
+                                <span
+                                  className="text-[10px] font-mono text-neutral-500 px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800"
+                                  title="Payments for this order must be collected via Parent Application"
+                                >
+                                  Collect via App
+                                </span>
+                              )
+                            ) : (
+                              o.remainingDue > 0 && (
+                                <Button
+                                  variant="primary"
+                                  size="sm"
+                                  icon={<Wallet className="h-3 w-3" />}
+                                  onClick={() => {
+                                    setPayOrder(o);
+                                    setPayAmount(String(o.remainingDue));
+                                  }}
+                                >
+                                  Collect
+                                </Button>
+                              )
+                            )}
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              icon={<Printer className="h-3 w-3" />}
+                              onClick={() => void handleOpenOrderInvoice(o)}
+                            >
+                              {o.payments.length > 0 ? 'Receipt' : 'A4 Invoice'}
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                   {filteredOrders.length === 0 && (
                     <tr>
                       <td colSpan={6} className="px-4 py-8 text-center text-neutral-500">
-                        No matching PVC card printing orders found. Create an order on the left.
+                        No matching PVC card printing orders found. Create orders from Customers → Add Service.
                       </td>
                     </tr>
                   )}
@@ -3513,19 +3028,27 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
                       <td className="px-3 py-2 text-right font-mono">{formatINR(o.grandTotal)}</td>
                       <td className="px-3 py-2 text-right font-mono">{formatINR(o.remainingDue)}</td>
                       <td className="px-3 py-2 text-right">
-                        <div className="inline-flex gap-1">
-                          {o.remainingDue > 0 && (
-                            <Button
-                              size="sm"
-                              variant="primary"
-                              onClick={() => {
-                                setSelectedCustomerProfile(null);
-                                setPayOrder(o);
-                                setPayAmount(String(o.remainingDue));
-                              }}
-                            >
-                              Collect
-                            </Button>
+                        <div className="inline-flex items-center gap-1">
+                          {o.parentApplicationId || o.parentApplicationNo ? (
+                            o.remainingDue > 0 && (
+                              <span className="text-[10px] font-mono text-neutral-500 px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800">
+                                Collect via App
+                              </span>
+                            )
+                          ) : (
+                            o.remainingDue > 0 && (
+                              <Button
+                                size="sm"
+                                variant="primary"
+                                onClick={() => {
+                                  setSelectedCustomerProfile(null);
+                                  setPayOrder(o);
+                                  setPayAmount(String(o.remainingDue));
+                                }}
+                              >
+                                Collect
+                              </Button>
+                            )
                           )}
                           <Button size="sm" variant="outline" onClick={() => void handleOpenOrderInvoice(o)}>
                             A4 Invoice

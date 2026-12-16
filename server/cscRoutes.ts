@@ -6,6 +6,7 @@ import { OperatorPermissionKey } from '../shared/cscTypes.js';
 import { ServerSession, ServerUser } from './types.js';
 import type { Phase03Store } from './phase03Store.js';
 import type { ErpStore } from './erpStore.js';
+import type { FinanceStore } from './finance/financeStore.js';
 import type { ErpCustomer } from './erpTypes.js';
 import type { CscCustomerExtended, CscOrderRecord } from '../shared/cscTypes.js';
 import {
@@ -40,7 +41,9 @@ import {
 import { validateStrongPassword } from '../shared/passwordPolicy.js';
 import {
   commitRecordRevision,
+  commitRecordRevisionsAtomic,
   executeIdempotentMutation,
+  fastCloneSnapshotValue,
   hasContextDurableOrUncertainWrites,
   operationContextStorage,
   withOperationLock,
@@ -78,7 +81,8 @@ export function registerCscRoutes(
   persistSecurityState?: () => void,
   phase03Store?: Phase03Store,
   erpStore?: ErpStore,
-  onPersistRuntime?: () => void
+  onPersistRuntime?: () => void,
+  financeStore?: FinanceStore
 ): void {
   const resolveCustomerForPortal = (actor: ServerUser) =>
     cscStore.customers.find(
@@ -540,24 +544,57 @@ export function registerCscRoutes(
     return ok(res, cscStore.pvcCardTypes);
   });
 
-  app.post('/api/csc/pvc/card-types', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/csc/pvc/card-types', requireAuth, async (req: AuthedRequest, res) => {
     if (!securityStore.hasPermission(req.authUser!, 'services', 'ADD')) {
       return fail(res, 'Forbidden: Missing services.ADD permission to add card types.', 403);
     }
     try {
       const created = cscStore.createPvcCardType(req.body?.name, req.body?.description);
-      return ok(res, created, 'PVC Card Type added.', 201);
+      let syncedService: unknown = null;
+      if (erpStore) {
+        const synced = erpStore.syncCustomPvcCardTypeService({
+          pvcCardType: created,
+          actorUserId: req.authUser!.userId,
+        });
+        syncedService = synced.service;
+        await commitRecordRevision({
+          req,
+          collection: 'services',
+          docId: synced.service.serviceId,
+          record: synced.service as unknown as Record<string, unknown>,
+          actorUserId: req.authUser!.userId,
+          requireExpectedIfExisting: false,
+        });
+      }
+      onPersistRuntime?.();
+      return ok(res, { ...created, syncedService }, 'PVC Card Type added.', 201);
     } catch (err) {
       return fail(res, err instanceof Error ? err.message : 'Unable to add card type.', 422);
     }
   });
 
-  app.put('/api/csc/pvc/card-types/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.put('/api/csc/pvc/card-types/:id', requireAuth, async (req: AuthedRequest, res) => {
     if (!securityStore.hasPermission(req.authUser!, 'services', 'EDIT')) {
       return fail(res, 'Forbidden: Missing services.EDIT permission to update card types.', 403);
     }
     try {
-      return ok(res, cscStore.updatePvcCardType(req.params.id, req.body ?? {}));
+      const updated = cscStore.updatePvcCardType(req.params.id, req.body ?? {});
+      if (erpStore) {
+        const synced = erpStore.syncCustomPvcCardTypeService({
+          pvcCardType: updated,
+          actorUserId: req.authUser!.userId,
+        });
+        await commitRecordRevision({
+          req,
+          collection: 'services',
+          docId: synced.service.serviceId,
+          record: synced.service as unknown as Record<string, unknown>,
+          actorUserId: req.authUser!.userId,
+          requireExpectedIfExisting: false,
+        });
+      }
+      onPersistRuntime?.();
+      return ok(res, updated);
     } catch (err) {
       return fail(res, err instanceof Error ? err.message : 'Unable to update card type.', 422);
     }
@@ -654,6 +691,60 @@ export function registerCscRoutes(
     } catch (err) {
       return fail(res, err instanceof Error ? err.message : 'Unable to quote PVC order.', 422);
     }
+  });
+
+  app.post('/api/csc/pvc/quote-lines', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (
+      actor.role === 'CUSTOMER' ||
+      (!securityStore.hasPermission(actor, 'applications', 'ADD') &&
+        !securityStore.hasPermission(actor, 'applications', 'VIEW') &&
+        !hasOperatorPerm(actor, 'csc.pvcOrderEntry') &&
+        !canEditRates(actor))
+    ) {
+      return fail(res, 'Forbidden: missing application or PVC quote permission.', 403);
+    }
+    try {
+      const rawLines = Array.isArray(req.body?.lines) ? req.body.lines : [];
+      const lines = rawLines
+        .map((line: { serviceId?: string; quantity?: number }) => ({
+          serviceId: String(line?.serviceId || '').trim(),
+          quantity: Number(line?.quantity ?? 1),
+        }))
+        .filter((line: { serviceId: string }) => Boolean(line.serviceId));
+
+      const quote = cscStore.quotePvcLinesForApplication({
+        erpServices: erpStore?.services ?? [],
+        customerId: typeof req.body?.customerId === 'string' ? req.body.customerId : undefined,
+        lines,
+        shopId: typeof req.body?.shopId === 'string' ? req.body.shopId : undefined,
+        discountType: req.body?.discountType === 'PERCENT' ? 'PERCENT' : 'FLAT',
+        discountValue: req.body?.discountValue !== undefined ? Number(req.body.discountValue) : undefined,
+        discountAmount: req.body?.discountAmount !== undefined ? Number(req.body.discountAmount) : undefined,
+        maxDiscountPercent: phase03Store?.globalConfig?.maxDiscountPercent,
+      });
+      return ok(res, quote);
+    } catch (err) {
+      return fail(res, err instanceof Error ? err.message : 'Unable to quote PVC lines.', 422);
+    }
+  });
+
+  app.get('/api/csc/pvc/approved-shops', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (
+      actor.role === 'CUSTOMER' ||
+      (!securityStore.hasPermission(actor, 'applications', 'ADD') &&
+        !securityStore.hasPermission(actor, 'applications', 'VIEW') &&
+        !hasOperatorPerm(actor, 'csc.pvcOrderEntry') &&
+        !canEditRates(actor) &&
+        !hasOperatorPerm(actor, 'csc.reportView'))
+    ) {
+      return fail(res, 'Forbidden: missing wholesale shop view permission.', 403);
+    }
+    const approvedShops = cscStore.wholesaleShops.filter(
+      (s) => s.active && (s.approvalStatus || 'Approved') === 'Approved'
+    );
+    return ok(res, approvedShops);
   });
 
   app.get('/api/csc/pvc/shops', requireAuth, (req: AuthedRequest, res) => {
@@ -788,7 +879,66 @@ export function registerCscRoutes(
     if (!hasOperatorPerm(actor, 'csc.pvcOrderEntry')) {
       return fail(res, 'Forbidden: missing csc.pvcOrderEntry permission.', 403);
     }
-    const prevCscSnap = structuredClone(cscStore.exportSnapshot());
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const requestedCustomerId = sanitizeText(String(body.customerId || '')).trim();
+    const requestedParentRef = sanitizeText(
+      String(body.parentApplicationId || body.parentApplicationNo || '')
+    ).trim();
+
+    if (!requestedCustomerId) {
+      return fail(res, 'Existing active customerId is required to create a PVC order.', 422);
+    }
+    if (!requestedParentRef) {
+      return fail(
+        res,
+        'Direct PVC order creation is disabled. PVC orders must be linked to an ERP Service Application (parentApplicationId is required).',
+        422
+      );
+    }
+
+    let resolvedCustomerName = sanitizeText(String(body.customerName || ''));
+    let resolvedMobile = sanitizeText(String(body.mobile || ''));
+    let resolvedAddress = sanitizeText(String(body.address || ''));
+    let resolvedParentAppId = requestedParentRef;
+    let resolvedParentAppNo = sanitizeText(String(body.parentApplicationNo || '')).trim();
+
+    if (erpStore) {
+      const cust = erpStore.customers.find(
+        (c) => !c.deletedAt && !c.isArchived && c.customerId === requestedCustomerId
+      );
+      if (!cust) {
+        return fail(res, `Customer "${requestedCustomerId}" not found or inactive.`, 422);
+      }
+      const parentApp = erpStore.applications.find(
+        (a) =>
+          !a.archivedAt &&
+          (a.applicationNo === requestedParentRef || String(a.id) === requestedParentRef)
+      );
+      if (!parentApp) {
+        return fail(res, `Parent ERP application "${requestedParentRef}" not found.`, 422);
+      }
+      if (parentApp.customerId !== cust.customerId) {
+        return fail(
+          res,
+          `Parent ERP application ${parentApp.applicationNo} belongs to customer ${parentApp.customerId}, not ${cust.customerId}.`,
+          422
+        );
+      }
+      if (parentApp.status === 'Cancelled' || parentApp.status === 'Rejected') {
+        return fail(
+          res,
+          `Cannot link PVC order to ${parentApp.status} application ${parentApp.applicationNo}.`,
+          422
+        );
+      }
+      resolvedParentAppId = String(parentApp.id);
+      resolvedParentAppNo = parentApp.applicationNo;
+      resolvedCustomerName = resolvedCustomerName || cust.fullName;
+      resolvedMobile = resolvedMobile || cust.mobile;
+      resolvedAddress = resolvedAddress || cust.presentAddress || cust.village;
+    }
+
+    const prevCscSnap = fastCloneSnapshotValue(cscStore.exportSnapshot());
     try {
       const { duplicate, result: order } = await executeIdempotentMutation({
         req,
@@ -799,7 +949,13 @@ export function registerCscRoutes(
         run: async () => {
           const created = cscStore.createPvcOrder(
             {
-              ...(req.body ?? {}),
+              ...(body as Parameters<CscStore['createPvcOrder']>[0]),
+              customerId: requestedCustomerId,
+              customerName: resolvedCustomerName,
+              mobile: resolvedMobile,
+              address: resolvedAddress,
+              parentApplicationId: resolvedParentAppId,
+              parentApplicationNo: resolvedParentAppNo || resolvedParentAppId,
               maxDiscountPercent: phase03Store?.globalConfig?.maxDiscountPercent,
             },
             actor
@@ -861,7 +1017,8 @@ export function registerCscRoutes(
     if (!hasOperatorPerm(actor, 'csc.paymentEntry')) {
       return fail(res, 'Forbidden: missing csc.paymentEntry permission.', 403);
     }
-    const prevCscSnap = structuredClone(cscStore.exportSnapshot());
+    const prevCscSnap = fastCloneSnapshotValue(cscStore.exportSnapshot());
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -871,12 +1028,33 @@ export function registerCscRoutes(
         lockKey: `csc:pvc:orders:payment:${req.params.id}`,
         run: async () => {
           const collected = cscStore.collectPvcPayment(req.params.id, req.body ?? {}, actor);
-          await commitRecordRevision({
+          const glVoucher = financeStore
+            ? financeStore.syncPvcPaymentToGl(
+                collected.order.orderId,
+                collected.receipt.receiptNumber,
+                actor.userId
+              )
+            : null;
+          await commitRecordRevisionsAtomic({
             req,
-            collection: 'pvcOrders',
-            docId: collected.order.orderId || String(collected.order.id),
-            record: collected.order as unknown as Record<string, unknown>,
             actorUserId: actor.userId,
+            entries: [
+              {
+                collection: 'pvcOrders',
+                docId: collected.order.orderId || String(collected.order.id),
+                record: collected.order as unknown as Record<string, unknown>,
+              },
+              ...(glVoucher
+                ? [
+                    {
+                      collection: 'vouchers',
+                      docId: glVoucher.voucherNo,
+                      record: glVoucher as unknown as Record<string, unknown>,
+                      requireExpectedIfExisting: false,
+                    },
+                  ]
+                : []),
+            ],
           });
           return collected;
         },
@@ -889,6 +1067,9 @@ export function registerCscRoutes(
     } catch (err) {
       if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
         cscStore.hydrateSnapshot(prevCscSnap);
+        if (financeStore && prevFinSnap) {
+          financeStore.hydrateSnapshot(prevFinSnap);
+        }
       }
       if (err instanceof FirestorePersistenceError) {
         return fail(res, err.message, err.statusCode);
@@ -897,17 +1078,49 @@ export function registerCscRoutes(
     }
   });
 
-  app.patch('/api/csc/pvc/orders/:id/delivery', requireAuth, (req: AuthedRequest, res) => {
+  app.patch('/api/csc/pvc/orders/:id/delivery', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (!hasOperatorPerm(actor, 'csc.statusUpdate')) {
       return fail(res, 'Forbidden: missing csc.statusUpdate permission.', 403);
     }
+    const prevCscSnap = fastCloneSnapshotValue(cscStore.exportSnapshot());
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
     try {
-      return ok(
-        res,
-        cscStore.updatePvcDeliveryStatus(req.params.id, req.body?.deliveryStatus)
-      );
+      const updated = cscStore.updatePvcDeliveryStatus(req.params.id, req.body?.deliveryStatus);
+      const reversedVouchers =
+        updated.deliveryStatus === 'Cancelled' && financeStore
+          ? financeStore.reversePvcOrderGl(
+              updated.orderId,
+              sanitizeText(String(req.body?.reason || 'PVC Order Cancelled')),
+              actor.userId
+            )
+          : [];
+      await commitRecordRevisionsAtomic({
+        req,
+        actorUserId: actor.userId,
+        entries: [
+          {
+            collection: 'pvcOrders',
+            docId: updated.orderId || String(updated.id),
+            record: updated as unknown as Record<string, unknown>,
+          },
+          ...reversedVouchers.map((rv) => ({
+            collection: 'vouchers' as const,
+            docId: rv.voucherNo,
+            record: rv as unknown as Record<string, unknown>,
+            requireExpectedIfExisting: false,
+          })),
+        ],
+      });
+      onPersistRuntime?.();
+      return ok(res, updated);
     } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        cscStore.hydrateSnapshot(prevCscSnap);
+        if (financeStore && prevFinSnap) {
+          financeStore.hydrateSnapshot(prevFinSnap);
+        }
+      }
       return fail(res, err instanceof Error ? err.message : 'Unable to update delivery.', 422);
     }
   });

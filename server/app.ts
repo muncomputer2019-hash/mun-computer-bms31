@@ -286,6 +286,7 @@ export function createApp(
   const financeStore = options.financeStore ?? new FinanceStore(store, phase03Store, erpStore);
   const reportStore = options.reportStore ?? new ReportStore();
   const cscStore = options.cscStore ?? new CscStore();
+  financeStore.setCscStore(cscStore);
   const annapurnaStore = options.annapurnaStore ?? new AnnapurnaStore();
   const reportDataEngine = new ReportDataEngine(
     store,
@@ -335,6 +336,7 @@ export function createApp(
     actorUserId: 'SYSTEM_MIGRATION',
   });
   financeStore.backfillIncomeVouchersToGl('SYSTEM_BACKFILL');
+  financeStore.backfillPvcPaymentsToGl('SYSTEM_BACKFILL');
   let wasHydratedOnBoot = Boolean(hydratedDiskOk);
   let runtimeWarm = Boolean(hydratedDiskOk);
   let runtimeRevision = hydratedDiskOk
@@ -438,6 +440,8 @@ export function createApp(
               actorUserId: 'SYSTEM_MIGRATION',
             });
             financeStore.backfillIncomeVouchersToGl('SYSTEM_BACKFILL');
+    financeStore.backfillPvcPaymentsToGl('SYSTEM_BACKFILL');
+            financeStore.backfillPvcPaymentsToGl('SYSTEM_BACKFILL');
             firebaseRuntimeHydrationAttempted = true;
             coldHydrationStatus = 'ready';
             if (hydrated) {
@@ -4989,7 +4993,8 @@ export function createApp(
     persistSecurityState,
     phase03Store,
     erpStore,
-    () => persistRuntimeState()
+    () => persistRuntimeState(),
+    financeStore
   );
 
   // ==========================================================================

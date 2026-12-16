@@ -1031,6 +1031,7 @@ export interface ErpServiceItem {
   categoryName: string;
   subcategoryId?: number;
   subcategoryName?: string;
+  pvcCardTypeId?: string;
   description: string;
   serviceCharge: number;
   serviceCost: number;
@@ -1174,6 +1175,13 @@ export interface ApplicationServiceLineItem {
   lineTotal: number;
   unitCost: number;
   unitProfit: number;
+  pvcCardTypeId?: string;
+  pvcMode?: 'INDIVIDUAL' | 'WHOLESALE';
+  slabId?: string;
+  slabRange?: string | null;
+  appliedRate?: number;
+  rateSource?: 'SLAB' | 'SHOP_CUSTOM';
+  quotedAt?: string;
 }
 
 export interface ErpApplicationItem {
@@ -1205,6 +1213,8 @@ export interface ErpApplicationItem {
     serviceCostSnapshot: number;
     profitSnapshot: number;
     termsSnapshot: string;
+    wholesaleShopId?: string;
+    wholesaleShopName?: string;
     serviceItems?: ApplicationServiceLineItem[];
   };
   subtotalAmount?: number;

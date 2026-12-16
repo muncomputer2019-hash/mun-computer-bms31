@@ -29,6 +29,7 @@ import type {
   RewardWalletType,
   ScratchCardRecord,
 } from '../../shared/rewardsTypes';
+import type { PvcOrder } from '../../shared/cscTypes';
 
 export type { ErpCustomerItem };
 
@@ -497,6 +498,7 @@ export const erpApi = {
     securityRequest<{
       application: ErpApplicationItem;
       customer: ErpCustomerItem | null;
+      linkedPvcOrders?: PvcOrder[];
     }>(`/api/erp/applications/${encodeURIComponent(appNo)}`),
 
   checkDuplicateApplication: (customerId: string, serviceIds: string | string[]) => {

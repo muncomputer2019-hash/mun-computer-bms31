@@ -214,7 +214,7 @@ export interface WholesaleShop {
   pinCode?: string;
   gstNumber?: string;
   customRatePerCard?: number | null;
-  approvalStatus?: 'Pending' | 'Approved' | 'Suspended';
+  approvalStatus?: 'Pending' | 'Approved' | 'Rejected' | 'Suspended';
   address: string;
   registrationDate: string;
   remarks: string;
@@ -273,12 +273,17 @@ export interface CscPaymentEntry {
   operatorName: string;
   remarks: string;
   reprintCount: number;
+  isMirrored?: boolean;
+  glVoucherNo?: string;
   createdAt: string;
 }
 
 export interface PvcOrder {
   id: string;
   orderId: string;
+  invoiceNo?: string;
+  parentApplicationId?: string;
+  parentApplicationNo?: string;
   orderMode: 'INDIVIDUAL' | 'WHOLESALE';
   customerId?: string;
   customerName: string;
@@ -297,6 +302,7 @@ export interface PvcOrder {
   discountAmount?: number;
   discountReason?: string;
   appliedRateType?: 'INDIVIDUAL_SLAB' | 'WHOLESALE_SLAB' | 'SHOP_CUSTOM_RATE';
+  appliedSlabRange?: string | null;
   grandTotal: number;
   advancePayment: number;
   additionalPayments: number;

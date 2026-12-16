@@ -58,6 +58,8 @@ export interface CscWorkspacePayload {
 
 export interface CscReceiptPayload {
   receipt: CscPaymentEntry;
+  invoiceNo?: string;
+  parentApplicationNo?: string;
   center: {
     name: string;
     address: string;
@@ -67,6 +69,8 @@ export interface CscReceiptPayload {
   };
   orderSummary: {
     orderId: string;
+    invoiceNo?: string;
+    parentApplicationNo?: string;
     customerName: string;
     mobile: string;
     address?: string;
@@ -89,6 +93,43 @@ export interface CscReceiptPayload {
     paidAmount: number;
     remainingDue: number;
   };
+}
+
+export interface PvcLinesQuoteResult {
+  hasPvcLines: boolean;
+  mode: 'INDIVIDUAL' | 'WHOLESALE';
+  totalCards: number;
+  appliedRateType: PvcOrder['appliedRateType'] | null;
+  appliedRatePerCard: number;
+  appliedSlab: {
+    id: string;
+    mode: 'INDIVIDUAL' | 'WHOLESALE';
+    minQty: number;
+    maxQty: number;
+    ratePerCard: number;
+  } | null;
+  appliedSlabRange: string | null;
+  rateSource: 'SLAB' | 'SHOP_CUSTOM';
+  wholesaleShop: {
+    id: string;
+    shopCode: string;
+    shopName: string;
+    customRatePerCard?: number | null;
+  } | null;
+  quotedAt: string;
+  subtotalAmount: number;
+  lines: Array<{
+    serviceId: string;
+    cardTypeId: string;
+    cardTypeName: string;
+    quantity: number;
+    unitCharge: number;
+    lineTotal: number;
+    slabId: string;
+    slabRange: string | null;
+    pvcMode: 'INDIVIDUAL' | 'WHOLESALE';
+    rateSource: 'SLAB' | 'SHOP_CUSTOM';
+  }>;
 }
 
 export interface PvcCustomerProfileSummary {
@@ -352,6 +393,24 @@ export const cscApi = {
       method: 'POST',
       body: JSON.stringify({ mode, items, shopId, discountAmount, discountType, discountValue }),
     });
+  },
+
+  quotePvcLines(payload: {
+    customerId?: string;
+    lines: Array<{ serviceId: string; quantity: number }>;
+    shopId?: string;
+    discountType?: 'FLAT' | 'PERCENT';
+    discountValue?: number;
+    discountAmount?: number;
+  }) {
+    return apiRequest<PvcLinesQuoteResult>('/api/csc/pvc/quote-lines', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getApprovedWholesaleShops() {
+    return apiRequest<WholesaleShop[]>('/api/csc/pvc/approved-shops');
   },
 
   getWholesaleShops() {

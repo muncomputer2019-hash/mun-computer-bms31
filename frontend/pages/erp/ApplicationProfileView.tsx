@@ -23,11 +23,14 @@ import {
   ReferenceFieldDefItem,
   UserProfile,
 } from '../../modules/types';
+import type { PvcOrder } from '../../../shared/cscTypes';
 import {
   computeApplicationPaymentState,
   formatPaymentStatusLabel,
 } from '../../../shared/paymentLedger';
 import { erpApi, readFileAsBase64 } from '../../services/erpApi';
+import { cscApi, CscReceiptPayload } from '../../services/cscApi';
+import { CscReceiptPrintModal } from '../csc/CscReceiptPrintModal';
 import {
   deleteApplicationFromFirestore,
   getApplicationFromFirestore,
@@ -95,6 +98,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
   onShowToast,
 }) => {
   const [app, setApp] = useState<ErpApplicationItem | null>(null);
+  const [linkedPvcOrders, setLinkedPvcOrders] = useState<PvcOrder[]>([]);
+  const [pvcInvoicePreview, setPvcInvoicePreview] = useState<CscReceiptPayload | null>(null);
   const [refFields, setRefFields] = useState<ReferenceFieldDefItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<'overview' | 'docs' | 'refs' | 'notes' | 'finance' | 'delivery' | 'print'>(
@@ -156,6 +161,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
       let loadedApp: ErpApplicationItem | null = null;
       let loadedRefs: ReferenceFieldDefItem[] = [];
       let loadedServices: ErpServiceItem[] = [];
+      let loadedLinkedPvcOrders: PvcOrder[] = [];
       try {
         const [detRes, refRes, svcRes] = await Promise.all([
           erpApi.getApplicationDetail(applicationNo),
@@ -163,6 +169,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
           erpApi.listServices().catch(() => ({ data: [] as ErpServiceItem[] })),
         ]);
         loadedApp = detRes.data.application;
+        loadedLinkedPvcOrders = detRes.data.linkedPvcOrders || [];
         loadedRefs = refRes.data;
         loadedServices = svcRes.data || [];
       } catch (apiErr) {
@@ -179,6 +186,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
         loadedServices = svcRes.data || [];
       }
       setApp(loadedApp);
+      setLinkedPvcOrders(loadedLinkedPvcOrders);
       setRefFields(loadedRefs);
       if (loadedServices.length > 0) setCatalogServices(loadedServices);
       const nextOpts = ALLOWED_TRANSITIONS[loadedApp.status] ?? [];
@@ -914,6 +922,68 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                   {currentUser.role === 'STAFF' ? 'Submit Reassignment Request' : 'Update Assignment'}
                 </Button>
               </div>
+
+              {/* Linked PVC Print Order(s) */}
+              {linkedPvcOrders.length > 0 && (
+                <div className="border border-blue-200 dark:border-blue-900/60 bg-blue-50/40 dark:bg-blue-950/20 rounded p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-semibold text-sm text-neutral-950 dark:text-white">
+                      Linked PVC Print Order{linkedPvcOrders.length > 1 ? 's' : ''} ({linkedPvcOrders.length})
+                    </div>
+                    <span className="text-[11px] font-mono text-neutral-500">
+                      Production status separate from App workflow
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {linkedPvcOrders.map((pvcOrder) => {
+                      const invoiceNo = pvcOrder.invoiceNo || `INV-${pvcOrder.orderId}`;
+                      return (
+                        <div
+                          key={pvcOrder.orderId}
+                          className="p-2.5 rounded border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 space-y-1.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="font-mono font-semibold text-neutral-950 dark:text-white">
+                              {pvcOrder.orderId} · {invoiceNo}
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800">
+                                Delivery: {pvcOrder.deliveryStatus}
+                              </span>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                icon={<Printer className="h-3 w-3" />}
+                                onClick={async () => {
+                                  try {
+                                    const res = await cscApi.getPvcOrderInvoice(pvcOrder.orderId);
+                                    setPvcInvoicePreview(res.data);
+                                  } catch (err) {
+                                    onShowToast('error', 'Invoice Load Failed', extractFriendlyErrorMessage(err));
+                                  }
+                                }}
+                              >
+                                PVC Invoice
+                              </Button>
+                            </div>
+                          </div>
+                          <div className="text-[11px] font-mono text-neutral-500">
+                            Mode: {pvcOrder.orderMode}
+                            {pvcOrder.shopName ? ` (${pvcOrder.shopName})` : ''} · {pvcOrder.totalCards} card
+                            {pvcOrder.totalCards === 1 ? '' : 's'} · Paid {formatCurrency(pvcOrder.totalPaid)} / Due{' '}
+                            {formatCurrency(pvcOrder.remainingDue)}
+                          </div>
+                          {pvcOrder.payments.length > 0 && (
+                            <div className="text-[11px] text-emerald-700 dark:text-emerald-400 font-mono">
+                              Mirrored Receipts: {pvcOrder.payments.map((pay) => pay.receiptNumber).join(', ')}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Services Breakdown (Multi-Service & Single-Service Support) */}
               {acknowledgementFinancials.items.length > 0 && (
@@ -2507,6 +2577,11 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
           );
         })()}
       </div>
+      <CscReceiptPrintModal
+        isOpen={Boolean(pvcInvoicePreview)}
+        receiptPayload={pvcInvoicePreview}
+        onClose={() => setPvcInvoicePreview(null)}
+      />
     </Modal>
   );
 };

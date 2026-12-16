@@ -9,7 +9,9 @@ import {
 } from '../../modules/types';
 import { dedupeServicesByNormalizedName } from '../../../shared/serviceDedupe';
 import { calculateDiscountedBilling, DiscountType } from '../../../shared/billingDiscount';
+import type { WholesaleShop } from '../../../shared/cscTypes';
 import { erpApi } from '../../services/erpApi';
+import { cscApi, PvcLinesQuoteResult } from '../../services/cscApi';
 import { securityRequest } from '../../services/securityApi';
 import { useCompanyBranding } from '../../services/companyBranding';
 import { saveRuntimeSnapshotNow } from '../../services/runtimeSync';
@@ -273,6 +275,14 @@ export function diagnoseCustomerSelectionForSubmit(params: {
   return { valid: true };
 }
 
+export function isPvcServiceItem(service?: Partial<ErpServiceItem> | null): boolean {
+  if (!service) return false;
+  if (service.pvcCardTypeId && String(service.pvcCardTypeId).trim() !== '') {
+    return true;
+  }
+  return String(service.subcategoryName || '').trim().toLowerCase() === 'pvc card types';
+}
+
 export interface SelectedServiceLineDraft {
   rowId: string;
   serviceId: string;
@@ -479,6 +489,14 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
   const [upiReference, setUpiReference] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
+  // Server-authoritative PVC combined-quantity pricing & approved wholesale shop state
+  const [approvedWholesaleShops, setApprovedWholesaleShops] = useState<WholesaleShop[]>([]);
+  const [selectedWholesaleShopId, setSelectedWholesaleShopId] = useState<string>('');
+  const [pvcQuoteData, setPvcQuoteData] = useState<PvcLinesQuoteResult | null>(null);
+  const [pvcQuoteLoading, setPvcQuoteLoading] = useState(false);
+  const [pvcQuoteError, setPvcQuoteError] = useState<string | null>(null);
+  const pvcQuoteSeqRef = useRef<number>(0);
+
   const lastServiceKeyRef = useRef<string>('');
   const lastCustomerIdRef = useRef<string>('');
   const lastNetPayableRef = useRef<number>(-1);
@@ -570,6 +588,16 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
       .catch((err) =>
         onShowToast('error', 'Failed to load wizard data', extractFriendlyErrorMessage(err))
       );
+
+    cscApi
+      .getApprovedWholesaleShops()
+      .then((res) => {
+        const filtered = (res.data || []).filter(
+          (s) => s.active && (s.approvalStatus || 'Approved') === 'Approved'
+        );
+        setApprovedWholesaleShops(filtered);
+      })
+      .catch(() => setApprovedWholesaleShops([]));
   }, [onShowToast]);
 
   const activeSessionUid =
@@ -614,7 +642,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
     };
   }, [activeSessionUid, currentUser.role, currentUser.status]);
 
-  // Keep non-manually-edited service rows automatically populated with the latest configured catalog rate
+  // Keep non-manually-edited non-PVC service rows automatically populated with the latest configured catalog rate
   useEffect(() => {
     if (services.length === 0) return;
     setSelectedServiceLines((prev) => {
@@ -622,7 +650,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
       const next = prev.map((line) => {
         if (!line.serviceId || line.manualRateEdited) return line;
         const svc = services.find((s) => s.serviceId === line.serviceId);
-        if (!svc) return line;
+        if (!svc || isPvcServiceItem(svc)) return line;
         const catalogRate = resolveCatalogServiceRate(
           svc,
           serviceRateByCode.get(String(svc.serviceCode || '').trim().toUpperCase())
@@ -647,6 +675,72 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
     );
   }, [customers, selectedCustomerId]);
 
+  const pvcQuoteInputLines = useMemo(() => {
+    const items: Array<{ serviceId: string; quantity: number }> = [];
+    for (const line of selectedServiceLines) {
+      if (!line.serviceId) continue;
+      const svc = services.find((s) => s.serviceId === line.serviceId);
+      if (!svc || !isPvcServiceItem(svc)) continue;
+      const qty = Math.max(1, Math.min(9999, Math.round(Number(line.quantity || 1))));
+      items.push({ serviceId: svc.serviceId, quantity: qty });
+    }
+    return items;
+  }, [selectedServiceLines, services]);
+
+  const hasPvcSelected = pvcQuoteInputLines.length > 0;
+  const totalPvcCards = useMemo(
+    () => pvcQuoteInputLines.reduce((acc, item) => acc + item.quantity, 0),
+    [pvcQuoteInputLines]
+  );
+
+  useEffect(() => {
+    if (!hasPvcSelected) {
+      pvcQuoteSeqRef.current += 1;
+      if (selectedWholesaleShopId) {
+        setSelectedWholesaleShopId('');
+      }
+      setPvcQuoteData(null);
+      setPvcQuoteError(null);
+      setPvcQuoteLoading(false);
+      return;
+    }
+
+    const seq = ++pvcQuoteSeqRef.current;
+    setPvcQuoteLoading(true);
+    setPvcQuoteError(null);
+
+    const timer = setTimeout(() => {
+      cscApi
+        .quotePvcLines({
+          customerId: selectedCustomerId || undefined,
+          lines: pvcQuoteInputLines,
+          shopId: selectedWholesaleShopId || undefined,
+        })
+        .then((res) => {
+          if (seq !== pvcQuoteSeqRef.current) return;
+          setPvcQuoteData(res.data);
+          setPvcQuoteError(null);
+          setPvcQuoteLoading(false);
+        })
+        .catch((err) => {
+          if (seq !== pvcQuoteSeqRef.current) return;
+          const rawMsg = extractFriendlyErrorMessage(err, 'Unable to calculate PVC price.');
+          const isMissingSlab = /no matching.*slab|no pvc rate slab/i.test(rawMsg);
+          setPvcQuoteData(null);
+          setPvcQuoteError(
+            isMissingSlab
+              ? `No PVC rate slab is configured for ${totalPvcCards} cards. Please ask the admin.`
+              : rawMsg
+          );
+          setPvcQuoteLoading(false);
+        });
+    }, 300);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [hasPvcSelected, pvcQuoteInputLines, totalPvcCards, selectedWholesaleShopId, selectedCustomerId]);
+
   const selectedServicesList = useMemo<ResolvedSelectedServiceLine[]>(
     () =>
       selectedServiceLines
@@ -654,6 +748,24 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
           if (!line.serviceId) return null;
           const service = services.find((s) => s.serviceId === line.serviceId);
           if (!service) return null;
+          const isPvc = isPvcServiceItem(service);
+          if (isPvc) {
+            const quantity = Math.max(1, Math.min(9999, Math.round(Number(line.quantity || 1))));
+            const quotedLine = pvcQuoteData?.hasPvcLines
+              ? pvcQuoteData.lines.find((q) => q.serviceId === service.serviceId)
+              : undefined;
+            const unitCharge =
+              !pvcQuoteError && pvcQuoteData?.hasPvcLines
+                ? Number(quotedLine?.unitCharge ?? pvcQuoteData.appliedRatePerCard ?? 0)
+                : 0;
+            return {
+              rowId: line.rowId,
+              service,
+              quantity,
+              unitCharge,
+              lineTotal: Math.round(unitCharge * quantity * 100) / 100,
+            };
+          }
           const catalogRate = resolveCatalogServiceRate(
             service,
             serviceRateByCode.get(String(service.serviceCode || '').trim().toUpperCase())
@@ -669,7 +781,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
           };
         })
         .filter((item): item is ResolvedSelectedServiceLine => Boolean(item)),
-    [services, selectedServiceLines, serviceRateByCode]
+    [services, selectedServiceLines, serviceRateByCode, pvcQuoteData, pvcQuoteError]
   );
 
   const primaryService = selectedServicesList[0]?.service ?? null;
@@ -703,19 +815,25 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
   const updateServiceRowService = (rowId: string, nextServiceId: string) => {
     const cleanId = nextServiceId.trim();
     const svc = cleanId ? services.find((s) => s.serviceId === cleanId) : undefined;
-    const resolvedRate = svc
-      ? resolveCatalogServiceRate(
-          svc,
-          serviceRateByCode.get(String(svc.serviceCode || '').trim().toUpperCase())
-        )
-      : null;
+    const isPvc = isPvcServiceItem(svc);
+    const resolvedRate = isPvc
+      ? null
+      : svc
+        ? resolveCatalogServiceRate(
+            svc,
+            serviceRateByCode.get(String(svc.serviceCode || '').trim().toUpperCase())
+          )
+        : null;
     setSelectedServiceLines((prev) =>
       prev.map((item) =>
         item.rowId === rowId
           ? {
               ...item,
               serviceId: cleanId,
-              unitCharge: resolvedRate !== null ? resolvedRate : 0,
+              quantity: isPvc
+                ? Math.max(1, Math.min(9999, Math.round(Number(item.quantity || 1))))
+                : Math.max(1, Math.min(99, Math.round(Number(item.quantity || 1)))),
+              unitCharge: resolvedRate !== null ? resolvedRate : isPvc ? null : 0,
               manualRateEdited: false,
             }
           : item
@@ -723,29 +841,15 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
     );
   };
 
-  const updateServiceRowRate = (rowId: string, rawRate: string) => {
-    if (rawRate.trim() === '') {
-      setSelectedServiceLines((prev) =>
-        prev.map((item) =>
-          item.rowId === rowId ? { ...item, unitCharge: 0, manualRateEdited: true } : item
-        )
-      );
-      return;
-    }
-    const parsed = Number(rawRate);
-    if (!Number.isFinite(parsed)) return;
-    const clamped = Math.max(0, Math.min(10_000_000, Math.round(parsed * 100) / 100));
-    setSelectedServiceLines((prev) =>
-      prev.map((item) =>
-        item.rowId === rowId ? { ...item, unitCharge: clamped, manualRateEdited: true } : item
-      )
-    );
-  };
-
   const updateServiceRowQuantity = (rowId: string, nextQty: number) => {
-    const qty = Math.max(1, Math.min(99, Math.round(Number(nextQty) || 1)));
     setSelectedServiceLines((prev) =>
-      prev.map((item) => (item.rowId === rowId ? { ...item, quantity: qty } : item))
+      prev.map((item) => {
+        if (item.rowId !== rowId) return item;
+        const svc = item.serviceId ? services.find((s) => s.serviceId === item.serviceId) : undefined;
+        const maxQty = isPvcServiceItem(svc) ? 9999 : 99;
+        const qty = Math.max(1, Math.min(maxQty, Math.round(Number(nextQty) || 1)));
+        return { ...item, quantity: qty };
+      })
     );
   };
 
@@ -888,6 +992,20 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
       return;
     }
     const activeCustomerId = selectedCustomer?.customerId || selectedCustomerId.trim();
+    if (hasPvcSelected) {
+      if (pvcQuoteLoading) {
+        onShowToast('error', 'Calculating PVC Pricing', 'Please wait for the server PVC rate quote to finish.');
+        return;
+      }
+      if (pvcQuoteError || !pvcQuoteData?.hasPvcLines) {
+        onShowToast(
+          'error',
+          'PVC Pricing Unavailable',
+          pvcQuoteError || `No PVC rate slab is configured for ${totalPvcCards} cards. Please ask the admin.`
+        );
+        return;
+      }
+    }
     if (billingCalc.exceedsMaxCap) {
       onShowToast(
         'error',
@@ -898,11 +1016,18 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
     }
     setSubmitting(true);
     try {
-      const serviceItemsPayload = selectedServicesList.map((item) => ({
-        serviceId: item.service.serviceId,
-        quantity: item.quantity,
-        unitCharge: item.unitCharge,
-      }));
+      const serviceItemsPayload = selectedServicesList.map((item) =>
+        isPvcServiceItem(item.service)
+          ? {
+              serviceId: item.service.serviceId,
+              quantity: item.quantity,
+            }
+          : {
+              serviceId: item.service.serviceId,
+              quantity: item.quantity,
+              unitCharge: item.unitCharge,
+            }
+      );
       const cleanPaymentAmt = Math.round(
         Math.max(0, Math.min(billingCalc.netPayable, Number(paymentAmount || 0))) * 100
       ) / 100;
@@ -912,6 +1037,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
         customerId: activeCustomerId,
         serviceId: primaryService.serviceId,
         serviceItems: serviceItemsPayload,
+        wholesaleShopId: hasPvcSelected && selectedWholesaleShopId ? selectedWholesaleShopId : undefined,
         submitMode,
         formData,
         discountType: billingCalc.discountType,
@@ -1275,11 +1401,42 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
             className="w-full h-8 px-2.5 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950"
           />
 
+          {hasPvcSelected && (
+            <div className="p-2.5 rounded border border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/20 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="wizard-wholesale-shop" className="font-semibold text-neutral-900 dark:text-white">
+                  Wholesale shop (Optional)
+                </label>
+                <span className="text-[11px] font-mono text-neutral-600 dark:text-neutral-300">
+                  Mode: {selectedWholesaleShopId ? 'Wholesale' : 'Individual (Default)'} · {totalPvcCards} card{totalPvcCards === 1 ? '' : 's'}
+                </span>
+              </div>
+              <select
+                id="wizard-wholesale-shop"
+                aria-label="Wholesale shop"
+                value={selectedWholesaleShopId}
+                onChange={(e) => setSelectedWholesaleShopId(e.target.value)}
+                className="w-full h-8 px-2 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-900"
+              >
+                <option value="">Individual Customer (Default Slabs)</option>
+                {approvedWholesaleShops.map((shop) => (
+                  <option key={shop.id} value={shop.id}>
+                    {shop.shopName} ({shop.shopCode})
+                    {shop.customRatePerCard !== null && shop.customRatePerCard !== undefined
+                      ? ` — Shop Custom ${formatCurrency(Number(shop.customRatePerCard))}/card`
+                      : ' — Wholesale Slab'}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           <div className="divide-y divide-neutral-200 dark:divide-neutral-800 border border-neutral-200 dark:border-neutral-800 rounded bg-neutral-50 dark:bg-neutral-950">
             {selectedServiceLines.map((line, index) => {
               const chosenService = line.serviceId
                 ? services.find((s) => s.serviceId === line.serviceId)
                 : undefined;
+              const isRowPvc = isPvcServiceItem(chosenService);
               const rowOptions =
                 chosenService && !filteredServices.some((s) => s.serviceId === chosenService.serviceId)
                   ? [chosenService, ...filteredServices]
@@ -1290,12 +1447,23 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
                     serviceRateByCode.get(String(chosenService.serviceCode || '').trim().toUpperCase())
                   )
                 : 0;
-              const effectiveRate =
-                line.unitCharge !== null && Number.isFinite(line.unitCharge)
-                  ? line.unitCharge
-                  : chosenCatalogRate;
-              const qty = Math.max(1, Math.min(99, Math.round(Number(line.quantity || 1))));
-              const lineSubtotal = Math.round(effectiveRate * qty * 100) / 100;
+              const quotedPvcLine =
+                isRowPvc && pvcQuoteData?.hasPvcLines
+                  ? pvcQuoteData.lines.find((q) => q.serviceId === chosenService?.serviceId)
+                  : undefined;
+              const effectiveRate = isRowPvc
+                ? !pvcQuoteError && pvcQuoteData?.hasPvcLines
+                  ? Number(quotedPvcLine?.unitCharge ?? pvcQuoteData.appliedRatePerCard ?? 0)
+                  : 0
+                : chosenCatalogRate;
+              const qty = Math.max(
+                1,
+                Math.min(isRowPvc ? 9999 : 99, Math.round(Number(line.quantity || 1)))
+              );
+              const lineSubtotal =
+                isRowPvc && (pvcQuoteError || pvcQuoteLoading || !pvcQuoteData?.hasPvcLines)
+                  ? null
+                  : Math.round(effectiveRate * qty * 100) / 100;
 
               return (
                 <div key={line.rowId} className="p-2.5 space-y-2">
@@ -1317,7 +1485,15 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
                       </option>
                       {rowOptions.map((s) => (
                         <option key={s.serviceId} value={s.serviceId}>
-                          {s.serviceId} — {s.name} ({formatCurrency(resolveCatalogServiceRate(s, serviceRateByCode.get(String(s.serviceCode || '').trim().toUpperCase())))})
+                          {s.serviceId} — {s.name}{' '}
+                          {isPvcServiceItem(s)
+                            ? '[PVC Slab Auto]'
+                            : `(${formatCurrency(
+                                resolveCatalogServiceRate(
+                                  s,
+                                  serviceRateByCode.get(String(s.serviceCode || '').trim().toUpperCase())
+                                )
+                              )})`}
                         </option>
                       ))}
                     </select>
@@ -1337,22 +1513,38 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
                       <label
                         htmlFor={`rate-${line.rowId}`}
                         className="text-[11px] text-neutral-500 font-medium flex items-center gap-1"
-                        title="Global Rate-Locked: Automatically fetched from Service Master"
+                        title={
+                          isRowPvc
+                            ? 'Server-Calculated PVC Slab / Wholesale Rate'
+                            : 'Global Rate-Locked: Automatically fetched from Service Master'
+                        }
                       >
-                        Rate (₹) <span className="text-[9px] px-1 py-0.5 rounded bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 font-mono font-bold">Locked</span>
+                        Rate (₹){' '}
+                        <span className="text-[9px] px-1 py-0.5 rounded bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 font-mono font-bold">
+                          {isRowPvc ? 'PVC Auto' : 'Locked'}
+                        </span>
                       </label>
                       <input
                         id={`rate-${line.rowId}`}
-                        type="number"
+                        type={isRowPvc && (pvcQuoteLoading || Boolean(pvcQuoteError) || !pvcQuoteData?.hasPvcLines) ? 'text' : 'number'}
                         min={0}
                         step="0.01"
                         disabled
                         readOnly
-                        aria-label={`Rate for service row ${index + 1} (Rate-locked from Service Master)`}
-                        value={chosenService ? effectiveRate : ''}
-                        placeholder="0.00"
+                        aria-label={`Rate for service row ${index + 1}`}
+                        value={
+                          !chosenService
+                            ? ''
+                            : isRowPvc
+                              ? pvcQuoteLoading
+                                ? '...'
+                                : pvcQuoteError || !pvcQuoteData?.hasPvcLines
+                                  ? '—'
+                                  : effectiveRate
+                              : effectiveRate
+                        }
+                        placeholder={isRowPvc ? '—' : '0.00'}
                         className="h-7 w-24 px-2 text-right border border-neutral-300 dark:border-neutral-700 rounded bg-neutral-100 dark:bg-neutral-800 font-mono tabular-nums cursor-not-allowed opacity-90"
-                        title="Global Rate-Locked: Approved automatically from Service Master"
                       />
                     </div>
 
@@ -1370,12 +1562,12 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
                       <input
                         type="number"
                         min={1}
-                        max={99}
+                        max={isRowPvc ? 9999 : 99}
                         disabled={!chosenService}
                         aria-label={`Quantity for row ${index + 1}`}
                         value={qty}
                         onChange={(e) => updateServiceRowQuantity(line.rowId, Number(e.target.value))}
-                        className="h-7 w-12 text-center border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-900 font-mono tabular-nums disabled:opacity-50"
+                        className="h-7 w-14 text-center border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-900 font-mono tabular-nums disabled:opacity-50"
                       />
                       <button
                         type="button"
@@ -1389,19 +1581,47 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
                     </div>
 
                     <div className="font-mono tabular-nums font-bold text-right min-w-[76px] text-neutral-950 dark:text-white">
-                      {formatCurrency(lineSubtotal)}
+                      {lineSubtotal === null ? '—' : formatCurrency(lineSubtotal)}
                     </div>
                   </div>
 
-                  {chosenService && (
+                  {chosenService && !isRowPvc && (
                     <div className="pl-8 text-[11px] text-neutral-500 font-mono tabular-nums truncate">
                       Form v{chosenService.currentFormVersion} · Catalog {formatCurrency(chosenCatalogRate)} · SLA {chosenService.sla.expectedDays}d
+                    </div>
+                  )}
+                  {chosenService && isRowPvc && (
+                    <div className="pl-8 text-[11px] font-mono tabular-nums">
+                      {pvcQuoteLoading ? (
+                        <span className="text-blue-700 dark:text-blue-300">
+                          Calculating combined PVC rate for {totalPvcCards} card{totalPvcCards === 1 ? '' : 's'}...
+                        </span>
+                      ) : pvcQuoteError ? (
+                        <span className="text-red-700 dark:text-red-400 font-medium">{pvcQuoteError}</span>
+                      ) : pvcQuoteData?.hasPvcLines ? (
+                        <span className="text-emerald-700 dark:text-emerald-400">
+                          Combined {pvcQuoteData.totalCards} cards →{' '}
+                          {pvcQuoteData.rateSource === 'SHOP_CUSTOM'
+                            ? `Shop Custom Rate (${pvcQuoteData.wholesaleShop?.shopName || 'Wholesale'})`
+                            : `slab ${pvcQuoteData.appliedSlabRange}`}{' '}
+                          @ {formatCurrency(effectiveRate)}
+                        </span>
+                      ) : null}
                     </div>
                   )}
                 </div>
               );
             })}
           </div>
+
+          {hasPvcSelected && pvcQuoteError && (
+            <div
+              role="alert"
+              className="px-3 py-2 rounded border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 text-[11px] font-medium"
+            >
+              {pvcQuoteError}
+            </div>
+          )}
 
           <div className="flex items-center justify-between px-2.5 py-2 rounded bg-neutral-100 dark:bg-neutral-800/70 font-semibold">
             <span className="font-mono tabular-nums">
@@ -1640,7 +1860,11 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
               <Button
                 size="sm"
                 variant="outline"
-                disabled={submitting || billingCalc.exceedsMaxCap}
+                disabled={
+                  submitting ||
+                  billingCalc.exceedsMaxCap ||
+                  (hasPvcSelected && (pvcQuoteLoading || Boolean(pvcQuoteError) || !pvcQuoteData?.hasPvcLines))
+                }
                 onClick={() => handleSubmit('Draft')}
               >
                 Save Draft
@@ -1649,7 +1873,10 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
                 size="sm"
                 variant="primary"
                 loading={submitting}
-                disabled={billingCalc.exceedsMaxCap}
+                disabled={
+                  billingCalc.exceedsMaxCap ||
+                  (hasPvcSelected && (pvcQuoteLoading || Boolean(pvcQuoteError) || !pvcQuoteData?.hasPvcLines))
+                }
                 onClick={() => handleSubmit('Submitted')}
               >
                 Submit Application

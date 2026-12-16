@@ -36,6 +36,7 @@ import {
   buildInitialCscServices,
   buildInitialIndividualPvcSlabs,
   buildInitialPvcCardTypes,
+  normalizePvcCardTypeName,
 } from '../shared/cscCatalogSeed.js';
 import {
   dedupeServicesByNormalizedName,
@@ -120,6 +121,7 @@ export class CscStore {
 
   private orderSeq = 1;
   private pvcOrderSeq = 1;
+  private pvcOrderYearSeq: Record<string, number> = {};
   private grievanceSeq = 1;
   private receiptSeq = 1;
   private docSeq = 1;
@@ -141,10 +143,31 @@ export class CscStore {
     return `CSC-ORD-${yr}-${String(this.orderSeq++).padStart(4, '0')}`;
   }
 
-  private nextPvcOrderId(mode: 'INDIVIDUAL' | 'WHOLESALE'): string {
-    const yr = new Date().getFullYear();
-    const tag = mode === 'WHOLESALE' ? 'WHL' : 'IND';
-    return `PVC-${tag}-${yr}-${String(this.pvcOrderSeq++).padStart(4, '0')}`;
+  private syncPvcYearSequencesFromOrders(): void {
+    for (const ord of this.pvcOrders) {
+      const m = /^PVC-(\d{4})-(\d{6})$/.exec(String(ord?.orderId || '').trim());
+      if (m) {
+        const yr = m[1];
+        const serial = Number(m[2]);
+        if (Number.isFinite(serial) && serial > (this.pvcOrderYearSeq[yr] ?? 0)) {
+          this.pvcOrderYearSeq[yr] = serial;
+        }
+      }
+    }
+  }
+
+  private nextPvcOrderId(_mode?: 'INDIVIDUAL' | 'WHOLESALE'): string {
+    const yr = String(new Date().getFullYear());
+    this.syncPvcYearSequencesFromOrders();
+    let nextSerial = (this.pvcOrderYearSeq[yr] ?? 0) + 1;
+    let candidate = `PVC-${yr}-${String(nextSerial).padStart(6, '0')}`;
+    while (this.pvcOrders.some((o) => o.orderId === candidate || o.id === candidate)) {
+      nextSerial += 1;
+      candidate = `PVC-${yr}-${String(nextSerial).padStart(6, '0')}`;
+    }
+    this.pvcOrderYearSeq[yr] = nextSerial;
+    this.pvcOrderSeq = Math.max(this.pvcOrderSeq + 1, nextSerial + 1);
+    return candidate;
   }
 
   private nextGrievanceId(): string {
@@ -869,11 +892,17 @@ export class CscStore {
       throw new Error('At least one PVC card item is required.');
     }
     let shop: WholesaleShop | undefined;
-    if (mode === 'WHOLESALE' && input.shopId) {
+    if (mode === 'WHOLESALE' || input.shopId) {
+      if (!input.shopId) {
+        throw new Error('Wholesale shop selection is required for Wholesale PVC orders.');
+      }
       shop = this.wholesaleShops.find((s) => s.id === input.shopId);
       if (!shop) throw new Error('Selected Wholesale Shop not found.');
-      if (shop.approvalStatus === 'Suspended' || !shop.active) {
-        throw new Error(`Wholesale Shop '${shop.shopName}' is suspended or inactive.`);
+      const approvalStatus = shop.approvalStatus || 'Approved';
+      if (!shop.active || approvalStatus !== 'Approved') {
+        throw new Error(
+          `Wholesale Shop '${shop.shopName}' is ${!shop.active ? 'inactive' : approvalStatus} and cannot be selected.`
+        );
       }
     }
 
@@ -886,13 +915,19 @@ export class CscStore {
 
     const normalizedLines = input.items.map((line, idx) => {
       const cardType = this.pvcCardTypes.find((c) => c.id === line.cardTypeId);
+      if (!cardType) {
+        throw new Error(`PVC Card Type '${line.cardTypeId}' was not found.`);
+      }
+      if (!cardType.active) {
+        throw new Error(`PVC Card Type '${cardType.name}' is currently inactive.`);
+      }
       const qty = Number(line.quantity);
       if (!Number.isInteger(qty) || qty < 1) {
         throw new Error(`Invalid card quantity at line ${idx + 1}.`);
       }
       return {
         cardTypeId: line.cardTypeId,
-        cardTypeName: cardType?.name || line.cardTypeId,
+        cardTypeName: cardType.name,
         qty,
       };
     });
@@ -955,6 +990,17 @@ export class CscStore {
       appliedSlabRange: matchedSlab
         ? `${matchedSlab.minQty}-${matchedSlab.maxQty}`
         : null,
+      rateSource: (useShopCustomRate ? 'SHOP_CUSTOM' : 'SLAB') as 'SLAB' | 'SHOP_CUSTOM',
+      wholesaleShop: shop
+        ? {
+            id: shop.id,
+            shopCode: shop.shopCode,
+            shopName: shop.shopName,
+            ownerName: shop.ownerName,
+            customRatePerCard: shop.customRatePerCard ?? null,
+            approvalStatus: shop.approvalStatus || 'Approved',
+          }
+        : null,
       items: quotedLines,
       totalCards,
       subtotalAmount,
@@ -967,6 +1013,142 @@ export class CscStore {
     };
   }
 
+  public resolvePvcCardTypeForService(service: {
+    pvcCardTypeId?: string;
+    name?: string;
+    subcategoryName?: string;
+    subcategoryId?: number;
+  }): PvcCardType | null {
+    if (service.pvcCardTypeId) {
+      return this.pvcCardTypes.find((c) => c.id === service.pvcCardTypeId) ?? null;
+    }
+    const isPvcSub =
+      normalizePvcCardTypeName(service.subcategoryName || '') === 'pvc card types' ||
+      service.subcategoryId === 33;
+    if (!isPvcSub) return null;
+    const normName = normalizePvcCardTypeName(service.name || '');
+    return (
+      this.pvcCardTypes.find((c) => normalizePvcCardTypeName(c.name) === normName) ??
+      null
+    );
+  }
+
+  public quotePvcLinesForApplication(input: {
+    erpServices: Array<{
+      serviceId: string;
+      serviceCode?: string;
+      name: string;
+      pvcCardTypeId?: string;
+      subcategoryId?: number;
+      subcategoryName?: string;
+    }>;
+    customerId?: string;
+    lines: Array<{ serviceId: string; quantity: number }>;
+    shopId?: string;
+    discountType?: DiscountType;
+    discountValue?: number;
+    discountAmount?: number;
+    maxDiscountPercent?: number;
+  }) {
+    const cleanShopId = String(input.shopId || '').trim() || undefined;
+    const mode: 'INDIVIDUAL' | 'WHOLESALE' = cleanShopId ? 'WHOLESALE' : 'INDIVIDUAL';
+    const byServiceId = new Map(input.erpServices.map((s) => [s.serviceId, s]));
+
+    const pvcRequests: Array<{
+      serviceId: string;
+      serviceName: string;
+      cardTypeId: string;
+      quantity: number;
+    }> = [];
+
+    for (const line of input.lines) {
+      const svc = byServiceId.get(String(line.serviceId || '').trim());
+      if (!svc) continue;
+      const cardType = this.resolvePvcCardTypeForService(svc);
+      if (!cardType) continue;
+      if (!cardType.active) {
+        throw new Error(`PVC Card Type '${cardType.name}' is inactive and cannot be billed.`);
+      }
+      const qty = Math.round(Number(line.quantity || 1));
+      if (!Number.isInteger(qty) || qty < 1 || qty > 9999) {
+        throw new Error(
+          `Invalid quantity (${line.quantity}) for PVC service '${svc.name}'. Must be between 1 and 9999.`
+        );
+      }
+      pvcRequests.push({
+        serviceId: svc.serviceId,
+        serviceName: svc.name,
+        cardTypeId: cardType.id,
+        quantity: qty,
+      });
+    }
+
+    if (pvcRequests.length === 0) {
+      return {
+        hasPvcLines: false as const,
+        mode,
+        totalCards: 0,
+        appliedRateType: null,
+        appliedRatePerCard: 0,
+        appliedSlab: null,
+        appliedSlabRange: null,
+        rateSource: 'SLAB' as const,
+        wholesaleShop: null,
+        quotedAt: new Date().toISOString(),
+        lines: [] as Array<{
+          serviceId: string;
+          cardTypeId: string;
+          cardTypeName: string;
+          quantity: number;
+          unitCharge: number;
+          lineTotal: number;
+          slabId: string;
+          slabRange: string | null;
+          pvcMode: 'INDIVIDUAL' | 'WHOLESALE';
+          rateSource: 'SLAB' | 'SHOP_CUSTOM';
+        }>,
+        subtotalAmount: 0,
+      };
+    }
+
+    const quoted = this.quotePvcOrder({
+      mode,
+      items: pvcRequests.map((r) => ({ cardTypeId: r.cardTypeId, quantity: r.quantity })),
+      shopId: cleanShopId,
+      discountType: input.discountType,
+      discountValue: input.discountValue,
+      discountAmount: input.discountAmount,
+      maxDiscountPercent: input.maxDiscountPercent,
+    });
+    const quotedAt = new Date().toISOString();
+
+    return {
+      hasPvcLines: true as const,
+      mode,
+      totalCards: quoted.totalCards,
+      appliedRateType: quoted.appliedRateType,
+      appliedRatePerCard: quoted.appliedRatePerCard,
+      appliedSlab: quoted.appliedSlab,
+      appliedSlabRange: quoted.appliedSlabRange,
+      rateSource: quoted.rateSource,
+      wholesaleShop: quoted.wholesaleShop,
+      quotedAt,
+      subtotalAmount: quoted.subtotalAmount,
+      lines: quoted.items.map((item, idx) => ({
+        serviceId: pvcRequests[idx].serviceId,
+        cardTypeId: item.cardTypeId,
+        cardTypeName: item.cardTypeName,
+        quantity: item.quantity,
+        unitCharge: item.ratePerCard,
+        lineTotal: item.lineTotal,
+        slabId: item.slabId,
+        slabRange: quoted.appliedSlabRange,
+        pvcMode: mode,
+        rateSource: quoted.rateSource,
+      })),
+    };
+  }
+
   public createPvcOrder(
     input: {
       orderMode: 'INDIVIDUAL' | 'WHOLESALE';
@@ -974,6 +1156,8 @@ export class CscStore {
       customerName?: string;
       mobile?: string;
       shopId?: string;
+      parentApplicationId?: string;
+      parentApplicationNo?: string;
       address?: string;
       country?: string;
       pinCode?: string;
@@ -986,6 +1170,8 @@ export class CscStore {
       advancePayment?: number;
       paymentMethod?: string;
       paymentReference?: string;
+      initialReceiptNumber?: string;
+      initialPaymentMirrored?: boolean;
       remarks?: string;
       orderDate?: string;
     },
@@ -994,6 +1180,18 @@ export class CscStore {
     assertNoForbiddenSensitiveFields(input);
     if (!Array.isArray(input.items) || input.items.length === 0) {
       throw new Error('At least one PVC card item is required.');
+    }
+
+    const customerId = sanitizeText(input.customerId || '').trim();
+    const parentApplicationId = sanitizeText(input.parentApplicationId || '').trim();
+    const parentApplicationNo = sanitizeText(input.parentApplicationNo || '').trim();
+    if (!customerId) {
+      throw new Error('Existing customerId is mandatory to create a PVC order.');
+    }
+    if (!parentApplicationId || !parentApplicationNo) {
+      throw new Error(
+        'PVC orders must be created from an ERP Service Application (parentApplicationId is required).'
+      );
     }
 
     let shop: WholesaleShop | undefined;
@@ -1007,16 +1205,19 @@ export class CscStore {
       if (!input.shopId) throw new Error('Wholesale shop selection is required for Wholesale PVC orders.');
       shop = this.wholesaleShops.find((s) => s.id === input.shopId);
       if (!shop) throw new Error('Selected Wholesale Shop not found.');
-      if (shop.approvalStatus === 'Suspended' || !shop.active) {
-        throw new Error(`Wholesale Shop '${shop.shopName}' is currently suspended or inactive.`);
+      const approvalStatus = shop.approvalStatus || 'Approved';
+      if (!shop.active || approvalStatus !== 'Approved') {
+        throw new Error(
+          `Wholesale Shop '${shop.shopName}' is ${!shop.active ? 'inactive' : approvalStatus} and cannot place orders.`
+        );
       }
       customerName = customerName || shop.shopName;
       mobile = mobile || shop.mobile;
       address = address || shop.address;
       country = sanitizeText(input.country || shop.country || 'India') || 'India';
       pinCode = pinCode || shop.pinCode || '';
-    } else if (input.customerId) {
-      const cust = this.customers.find((c) => c.customerId === input.customerId);
+    } else if (customerId) {
+      const cust = this.customers.find((c) => c.customerId === customerId);
       if (cust) {
         customerName = customerName || cust.fullName;
         mobile = mobile || cust.mobile;
@@ -1050,26 +1251,28 @@ export class CscStore {
     const discountAmount = quoted.discountAmount;
     const grandTotal = quoted.grandTotal;
     const advancePayment = round2(Math.max(0, Number(input.advancePayment ?? 0)));
-    if (advancePayment > grandTotal) {
+    if (advancePayment > grandTotal + 0.01) {
       throw new Error('Advance payment cannot exceed Grand Total.');
     }
 
     const now = new Date().toISOString();
     const orderId = this.nextPvcOrderId(input.orderMode);
+    const invoiceNo = `INV-${orderId}`;
     const orderDate = input.orderDate ? sanitizeText(input.orderDate) : now.slice(0, 10);
-    const remainingDue = round2(Math.max(0, grandTotal - advancePayment));
+    const cappedAdvance = round2(Math.min(grandTotal, advancePayment));
+    const remainingDue = round2(Math.max(0, grandTotal - cappedAdvance));
 
     const payments: CscPaymentEntry[] = [];
-    if (advancePayment > 0) {
+    if (cappedAdvance > 0) {
       payments.push({
-        receiptNumber: this.nextReceiptNo(),
+        receiptNumber: sanitizeText(input.initialReceiptNumber || '') || this.nextReceiptNo(),
         orderId,
         orderType: 'PVC_ORDER',
-        customerId: input.customerId,
+        customerId,
         customerName,
         mobile,
-        amount: advancePayment,
-        paymentType: advancePayment >= grandTotal ? 'Full' : 'Advance',
+        amount: cappedAdvance,
+        paymentType: cappedAdvance >= grandTotal ? 'Full' : 'Advance',
         paymentMethod: sanitizeText(input.paymentMethod || 'Cash'),
         paymentReference: input.paymentReference ? sanitizeText(input.paymentReference) : undefined,
         paymentDate: orderDate,
@@ -1077,6 +1280,7 @@ export class CscStore {
         operatorName: actor.fullName,
         remarks: sanitizeText(input.remarks || 'Initial PVC Order Payment'),
         reprintCount: 0,
+        isMirrored: input.initialPaymentMirrored ?? true,
         createdAt: now,
       });
     }
@@ -1084,8 +1288,11 @@ export class CscStore {
     const order: PvcOrder = {
       id: orderId,
       orderId,
+      invoiceNo,
+      parentApplicationId,
+      parentApplicationNo,
       orderMode: input.orderMode,
-      customerId: input.customerId,
+      customerId,
       customerName,
       mobile,
       shopId: shop?.id,
@@ -1102,12 +1309,13 @@ export class CscStore {
       discountAmount,
       discountReason: discountAmount > 0 ? sanitizeText(input.discountReason || 'Counter Discount') : undefined,
       appliedRateType: quoted.appliedRateType,
+      appliedSlabRange: quoted.appliedSlabRange ?? null,
       grandTotal,
-      advancePayment,
+      advancePayment: cappedAdvance,
       additionalPayments: 0,
-      totalPaid: advancePayment,
+      totalPaid: cappedAdvance,
       remainingDue,
-      paymentStatus: computePaymentStatus(grandTotal, advancePayment),
+      paymentStatus: computePaymentStatus(grandTotal, cappedAdvance),
       deliveryStatus: 'Pending',
       orderDate,
       operatorId: actor.userId,
@@ -1120,6 +1328,94 @@ export class CscStore {
 
     this.pvcOrders.unshift(order);
     return order;
+  }
+
+  public recomputePvcOrderFinancials(order: PvcOrder): PvcOrder {
+    const confirmedSum = round2(
+      order.payments.reduce((sum, p) => sum + Math.max(0, Number(p.amount || 0)), 0)
+    );
+    const totalPaid = round2(Math.min(order.grandTotal, confirmedSum));
+    const advancePayment = round2(Math.min(totalPaid, Number(order.payments[0]?.amount || 0)));
+    order.advancePayment = advancePayment;
+    order.additionalPayments = round2(Math.max(0, totalPaid - advancePayment));
+    order.totalPaid = totalPaid;
+    order.remainingDue = round2(Math.max(0, order.grandTotal - totalPaid));
+    order.paymentStatus = computePaymentStatus(order.grandTotal, totalPaid);
+    return order;
+  }
+
+  public mirrorApplicationPaymentToPvcOrder(input: {
+    parentApplicationId?: string;
+    parentApplicationNo?: string;
+    receiptNumber: string;
+    amount: number;
+    paymentMethod: string;
+    paymentType?: 'Advance' | 'Partial' | 'Full' | 'Due Collection';
+    paymentReference?: string;
+    paymentDate?: string;
+    operatorId: string;
+    operatorName: string;
+    remarks?: string;
+    allocateRatio?: number;
+  }): { order: PvcOrder; receipt: CscPaymentEntry; duplicated: boolean } | null {
+    const order = this.pvcOrders.find(
+      (o) =>
+        (input.parentApplicationId && o.parentApplicationId === input.parentApplicationId) ||
+        (input.parentApplicationNo && o.parentApplicationNo === input.parentApplicationNo)
+    );
+    if (!order) return null;
+
+    const cleanReceipt = sanitizeText(input.receiptNumber || '').trim();
+    if (!cleanReceipt) return null;
+
+    const existing = order.payments.find((p) => p.receiptNumber === cleanReceipt);
+    if (existing) {
+      return { order, receipt: existing, duplicated: true };
+    }
+
+    const ratio =
+      typeof input.allocateRatio === 'number' && Number.isFinite(input.allocateRatio)
+        ? Math.max(0, Math.min(1, input.allocateRatio))
+        : 1;
+    const rawAllocated = round2(Math.max(0, Number(input.amount || 0)) * ratio);
+    const cappedAmount = round2(Math.min(order.remainingDue, rawAllocated));
+    if (cappedAmount <= 0) {
+      return null;
+    }
+
+    const now = new Date().toISOString();
+    const isFirstPayment = order.payments.length === 0;
+    const resolvedType: CscPaymentEntry['paymentType'] =
+      cappedAmount >= order.grandTotal && isFirstPayment
+        ? 'Full'
+        : isFirstPayment
+        ? 'Advance'
+        : input.paymentType || 'Due Collection';
+
+    const receipt: CscPaymentEntry = {
+      receiptNumber: cleanReceipt,
+      orderId: order.orderId,
+      orderType: 'PVC_ORDER',
+      customerId: order.customerId,
+      customerName: order.customerName,
+      mobile: order.mobile,
+      amount: cappedAmount,
+      paymentType: resolvedType,
+      paymentMethod: sanitizeText(input.paymentMethod || 'Cash'),
+      paymentReference: input.paymentReference ? sanitizeText(input.paymentReference) : undefined,
+      paymentDate: input.paymentDate ? sanitizeText(input.paymentDate).slice(0, 10) : now.slice(0, 10),
+      operatorId: input.operatorId,
+      operatorName: input.operatorName,
+      remarks: sanitizeText(input.remarks || `Mirrored from ${order.parentApplicationNo || 'Parent Application'}`),
+      reprintCount: 0,
+      isMirrored: true,
+      createdAt: now,
+    };
+
+    order.payments.push(receipt);
+    this.recomputePvcOrderFinancials(order);
+    order.updatedAt = now;
+    return { order, receipt, duplicated: false };
   }
 
   public getPvcCustomerProfiles() {
@@ -1471,6 +1767,11 @@ export class CscStore {
     assertNoForbiddenSensitiveFields(input);
     const order = this.pvcOrders.find((o) => o.orderId === orderId || o.id === orderId);
     if (!order) throw new Error('PVC Order not found.');
+    if (order.parentApplicationId) {
+      throw new Error(
+        `Application-linked PVC order (${order.parentApplicationNo || order.parentApplicationId}) must collect payments through the parent application.`
+      );
+    }
     const amount = round2(Number(input.amount));
     if (!Number.isFinite(amount) || amount <= 0) {
       throw new Error('Payment amount must be greater than zero.');
@@ -2446,10 +2747,14 @@ export class CscStore {
   }
 
   public buildPvcInvoiceOrReceiptPayload(pvc: PvcOrder, payment?: CscPaymentEntry) {
+    if (!pvc.invoiceNo) {
+      pvc.invoiceNo = `INV-${pvc.orderId}`;
+    }
+    const invoiceNo = pvc.invoiceNo;
     const shop = pvc.shopId ? this.wholesaleShops.find((s) => s.id === pvc.shopId) : undefined;
     const customerLabel = pvc.shopName ? `${pvc.shopName} (${pvc.customerName})` : pvc.customerName;
     const receipt: CscPaymentEntry = payment ?? {
-      receiptNumber: `INV-${pvc.orderId}`,
+      receiptNumber: invoiceNo,
       orderId: pvc.orderId,
       orderType: 'PVC_ORDER',
       customerId: pvc.customerId,
@@ -2468,9 +2773,14 @@ export class CscStore {
 
     return {
       receipt,
+      invoiceNo,
+      parentApplicationId: pvc.parentApplicationId,
+      parentApplicationNo: pvc.parentApplicationNo,
       center: CscStore.DEFAULT_CENTER,
       orderSummary: {
         orderId: pvc.orderId,
+        invoiceNo,
+        parentApplicationNo: pvc.parentApplicationNo,
         customerName: customerLabel,
         mobile: pvc.mobile,
         address: pvc.address,
@@ -2517,6 +2827,9 @@ export class CscStore {
   public getPvcInvoicePayload(orderId: string) {
     const pvc = this.pvcOrders.find((o) => o.orderId === orderId || o.id === orderId);
     if (!pvc) throw new Error(`PVC Order '${orderId}' not found.`);
+    if (!pvc.invoiceNo) {
+      pvc.invoiceNo = `INV-${pvc.orderId}`;
+    }
     const latestPayment = pvc.payments[pvc.payments.length - 1];
     return this.buildPvcInvoiceOrReceiptPayload(pvc, latestPayment);
   }
@@ -2739,6 +3052,7 @@ export class CscStore {
       sequences: {
         orderSeq: this.orderSeq,
         pvcOrderSeq: this.pvcOrderSeq,
+        pvcOrderYearSeq: { ...this.pvcOrderYearSeq },
         grievanceSeq: this.grievanceSeq,
         receiptSeq: this.receiptSeq,
         docSeq: this.docSeq,
@@ -2828,9 +3142,27 @@ export class CscStore {
     if (Array.isArray(snapshot.paymentMethods)) this.paymentMethods = snapshot.paymentMethods;
 
     if (snapshot.sequences && typeof snapshot.sequences === 'object') {
-      const s = snapshot.sequences;
+      const s = snapshot.sequences as {
+        orderSeq?: number;
+        pvcOrderSeq?: number;
+        pvcOrderYearSeq?: Record<string, number>;
+        grievanceSeq?: number;
+        receiptSeq?: number;
+        docSeq?: number;
+        customSvcSeq?: number;
+        shopSeq?: number;
+        custSeq?: number;
+      };
       if (typeof s.orderSeq === 'number') this.orderSeq = exact ? s.orderSeq : Math.max(this.orderSeq, s.orderSeq);
       if (typeof s.pvcOrderSeq === 'number') this.pvcOrderSeq = exact ? s.pvcOrderSeq : Math.max(this.pvcOrderSeq, s.pvcOrderSeq);
+      if (s.pvcOrderYearSeq && typeof s.pvcOrderYearSeq === 'object') {
+        if (exact) this.pvcOrderYearSeq = {};
+        for (const [yr, val] of Object.entries(s.pvcOrderYearSeq)) {
+          if (typeof val === 'number' && Number.isFinite(val)) {
+            this.pvcOrderYearSeq[yr] = exact ? val : Math.max(this.pvcOrderYearSeq[yr] ?? 0, val);
+          }
+        }
+      }
       if (typeof s.grievanceSeq === 'number') this.grievanceSeq = exact ? s.grievanceSeq : Math.max(this.grievanceSeq, s.grievanceSeq);
       if (typeof s.receiptSeq === 'number') this.receiptSeq = exact ? s.receiptSeq : Math.max(this.receiptSeq, s.receiptSeq);
       if (typeof s.docSeq === 'number') this.docSeq = exact ? s.docSeq : Math.max(this.docSeq, s.docSeq);
@@ -2838,6 +3170,7 @@ export class CscStore {
       if (typeof s.shopSeq === 'number') this.shopSeq = exact ? s.shopSeq : Math.max(this.shopSeq, s.shopSeq);
       if (typeof s.custSeq === 'number') this.custSeq = exact ? s.custSeq : Math.max(this.custSeq, s.custSeq);
     }
+    this.syncPvcYearSequencesFromOrders();
 
     // Automatically clean up any legacy same-name duplicate CSC services on hydration (preserve exact snapshots on verified restore)
     if (!exact) {

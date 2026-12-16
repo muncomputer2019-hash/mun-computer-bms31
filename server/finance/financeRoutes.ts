@@ -2724,6 +2724,56 @@ export function registerFinanceRoutes(
   // ==========================================================================
   // 14. SYSTEM TESTING, QA & PRODUCTION AUDIT CERTIFICATE (Mod 33, 34, 94)
   // ==========================================================================
+  app.post('/api/finance/vouchers/backfill-pvc', requireAuth, async (req: AuthedRequest, res) => {
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'FINANCIAL');
+    if (!actor) return;
+    if (actor.role !== 'ADMIN') {
+      return fail(res, 'Forbidden: Admin role required to run GL PVC backfill.', 403);
+    }
+    const prevFinSnap = fastCloneSnapshotValue(finance.exportSnapshot());
+    try {
+      const result = finance.backfillPvcPaymentsToGl(actor.userId, {
+        allowClosedPeriodOverride: Boolean(req.body?.allowClosedPeriodOverride ?? true),
+      });
+      if (result.vouchers.length > 0) {
+        await commitRecordRevisionsAtomic(
+          result.vouchers.map((v) => ({
+            collection: 'vouchers',
+            docId: v.voucherNo,
+            record: v as unknown as Record<string, unknown>,
+          })),
+          { actorUserId: actor.userId, req }
+        );
+      }
+      finance.securityStore.addAuditLog({
+        actorUserId: actor.userId,
+        action: 'BACKFILL_PVC_GL_VOUCHERS',
+        targetType: 'finance_vouchers',
+        targetId: '4002',
+        details: `PVC GL backfill checked ${result.candidatesCount} candidate receipt(s); posted ${result.postedCount}, skipped ${result.skippedCount}.`,
+        ipAddress: req.socket?.remoteAddress || '127.0.0.1',
+      });
+      return ok(
+        res,
+        {
+          candidatesCount: result.candidatesCount,
+          postedCount: result.postedCount,
+          skippedCount: result.skippedCount,
+          voucherNos: result.vouchers.map((v) => v.voucherNo),
+        },
+        `Backfilled ${result.postedCount} direct PVC receipt(s) into GL (candidates=${result.candidatesCount}, skipped=${result.skippedCount}).`
+      );
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        finance.hydrateSnapshot(prevFinSnap, { exactRestore: true });
+      }
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode);
+      }
+      return fail(res, err instanceof Error ? err.message : 'PVC backfill failed.', 422);
+    }
+  });
+
   app.post('/api/finance/audit/run-verification', requireAuth, (req: AuthedRequest, res) => {
     const actor = requireFinancePerm(req, res, 'finance_engine', 'VIEW', false);
     if (!actor) return;

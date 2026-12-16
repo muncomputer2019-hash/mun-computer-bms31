@@ -111,6 +111,16 @@ export const CscReceiptPrintModal: React.FC<CscReceiptPrintModalProps> = ({
                 <div className="font-mono font-semibold text-neutral-950 mt-0.5">
                   {orderSummary.orderId}
                 </div>
+                {(orderSummary.invoiceNo || receiptPayload.invoiceNo) && (
+                  <div className="text-[10px] font-mono text-neutral-600 mt-0.5">
+                    Invoice: {orderSummary.invoiceNo || receiptPayload.invoiceNo}
+                  </div>
+                )}
+                {(orderSummary.parentApplicationNo || receiptPayload.parentApplicationNo) && (
+                  <div className="text-[10px] font-mono text-neutral-600 mt-0.5">
+                    App: {orderSummary.parentApplicationNo || receiptPayload.parentApplicationNo}
+                  </div>
+                )}
               </div>
               <div>
                 <div className="text-[10px] uppercase text-neutral-500">Customer / Party Name</div>

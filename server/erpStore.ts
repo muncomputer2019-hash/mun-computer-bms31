@@ -55,6 +55,11 @@ import {
   normalizeServiceName,
 } from '../shared/serviceDedupe.js';
 import {
+  buildInitialPvcCardTypeNameMap,
+  normalizePvcCardTypeName,
+} from '../shared/cscCatalogSeed.js';
+import type { PvcCardType } from '../shared/cscTypes.js';
+import {
   createSeededWbOfficialHolidays,
   DEFAULT_LUNCH_END_TIME,
   DEFAULT_LUNCH_START_TIME,
@@ -545,6 +550,167 @@ export class ErpStore {
     });
   }
 
+  public backfillPvcServiceMappings(): void {
+    const pvcNameMap = buildInitialPvcCardTypeNameMap();
+    const pvcSub = this.serviceSubcategories.find(
+      (sc) => sc.code === 'SUB-08-03' || normalizePvcCardTypeName(sc.name) === 'pvc card types'
+    );
+    for (const s of this.services) {
+      if (s.deletedAt) continue;
+      if (s.pvcCardTypeId) continue;
+      const inPvcSub =
+        (pvcSub && s.subcategoryId === pvcSub.id) ||
+        normalizePvcCardTypeName(s.subcategoryName || '') === 'pvc card types';
+      if (!inPvcSub) continue;
+      const mappedId = pvcNameMap.get(normalizePvcCardTypeName(s.name));
+      if (mappedId) {
+        s.pvcCardTypeId = mappedId;
+      }
+    }
+  }
+
+  public syncCustomPvcCardTypeService(params: {
+    pvcCardType: PvcCardType;
+    actorUserId?: string;
+  }): { service: ErpService; created: boolean } {
+    const { pvcCardType } = params;
+    const actorUserId = params.actorUserId || 'MC2627110001';
+    const now = new Date().toISOString();
+    const normCardName = normalizePvcCardTypeName(pvcCardType.name);
+
+    const cat =
+      this.serviceCategories.find((c) => c.code === 'CAT-08') ??
+      this.serviceCategories.find((c) => /pvc/i.test(c.name)) ??
+      this.serviceCategories.find((c) => c.id === 8);
+    const sub =
+      this.serviceSubcategories.find((sc) => sc.code === 'SUB-08-03') ??
+      this.serviceSubcategories.find((sc) => normalizePvcCardTypeName(sc.name) === 'pvc card types');
+
+    const categoryId = cat?.id ?? sub?.categoryId ?? 8;
+    const categoryName = cat?.name ?? sub?.categoryName ?? 'PVC Card Printing & Photo';
+    const subcategoryId = sub?.id ?? 33;
+    const subcategoryName = sub?.name ?? 'PVC Card Types';
+
+    const existing =
+      this.services.find((s) => !s.deletedAt && s.pvcCardTypeId === pvcCardType.id) ??
+      this.services.find(
+        (s) =>
+          !s.deletedAt &&
+          (s.subcategoryId === subcategoryId ||
+            normalizePvcCardTypeName(s.subcategoryName || '') === 'pvc card types') &&
+          normalizePvcCardTypeName(s.name) === normCardName
+      );
+
+    if (existing) {
+      existing.pvcCardTypeId = pvcCardType.id;
+      existing.name = sanitizeText(pvcCardType.name);
+      existing.status = pvcCardType.active ? 'Active' : 'Inactive';
+      existing.availability = pvcCardType.active ? 'Available' : 'Unavailable';
+      existing.updatedBy = actorUserId;
+      existing.updatedAt = now;
+      return { service: existing, created: false };
+    }
+
+    // Ensure sequential code & service ID strictly follow MAX_SEEDED_SERVICE_NUM (653) and are never reused
+    this.serviceCodeSequences['2627'] = Math.max(
+      this.serviceCodeSequences['2627'] ?? 0,
+      MAX_SEEDED_SERVICE_NUM
+    );
+    this.phase03Store.docSequence.seed('SERVICE', 'MCS', '2026-27', MAX_SEEDED_SERVICE_NUM);
+
+    const { serviceCode, seqNumber } = this.allocateNextServiceCodeSync('2627');
+    let nextServiceId = this.phase03Store.docSequence.allocateNextSync('SERVICE', 'MCS');
+    while (
+      this.deletedServiceIds.has(nextServiceId) ||
+      this.services.some((s) => s.serviceId === nextServiceId)
+    ) {
+      nextServiceId = this.phase03Store.docSequence.allocateNextSync('SERVICE', 'MCS');
+    }
+    const minServiceIdFromSeq = `MCS-2026-27-${String(seqNumber).padStart(6, '0')}`;
+    if (nextServiceId < minServiceIdFromSeq && !this.deletedServiceIds.has(minServiceIdFromSeq) && !this.services.some((s) => s.serviceId === minServiceIdFromSeq)) {
+      nextServiceId = minServiceIdFromSeq;
+    }
+
+    const numId = this.nextNumericId('service');
+    const created: ErpService = {
+      id: numId,
+      serviceId: nextServiceId,
+      serviceCode,
+      name: sanitizeText(pvcCardType.name),
+      categoryId,
+      categoryName,
+      subcategoryId,
+      subcategoryName,
+      pvcCardTypeId: pvcCardType.id,
+      description: sanitizeText(
+        pvcCardType.description || `${categoryName} · ${subcategoryName} — ${pvcCardType.name}`
+      ),
+      serviceCharge: 0,
+      serviceCost: 0,
+      govtFee: 0,
+      additionalCharges: 0,
+      totalCustomerCharge: 0,
+      customerCharge: 0,
+      profitAmount: 0,
+      status: pvcCardType.active ? 'Active' : 'Inactive',
+      availability: pvcCardType.active ? 'Available' : 'Unavailable',
+      serviceInstructions: 'PVC rates apply automatically by combined card order quantity slab.',
+      termsAndConditions: 'PVC card printing follows active shop/slab pricing rules.',
+      displayOrder: this.services.filter((s) => !s.deletedAt).length + 1,
+      sla: {
+        processingMode: 'FIXED',
+        expectedDays: 1,
+        minDays: 1,
+        maxDays: 2,
+        dayType: 'WORKING',
+        excludeHolidays: true,
+        startEvent: 'ON_SUBMIT',
+        pauseOnStatuses: ['Pending Customer', 'Pending Office', 'On Hold'],
+        warningThresholdPct: 75,
+        breachThresholdHours: 48,
+        escalateToManagerAtWarning: true,
+        escalateToAdminAtBreach: true,
+      },
+      requiredDocuments: [
+        {
+          docKey: 'applicant_id_proof',
+          label: 'Applicant ID Proof / Print Reference Document',
+          category: 'Identity Proof',
+          required: false,
+          allowMultiple: false,
+          allowedFormats: ['PDF', 'JPG', 'JPEG', 'PNG'],
+          maxSizeMb: 10,
+          instructions: 'Optional document or reference PDF/image for PVC printing.',
+          enabled: true,
+        },
+      ],
+      currentFormVersion: 1,
+      formVersions: [
+        {
+          versionNo: 1,
+          publishedAt: now,
+          publishedBy: actorUserId,
+          status: 'published',
+          fields: [
+            { fieldKey: 'applicant_name', label: 'Applicant Full Name', fieldType: 'short_text', required: true, displayOrder: 1, enabled: true },
+            { fieldKey: 'applicant_mobile', label: 'Mobile Number', fieldType: 'mobile', required: true, displayOrder: 2, enabled: true },
+            { fieldKey: 'service_notes', label: 'PVC Print Notes / Card Details', fieldType: 'long_text', required: false, displayOrder: 3, enabled: true },
+          ],
+        },
+      ],
+      automationRules: [],
+      processingTimeHistory: [],
+      deletedAt: null,
+      createdBy: actorUserId,
+      updatedBy: actorUserId,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.services.push(created);
+    this.reindexServiceDisplayOrder();
+    return { service: created, created: true };
+  }
+
   public deduplicateServicesByName(): {
     removedCount: number;
     keptCount: number;
@@ -980,6 +1146,7 @@ export class ErpStore {
           !this.deletedServiceIds.has(s.serviceId) &&
           !this.deletedServiceCodes.has(s.serviceCode)
       );
+      this.backfillPvcServiceMappings();
     }
     if (Array.isArray(snapshot.referenceFields)) {
       this.referenceFields = snapshot.referenceFields;
@@ -1630,6 +1797,7 @@ export class ErpStore {
         categoryName: def.categoryName,
         subcategoryId: subIdByCode.get(def.subcategoryCode) ?? def.subcategoryId,
         subcategoryName: def.subcategoryName,
+        ...(def.pvcCardTypeId ? { pvcCardTypeId: def.pvcCardTypeId } : {}),
         description: def.description,
         serviceCharge: 0,
         serviceCost: 0,
@@ -1898,6 +2066,7 @@ export class ErpStore {
         categoryName: def.categoryName,
         subcategoryId: def.subcategoryId,
         subcategoryName: def.subcategoryName,
+        ...(def.pvcCardTypeId ? { pvcCardTypeId: def.pvcCardTypeId } : {}),
         description: def.description,
         serviceCharge: 0,
         serviceCost: 0,
@@ -1984,6 +2153,7 @@ export class ErpStore {
       MAX_SEEDED_SERVICE_NUM
     );
     this.phase03Store.docSequence.seed('SERVICE', 'MCS', '2026-27', MAX_SEEDED_SERVICE_NUM);
+    this.backfillPvcServiceMappings();
     this.reindexServiceDisplayOrder();
     this.syncSequencesFromCollections();
   }

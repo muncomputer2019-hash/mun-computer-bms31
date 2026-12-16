@@ -895,7 +895,8 @@ export function getUnifiedDashboardOrderStats(
 
   const erpApps = erpStore.applications.filter((a) => !a.archivedAt && inRange(a.createdAt));
   const cscOrders = cscStore.orders.filter((o) => inRange(o.orderDate));
-  const pvcOrders = cscStore.pvcOrders.filter((p) => inRange(p.orderDate));
+  // Only include legacy/unlinked PVC orders here; app-linked PVC orders are already counted under erpApps
+  const pvcOrders = cscStore.pvcOrders.filter((p) => !p.parentApplicationId && inRange(p.orderDate));
   const grievances = cscStore.grievances.filter((g) => inRange(g.submissionDate));
 
   let erpSales = 0;
@@ -942,7 +943,7 @@ export function getUnifiedDashboardOrderStats(
         .filter((o) => o.orderDate === todayIso && o.applicationStatus !== 'Cancelled')
         .reduce((s, o) => s + Number(o.totalAmount || 0), 0) +
       cscStore.pvcOrders
-        .filter((p) => p.orderDate === todayIso && p.deliveryStatus !== 'Cancelled')
+        .filter((p) => !p.parentApplicationId && p.orderDate === todayIso && p.deliveryStatus !== 'Cancelled')
         .reduce((s, p) => s + Number(p.grandTotal || 0), 0)
   );
 
@@ -954,7 +955,7 @@ export function getUnifiedDashboardOrderStats(
         .filter((o) => o.orderDate.startsWith(monthPrefix) && o.applicationStatus !== 'Cancelled')
         .reduce((s, o) => s + Number(o.totalAmount || 0), 0) +
       cscStore.pvcOrders
-        .filter((p) => p.orderDate.startsWith(monthPrefix) && p.deliveryStatus !== 'Cancelled')
+        .filter((p) => !p.parentApplicationId && p.orderDate.startsWith(monthPrefix) && p.deliveryStatus !== 'Cancelled')
         .reduce((s, p) => s + Number(p.grandTotal || 0), 0)
   );
 

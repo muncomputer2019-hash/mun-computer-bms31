@@ -1590,7 +1590,24 @@ export function registerPhase03Routes(
         })
         .reduce((s, c) => s + Number(c.amount || 0), 0);
 
-      const cashPayments = round2Cash(cashPaymentsBase + corrIncrease);
+      const erpReceiptSet = new Set(
+        (erpStore?.payments ?? []).map((p) => p.receiptNo).filter(Boolean)
+      );
+      const directPvcCashPayments = round2Cash(
+        (extraDeps?.cscStore?.pvcOrders ?? [])
+          .filter((o) => !o.parentApplicationId && o.deliveryStatus !== 'Cancelled')
+          .flatMap((o) => o.payments)
+          .filter(
+            (pay) =>
+              !pay.isMirrored &&
+              !erpReceiptSet.has(pay.receiptNumber) &&
+              pay.paymentMethod === 'Cash' &&
+              normalizeDateYmd(pay.paymentDate || pay.createdAt) === dateYmd
+          )
+          .reduce((s, pay) => s + Number(pay.amount || 0), 0)
+      );
+
+      const cashPayments = round2Cash(cashPaymentsBase + corrIncrease + directPvcCashPayments);
 
       const cashIncome = round2Cash(
         (erpStore?.incomeVouchers ?? [])

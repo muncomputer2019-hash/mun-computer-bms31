@@ -1059,6 +1059,18 @@ export function buildInitialPvcCardTypes(nowIso = new Date().toISOString()): Pvc
   }));
 }
 
+export function normalizePvcCardTypeName(name: string): string {
+  return String(name ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+export function buildInitialPvcCardTypeNameMap(): Map<string, string> {
+  const map = new Map<string, string>();
+  INITIAL_PVC_CARD_TYPE_NAMES.forEach((name, idx) => {
+    map.set(normalizePvcCardTypeName(name), `PVC-TYPE-${String(idx + 1).padStart(2, '0')}`);
+  });
+  return map;
+}
+
 /**
  * Part 5 Individual Rate Slabs:
  * 1 PC = ₹80, 2–4 PC = ₹77.50, 5–6 PC = ₹75, 7–10 PC = ₹72.50, 11–13 PC = ₹70
