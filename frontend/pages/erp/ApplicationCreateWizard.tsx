@@ -7,7 +7,14 @@ import {
   ErpServiceItem,
   UserProfile,
 } from '../../modules/types';
-import { resolveFieldColSpan } from '../../../shared/farmerFormHelpers';
+import {
+  FARMER_ID_AUTO_FILL_KEYS,
+  isFarmerIdFieldReadOnly,
+  isFarmerIdService,
+  normalizeCustomerMaskedAadhaar,
+  resolveFieldColSpan,
+  resolveFarmerIdCustomerAutoFillValue,
+} from '../../../shared/farmerFormHelpers';
 import { dedupeServicesByNormalizedName } from '../../../shared/serviceDedupe';
 import { calculateDiscountedBilling, DiscountType } from '../../../shared/billingDiscount';
 import type { WholesaleShop } from '../../../shared/cscTypes';
@@ -71,8 +78,13 @@ export function buildCustomerServiceNotesSummary(customer: ErpCustomerItem): str
 
 export function resolveAutoPopulatedFieldValue(
   field: DynamicFormFieldDef,
-  customer: ErpCustomerItem
+  customer: ErpCustomerItem,
+  options?: { serviceId?: string | null }
 ): unknown {
+  if (isFarmerIdService(options?.serviceId)) {
+    return resolveFarmerIdCustomerAutoFillValue(field.fieldKey, customer);
+  }
+
   const key = String(field.fieldKey || '').trim().toLowerCase();
   const label = String(field.label || '').trim().toLowerCase();
 
@@ -132,10 +144,8 @@ export function resolveAutoPopulatedFieldValue(
   }
 
   if (field.fieldType === 'aadhaar' || key === 'aadhaar_number') {
-    if (customer.aadhaarMasked && /^X{4}-?X{4}-?\d{4}$/i.test(customer.aadhaarMasked)) {
-      return customer.aadhaarMasked;
-    }
-    return undefined;
+    const masked = normalizeCustomerMaskedAadhaar(customer.aadhaarMasked, customer.aadhaar);
+    return masked || undefined;
   }
 
   return undefined;
@@ -148,9 +158,11 @@ export function computeFormDataForSelection(params: {
   isServiceChange: boolean;
   isCustomerChange: boolean;
   manuallyEditedKeys: Set<string>;
+  serviceId?: string | null;
 }): Record<string, unknown> {
-  const { fields, customer, prevFormData, isServiceChange, isCustomerChange, manuallyEditedKeys } = params;
+  const { fields, customer, prevFormData, isServiceChange, isCustomerChange, manuallyEditedKeys, serviceId } = params;
   const next: Record<string, unknown> = isServiceChange ? {} : { ...prevFormData };
+  const farmerIdMode = isFarmerIdService(serviceId);
 
   for (const f of fields) {
     const baseDefault =
@@ -160,7 +172,7 @@ export function computeFormDataForSelection(params: {
           ? []
           : f.defaultValue ?? '';
 
-    const customerAutoVal = customer ? resolveAutoPopulatedFieldValue(f, customer) : undefined;
+    const customerAutoVal = customer ? resolveAutoPopulatedFieldValue(f, customer, { serviceId }) : undefined;
 
     if (isServiceChange) {
       next[f.fieldKey] = customerAutoVal !== undefined ? customerAutoVal : baseDefault;
@@ -170,6 +182,8 @@ export function computeFormDataForSelection(params: {
     if (isCustomerChange) {
       if (customer && customerAutoVal !== undefined) {
         next[f.fieldKey] = customerAutoVal;
+      } else if (!customer && farmerIdMode && FARMER_ID_AUTO_FILL_KEYS.has(f.fieldKey)) {
+        next[f.fieldKey] = baseDefault;
       } else if (!customer && customerAutoVal === undefined) {
         // Check if this field is a customer-mapped key even when customer is deselected
         const dummyCustomer: ErpCustomerItem = {
@@ -202,7 +216,7 @@ export function computeFormDataForSelection(params: {
           deletedAt: null,
           createdAt: '',
         };
-        if (resolveAutoPopulatedFieldValue(f, dummyCustomer) !== undefined) {
+        if (resolveAutoPopulatedFieldValue(f, dummyCustomer, { serviceId }) !== undefined) {
           next[f.fieldKey] = baseDefault;
         }
       }
@@ -210,7 +224,14 @@ export function computeFormDataForSelection(params: {
     }
 
     // Same customer & same service (e.g. background Firestore refresh):
-    // Only fill fields that are still unset AND were NOT manually edited.
+    // Always keep auto-filled Farmer ID fields synchronized; otherwise only fill unset unedited fields.
+    if (farmerIdMode && FARMER_ID_AUTO_FILL_KEYS.has(f.fieldKey) && customer && customerAutoVal !== undefined) {
+      if (String(customerAutoVal).trim() !== '') {
+        next[f.fieldKey] = customerAutoVal;
+        continue;
+      }
+    }
+
     const existingVal = next[f.fieldKey];
     const isEmpty =
       existingVal === undefined ||
@@ -911,15 +932,21 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
     }
     const nextServiceKey = selectedServicesList.map((item) => item.service.serviceId).join('|');
     const nextCustomerId = selectedCustomer?.customerId || '';
+    const activeServiceId = primaryService?.serviceId || null;
     const isInitialServicePick = lastServiceKeyRef.current === '' && nextServiceKey !== '';
+    const isServiceChanged = lastServiceKeyRef.current !== nextServiceKey;
     const isCustomerChange = lastCustomerIdRef.current !== nextCustomerId;
+    const switchingIntoFarmerId = isServiceChanged && isFarmerIdService(activeServiceId);
 
-    if (isInitialServicePick) {
+    if (isInitialServicePick || switchingIntoFarmerId) {
       manuallyEditedKeysRef.current.clear();
     } else if (isCustomerChange) {
       // Allow new customer selection to re-populate customer-mapped fields cleanly
       for (const f of activeFormFields) {
-        if (selectedCustomer && resolveAutoPopulatedFieldValue(f, selectedCustomer) !== undefined) {
+        if (
+          selectedCustomer &&
+          resolveAutoPopulatedFieldValue(f, selectedCustomer, { serviceId: activeServiceId }) !== undefined
+        ) {
           manuallyEditedKeysRef.current.delete(f.fieldKey);
         }
       }
@@ -930,19 +957,20 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
         fields: activeFormFields,
         customer: selectedCustomer,
         prevFormData: prev,
-        isServiceChange: isInitialServicePick,
+        isServiceChange: isInitialServicePick || switchingIntoFarmerId,
         isCustomerChange,
         manuallyEditedKeys: manuallyEditedKeysRef.current,
+        serviceId: activeServiceId,
       })
     );
 
-    if (isInitialServicePick || isCustomerChange) {
+    if (isInitialServicePick || isCustomerChange || switchingIntoFarmerId) {
       setFieldErrors({});
     }
 
     lastServiceKeyRef.current = nextServiceKey;
     lastCustomerIdRef.current = nextCustomerId;
-  }, [selectedServicesList, activeFormFields, selectedCustomer]);
+  }, [selectedServicesList, activeFormFields, selectedCustomer, primaryService]);
 
   // Check duplicate when customer & any selected service chosen (and refresh if apps are deleted/updated)
   useEffect(() => {
@@ -1167,13 +1195,17 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
     );
   }, [services, serviceSearch]);
 
-  const renderFieldInput = (field: DynamicFormFieldDef) => {
+  const renderFieldInput = (field: DynamicFormFieldDef, readOnly = false) => {
     const val = formData[field.fieldKey];
     const hasError = Boolean(fieldErrors[field.fieldKey]);
     const borderCls = hasError
       ? 'border-red-500 dark:border-red-500'
       : 'border-neutral-300 dark:border-neutral-700';
+    const surfaceCls = readOnly
+      ? 'bg-neutral-100 dark:bg-neutral-800/70 text-neutral-700 dark:text-neutral-300 cursor-not-allowed'
+      : 'bg-white dark:bg-neutral-950';
     const setVal = (v: unknown) => {
+      if (readOnly) return;
       manuallyEditedKeysRef.current.add(field.fieldKey);
       setFormData((prev) => ({ ...prev, [field.fieldKey]: v }));
       setFieldErrors((prev) => {
@@ -1190,17 +1222,21 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
         return (
           <textarea
             rows={2}
+            readOnly={readOnly}
+            aria-readonly={readOnly || undefined}
             value={String(val ?? '')}
             onChange={(e) => setVal(e.target.value)}
-            className={`w-full p-2 border ${borderCls} rounded bg-white dark:bg-neutral-950 text-xs`}
+            className={`w-full p-2 border ${borderCls} rounded ${surfaceCls} text-xs`}
           />
         );
       case 'dropdown':
         return (
           <select
+            disabled={readOnly}
+            aria-readonly={readOnly || undefined}
             value={String(val ?? '')}
             onChange={(e) => setVal(e.target.value)}
-            className={`w-full h-9 px-2 border ${borderCls} rounded bg-white dark:bg-neutral-950 text-xs`}
+            className={`w-full h-9 px-2 border ${borderCls} rounded ${surfaceCls} text-xs`}
           >
             <option value="">-- Select --</option>
             {(field.options ?? []).map((opt) => (
@@ -1216,6 +1252,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
                 <input
                   type="radio"
                   name={field.fieldKey}
+                  disabled={readOnly}
                   checked={val === opt}
                   onChange={() => setVal(opt)}
                 />
@@ -1232,6 +1269,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
                 <input
                   type="radio"
                   name={field.fieldKey}
+                  disabled={readOnly}
                   checked={val === opt}
                   onChange={() => setVal(opt)}
                 />
@@ -1245,6 +1283,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
           <label className="inline-flex items-center gap-2 text-xs pt-1 cursor-pointer">
             <input
               type="checkbox"
+              disabled={readOnly}
               checked={Boolean(val)}
               onChange={(e) => setVal(e.target.checked)}
             />
@@ -1259,6 +1298,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
               <label key={opt} className="inline-flex items-center gap-1 text-xs cursor-pointer">
                 <input
                   type="checkbox"
+                  disabled={readOnly}
                   checked={arr.includes(opt)}
                   onChange={(e) =>
                     setVal(e.target.checked ? [...arr, opt] : arr.filter((i) => i !== opt))
@@ -1274,28 +1314,34 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
         return (
           <input
             type="date"
+            readOnly={readOnly}
+            aria-readonly={readOnly || undefined}
             value={String(val ?? '')}
             onChange={(e) => setVal(e.target.value)}
-            className={`w-full h-9 px-3 border ${borderCls} rounded bg-white dark:bg-neutral-950 text-xs`}
+            className={`w-full h-9 px-3 border ${borderCls} rounded ${surfaceCls} text-xs`}
           />
         );
       case 'number':
         return (
           <input
             type="number"
+            readOnly={readOnly}
+            aria-readonly={readOnly || undefined}
             value={String(val ?? '')}
             onChange={(e) => setVal(e.target.value)}
-            className={`w-full h-9 px-3 border ${borderCls} rounded bg-white dark:bg-neutral-950 text-xs font-mono`}
+            className={`w-full h-9 px-3 border ${borderCls} rounded ${surfaceCls} text-xs font-mono`}
           />
         );
       default:
         return (
           <input
             type={field.fieldType === 'email' ? 'email' : 'text'}
+            readOnly={readOnly}
+            aria-readonly={readOnly || undefined}
             value={String(val ?? '')}
             onChange={(e) => setVal(e.target.value)}
             placeholder={field.fieldType === 'pan' ? 'ABCDE1234F' : field.fieldType === 'aadhaar' ? '12 digits (auto-masked)' : ''}
-            className={`w-full h-9 px-3 border ${borderCls} rounded bg-white dark:bg-neutral-950 text-xs`}
+            className={`w-full h-9 px-3 border ${borderCls} rounded ${surfaceCls} text-xs`}
           />
         );
     }
@@ -1735,12 +1781,24 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
               {activeFormFields.map((field) => {
                 const span = resolveFieldColSpan(field);
                 const errText = fieldErrors[field.fieldKey];
+                const isReadOnly = isFarmerIdFieldReadOnly({
+                  serviceId: primaryService?.serviceId,
+                  fieldKey: field.fieldKey,
+                  customer: selectedCustomer,
+                });
                 return (
                   <div key={field.fieldKey} className={span === 2 ? 'sm:col-span-2' : ''}>
-                    <label className="block font-medium mb-1">
-                      {field.label} {field.required && <span className="text-red-600">*</span>}
-                    </label>
-                    {renderFieldInput(field)}
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="block font-medium">
+                        {field.label} {field.required && <span className="text-red-600">*</span>}
+                      </label>
+                      {isReadOnly && (
+                        <span className="text-[10px] font-medium text-neutral-500 dark:text-neutral-400">
+                          Auto-filled · Read-only
+                        </span>
+                      )}
+                    </div>
+                    {renderFieldInput(field, isReadOnly)}
                     {errText && (
                       <p className="mt-1 text-[11px] font-medium text-red-600 dark:text-red-400">
                         {errText}

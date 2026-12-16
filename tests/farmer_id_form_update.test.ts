@@ -15,8 +15,12 @@ import { performFourLayerLogin } from './testAuthHelper';
 import {
   buildFormDataSummaryText,
   collectDisplayableFormEntries,
+  FARMER_ID_SERVICE_ID,
+  isFarmerIdFieldReadOnly,
   resolveFieldColSpan,
 } from '../shared/farmerFormHelpers';
+import { computeFormDataForSelection } from '../frontend/pages/erp/ApplicationCreateWizard';
+import type { ErpCustomerItem } from '../frontend/modules/types';
 import {
   AGRICULTURE_CATEGORY_CODE,
   AGRICULTURE_SERVICE_INSTRUCTIONS,
@@ -374,3 +378,156 @@ test('Farmer ID Card Creation schema, layout metadata, validation, edit flow, le
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('Farmer ID Card Creation auto-fill populates available customer data as read-only, leaves unavailable fields & notes blank, and avoids cross-customer leakage', () => {
+  const erpStore = new ErpStore(new SecurityStore(), new Phase03Store());
+  const farmerSvc = erpStore.services.find((s) => s.serviceId === FARMER_ID_SERVICE_ID);
+  assert.ok(farmerSvc);
+  const fields = farmerSvc.formVersions[0].fields;
+
+  assert.deepEqual(
+    fields.map((f) => f.label),
+    [
+      'Farmer Name',
+      'Father / Husband Name',
+      'Mobile Number',
+      'Aadhaar Number (Masked)',
+      'Village / Block',
+      'Mouza',
+      'J.L. No',
+      'Khatian',
+      'Dag Details',
+      'Service Request Notes / Details',
+    ]
+  );
+
+  const fullCustomer: ErpCustomerItem = {
+    id: 1,
+    customerId: 'MCC-2026-27-000101',
+    fullName: 'Ramesh Mondal',
+    fatherOrHusbandName: 'Haripada Mondal',
+    dob: '1980-05-12',
+    gender: 'Male',
+    mobile: '9831011223',
+    whatsapp: '9831011223',
+    email: '',
+    aadhaarMasked: 'XXXX-XXXX-9012',
+    village: 'Memari',
+    blockMunicipality: 'Memari I',
+    postOffice: '',
+    policeStation: '',
+    district: 'Purba Bardhaman',
+    pinCode: '713146',
+    presentAddress: 'Memari, Purba Bardhaman',
+    permanentAddress: 'Memari, Purba Bardhaman',
+    sameAsPresent: true,
+    segment: 'Regular',
+    crmTag: 'Active',
+    status: 'Active',
+    verificationStatus: 'Mobile Verified',
+    mobileOtpVerifiedAt: null,
+    consents: [],
+    consentHistory: [],
+    contactHistory: [],
+    notesAndFollowUps: [{ id: 1, type: 'INTERNAL_NOTE', text: 'Internal staff remark', authorUserId: 'MC2627110001', createdAt: '' }],
+    deletedAt: null,
+    createdAt: '',
+  };
+
+  const filledFull = computeFormDataForSelection({
+    fields,
+    customer: fullCustomer,
+    prevFormData: {},
+    isServiceChange: true,
+    isCustomerChange: true,
+    manuallyEditedKeys: new Set(),
+    serviceId: FARMER_ID_SERVICE_ID,
+  });
+
+  assert.equal(filledFull.applicant_name, 'Ramesh Mondal');
+  assert.equal(filledFull.father_or_husband_name, 'Haripada Mondal');
+  assert.equal(filledFull.applicant_mobile, '9831011223');
+  assert.equal(filledFull.aadhaar_number, 'XXXX-XXXX-9012');
+  assert.equal(filledFull.village_mouza_block, 'Memari, Memari I');
+  assert.equal(filledFull.mouza, '');
+  assert.equal(filledFull.jlNo, '');
+  assert.equal(filledFull.khatian, '');
+  assert.equal(filledFull.dagDetails, '');
+  assert.equal(filledFull.service_notes, '', 'Service Request Notes must stay blank on Farmer ID form');
+
+  for (const autoKey of [
+    'applicant_name',
+    'father_or_husband_name',
+    'applicant_mobile',
+    'aadhaar_number',
+    'village_mouza_block',
+  ]) {
+    assert.equal(
+      isFarmerIdFieldReadOnly({
+        serviceId: FARMER_ID_SERVICE_ID,
+        fieldKey: autoKey,
+        customer: fullCustomer,
+      }),
+      true,
+      `${autoKey} must be read-only when auto-filled from customer profile`
+    );
+  }
+  for (const editableKey of ['mouza', 'jlNo', 'khatian', 'dagDetails', 'service_notes']) {
+    assert.equal(
+      isFarmerIdFieldReadOnly({
+        serviceId: FARMER_ID_SERVICE_ID,
+        fieldKey: editableKey,
+        customer: fullCustomer,
+      }),
+      false,
+      `${editableKey} must remain editable`
+    );
+  }
+
+  // Partial customer with missing Father Name & sentinel "Not Provided" Aadhaar must stay blank
+  const partialCustomer: ErpCustomerItem = {
+    ...fullCustomer,
+    id: 2,
+    customerId: 'MCC-2026-27-000102',
+    fullName: 'Karim Sk',
+    fatherOrHusbandName: '',
+    mobile: '9830001122',
+    aadhaarMasked: 'Not Provided',
+    village: '',
+    blockMunicipality: '',
+    presentAddress: '',
+  };
+
+  const switchedPartial = computeFormDataForSelection({
+    fields,
+    customer: partialCustomer,
+    prevFormData: filledFull,
+    isServiceChange: false,
+    isCustomerChange: true,
+    manuallyEditedKeys: new Set(),
+    serviceId: FARMER_ID_SERVICE_ID,
+  });
+
+  assert.equal(switchedPartial.applicant_name, 'Karim Sk');
+  assert.equal(switchedPartial.father_or_husband_name, '');
+  assert.equal(switchedPartial.applicant_mobile, '9830001122');
+  assert.equal(switchedPartial.aadhaar_number, '');
+  assert.equal(switchedPartial.village_mouza_block, '');
+  assert.equal(
+    isFarmerIdFieldReadOnly({
+      serviceId: FARMER_ID_SERVICE_ID,
+      fieldKey: 'aadhaar_number',
+      customer: partialCustomer,
+    }),
+    false
+  );
+  assert.equal(
+    isFarmerIdFieldReadOnly({
+      serviceId: FARMER_ID_SERVICE_ID,
+      fieldKey: 'applicant_name',
+      customer: partialCustomer,
+    }),
+    true
+  );
+});
+
