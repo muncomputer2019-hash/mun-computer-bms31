@@ -99,10 +99,17 @@ export function isTestRunnerEnv(): boolean {
  */
 export function isEphemeralDevAuthAllowed(): boolean {
   const runtimeEnv = getRuntimeEnvironment();
+  const rawOptIn = readLowerEnv('ALLOW_EPHEMERAL_DEV_AUTH');
+  if (
+    runtimeEnv === 'preview' &&
+    isAiStudioPreviewHostEnv() &&
+    readLowerEnv('AI_STUDIO_IN_MEMORY_FALLBACK') === 'true'
+  ) {
+    return rawOptIn !== 'false' && rawOptIn !== '0';
+  }
   if (runtimeEnv === 'production' || runtimeEnv === 'staging' || runtimeEnv === 'preview') {
     return false;
   }
-  const rawOptIn = readLowerEnv('ALLOW_EPHEMERAL_DEV_AUTH');
   if (runtimeEnv === 'local_dev') {
     return rawOptIn === 'true';
   }

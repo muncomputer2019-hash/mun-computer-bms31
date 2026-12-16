@@ -4,6 +4,7 @@ import { FirestorePersistenceError } from '../server/firebaseAdminDb.js';
 import {
   pushShardedBundleOps,
   reconstructShardedBundle,
+  SELF_HEAL_LOG_SECTIONS,
   type ReconstructShardedBundleArrayRepair,
 } from '../server/firestoreRepo.js';
 
@@ -119,4 +120,66 @@ test('Self-healing normalizes/deduplicates string tombstones while keeping non-t
       }),
     (err: unknown) => err instanceof FirestorePersistenceError && err.code === 'FIRESTORE_CHUNK_MISSING'
   );
+});
+
+function buildAuxFixture(bundle: Record<string, unknown>) {
+  const ops: Array<{ collection: string; id: string; data?: Record<string, unknown>; delete?: boolean }> = [];
+  pushShardedBundleOps(ops, {
+    manifestCollection: 'masterSettings',
+    manifestId: 'erpWorkflowAux',
+    shardCollection: 'masterSettingsShards',
+    bundle,
+  });
+  const manifest = structuredClone(ops.find((o) => o.collection === 'masterSettings' && o.id === 'erpWorkflowAux')!.data!);
+  const shardDocs = ops
+    .filter((o) => o.collection === 'masterSettingsShards')
+    .map((o) => ({ id: o.id, data: structuredClone(o.data || {}) }));
+  return { manifest, shardDocs };
+}
+
+test('Log self-healing: activities 67 expected vs 68 in shards is preserved (no data loss) when opted in', () => {
+  const activities = Array.from({ length: 68 }, (_, i) => ({ id: i + 1, action: `a${i}` }));
+  const { manifest, shardDocs } = buildAuxFixture({ activities });
+  (manifest.shardRefs as Record<string, { count: number }>).activities.count = 67;
+
+  assert.throws(
+    () => reconstructShardedBundle(undefined, manifest, shardDocs),
+    (err: unknown) => err instanceof FirestorePersistenceError && err.code === 'FIRESTORE_CHUNK_CORRUPT'
+  );
+
+  const repairs: ReconstructShardedBundleArrayRepair[] = [];
+  const rebuilt = reconstructShardedBundle(undefined, manifest, shardDocs, {
+    selfHealArraySections: SELF_HEAL_LOG_SECTIONS,
+    onArrayCountRepaired: (i) => repairs.push(i),
+  });
+  assert.equal((rebuilt.activities as unknown[]).length, 68);
+  assert.equal(repairs[0].expectedCount, 67);
+  assert.equal(repairs[0].actualCount, 68);
+});
+
+test('Log self-healing never accepts FEWER items than the manifest (possible data loss)', () => {
+  const activities = Array.from({ length: 5 }, (_, i) => ({ id: i + 1 }));
+  const { manifest, shardDocs } = buildAuxFixture({ activities });
+  (manifest.shardRefs as Record<string, { count: number }>).activities.count = 9;
+  assert.throws(
+    () => reconstructShardedBundle(undefined, manifest, shardDocs, { selfHealArraySections: SELF_HEAL_LOG_SECTIONS }),
+    (err: unknown) => err instanceof FirestorePersistenceError && err.code === 'FIRESTORE_CHUNK_CORRUPT'
+  );
+});
+
+test('Log self-healing dedupes by auditId/reminderId and keeps distinct records sharing a numeric id', () => {
+  const { manifest, shardDocs } = buildAuxFixture({
+    paymentAuditLogs: [{ auditId: 'A1' }, { auditId: 'A1' }, { auditId: 'A2' }],
+    reminderEvents: [{ reminderId: 'R1' }, { reminderId: 'R1' }],
+    activities: [{ id: 7, action: 'first' }, { id: 7, action: 'second' }, { id: 7, action: 'first' }],
+  });
+  for (const k of ['paymentAuditLogs', 'reminderEvents', 'activities']) {
+    (manifest.shardRefs as Record<string, { count: number }>)[k].count = 1;
+  }
+  const rebuilt = reconstructShardedBundle(undefined, manifest, shardDocs, {
+    selfHealArraySections: SELF_HEAL_LOG_SECTIONS,
+  });
+  assert.deepEqual(rebuilt.paymentAuditLogs, [{ auditId: 'A1' }, { auditId: 'A2' }]);
+  assert.deepEqual(rebuilt.reminderEvents, [{ reminderId: 'R1' }]);
+  assert.deepEqual(rebuilt.activities, [{ id: 7, action: 'first' }, { id: 7, action: 'second' }]);
 });

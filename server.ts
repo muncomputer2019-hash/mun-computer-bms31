@@ -6,10 +6,36 @@ import { createApp } from './server/app.js';
 import { validateEncryptionConfiguration } from './server/crypto.js';
 import { SecurityStore } from './server/securityStore.js';
 
+import {
+  isAiStudioPreviewHostEnv,
+  isExplicitProductionEnv,
+  isStagingEnv,
+} from './server/runtimeEnv.js';
+
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
 async function bootstrap() {
+  const hasFirestoreCredentials = Boolean(
+    process.env.FIRESTORE_EMULATOR_HOST ||
+      process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
+      process.env.GOOGLE_APPLICATION_CREDENTIALS ||
+      (process.env.FIREBASE_CLIENT_EMAIL && process.env.FIREBASE_PRIVATE_KEY)
+  );
+  if (
+    isAiStudioPreviewHostEnv() &&
+    !hasFirestoreCredentials &&
+    !isExplicitProductionEnv() &&
+    !isStagingEnv() &&
+    process.env.ALLOW_EPHEMERAL_DEV_AUTH !== 'false'
+  ) {
+    process.env.AI_STUDIO_IN_MEMORY_FALLBACK = 'true';
+    if (!process.env.ALLOW_EPHEMERAL_DEV_AUTH) {
+      process.env.ALLOW_EPHEMERAL_DEV_AUTH = 'true';
+    }
+    console.info('[AI Studio] Running with in-memory persistence (no external Firestore configured).');
+  }
+
   if (!process.env.NODE_TEST_CONTEXT) {
     validateEncryptionConfiguration({ strict: true });
   }

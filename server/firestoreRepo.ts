@@ -618,10 +618,77 @@ export function pushShardedBundleOps(
   });
 }
 
+export interface ReconstructShardedBundleArrayRepair {
+  sectionKey: string;
+  expectedCount: number;
+  actualCount: number;
+  rawReconstructedCount: number;
+}
+
+export interface ReconstructShardedBundleOptions {
+  /** Opt-in list of array sections allowed to self-heal when shards hold MORE items than the manifest count. */
+  selfHealArraySections?: ReadonlySet<string>;
+  onArrayCountRepaired?: (info: ReconstructShardedBundleArrayRepair) => void;
+}
+
+/** String tombstone lists: normalized + de-duplicated when healed. */
+export const SELF_HEAL_TOMBSTONE_SECTIONS: ReadonlySet<string> = new Set([
+  'deletedServiceNames',
+  'deletedCategoryCodes',
+  'deletedSubcategoryCodes',
+  'deletedApplicationNos',
+]);
+
+/** Append-only log sections: healed only when shards hold MORE items than the manifest (torn manifest/shard read). */
+export const SELF_HEAL_LOG_SECTIONS: ReadonlySet<string> = new Set([
+  'activities',
+  'paymentAuditLogs',
+  'reminderEvents',
+]);
+
+const LOG_SECTION_ID_FIELD: Record<string, string> = {
+  paymentAuditLogs: 'auditId',
+  reminderEvents: 'reminderId',
+};
+
+function healArrayItems(key: string, items: unknown[]): unknown[] {
+  if (SELF_HEAL_TOMBSTONE_SECTIONS.has(key)) {
+    const seen = new Set<string>();
+    const out: unknown[] = [];
+    for (const item of items) {
+      if (typeof item !== 'string') {
+        out.push(item);
+        continue;
+      }
+      const norm = item.trim().replace(/\s+/g, ' ').toLowerCase();
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      out.push(norm);
+    }
+    return out;
+  }
+  // Log sections: drop only exact duplicates. Records are keyed by their real id field when it is a
+  // string (auditId / reminderId); otherwise by full content, so two DISTINCT records that happen to
+  // share a numeric `id` are never silently dropped.
+  const idField = LOG_SECTION_ID_FIELD[key];
+  const seen = new Set<string>();
+  const out: unknown[] = [];
+  for (const item of items) {
+    const rec = item as Record<string, unknown> | null;
+    const idv = idField && rec && typeof rec[idField] === 'string' ? (rec[idField] as string) : '';
+    const dedupeKey = idv ? `id:${idv}` : `json:${stableHash(item)}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push(item);
+  }
+  return out;
+}
+
 export function reconstructShardedBundle(
   legacyDoc: Record<string, unknown> | undefined,
   manifestDoc: Record<string, unknown> | undefined,
-  shardDocs: Array<{ id: string; data: Record<string, unknown> }>
+  shardDocs: Array<{ id: string; data: Record<string, unknown> }>,
+  options?: ReconstructShardedBundleOptions
 ): Record<string, unknown> {
   const base: Record<string, unknown> = legacyDoc ? { ...legacyDoc } : {};
   if (!manifestDoc || manifestDoc.sharded !== true) {
@@ -690,6 +757,19 @@ export function reconstructShardedBundle(
         merged.push(...sData.items);
       }
       if (typeof ref.count === 'number' && merged.length !== ref.count) {
+        // Self-heal only when explicitly opted in AND shards hold MORE items than the manifest says
+        // (stale manifest / torn read). Fewer items than expected means possible data loss: stay strict.
+        if (options?.selfHealArraySections?.has(key) && merged.length > ref.count) {
+          const healed = healArrayItems(key, merged);
+          options.onArrayCountRepaired?.({
+            sectionKey: key,
+            expectedCount: ref.count,
+            actualCount: healed.length,
+            rawReconstructedCount: merged.length,
+          });
+          base[key] = healed;
+          continue;
+        }
         throw new FirestorePersistenceError(
           `Array item count mismatch for section ${key}: expected ${ref.count}, reconstructed ${merged.length}.`,
           503,
@@ -5730,7 +5810,18 @@ export async function hydrateAllStoresFromFirestore(
   const erpAux = reconstructShardedBundle(
     undefined,
     masterMap.get('erpWorkflowAux'),
-    masterSettingsShardDocs
+    masterSettingsShardDocs,
+    {
+      selfHealArraySections: new Set<string>([
+        ...SELF_HEAL_TOMBSTONE_SECTIONS,
+        ...SELF_HEAL_LOG_SECTIONS,
+      ]),
+      onArrayCountRepaired: (info) => {
+        console.warn(
+          `[firestore-shard-self-heal] erpWorkflowAux.${info.sectionKey}: manifest expected ${info.expectedCount}, shards held ${info.rawReconstructedCount}, healed to ${info.actualCount}. No data dropped except exact duplicates.`
+        );
+      },
+    }
   );
   const erpSeq = seqMap.get('erpSequences') ?? {};
   const rawAppSettingsDoc = appSettingsDocs.find((d) => d.id === 'appointmentSettings')?.data;

@@ -471,6 +471,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       setOtpChallengeId('');
 
       if (res.data.user && res.data.nextStep !== 'TOTP') {
+        if (res.data.csrfToken) setCsrfToken(res.data.csrfToken);
+        if (res.data.accessToken) setAuthToken(res.data.accessToken);
         onShowToast?.('success', 'Signed In', `Welcome back, ${res.data.user.fullName}`);
         onLoginSuccess(res.data.user, res.data.permissions || {}, {
           expiresAt: res.data.session?.expiresAt,
