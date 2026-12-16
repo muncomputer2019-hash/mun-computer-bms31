@@ -110,7 +110,7 @@ async function createSynthApplication(
     {
       customerId,
       serviceId,
-      submitMode: 'Draft',
+      submitMode: initialPaymentAmount !== undefined && initialPaymentAmount > 0 ? 'Submitted' : 'Draft',
       duplicateOverrideReason: 'D1 synthetic multi-application test case',
       formData: {
         applicant_type: 'Correction / Update',

@@ -36,7 +36,7 @@ const BUCKET_OPTIONS: Array<{ value: ReportFilterBucket; label: string }> = [
   { value: 'due_customers', label: 'All Outstanding Due' },
   { value: 'today', label: 'Today' },
   { value: 'tomorrow', label: 'Tomorrow' },
-  { value: 'next_7_days', label: 'Next 7 Days' },
+  { value: 'next_7_days', label: 'Due This Week (0–7 Days)' },
   { value: 'next_15_days', label: 'Next 15 Days' },
   { value: 'next_30_days', label: 'Next 30 Days' },
   { value: 'overdue', label: 'Overdue' },
@@ -361,7 +361,7 @@ export const DueRecoveryReportModal: React.FC<DueRecoveryReportModalProps> = ({
                     <td className="px-3 py-2 font-mono text-right font-bold text-red-700 dark:text-red-400">
                       {formatCurrency(r.remainingDue)}
                     </td>
-                    <td className="px-3 py-2 font-semibold">{r.paymentStatus}</td>
+                    <td className="px-3 py-2 font-semibold">{r.paymentStatusDisplay || r.paymentStatus}</td>
                     <td className="px-3 py-2 font-mono">{r.promisedPaymentDate || '—'}</td>
                     <td className="px-3 py-2 font-mono text-right">{r.daysRemaining ?? '—'}</td>
                     <td className={`px-3 py-2 font-mono text-right ${r.daysOverdue > 0 ? 'font-bold text-red-600' : ''}`}>

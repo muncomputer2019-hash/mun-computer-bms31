@@ -3707,6 +3707,10 @@ export async function deleteErpApplicationCascadeFromFirebaseAdmin(params: {
   deliveryDocIds?: string[];
   refundIds?: string[];
   correctionIds?: string[];
+  promiseIds?: string[];
+  recoveryFollowUpIds?: string[];
+  reminderIds?: string[];
+  paymentAuditIds?: string[];
   incomeNos?: string[];
   feedbackDocIds?: string[];
   notificationDocIds?: string[];
@@ -3767,6 +3771,10 @@ export async function deleteErpApplicationCascadeFromFirebaseAdmin(params: {
     for (const id of params.documentIds ?? []) queueDocDelete('uploadedDocuments', id);
     for (const id of params.deliveryDocIds ?? []) queueDocDelete('deliveryRecords', id);
     for (const id of params.correctionIds ?? []) queueDocDelete('masterSettings', `paymentCorrection:${id}`);
+    for (const id of params.promiseIds ?? []) queueDocDelete('masterSettings', `customerPromise:${id}`);
+    for (const id of params.recoveryFollowUpIds ?? []) queueDocDelete('masterSettings', `recoveryFollowUp:${id}`);
+    for (const id of params.reminderIds ?? []) queueDocDelete('masterSettings', `reminderEvent:${id}`);
+    for (const id of params.paymentAuditIds ?? []) queueDocDelete('masterSettings', `paymentAuditLog:${id}`);
     for (const id of params.incomeNos ?? []) queueDocDelete('income', id);
     for (const id of params.feedbackDocIds ?? []) queueDocDelete('feedbacks', id);
     for (const id of params.notificationDocIds ?? []) queueDocDelete('notifications', id);

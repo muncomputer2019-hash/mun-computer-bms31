@@ -1,5 +1,10 @@
 export type CanonicalPaymentStatus = 'Unpaid' | 'Partially Paid' | 'Fully Paid' | 'Refunded';
-export type PaymentStatusDisplay = 'Due' | 'Partial Paid' | 'Fully Paid' | 'Refunded';
+export type PaymentStatusDisplay =
+  | 'Due'
+  | 'Partial Paid'
+  | 'Fully Paid'
+  | 'Fully Paid - Zero Payable'
+  | 'Refunded';
 
 export const OFFICIAL_PAYMENT_STATUS_VALUES: readonly CanonicalPaymentStatus[] = [
   'Unpaid',
@@ -8,7 +13,7 @@ export const OFFICIAL_PAYMENT_STATUS_VALUES: readonly CanonicalPaymentStatus[] =
   'Refunded',
 ] as const;
 
-export const OFFICIAL_PAYMENT_STATUS_FILTER_OPTIONS: readonly PaymentStatusDisplay[] = [
+export const OFFICIAL_PAYMENT_STATUS_FILTER_OPTIONS: readonly ('Due' | 'Partial Paid' | 'Fully Paid' | 'Refunded')[] = [
   'Due',
   'Partial Paid',
   'Fully Paid',
@@ -115,6 +120,7 @@ export interface ApplicationPaymentState {
   pendingVerificationAmount: number;
   balanceDue: number;
   isCancelledOrRejected: boolean;
+  isZeroPayableSettled: boolean;
   paymentStatus: CanonicalPaymentStatus;
   paymentStatusDisplay: PaymentStatusDisplay;
   voidedTransactionIds: string[];
@@ -132,8 +138,18 @@ export interface CustomerBalanceSummary {
   balanceDue: number;
 }
 
+function toPaiseInt(n: number): number {
+  if (!Number.isFinite(n)) return 0;
+  return Math.round((Number(n) + Number.EPSILON) * 100);
+}
+
+function fromPaiseInt(p: number): number {
+  if (!Number.isFinite(p)) return 0;
+  return Math.round(p) / 100;
+}
+
 export function roundCurrency2(n: number): number {
-  return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+  return fromPaiseInt(toPaiseInt(Number(n) || 0));
 }
 
 export function formatPaymentStatusLabel(rawStatus?: string | null): PaymentStatusDisplay {
@@ -183,36 +199,35 @@ export function computeApplicationPaymentState(params: {
     (c) => (!c.applicationNo || c.applicationNo === appNo) && c.status === 'Approved'
   );
 
-  const subtotalAmount = roundCurrency2(
+  const subtotalPaise = toPaiseInt(
     application.subtotalAmount ?? application.serviceSnapshot?.customerChargeSnapshot ?? 0
   );
-  const serviceCharge = roundCurrency2(
-    application.serviceSnapshot?.customerChargeSnapshot ?? subtotalAmount
+  const serviceChargePaise = toPaiseInt(
+    application.serviceSnapshot?.customerChargeSnapshot ?? fromPaiseInt(subtotalPaise)
   );
-  const govtFeeAmount = roundCurrency2(Math.max(0, Number(application.govtFeeAmount ?? 0) || 0));
-  const otherChargesAmount = roundCurrency2(
-    Math.max(0, Number(application.otherChargesAmount ?? 0) || 0)
+  const govtFeePaise = Math.max(0, toPaiseInt(Number(application.govtFeeAmount ?? 0) || 0));
+  const otherChargesPaise = Math.max(0, toPaiseInt(Number(application.otherChargesAmount ?? 0) || 0));
+  const grossBillPaise = application.grossBillAmount !== undefined
+    ? Math.max(0, toPaiseInt(Number(application.grossBillAmount) || 0))
+    : Math.max(subtotalPaise, serviceChargePaise + govtFeePaise + otherChargesPaise);
+
+  const discountPaise = Math.min(
+    grossBillPaise,
+    Math.max(0, toPaiseInt(Number(application.discountAmount ?? 0) || 0))
   );
-  const grossBillAmount = roundCurrency2(
-    application.grossBillAmount ?? Math.max(subtotalAmount, serviceCharge + govtFeeAmount + otherChargesAmount)
-  );
-  const discountAmount = roundCurrency2(
-    Math.min(grossBillAmount, Math.max(0, Number(application.discountAmount ?? 0) || 0))
-  );
-  const scratchDiscountAmount = roundCurrency2(
-    Math.max(0, Number(application.scratchDiscountAmount ?? 0) || 0)
-  );
-  const referralDiscountAmount = roundCurrency2(
-    Math.max(0, Number(application.referralDiscountAmount ?? 0) || 0)
-  );
-  const totalRewardDiscountAmount = roundCurrency2(
-    application.totalRewardDiscountAmount ?? scratchDiscountAmount + referralDiscountAmount
-  );
-  const manualDiscountAmount = roundCurrency2(
-    application.manualDiscountAmount ?? Math.max(0, discountAmount - totalRewardDiscountAmount)
-  );
-  const netPayable = roundCurrency2(Math.max(0, grossBillAmount - discountAmount));
-  const serviceCost = roundCurrency2(Math.max(0, Number(application.serviceSnapshot?.serviceCostSnapshot ?? 0)));
+  const scratchDiscountPaise = Math.max(0, toPaiseInt(Number(application.scratchDiscountAmount ?? 0) || 0));
+  const referralDiscountPaise = Math.max(0, toPaiseInt(Number(application.referralDiscountAmount ?? 0) || 0));
+  const totalRewardDiscountPaise =
+    application.totalRewardDiscountAmount !== undefined
+      ? Math.max(0, toPaiseInt(Number(application.totalRewardDiscountAmount) || 0))
+      : scratchDiscountPaise + referralDiscountPaise;
+  const manualDiscountPaise =
+    application.manualDiscountAmount !== undefined
+      ? Math.max(0, toPaiseInt(Number(application.manualDiscountAmount) || 0))
+      : Math.max(0, discountPaise - totalRewardDiscountPaise);
+
+  const netPayablePaise = Math.max(0, grossBillPaise - discountPaise);
+  const serviceCostPaise = Math.max(0, toPaiseInt(Number(application.serviceSnapshot?.serviceCostSnapshot ?? 0) || 0));
   const isCancelledOrRejected =
     application.status === 'Cancelled' || application.status === 'Rejected';
 
@@ -228,108 +243,123 @@ export function computeApplicationPaymentState(params: {
     }
   }
 
-  let confirmedGrossPaid = 0;
-  let confirmedActivePaid = 0;
-  let totalVoided = 0;
-  let pendingVerificationAmount = 0;
+  let confirmedGrossPaidPaise = 0;
+  let confirmedActivePaidPaise = 0;
+  let totalVoidedPaise = 0;
+  let pendingVerificationPaise = 0;
 
   for (const p of appPayments) {
-    const amt = Math.max(0, Number(p.amount || 0));
+    const amtPaise = Math.max(0, toPaiseInt(Number(p.amount || 0)));
     const voided = p.transactionId ? voidedSet.has(p.transactionId) : Boolean(p.isVoided);
     if (p.verificationStatus === 'Confirmed') {
-      confirmedGrossPaid += amt;
+      confirmedGrossPaidPaise += amtPaise;
       if (voided) {
-        totalVoided += amt;
+        totalVoidedPaise += amtPaise;
       } else {
-        confirmedActivePaid += amt;
+        confirmedActivePaidPaise += amtPaise;
       }
     } else if (p.verificationStatus === 'Pending Verification' && !voided) {
-      pendingVerificationAmount += amt;
+      pendingVerificationPaise += amtPaise;
     }
   }
 
-  let adjustmentNet = 0;
-  let correctionRefundSum = 0;
+  let adjustmentNetPaise = 0;
+  let correctionRefundSumPaise = 0;
   for (const c of approvedCorrections) {
-    const amt = Math.max(0, Number(c.amount || 0));
+    const amtPaise = Math.max(0, toPaiseInt(Number(c.amount || 0)));
     if (c.correctionType === 'ADJUSTMENT') {
       if (c.adjustmentDirection === 'INCREASE') {
-        adjustmentNet += amt;
+        adjustmentNetPaise += amtPaise;
       } else {
-        adjustmentNet -= amt;
+        adjustmentNetPaise -= amtPaise;
       }
     } else if (c.correctionType === 'REFUND') {
-      correctionRefundSum += amt;
+      correctionRefundSumPaise += amtPaise;
     }
   }
 
-  let legacyRefundSum = 0;
+  let legacyRefundSumPaise = 0;
   for (const r of appRefunds) {
     if (r.status === 'Processed') {
-      legacyRefundSum += Math.max(0, Number(r.refundAmount || 0));
+      legacyRefundSumPaise += Math.max(0, toPaiseInt(Number(r.refundAmount || 0)));
     }
   }
 
-  const totalPaid = roundCurrency2(Math.max(0, confirmedActivePaid + adjustmentNet));
-  const totalRefunded = roundCurrency2(legacyRefundSum + correctionRefundSum);
-  const netCollected = roundCurrency2(Math.max(0, totalPaid - totalRefunded));
-  const balanceDue = isCancelledOrRejected
+  const totalPaidPaise = Math.max(0, confirmedActivePaidPaise + adjustmentNetPaise);
+  const totalRefundedPaise = legacyRefundSumPaise + correctionRefundSumPaise;
+  const netCollectedPaise = Math.max(0, totalPaidPaise - totalRefundedPaise);
+  const balanceDuePaise = isCancelledOrRejected
     ? 0
-    : roundCurrency2(Math.max(0, netPayable - netCollected));
+    : Math.max(0, netPayablePaise - netCollectedPaise);
+
+  const isZeroPayableSettled =
+    !isCancelledOrRejected && netPayablePaise === 0 && totalRefundedPaise === 0;
 
   let paymentStatus: CanonicalPaymentStatus;
-  if (netPayable === 0 && totalRewardDiscountAmount > 0 && totalRefunded === 0) {
+  if (isZeroPayableSettled) {
     paymentStatus = 'Fully Paid';
   } else if (isCancelledOrRejected) {
-    if (totalRefunded > 0) {
+    if (totalRefundedPaise > 0) {
       paymentStatus = 'Refunded';
-    } else if (netPayable > 0 && netCollected >= netPayable) {
+    } else if (netPayablePaise > 0 && netCollectedPaise >= netPayablePaise) {
       paymentStatus = 'Fully Paid';
-    } else if (netCollected > 0) {
+    } else if (netCollectedPaise > 0) {
       paymentStatus = 'Partially Paid';
     } else {
       paymentStatus = 'Unpaid';
     }
-  } else if (totalRefunded > 0 && netCollected <= 0) {
+  } else if (totalRefundedPaise > 0 && netCollectedPaise <= 0) {
     paymentStatus = 'Refunded';
-  } else if (netPayable === 0) {
-    paymentStatus = totalRefunded > 0 && netCollected <= 0 ? 'Refunded' : 'Fully Paid';
-  } else if (balanceDue <= 0) {
+  } else if (netPayablePaise === 0) {
+    paymentStatus = totalRefundedPaise > 0 && netCollectedPaise <= 0 ? 'Refunded' : 'Fully Paid';
+  } else if (balanceDuePaise <= 0) {
     paymentStatus = 'Fully Paid';
-  } else if (netCollected > 0) {
+  } else if (netCollectedPaise > 0) {
     paymentStatus = 'Partially Paid';
   } else {
     paymentStatus = 'Unpaid';
   }
 
+  const grossBillAmount = fromPaiseInt(grossBillPaise);
+  const discountAmount = fromPaiseInt(discountPaise);
+  const netPayable = fromPaiseInt(netPayablePaise);
+  const serviceCost = fromPaiseInt(serviceCostPaise);
+  const totalPaid = fromPaiseInt(totalPaidPaise);
+  const totalRefunded = fromPaiseInt(totalRefundedPaise);
+  const netCollected = fromPaiseInt(netCollectedPaise);
+  const balanceDue = fromPaiseInt(balanceDuePaise);
+
   return {
-    serviceCharge,
-    govtFeeAmount,
-    otherChargesAmount,
+    serviceCharge: fromPaiseInt(serviceChargePaise),
+    govtFeeAmount: fromPaiseInt(govtFeePaise),
+    otherChargesAmount: fromPaiseInt(otherChargesPaise),
     grossBillAmount,
     subtotalAmount: grossBillAmount,
-    manualDiscountAmount,
-    scratchDiscountAmount,
-    referralDiscountAmount,
-    totalRewardDiscountAmount,
+    manualDiscountAmount: fromPaiseInt(manualDiscountPaise),
+    scratchDiscountAmount: fromPaiseInt(scratchDiscountPaise),
+    referralDiscountAmount: fromPaiseInt(referralDiscountPaise),
+    totalRewardDiscountAmount: fromPaiseInt(totalRewardDiscountPaise),
     discountType: application.discountType ?? 'FLAT',
     discountValue: application.discountValue ?? discountAmount,
     discountAmount,
     discountReason: application.discountReason ?? undefined,
     netPayable,
     serviceCost,
-    profitAmount: roundCurrency2(netPayable - serviceCost),
-    confirmedGrossPaid: roundCurrency2(confirmedGrossPaid),
-    totalVoided: roundCurrency2(totalVoided),
-    adjustmentNet: roundCurrency2(adjustmentNet),
+    profitAmount: fromPaiseInt(netPayablePaise - serviceCostPaise),
+    confirmedGrossPaid: fromPaiseInt(confirmedGrossPaidPaise),
+    totalVoided: fromPaiseInt(totalVoidedPaise),
+    adjustmentNet: fromPaiseInt(adjustmentNetPaise),
     totalPaid,
     totalRefunded,
     netCollected,
-    pendingVerificationAmount: roundCurrency2(pendingVerificationAmount),
+    pendingVerificationAmount: fromPaiseInt(pendingVerificationPaise),
     balanceDue,
     isCancelledOrRejected,
+    isZeroPayableSettled,
     paymentStatus,
-    paymentStatusDisplay: formatPaymentStatusLabel(paymentStatus),
+    paymentStatusDisplay: isZeroPayableSettled
+      ? 'Fully Paid - Zero Payable'
+      : formatPaymentStatusLabel(paymentStatus),
     voidedTransactionIds: Array.from(voidedSet),
   };
 }
@@ -355,13 +385,13 @@ export function computeTransactionRemainingReversible(params: {
   );
   if (hasVoid) return 0;
 
-  let reduced = 0;
+  let reducedPaise = 0;
   for (const r of refunds) {
     if (
       r.originalTransactionId === payment.transactionId &&
       (r.status === 'Approved' || r.status === 'Processed' || r.status === 'Pending')
     ) {
-      reduced += Math.max(0, Number(r.refundAmount || 0));
+      reducedPaise += Math.max(0, toPaiseInt(Number(r.refundAmount || 0)));
     }
   }
   for (const c of corrections) {
@@ -372,16 +402,16 @@ export function computeTransactionRemainingReversible(params: {
       continue;
     }
     if (c.correctionType === 'REFUND') {
-      reduced += Math.max(0, Number(c.amount || 0));
+      reducedPaise += Math.max(0, toPaiseInt(Number(c.amount || 0)));
     } else if (c.correctionType === 'ADJUSTMENT') {
       if (c.adjustmentDirection === 'INCREASE') {
-        reduced -= Math.max(0, Number(c.amount || 0));
+        reducedPaise -= Math.max(0, toPaiseInt(Number(c.amount || 0)));
       } else {
-        reduced += Math.max(0, Number(c.amount || 0));
+        reducedPaise += Math.max(0, toPaiseInt(Number(c.amount || 0)));
       }
     }
   }
-  return roundCurrency2(Math.max(0, Number(payment.amount || 0) - reduced));
+  return fromPaiseInt(Math.max(0, toPaiseInt(Number(payment.amount || 0)) - reducedPaise));
 }
 
 /**

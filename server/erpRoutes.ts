@@ -50,7 +50,24 @@ import { ModuleKey, PermissionType, SecurityLogRecord, ServerUser } from './type
 import type { FinanceStore } from './finance/financeStore.js';
 import type { CscStore } from './cscStore.js';
 import type { Phase08Store } from './phase08/phase08Store.js';
-import { calculateDiscountedBilling, DiscountType } from '../shared/billingDiscount.js';
+import {
+  calculateDiscountedBilling,
+  calculateLineTotalPaise,
+  DiscountType,
+  fromPaise,
+  toPaise,
+  validateAndCalculateBillingPaise,
+} from '../shared/billingDiscount.js';
+import {
+  addKolkataDays,
+  diffKolkataDays,
+  getKolkataDateStr,
+  isValidIsoDateStr,
+  type CustomerPromiseRecord,
+  type PaymentAuditLogRecord,
+  type PaymentFollowUpRecord,
+  type ReminderEventRecord,
+} from '../shared/paymentRecovery.js';
 import { sendFast2SmsTemplateMessage } from './fast2smsService.js';
 import {
   assertRequiredAdminFirestoreWrite,
@@ -673,9 +690,19 @@ export function registerErpRoutes(
       referralDiscountAmount: payState.referralDiscountAmount,
       totalRewardDiscountAmount: payState.totalRewardDiscountAmount,
       discountType: payState.discountType,
+      discountMode: payState.discountType,
       discountValue: payState.discountValue,
       discountAmount: payState.discountAmount,
       discountReason: payState.discountReason,
+      discountApprovedBy: application.discountApprovedBy ?? null,
+      discountApprovedAt: application.discountApprovedAt ?? null,
+      discountUpdatedBy: application.discountUpdatedBy ?? null,
+      discountUpdatedAt: application.discountUpdatedAt ?? null,
+      discountAdjustments: application.discountAdjustments ?? [],
+      zeroPayableSettlement: application.zeroPayableSettlement ?? null,
+      promisedPaymentDate: application.promisedPaymentDate ?? null,
+      nextFollowUpDate: application.nextFollowUpDate ?? null,
+      isZeroPayableSettled: payState.isZeroPayableSettled,
       checklistSummary: checklist,
       slaStatus: sla,
       documents: docs,
@@ -690,9 +717,12 @@ export function registerErpRoutes(
         referralDiscountAmount: payState.referralDiscountAmount,
         totalRewardDiscountAmount: payState.totalRewardDiscountAmount,
         discountType: payState.discountType,
+        discountMode: payState.discountType,
         discountValue: payState.discountValue,
         discountAmount: payState.discountAmount,
         discountReason: payState.discountReason,
+        discountApprovedBy: application.discountApprovedBy ?? null,
+        discountApprovedAt: application.discountApprovedAt ?? null,
         netPayable: payState.netPayable,
         serviceCost: payState.serviceCost,
         profitAmount: payState.profitAmount,
@@ -701,6 +731,7 @@ export function registerErpRoutes(
         totalRefunded: payState.totalRefunded,
         netCollected: payState.netCollected,
         balanceDue: payState.balanceDue,
+        isZeroPayableSettled: payState.isZeroPayableSettled,
         paymentStatus: payState.paymentStatus,
         paymentStatusDisplay: payState.paymentStatusDisplay,
       },
@@ -6213,13 +6244,20 @@ export function registerErpRoutes(
           unifiedMatch && Number(svc.customerCharge || 0) === 0 && Number(unifiedMatch.price || 0) > 0
             ? Number(unifiedMatch.price)
             : Number(svc.customerCharge || 0);
-        let effectiveUnitCharge = round2(baseCharge);
-        if (rawItem?.unitCharge !== undefined && rawItem?.unitCharge !== null && !Number.isNaN(Number(rawItem.unitCharge))) {
+        let effectiveUnitCharge = fromPaise(toPaise(baseCharge));
+        if (
+          rawItem?.unitCharge !== undefined &&
+          rawItem?.unitCharge !== null &&
+          String(rawItem.unitCharge).trim() !== ''
+        ) {
           const overrideCharge = Number(rawItem.unitCharge);
           if (!Number.isFinite(overrideCharge) || overrideCharge < 0) {
             return fail(res, 'Unit charge override must be a valid non-negative number.', 422);
           }
-          effectiveUnitCharge = round2(overrideCharge);
+          if (toPaise(overrideCharge) !== toPaise(baseCharge) && actor.role !== 'ADMIN') {
+            return fail(res, 'Forbidden: Only Admin may override catalog service rate.', 403);
+          }
+          effectiveUnitCharge = fromPaise(toPaise(overrideCharge));
         }
 
         resolvedItems.push({
@@ -6268,25 +6306,8 @@ export function registerErpRoutes(
       return fail(res, 'Service form validation failed.', 422, errorBag);
     }
 
-    // Duplicate Detection across selected services
+    // Duplicate active application check runs inside executeIdempotentMutation so exact idempotent retries replay cleanly
     const selectedServiceIds = new Set(resolvedItems.map((i) => i.service.serviceId));
-    const dupApps = erp.applications.filter(
-      (a) =>
-        !a.archivedAt &&
-        !(a as { deletedAt?: string | null }).deletedAt &&
-        !erp.deletedApplicationNos.has(a.applicationNo) &&
-        a.customerId === customer.customerId &&
-        (selectedServiceIds.has(a.serviceId) ||
-          (a.serviceSnapshot.serviceItems || []).some((si) => selectedServiceIds.has(si.serviceId))) &&
-        !['Completed', 'Cancelled', 'Rejected'].includes(a.status)
-    );
-    if (dupApps.length > 0 && !b.duplicateOverrideReason) {
-      return fail(
-        res,
-        `Duplicate active application detected (${dupApps[0].applicationNo}). Confirm with duplicateOverrideReason to continue.`,
-        409
-      );
-    }
 
     // Validate optional initial document metadata first, then reject binary Base64 payloads while Storage is disabled
     const initialDocsInput = Array.isArray(b.initialDocuments) ? b.initialDocuments : [];
@@ -6314,63 +6335,85 @@ export function registerErpRoutes(
       }
     }
 
-    // Compute combined service charges, costs & line-item snapshots
-    const serviceItemsSnapshot = resolvedItems.map((item) => ({
-      serviceId: item.service.serviceId,
-      serviceCode: item.service.serviceCode,
-      name: item.service.name,
-      categoryName: item.service.categoryName,
-      appliedFormVersion: item.formVersion.versionNo,
-      quantity: item.quantity,
-      unitCharge: item.unitCharge,
-      lineTotal: round2(item.unitCharge * item.quantity),
-      unitCost: item.service.serviceCost,
-      unitProfit: round2(item.unitCharge - item.service.serviceCost),
-      ...(item.isPvc
-        ? {
-            pvcCardTypeId: item.pvcCardTypeId,
-            pvcMode: item.pvcMode,
-            slabId: item.slabId,
-            slabRange: item.slabRange ?? null,
-            appliedRate: item.appliedRate,
-            rateSource: item.rateSource,
-            quotedAt: item.quotedAt,
-          }
-        : {}),
-    }));
+    // Compute combined service charges, costs & line-item snapshots using integer paise
+    const serviceItemsSnapshot = resolvedItems.map((item) => {
+      const lineTotalPaise = calculateLineTotalPaise(item.unitCharge, item.quantity);
+      return {
+        serviceId: item.service.serviceId,
+        serviceCode: item.service.serviceCode,
+        name: item.service.name,
+        categoryName: item.service.categoryName,
+        appliedFormVersion: item.formVersion.versionNo,
+        quantity: item.quantity,
+        unitCharge: item.unitCharge,
+        lineTotal: fromPaise(lineTotalPaise),
+        unitCost: item.service.serviceCost,
+        unitProfit: fromPaise(toPaise(item.unitCharge) - toPaise(item.service.serviceCost)),
+        ...(item.isPvc
+          ? {
+              pvcCardTypeId: item.pvcCardTypeId,
+              pvcMode: item.pvcMode,
+              slabId: item.slabId,
+              slabRange: item.slabRange ?? null,
+              appliedRate: item.appliedRate,
+              rateSource: item.rateSource,
+              quotedAt: item.quotedAt,
+            }
+          : {}),
+      };
+    });
 
-    const totalCustomerCharge = round2(
-      serviceItemsSnapshot.reduce((sum, item) => sum + item.lineTotal, 0)
+    const totalCustomerChargePaise = serviceItemsSnapshot.reduce(
+      (sum, item) => sum + toPaise(item.lineTotal),
+      0
     );
-    const govtFeeAmount = round2(Math.max(0, Number(b.govtFeeAmount ?? 0) || 0));
-    const otherChargesAmount = round2(Math.max(0, Number(b.otherChargesAmount ?? 0) || 0));
-    const grossBillAmount = round2(totalCustomerCharge + govtFeeAmount + otherChargesAmount);
+    const rawGovtFee = b.govtFeeAmount !== undefined && b.govtFeeAmount !== null && String(b.govtFeeAmount) !== ''
+      ? Number(b.govtFeeAmount)
+      : 0;
+    const rawOtherCharges = b.otherChargesAmount !== undefined && b.otherChargesAmount !== null && String(b.otherChargesAmount) !== ''
+      ? Number(b.otherChargesAmount)
+      : 0;
+    if (!Number.isFinite(rawGovtFee) || rawGovtFee < 0) {
+      return fail(res, 'Government fee amount must be a valid non-negative number.', 422);
+    }
+    if (!Number.isFinite(rawOtherCharges) || rawOtherCharges < 0) {
+      return fail(res, 'Other charges amount must be a valid non-negative number.', 422);
+    }
+
+    const totalCustomerCharge = fromPaise(totalCustomerChargePaise);
+    const govtFeePaise = toPaise(rawGovtFee);
+    const otherChargesPaise = toPaise(rawOtherCharges);
+    const govtFeeAmount = fromPaise(govtFeePaise);
+    const otherChargesAmount = fromPaise(otherChargesPaise);
+    const grossBillPaise = totalCustomerChargePaise + govtFeePaise + otherChargesPaise;
+    const grossBillAmount = fromPaise(grossBillPaise);
 
     const maxDiscountPercent = p3.globalConfig?.maxDiscountPercent;
-    const requestedDiscountType: DiscountType =
-      String(b.discountType || '').toUpperCase() === 'PERCENT' ? 'PERCENT' : 'FLAT';
-    const requestedDiscountValue =
-      b.discountValue !== undefined
-        ? Number(b.discountValue)
-        : b.discountAmount !== undefined
-        ? Number(b.discountAmount)
-        : 0;
-    const billing = calculateDiscountedBilling({
+    const rawDiscountType =
+      b.discountType !== undefined
+        ? String(b.discountType).toUpperCase()
+        : b.discountMode !== undefined
+          ? String(b.discountMode).toUpperCase()
+          : 'FLAT';
+    const strictBilling = validateAndCalculateBillingPaise({
       subtotal: grossBillAmount,
-      discountType: requestedDiscountType,
-      discountValue: requestedDiscountValue,
+      discountType: rawDiscountType,
+      discountValue:
+        b.discountValue !== undefined && b.discountValue !== null && String(b.discountValue) !== ''
+          ? Number(b.discountValue)
+          : undefined,
       flatDiscountAmount:
-        b.discountAmount !== undefined && b.discountValue === undefined
+        b.discountAmount !== undefined && b.discountValue === undefined && b.discountAmount !== null && String(b.discountAmount) !== ''
           ? Number(b.discountAmount)
           : undefined,
       maxDiscountPercent,
     });
-    if (billing.exceedsMaxCap) {
-      return fail(
-        res,
-        `Discount of ${billing.effectiveDiscountPercent}% exceeds maximum allowed discount cap (${maxDiscountPercent}%).`,
-        422
-      );
+    if (!strictBilling.ok) {
+      return fail(res, strictBilling.error, 422);
+    }
+
+    if (strictBilling.discountPaise > 0 && actor.role !== 'ADMIN') {
+      return fail(res, 'Forbidden: Only Admin may approve or apply billing discounts.', 403);
     }
 
     const rewardsPreview = previewInvoiceRewards(erp, {
@@ -6379,27 +6422,156 @@ export function registerErpRoutes(
       serviceChargeAmount: totalCustomerCharge,
       govtFeeAmount,
       otherChargesAmount,
-      manualDiscountType: billing.discountType,
-      manualDiscountValue: billing.discountValue,
+      manualDiscountType: strictBilling.discountType,
+      manualDiscountValue: strictBilling.discountValue,
       useScratchReward: b.useScratchReward,
       useReferralReward: b.useReferralReward,
       applyRewards: b.applyRewards,
     });
 
-    const manualDiscountAmount = billing.discountAmount;
+    const manualDiscountPaise = strictBilling.discountPaise;
+    const manualDiscountAmount = strictBilling.discountAmount;
     const scratchDiscountAmount = rewardsPreview.scratchDiscountAmount;
     const referralDiscountAmount = rewardsPreview.referralDiscountAmount;
     const totalRewardDiscountAmount = rewardsPreview.totalRewardDiscountAmount;
-    const combinedDiscountAmount = round2(
-      Math.min(grossBillAmount, manualDiscountAmount + totalRewardDiscountAmount)
-    );
-    const finalNetPayable = round2(Math.max(0, grossBillAmount - combinedDiscountAmount));
+    const totalRewardDiscountPaise = toPaise(totalRewardDiscountAmount);
+    const combinedDiscountPaise = Math.min(grossBillPaise, manualDiscountPaise + totalRewardDiscountPaise);
+    const combinedDiscountAmount = fromPaise(combinedDiscountPaise);
+    const finalNetPayablePaise = Math.max(0, grossBillPaise - combinedDiscountPaise);
+    const finalNetPayable = fromPaise(finalNetPayablePaise);
+
+    // Validate Initial Payment strictly (never clamp; reject Draft with >0 payment)
+    let validatedInitialPayAmtPaise = 0;
+    let validatedInitialPayMethod: 'Cash' | 'UPI' | 'Card' | 'Bank Transfer' | 'Other' = 'Cash';
+    let validatedUpiRef = '';
+    if (b.initialPayment !== undefined && b.initialPayment !== null) {
+      const rawInitAmt =
+        b.initialPayment.amount !== undefined &&
+        b.initialPayment.amount !== null &&
+        String(b.initialPayment.amount).trim() !== ''
+          ? Number(b.initialPayment.amount)
+          : 0;
+      if (!Number.isFinite(rawInitAmt)) {
+        return fail(res, 'Initial payment amount must be a valid number.', 422);
+      }
+      const payAmtPaise = toPaise(rawInitAmt);
+      if (payAmtPaise < 0) {
+        return fail(res, 'Payment collected now cannot be negative.', 422);
+      }
+      if (mode === 'Draft' && payAmtPaise > 0) {
+        return fail(
+          res,
+          'Draft applications cannot record payments or issue MCR receipts. Submit the application to collect payment.',
+          422
+        );
+      }
+      if (payAmtPaise > finalNetPayablePaise) {
+        return fail(
+          res,
+          `Payment collected now (₹${fromPaise(payAmtPaise).toFixed(2)}) cannot exceed Net Payable (₹${finalNetPayable.toFixed(2)}).`,
+          422
+        );
+      }
+      if (payAmtPaise > 0) {
+        validatedInitialPayAmtPaise = payAmtPaise;
+        validatedInitialPayMethod = (['Cash', 'UPI', 'Card', 'Bank Transfer', 'Other'].includes(
+          String(b.initialPayment.paymentMethod)
+        )
+          ? b.initialPayment.paymentMethod
+          : 'Cash') as 'Cash' | 'UPI' | 'Card' | 'Bank Transfer' | 'Other';
+        validatedUpiRef =
+          validatedInitialPayMethod === 'UPI' && b.initialPayment.upiReference
+            ? sanitizeText(String(b.initialPayment.upiReference)).trim()
+            : '';
+        if (validatedInitialPayMethod === 'UPI' && validatedUpiRef.length < 4) {
+          return fail(res, 'UPI Transaction Reference ID (min 4 characters) is required for UPI settlements.', 422);
+        }
+      }
+    }
+
+    // Validate Phase 11 Promised Payment Date & Next Follow-Up Date
+    const todayKolkata = getKolkataDateStr();
+    const maxPromiseKolkata = addKolkataDays(todayKolkata, 365);
+    const hasQuickDays =
+      b.promiseQuickDays !== undefined &&
+      b.promiseQuickDays !== null &&
+      String(b.promiseQuickDays).trim() !== '';
+    const rawPromisedDate =
+      typeof b.promisedPaymentDate === 'string' && b.promisedPaymentDate.trim()
+        ? b.promisedPaymentDate.trim()
+        : '';
+    const rawNextFollowUpDate =
+      typeof b.nextFollowUpDate === 'string' && b.nextFollowUpDate.trim()
+        ? b.nextFollowUpDate.trim()
+        : '';
+    const syncNextFollowUp = b.syncNextFollowUp !== false;
+
+    if (hasQuickDays || rawPromisedDate || rawNextFollowUpDate) {
+      if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
+        return fail(
+          res,
+          'Forbidden: Only Admin or Manager can set promised payment dates or follow-up dates.',
+          403
+        );
+      }
+    }
+
+    let resolvedPromisedDate: string | null = null;
+    let resolvedQuickDays: number | null = null;
+    let resolvedNextFollowUpDate: string | null = null;
+
+    if (hasQuickDays) {
+      const qd = Number(b.promiseQuickDays);
+      if (!Number.isFinite(qd) || qd < 0 || qd > 365) {
+        return fail(res, 'Promised quick days must be between 0 and 365.', 422);
+      }
+      resolvedQuickDays = Math.trunc(qd);
+      resolvedPromisedDate = addKolkataDays(todayKolkata, resolvedQuickDays);
+    } else if (rawPromisedDate) {
+      if (!isValidIsoDateStr(rawPromisedDate)) {
+        return fail(res, 'Invalid promisedPaymentDate format. Use YYYY-MM-DD.', 422);
+      }
+      if (rawPromisedDate < todayKolkata) {
+        return fail(res, 'Promised payment date cannot be in the past.', 422);
+      }
+      if (rawPromisedDate > maxPromiseKolkata) {
+        return fail(res, 'Promised payment date cannot be more than 365 days ahead.', 422);
+      }
+      resolvedPromisedDate = rawPromisedDate;
+    }
+
+    if (rawNextFollowUpDate) {
+      if (!isValidIsoDateStr(rawNextFollowUpDate)) {
+        return fail(res, 'Invalid nextFollowUpDate format. Use YYYY-MM-DD.', 422);
+      }
+      if (rawNextFollowUpDate < todayKolkata) {
+        return fail(res, 'Next follow-up date cannot be in the past.', 422);
+      }
+      if (rawNextFollowUpDate > maxPromiseKolkata) {
+        return fail(res, 'Next follow-up date cannot be more than 365 days ahead.', 422);
+      }
+      resolvedNextFollowUpDate = rawNextFollowUpDate;
+    } else if (resolvedPromisedDate && syncNextFollowUp) {
+      resolvedNextFollowUpDate = resolvedPromisedDate;
+    }
+
+    const expectedConfirmedPaidPaise =
+      mode === 'Submitted' && validatedInitialPayAmtPaise > 0 && validatedInitialPayMethod !== 'UPI'
+        ? validatedInitialPayAmtPaise
+        : 0;
+    const expectedBalanceDuePaise = Math.max(0, finalNetPayablePaise - expectedConfirmedPaidPaise);
+
+    if (mode === 'Submitted' && resolvedPromisedDate && expectedBalanceDuePaise === 0) {
+      return fail(res, 'Cannot set a customer promise date when Balance Due is ₹0.', 422);
+    }
 
     const discountReason = sanitizeText(String(b.discountReason ?? '')).slice(0, 200);
-    const totalServiceCost = round2(
-      serviceItemsSnapshot.reduce((sum, item) => sum + item.unitCost * item.quantity, 0)
+    const totalServiceCostPaise = serviceItemsSnapshot.reduce(
+      (sum, item) => sum + toPaise(item.unitCost) * item.quantity,
+      0
     );
-    const totalProfitAmount = round2(finalNetPayable - totalServiceCost);
+    const totalServiceCost = fromPaise(totalServiceCostPaise);
+    const totalProfitAmount = fromPaise(finalNetPayablePaise - totalServiceCostPaise);
     const combinedServiceName = serviceItemsSnapshot
       .map((item) => (item.quantity > 1 ? `${item.name} × ${item.quantity}` : item.name))
       .join(' + ');
@@ -6408,6 +6580,10 @@ export function registerErpRoutes(
     const prevAppsLen = erp.applications.length;
     const prevDocsLen = erp.documents.length;
     const prevPaymentsLen = erp.payments.length;
+    const prevPromisesLen = erp.customerPromises.length;
+    const prevRecoveryFollowUpsLen = erp.recoveryFollowUps.length;
+    const prevReminderEventsLen = erp.reminderEvents.length;
+    const prevPaymentAuditLogsLen = erp.paymentAuditLogs.length;
     const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
     const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
     const prevNotificationsLen = erp.notifications.length;
@@ -6425,6 +6601,37 @@ export function registerErpRoutes(
         actorUserId: actor.userId,
         lockKey: `erp:applications:create:${customer.customerId}`,
         run: async () => {
+          // Enforce active duplicate & duplicate UPI inside idempotent transaction so identical retries replay 200 cleanly
+          const dupApps = erp.applications.filter(
+            (a) =>
+              !a.archivedAt &&
+              !(a as { deletedAt?: string | null }).deletedAt &&
+              !erp.deletedApplicationNos.has(a.applicationNo) &&
+              a.customerId === customer.customerId &&
+              (selectedServiceIds.has(a.serviceId) ||
+                (a.serviceSnapshot.serviceItems || []).some((si) => selectedServiceIds.has(si.serviceId))) &&
+              !['Completed', 'Cancelled', 'Rejected'].includes(a.status)
+          );
+          if (dupApps.length > 0 && !b.duplicateOverrideReason) {
+            throw new HttpValidationError(
+              `Duplicate active application detected (${dupApps[0].applicationNo}). Confirm with duplicateOverrideReason to continue.`,
+              409
+            );
+          }
+          if (validatedInitialPayAmtPaise > 0 && validatedInitialPayMethod === 'UPI' && validatedUpiRef) {
+            const dupUpi = erp.payments.find(
+              (p) =>
+                p.verificationStatus !== 'Rejected' &&
+                String(p.upiReference || '').trim().toLowerCase() === validatedUpiRef.toLowerCase()
+            );
+            if (dupUpi) {
+              throw new HttpValidationError(
+                `Duplicate UPI Reference (${validatedUpiRef}) already recorded on ${dupUpi.receiptNo}.`,
+                409
+              );
+            }
+          }
+
           // Atomic Server-side Sequence Allocation (MCA-2026-27-NNNNNN)
           const applicationNo = await p3.docSequence.allocateNext('APPLICATION', p3.globalConfig.prefixes.APPLICATION);
           createdAppNo = applicationNo;
@@ -6443,6 +6650,72 @@ export function registerErpRoutes(
           const assignedCounterCode = b.assignedCounterCode
             ? sanitizeText(String(b.assignedCounterCode))
             : 'COUNTER-2';
+          const assignedStaffUser = securityStore.findUserByUserId(assignedStaffId);
+          const assignedStaffName = assignedStaffUser?.fullName || assignedStaffId;
+
+          const makeRecId = (prefix: string) =>
+            `${prefix}-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+          const createdMasterEntries: Array<{
+            collection: 'masterSettings';
+            docId: string;
+            record: Record<string, unknown>;
+            requireExpectedIfExisting: false;
+          }> = [];
+
+          let discountAuditRecord: PaymentAuditLogRecord | null = null;
+          if (manualDiscountPaise > 0) {
+            discountAuditRecord = {
+              auditId: makeRecId('PAUD'),
+              applicationNo,
+              customerId: customer.customerId,
+              action: 'DISCOUNT_APPROVED',
+              actorUserId: actor.userId,
+              actorName: actor.fullName || actor.userId,
+              actorRole: actor.role,
+              summary: `Admin ${actor.userId} approved ${strictBilling.discountType} discount (${strictBilling.discountValue} -> ₹${manualDiscountAmount.toFixed(2)}). Net Payable: ₹${finalNetPayable.toFixed(2)}.`,
+              metadata: {
+                discountType: strictBilling.discountType,
+                discountValue: strictBilling.discountValue,
+                manualDiscountAmount,
+                discountReason: discountReason || undefined,
+              },
+              createdAt: now,
+            };
+          }
+
+          let zeroPayableSettlement: ErpApplication['zeroPayableSettlement'] = null;
+          let zeroPayableAuditRecord: PaymentAuditLogRecord | null = null;
+          if (mode === 'Submitted' && finalNetPayablePaise === 0) {
+            const zAuditId = makeRecId('PAUD');
+            const zReason =
+              discountReason ||
+              (totalRewardDiscountAmount > 0
+                ? '100% covered by Discount & Rewards'
+                : '100% Discount / Zero Payable Settlement');
+            zeroPayableSettlement = {
+              settledAt: now,
+              settledBy: actor.userId,
+              reason: zReason,
+              auditId: zAuditId,
+            };
+            zeroPayableAuditRecord = {
+              auditId: zAuditId,
+              applicationNo,
+              customerId: customer.customerId,
+              action: 'ZERO_PAYABLE_SETTLED',
+              actorUserId: actor.userId,
+              actorName: actor.fullName || actor.userId,
+              actorRole: actor.role,
+              summary: `Application ${applicationNo} settled with ₹0 Net Payable (no MCR receipt issued).`,
+              metadata: {
+                grossBillAmount,
+                discountAmount: combinedDiscountAmount,
+                reason: zReason,
+              },
+              createdAt: now,
+            };
+          }
 
           const newApp: ErpApplication = {
             id: erp.nextNumericId('app'),
@@ -6496,14 +6769,47 @@ export function registerErpRoutes(
               b.rewardsConsentGranted ?? b.applyRewards ?? (totalRewardDiscountAmount > 0)
             ),
             rewardsRedeemedApplied: false,
-            discountType: billing.discountType,
-            discountValue: billing.discountValue,
+            discountType: strictBilling.discountType,
+            discountMode: strictBilling.discountType,
+            discountValue: strictBilling.discountValue,
             discountAmount: combinedDiscountAmount,
             discountReason:
               discountReason ||
               (totalRewardDiscountAmount > 0
                 ? `Rewards applied (Scratch ₹${scratchDiscountAmount}, Referral ₹${referralDiscountAmount})`
                 : undefined),
+            discountApprovedBy: manualDiscountPaise > 0 ? actor.userId : null,
+            discountApprovedAt: manualDiscountPaise > 0 ? now : null,
+            discountAdjustments: manualDiscountPaise > 0 ? [
+              {
+                adjustmentId: makeRecId('DADJ'),
+                previousType: strictBilling.discountType,
+                previousValue: 0,
+                previousAmount: 0,
+                newType: strictBilling.discountType,
+                newValue: strictBilling.discountValue,
+                newAmount: manualDiscountAmount,
+                reason: discountReason || 'Initial discount approved on creation',
+                adjustedBy: actor.userId,
+                adjustedByRole: actor.role,
+                adjustedAt: now,
+              },
+            ] : [],
+            zeroPayableSettlement,
+            promisedPaymentDate: mode === 'Submitted' && expectedBalanceDuePaise > 0 ? resolvedPromisedDate : null,
+            nextFollowUpDate: mode === 'Submitted' && expectedBalanceDuePaise > 0 ? resolvedNextFollowUpDate : null,
+            draftBillingPlan:
+              mode === 'Draft' && (b.draftBillingPlan || resolvedPromisedDate || b.initialPayment?.paymentMethod)
+                ? {
+                    plannedPaymentAmount:
+                      b.draftBillingPlan?.plannedPaymentAmount !== undefined
+                        ? fromPaise(Math.max(0, toPaise(Number(b.draftBillingPlan.plannedPaymentAmount) || 0)))
+                        : undefined,
+                    paymentMethod: sanitizeText(String(b.draftBillingPlan?.paymentMethod || b.initialPayment?.paymentMethod || '')),
+                    promisedPaymentDate: resolvedPromisedDate,
+                    nextFollowUpDate: resolvedNextFollowUpDate,
+                  }
+                : null,
             formData: validation.cleaned,
             status: mode,
             assignedStaffId,
@@ -6550,6 +6856,24 @@ export function registerErpRoutes(
           };
 
           erp.applications.unshift(newApp);
+          if (discountAuditRecord) {
+            erp.paymentAuditLogs.unshift(discountAuditRecord);
+            createdMasterEntries.push({
+              collection: 'masterSettings',
+              docId: `paymentAuditLog:${discountAuditRecord.auditId}`,
+              record: discountAuditRecord as unknown as Record<string, unknown>,
+              requireExpectedIfExisting: false,
+            });
+          }
+          if (zeroPayableAuditRecord) {
+            erp.paymentAuditLogs.unshift(zeroPayableAuditRecord);
+            createdMasterEntries.push({
+              collection: 'masterSettings',
+              docId: `paymentAuditLog:${zeroPayableAuditRecord.auditId}`,
+              record: zeroPayableAuditRecord as unknown as Record<string, unknown>,
+              requireExpectedIfExisting: false,
+            });
+          }
 
           for (const d of initialDocsInput) {
             const mime = d.mimeType as 'application/pdf' | 'image/jpeg' | 'image/png';
@@ -6592,55 +6916,206 @@ export function registerErpRoutes(
           let initialPaymentInvoiceNo: string | undefined;
           let initialPaymentConfirmed = false;
           let createdPaymentRecord: (typeof erp.payments)[number] | null = null;
-          if (b.initialPayment && Number(b.initialPayment.amount) > 0) {
-            const amt = round2(Math.min(finalNetPayable, Number(b.initialPayment.amount)));
-            if (Number.isFinite(amt) && amt > 0 && amt <= 10_000_000) {
-              const method = (['Cash', 'UPI', 'Card', 'Bank Transfer', 'Other'].includes(
-                String(b.initialPayment.paymentMethod)
-              )
-                ? b.initialPayment.paymentMethod
-                : 'Cash') as 'Cash' | 'UPI' | 'Card' | 'Bank Transfer' | 'Other';
-              const receiptNo = await p3.docSequence.allocateNext('RECEIPT', p3.globalConfig.prefixes.RECEIPT);
-              const invoiceNo =
-                amt >= finalNetPayable
-                  ? await p3.docSequence.allocateNext('INVOICE', p3.globalConfig.prefixes.INVOICE)
-                  : undefined;
-              const initialPaymentRecord = {
-                id: erp.nextNumericId('payment'),
-                transactionId: `TXN-${Date.now().toString().slice(-8)}-${erp.payments.length + 1}`,
-                receiptNo,
-                invoiceNo,
+          if (mode === 'Submitted' && validatedInitialPayAmtPaise > 0) {
+            const amt = fromPaise(validatedInitialPayAmtPaise);
+            const method = validatedInitialPayMethod;
+            const receiptNo = await p3.docSequence.allocateNext('RECEIPT', p3.globalConfig.prefixes.RECEIPT);
+            const invoiceNo =
+              validatedInitialPayAmtPaise >= finalNetPayablePaise
+                ? await p3.docSequence.allocateNext('INVOICE', p3.globalConfig.prefixes.INVOICE)
+                : undefined;
+            const initialPaymentRecord = {
+              id: erp.nextNumericId('payment'),
+              transactionId: `TXN-${Date.now().toString().slice(-8)}-${erp.payments.length + 1}`,
+              receiptNo,
+              invoiceNo,
+              applicationNo,
+              customerId: customer.customerId,
+              customerName: customer.fullName,
+              serviceId: service.serviceId,
+              serviceName: combinedServiceName,
+              counterCode: assignedCounterCode,
+              collectedBy: actor.userId,
+              paymentType: (validatedInitialPayAmtPaise >= finalNetPayablePaise ? 'Full' : 'Advance') as
+                | 'Advance'
+                | 'Partial'
+                | 'Full',
+              paymentMethod: method,
+              upiReference: validatedUpiRef || undefined,
+              amount: amt,
+              signedAmount: amt,
+              entryKind: 'PAYMENT' as const,
+              verificationStatus: (method === 'UPI' ? 'Pending Verification' : 'Confirmed') as
+                | 'Pending Verification'
+                | 'Confirmed',
+              verifiedBy: method === 'UPI' ? null : actor.userId,
+              verifiedAt: method === 'UPI' ? null : now,
+              recordedAt: now,
+              notes: sanitizeText(String(b.initialPayment?.notes ?? 'Initial intake payment')),
+            };
+            erp.payments.unshift(initialPaymentRecord);
+            createdPaymentRecord = initialPaymentRecord;
+            createdPaymentTxnId = initialPaymentRecord.transactionId;
+            initialPaymentTxnId = initialPaymentRecord.transactionId;
+            initialPaymentInvoiceNo = invoiceNo;
+            initialPaymentConfirmed = initialPaymentRecord.verificationStatus === 'Confirmed';
+
+            const payAudit: PaymentAuditLogRecord = {
+              auditId: makeRecId('PAUD'),
+              applicationNo,
+              customerId: customer.customerId,
+              action: 'PAYMENT_RECORDED',
+              actorUserId: actor.userId,
+              actorName: actor.fullName || actor.userId,
+              actorRole: actor.role,
+              summary: `Initial ${method} payment ₹${amt.toFixed(2)} (${receiptNo}) recorded on submission.`,
+              metadata: { transactionId: initialPaymentRecord.transactionId, receiptNo, amount: amt, method },
+              createdAt: now,
+            };
+            erp.paymentAuditLogs.unshift(payAudit);
+            createdMasterEntries.push({
+              collection: 'masterSettings',
+              docId: `paymentAuditLog:${payAudit.auditId}`,
+              record: payAudit as unknown as Record<string, unknown>,
+              requireExpectedIfExisting: false,
+            });
+          }
+
+          // Phase 11 Promise Date & Due Tracking creation (Submitted apps with remaining due only)
+          if (mode === 'Submitted' && expectedBalanceDuePaise > 0 && resolvedPromisedDate) {
+            const remainingDueNum = fromPaise(expectedBalanceDuePaise);
+            const promiseRec: CustomerPromiseRecord = {
+              promiseId: makeRecId('PRM'),
+              applicationNo,
+              customerId: customer.customerId,
+              customerName: customer.fullName,
+              remainingDueAtPromise: remainingDueNum,
+              previousPromisedDate: null,
+              promisedPaymentDate: resolvedPromisedDate,
+              nextFollowUpDate: resolvedNextFollowUpDate,
+              quickDaysSelected: resolvedQuickDays,
+              notes: sanitizeText(String(b.promiseNotes || b.followUpNotes || 'Set during application creation')),
+              assignedUserId: assignedStaffId,
+              assignedUserName: assignedStaffName,
+              status: 'Active',
+              source: 'manual',
+              syncNextFollowUp,
+              setBy: actor.userId,
+              setAt: now,
+              createdBy: actor.userId,
+              createdAt: now,
+            };
+            erp.customerPromises.unshift(promiseRec);
+            createdMasterEntries.push({
+              collection: 'masterSettings',
+              docId: `customerPromise:${promiseRec.promiseId}`,
+              record: promiseRec as unknown as Record<string, unknown>,
+              requireExpectedIfExisting: false,
+            });
+
+            const fuRec: PaymentFollowUpRecord = {
+              followUpId: makeRecId('PFU'),
+              applicationNo,
+              customerId: customer.customerId,
+              customerName: customer.fullName,
+              customerMobile: customer.mobile || '',
+              totalPayable: finalNetPayable,
+              cumulativePaid: fromPaise(expectedConfirmedPaidPaise),
+              remainingDue: remainingDueNum,
+              previousPromisedDate: null,
+              currentPromisedDate: resolvedPromisedDate,
+              lastContactDate: todayKolkata,
+              nextFollowUpDate: resolvedNextFollowUpDate || resolvedPromisedDate,
+              contactMethod: 'In-Person',
+              notes: promiseRec.notes,
+              assignedUserId: assignedStaffId,
+              assignedUserName: assignedStaffName,
+              status: resolvedPromisedDate === todayKolkata ? 'Due Today' : 'Customer Promised Payment',
+              history: [
+                {
+                  entryId: makeRecId('FHE'),
+                  timestamp: now,
+                  actorUserId: actor.userId,
+                  actorName: actor.fullName || actor.userId,
+                  actorRole: actor.role,
+                  contactMethod: 'In-Person',
+                  previousStatus: null,
+                  newStatus: resolvedPromisedDate === todayKolkata ? 'Due Today' : 'Customer Promised Payment',
+                  previousPromisedDate: null,
+                  newPromisedDate: resolvedPromisedDate,
+                  newNextFollowUpDate: resolvedNextFollowUpDate || resolvedPromisedDate,
+                  notes: promiseRec.notes,
+                },
+              ],
+              createdBy: actor.userId,
+              createdAt: now,
+              updatedAt: now,
+            };
+            erp.recoveryFollowUps.unshift(fuRec);
+            createdMasterEntries.push({
+              collection: 'masterSettings',
+              docId: `recoveryFollowUp:${fuRec.followUpId}`,
+              record: fuRec as unknown as Record<string, unknown>,
+              requireExpectedIfExisting: false,
+            });
+
+            const diffDays = diffKolkataDays(todayKolkata, resolvedPromisedDate);
+            if (diffDays >= 0 && diffDays <= 3) {
+              const kind = diffDays === 0 ? 'DUE_TODAY' : 'UPCOMING';
+              const eventKey = `${applicationNo}:${kind}:${resolvedPromisedDate}`;
+              const remRec: ReminderEventRecord = {
+                reminderId: makeRecId('REM'),
+                eventKey,
+                kind,
                 applicationNo,
                 customerId: customer.customerId,
                 customerName: customer.fullName,
-                serviceId: service.serviceId,
-                serviceName: combinedServiceName,
-                counterCode: assignedCounterCode,
-                collectedBy: actor.userId,
-                paymentType: (amt >= finalNetPayable ? 'Full' : 'Advance') as
-                  | 'Advance'
-                  | 'Partial'
-                  | 'Full',
-                paymentMethod: method,
-                upiReference: b.initialPayment.upiReference
-                  ? sanitizeText(String(b.initialPayment.upiReference))
-                  : undefined,
-                amount: amt,
-                verificationStatus: (method === 'UPI' ? 'Pending Verification' : 'Confirmed') as
-                  | 'Pending Verification'
-                  | 'Confirmed',
-                verifiedBy: method === 'UPI' ? null : actor.userId,
-                verifiedAt: method === 'UPI' ? null : now,
-                recordedAt: now,
-                notes: sanitizeText(String(b.initialPayment.notes ?? 'Initial intake payment')),
+                customerMobile: customer.mobile || '',
+                remainingDue: remainingDueNum,
+                targetDate: resolvedPromisedDate,
+                assignedUserId: assignedStaffId,
+                channel: 'IN_APP',
+                deliveryStatus: 'Delivered',
+                message:
+                  diffDays === 0
+                    ? `DUE TODAY: ${customer.fullName} promised ₹${remainingDueNum.toFixed(2)} today for ${applicationNo}.`
+                    : `UPCOMING: ${customer.fullName} payment of ₹${remainingDueNum.toFixed(2)} is due on ${resolvedPromisedDate} for ${applicationNo}.`,
+                createdAt: now,
+                updatedAt: now,
               };
-              erp.payments.unshift(initialPaymentRecord);
-              createdPaymentRecord = initialPaymentRecord;
-              createdPaymentTxnId = initialPaymentRecord.transactionId;
-              initialPaymentTxnId = initialPaymentRecord.transactionId;
-              initialPaymentInvoiceNo = invoiceNo;
-              initialPaymentConfirmed = initialPaymentRecord.verificationStatus === 'Confirmed';
+              erp.reminderEvents.unshift(remRec);
+              createdMasterEntries.push({
+                collection: 'masterSettings',
+                docId: `reminderEvent:${remRec.reminderId}`,
+                record: remRec as unknown as Record<string, unknown>,
+                requireExpectedIfExisting: false,
+              });
             }
+
+            const prAudit: PaymentAuditLogRecord = {
+              auditId: makeRecId('PAUD'),
+              applicationNo,
+              customerId: customer.customerId,
+              action: 'PROMISE_SET',
+              actorUserId: actor.userId,
+              actorName: actor.fullName || actor.userId,
+              actorRole: actor.role,
+              summary: `Promised payment date ${resolvedPromisedDate} set during creation (Due: ₹${remainingDueNum.toFixed(2)}).`,
+              metadata: {
+                promiseId: promiseRec.promiseId,
+                promisedPaymentDate: resolvedPromisedDate,
+                nextFollowUpDate: resolvedNextFollowUpDate,
+                quickDaysSelected: resolvedQuickDays,
+              },
+              createdAt: now,
+            };
+            erp.paymentAuditLogs.unshift(prAudit);
+            createdMasterEntries.push({
+              collection: 'masterSettings',
+              docId: `paymentAuditLog:${prAudit.auditId}`,
+              record: prAudit as unknown as Record<string, unknown>,
+              requireExpectedIfExisting: false,
+            });
           }
 
           const zeroInv =
@@ -6763,6 +7238,15 @@ export function registerErpRoutes(
                               },
                             ]
                           : []),
+                        ...(createdPaymentRecord.upiReference
+                          ? [
+                              {
+                                namespace: 'upi_ref',
+                                key: createdPaymentRecord.upiReference,
+                                message: `Duplicate UPI Reference (${createdPaymentRecord.upiReference}) detected.`,
+                              },
+                            ]
+                          : []),
                       ],
                     },
                   ]
@@ -6787,6 +7271,7 @@ export function registerErpRoutes(
                     },
                   ]
                 : []),
+              ...createdMasterEntries,
             ],
           });
 
@@ -6935,10 +7420,28 @@ export function registerErpRoutes(
         if (erp.payments.length > prevPaymentsLen && createdPaymentTxnId) {
           erp.payments = erp.payments.filter((p) => p.transactionId !== createdPaymentTxnId);
         }
+        if (erp.customerPromises.length > prevPromisesLen && createdAppNo) {
+          erp.customerPromises = erp.customerPromises.filter((p) => p.applicationNo !== createdAppNo);
+        }
+        if (erp.recoveryFollowUps.length > prevRecoveryFollowUpsLen && createdAppNo) {
+          erp.recoveryFollowUps = erp.recoveryFollowUps.filter((f) => f.applicationNo !== createdAppNo);
+        }
+        if (erp.reminderEvents.length > prevReminderEventsLen && createdAppNo) {
+          erp.reminderEvents = erp.reminderEvents.filter((r) => r.applicationNo !== createdAppNo);
+        }
+        if (erp.paymentAuditLogs.length > prevPaymentAuditLogsLen && createdAppNo) {
+          erp.paymentAuditLogs = erp.paymentAuditLogs.filter((l) => l.applicationNo !== createdAppNo);
+        }
         erp.scratchCards = prevScratchCards;
         erp.rewardLedger = prevRewardLedger;
         if (erp.notifications.length > prevNotificationsLen) {
           erp.notifications.splice(0, erp.notifications.length - prevNotificationsLen);
+        }
+        if (cscStore && prevCscSnap) {
+          cscStore.hydrateSnapshot(prevCscSnap);
+        }
+        if (financeStore && prevFinSnap) {
+          financeStore.hydrateSnapshot(prevFinSnap);
         }
         p3.docSequence.restoreState(prevDocSeqState);
       }
@@ -6946,7 +7449,7 @@ export function registerErpRoutes(
     }
   }));
 
-  // Validated 12-Status Workflow Transition Engine
+  // Validated 12-Status Workflow Transition Engine (supports Draft -> Submitted billing, MCR & promise settlement)
   app.post('/api/erp/applications/:appNo/status', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'applications', 'EDIT');
     if (!actor) return;
@@ -6957,7 +7460,8 @@ export function registerErpRoutes(
       return fail(res, 'Forbidden: cannot modify another staff application.', 403);
     }
 
-    const { nextStatus, reason, remarks } = req.body ?? {};
+    const b = req.body ?? {};
+    const { nextStatus, reason, remarks } = b;
     const targetStatus = nextStatus as ErpApplicationStatus;
 
     if (
@@ -6975,144 +7479,623 @@ export function registerErpRoutes(
       return fail(res, 'Forbidden: Reopening closed applications requires Manager or Admin approval.', 403);
     }
 
-    return withOperationLock(`erp:applications:${application.applicationNo}`, async () => {
-      const allowedNext = ALLOWED_STATUS_TRANSITIONS[application.status] ?? [];
-      if (!allowedNext.includes(targetStatus)) {
-        return fail(
-          res,
-          `Invalid workflow transition: "${application.status}" cannot transition directly to "${targetStatus}".`,
-          422
-        );
+    // Validate Draft -> Submitted initial payment & promise inputs up front
+    const isDraftSubmit = application.status === 'Draft' && targetStatus === 'Submitted';
+    let draftSubmitPayPaise = 0;
+    let draftSubmitPayMethod: 'Cash' | 'UPI' | 'Card' | 'Bank Transfer' | 'Other' = 'Cash';
+    let draftSubmitUpiRef = '';
+    const todayKolkata = getKolkataDateStr();
+    const maxPromiseKolkata = addKolkataDays(todayKolkata, 365);
+    let resolvedPromisedDate: string | null = null;
+    let resolvedQuickDays: number | null = null;
+    let resolvedNextFollowUpDate: string | null = null;
+    const syncNextFollowUp = b.syncNextFollowUp !== false;
+
+    if (isDraftSubmit) {
+      const currPayState = computeApplicationPaymentState({
+        application,
+        payments: erp.payments,
+        refunds: erp.refunds,
+        corrections: erp.paymentCorrections,
+      });
+      const currentDuePaise = toPaise(currPayState.balanceDue);
+
+      if (b.initialPayment !== undefined && b.initialPayment !== null) {
+        const rawAmt =
+          b.initialPayment.amount !== undefined &&
+          b.initialPayment.amount !== null &&
+          String(b.initialPayment.amount).trim() !== ''
+            ? Number(b.initialPayment.amount)
+            : 0;
+        if (!Number.isFinite(rawAmt) || rawAmt < 0) {
+          return fail(res, 'Payment amount must be a valid non-negative number.', 422);
+        }
+        const payPaise = toPaise(rawAmt);
+        if (payPaise > currentDuePaise) {
+          return fail(
+            res,
+            `Payment collected now (₹${fromPaise(payPaise).toFixed(2)}) cannot exceed remaining Balance Due (₹${currPayState.balanceDue.toFixed(2)}).`,
+            422
+          );
+        }
+        if (payPaise > 0) {
+          draftSubmitPayPaise = payPaise;
+          draftSubmitPayMethod = (['Cash', 'UPI', 'Card', 'Bank Transfer', 'Other'].includes(
+            String(b.initialPayment.paymentMethod)
+          )
+            ? b.initialPayment.paymentMethod
+            : 'Cash') as 'Cash' | 'UPI' | 'Card' | 'Bank Transfer' | 'Other';
+          draftSubmitUpiRef =
+            draftSubmitPayMethod === 'UPI' && b.initialPayment.upiReference
+              ? sanitizeText(String(b.initialPayment.upiReference)).trim()
+              : '';
+          if (draftSubmitPayMethod === 'UPI' && draftSubmitUpiRef.length < 4) {
+            return fail(res, 'UPI Transaction Reference ID (min 4 characters) is required for UPI settlements.', 422);
+          }
+          if (draftSubmitPayMethod === 'UPI' && draftSubmitUpiRef) {
+            const dupUpi = erp.payments.find(
+              (p) =>
+                p.verificationStatus !== 'Rejected' &&
+                String(p.upiReference || '').trim().toLowerCase() === draftSubmitUpiRef.toLowerCase()
+            );
+            if (dupUpi) {
+              return fail(res, `Duplicate UPI Reference (${draftSubmitUpiRef}) already recorded on ${dupUpi.receiptNo}.`, 409);
+            }
+          }
+        }
       }
 
-      const prevApp = fastCloneSnapshotValue(application);
-      const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
-      const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
-      const prevNotificationsLen = erp.notifications.length;
+      const hasQuickDays =
+        b.promiseQuickDays !== undefined &&
+        b.promiseQuickDays !== null &&
+        String(b.promiseQuickDays).trim() !== '';
+      const rawPromisedDate =
+        typeof b.promisedPaymentDate === 'string' && b.promisedPaymentDate.trim()
+          ? b.promisedPaymentDate.trim()
+          : '';
+      const rawNextFollowUpDate =
+        typeof b.nextFollowUpDate === 'string' && b.nextFollowUpDate.trim()
+          ? b.nextFollowUpDate.trim()
+          : '';
 
-      try {
-        if (application.status === 'Draft' && targetStatus === 'Submitted') {
-          application.submissionDate = new Date().toISOString();
+      if (hasQuickDays || rawPromisedDate || rawNextFollowUpDate) {
+        if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
+          return fail(
+            res,
+            'Forbidden: Only Admin or Manager can set promised payment dates or follow-up dates.',
+            403
+          );
         }
+      }
 
-        const prevStatus = application.status;
-        const now = new Date().toISOString();
-        application.status = targetStatus;
-        if (targetStatus === 'Completed' || targetStatus === 'Approved') {
-          application.actualCompletionDate = application.actualCompletionDate ?? now;
+      if (hasQuickDays) {
+        const qd = Number(b.promiseQuickDays);
+        if (!Number.isFinite(qd) || qd < 0 || qd > 365) {
+          return fail(res, 'Promised quick days must be between 0 and 365.', 422);
         }
-        application.updatedAt = now;
-
-        const trimmedReason = String(reason ?? '').trim();
-        const effectiveReason =
-          sanitizeText(trimmedReason) ||
-          (targetStatus === 'Completed' ? 'Marked as Completed' : 'Status workflow update');
-
-        if (targetStatus === 'Cancelled' || targetStatus === 'Rejected') {
-          await reverseRewardsForInvoice(erp, {
-            invoiceRef: application.applicationNo,
-            reason: effectiveReason || `Application ${targetStatus}`,
-            actorUserId: actor.userId,
-          });
+        resolvedQuickDays = Math.trunc(qd);
+        resolvedPromisedDate = addKolkataDays(todayKolkata, resolvedQuickDays);
+      } else if (rawPromisedDate) {
+        if (!isValidIsoDateStr(rawPromisedDate)) {
+          return fail(res, 'Invalid promisedPaymentDate format. Use YYYY-MM-DD.', 422);
         }
+        if (rawPromisedDate < todayKolkata || rawPromisedDate > maxPromiseKolkata) {
+          return fail(res, 'Promised payment date must be between today and 365 days ahead.', 422);
+        }
+        resolvedPromisedDate = rawPromisedDate;
+      }
 
-        application.statusHistory.unshift({
-          id: erp.nextNumericId('statusEvt'),
-          previousStatus: prevStatus,
-          newStatus: targetStatus,
-          changedBy: actor.userId,
-          changedByRole: actor.role,
-          remarks: sanitizeText(String(remarks ?? '')),
-          reason: effectiveReason,
-          changedAt: now,
-        });
+      if (rawNextFollowUpDate) {
+        if (!isValidIsoDateStr(rawNextFollowUpDate) || rawNextFollowUpDate < todayKolkata || rawNextFollowUpDate > maxPromiseKolkata) {
+          return fail(res, 'Next follow-up date must be a valid date between today and 365 days ahead.', 422);
+        }
+        resolvedNextFollowUpDate = rawNextFollowUpDate;
+      } else if (resolvedPromisedDate && syncNextFollowUp) {
+        resolvedNextFollowUpDate = resolvedPromisedDate;
+      }
 
-        await commitRecordRevision({
-          req,
-          collection: 'applications',
-          docId: application.applicationNo,
-          record: application as unknown as Record<string, unknown>,
-          actorUserId: actor.userId,
-        });
+      const expectedPaidNowPaise =
+        draftSubmitPayPaise > 0 && draftSubmitPayMethod !== 'UPI' ? draftSubmitPayPaise : 0;
+      const expectedAfterDuePaise = Math.max(0, currentDuePaise - expectedPaidNowPaise);
+      if (resolvedPromisedDate && expectedAfterDuePaise === 0) {
+        return fail(res, 'Cannot set a customer promise date when Balance Due is ₹0.', 422);
+      }
+    }
 
-        erp.runAutomationsForEvent({
-          trigger: targetStatus === 'Completed' ? 'APPLICATION_COMPLETED' : 'STATUS_CHANGED',
-          app: application,
-          actorUserId: actor.userId,
-          actorRole: actor.role,
-        });
+    const prevApp = fastCloneSnapshotValue(application);
+    const prevDocSeqState = fastCloneSnapshotValue(p3.docSequence.exportState());
+    const prevPaymentsLen = erp.payments.length;
+    const prevPromisesLen = erp.customerPromises.length;
+    const prevFollowUpsLen = erp.recoveryFollowUps.length;
+    const prevRemindersLen = erp.reminderEvents.length;
+    const prevAuditLen = erp.paymentAuditLogs.length;
+    const prevScratchCards = fastCloneSnapshotValue(erp.scratchCards);
+    const prevRewardLedger = fastCloneSnapshotValue(erp.rewardLedger);
+    const prevNotificationsLen = erp.notifications.length;
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
+    const prevCscSnap = cscStore ? fastCloneSnapshotValue(cscStore.exportSnapshot()) : null;
 
-        const customer = erp.customers.find((c) => c.customerId === application.customerId);
-        if (customer) {
-          const statusNotif = erp.dispatchNotification({
-            customer,
-            applicationNo: application.applicationNo,
-            channel: 'DASHBOARD',
-            eventKey: 'STATUS_CHANGED',
-            consentCategory: 'STATUS_UPDATE_CONSENT',
-            messagePreview: `${application.applicationNo}: ${prevStatus} → ${targetStatus}.`,
-            actorUserId: actor.userId,
-          });
-          await runCoordinatorProtectedDirectWrite({
-            collection: 'notifications',
-            docId: `NOTIF-${statusNotif.id}`,
-            label: 'notifications/application_status',
-            rawBody: req.body,
-            writeFn: () =>
-              syncNotificationToFirebase({
-                ...statusNotif,
-                recipientUid: customer.portalUid || '',
-                recipientUserId: customer.portalUid || '',
-                createdByUid: actor.firebaseUid || actor.userId,
-                isRead: false,
-                readAt: null,
-              }),
-          });
-          if (
-            (targetStatus === 'Completed' || targetStatus === 'Approved') &&
-            customer.consents.find((c) => c.category === 'SMS_CONSENT')?.granted &&
-            customer.mobile
-          ) {
-            void sendFast2SmsTemplateMessage({
-              mobile: customer.mobile,
-              purpose: 'TASK_COMPLETED',
-              variables: [application.applicationNo, application.serviceSnapshot.name],
-              fallbackText: `Dear ${customer.fullName}, your service ${application.applicationNo} (${application.serviceSnapshot.name}) is ${targetStatus} at MUN COMPUTER.`,
-              runtimeConfig: erp.phase03Store.getSmsGatewayConfig(),
-            }).catch((err) => {
-              console.warn('[Fast2SMS Warning] application status SMS:', err instanceof Error ? err.message : String(err));
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `erp:applications:status:${application.applicationNo}:${targetStatus}`,
+        actorUserId: actor.userId,
+        lockKey: `erp:applications:${application.applicationNo}`,
+        run: async () => {
+          const allowedNext = ALLOWED_STATUS_TRANSITIONS[application.status] ?? [];
+          if (!allowedNext.includes(targetStatus)) {
+            throw new HttpValidationError(
+              `Invalid workflow transition: "${application.status}" cannot transition directly to "${targetStatus}".`,
+              422
+            );
+          }
+
+          const now = new Date().toISOString();
+          const prevStatus = application.status;
+          const makeRecId = (prefix: string) =>
+            `${prefix}-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+          if (isDraftSubmit) {
+            application.submissionDate = now;
+          }
+
+          application.status = targetStatus;
+          if (targetStatus === 'Completed' || targetStatus === 'Approved') {
+            application.actualCompletionDate = application.actualCompletionDate ?? now;
+          }
+          application.updatedAt = now;
+
+          const trimmedReason = String(reason ?? '').trim();
+          const effectiveReason =
+            sanitizeText(trimmedReason) ||
+            (targetStatus === 'Completed' ? 'Marked as Completed' : 'Status workflow update');
+
+          if (targetStatus === 'Cancelled' || targetStatus === 'Rejected') {
+            await reverseRewardsForInvoice(erp, {
+              invoiceRef: application.applicationNo,
+              reason: effectiveReason || `Application ${targetStatus}`,
+              actorUserId: actor.userId,
             });
           }
-        }
 
-        erp.addActivity({
-          actorUserId: actor.userId,
-          actorRole: actor.role,
-          action: 'STATUS_TRANSITION',
-          applicationNo: application.applicationNo,
-          previousValue: prevStatus,
-          newValue: targetStatus,
-          reason: effectiveReason || sanitizeText(String(remarks ?? '')),
-          ipAddress: getIp(req),
-        });
+          application.statusHistory.unshift({
+            id: erp.nextNumericId('statusEvt'),
+            previousStatus: prevStatus,
+            newStatus: targetStatus,
+            changedBy: actor.userId,
+            changedByRole: actor.role,
+            remarks: sanitizeText(String(remarks ?? '')),
+            reason: effectiveReason,
+            changedAt: now,
+          });
 
-        return ok(
-          res,
-          enrichApplication(application, true),
-          `Application ${application.applicationNo} moved from ${prevStatus} to ${targetStatus}.`
-        );
-      } catch (err) {
-        if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
-          Object.assign(application, prevApp);
-          erp.scratchCards = prevScratchCards;
-          erp.rewardLedger = prevRewardLedger;
-          if (erp.notifications.length > prevNotificationsLen) {
-            erp.notifications.splice(0, erp.notifications.length - prevNotificationsLen);
+          const atomicEntries: Array<{
+            collection: 'applications' | 'payments' | 'pvcOrders' | 'vouchers' | 'masterSettings';
+            docId: string;
+            record: Record<string, unknown>;
+            requireExpectedIfExisting?: boolean;
+            uniqueRefs?: Array<{ namespace: string; key: string; message?: string }>;
+          }> = [];
+
+          let createdPaymentRecord: (typeof erp.payments)[number] | null = null;
+          let createdGlVoucher: ReturnType<FinanceStore['syncErpPaymentToGl']> = null;
+          let mirroredPvc: ReturnType<CscStore['mirrorApplicationPaymentToPvcOrder']> = null;
+          const customer = erp.customers.find((c) => c.customerId === application.customerId);
+
+          if (isDraftSubmit) {
+            const stateBeforePay = computeApplicationPaymentState({
+              application,
+              payments: erp.payments,
+              refunds: erp.refunds,
+              corrections: erp.paymentCorrections,
+            });
+            const dueBeforePaise = toPaise(stateBeforePay.balanceDue);
+
+            if (draftSubmitPayPaise > 0) {
+              const amt = fromPaise(draftSubmitPayPaise);
+              const receiptNo = await p3.docSequence.allocateNext('RECEIPT', p3.globalConfig.prefixes.RECEIPT);
+              const becomesFull = draftSubmitPayPaise >= dueBeforePaise;
+              const invoiceNo = becomesFull
+                ? await p3.docSequence.allocateNext('INVOICE', p3.globalConfig.prefixes.INVOICE)
+                : undefined;
+
+              createdPaymentRecord = {
+                id: erp.nextNumericId('payment'),
+                transactionId: `TXN-${Date.now().toString().slice(-8)}-${erp.payments.length + 1}`,
+                receiptNo,
+                invoiceNo,
+                applicationNo: application.applicationNo,
+                customerId: application.customerId,
+                customerName: application.customerSnapshot.fullName,
+                serviceId: application.serviceId,
+                serviceName: application.serviceSnapshot.name,
+                counterCode: application.assignedCounterCode || 'COUNTER-2',
+                collectedBy: actor.userId,
+                paymentType: (becomesFull ? 'Full' : 'Advance') as 'Advance' | 'Partial' | 'Full',
+                paymentMethod: draftSubmitPayMethod,
+                upiReference: draftSubmitUpiRef || undefined,
+                amount: amt,
+                signedAmount: amt,
+                entryKind: 'PAYMENT',
+                verificationStatus: (draftSubmitPayMethod === 'UPI' ? 'Pending Verification' : 'Confirmed') as
+                  | 'Pending Verification'
+                  | 'Confirmed',
+                verifiedBy: draftSubmitPayMethod === 'UPI' ? null : actor.userId,
+                verifiedAt: draftSubmitPayMethod === 'UPI' ? null : now,
+                recordedAt: now,
+                notes: sanitizeText(String(b.initialPayment?.notes ?? 'Initial payment collected on Draft submit')),
+              };
+              erp.payments.unshift(createdPaymentRecord);
+
+              atomicEntries.push({
+                collection: 'payments',
+                docId: createdPaymentRecord.transactionId,
+                record: createdPaymentRecord as unknown as Record<string, unknown>,
+                requireExpectedIfExisting: false,
+                uniqueRefs: [
+                  {
+                    namespace: 'receipt_no',
+                    key: createdPaymentRecord.receiptNo,
+                    message: `Duplicate receipt number (${createdPaymentRecord.receiptNo}) detected.`,
+                  },
+                  ...(createdPaymentRecord.invoiceNo
+                    ? [
+                        {
+                          namespace: 'invoice_no',
+                          key: createdPaymentRecord.invoiceNo,
+                          message: `Duplicate invoice number (${createdPaymentRecord.invoiceNo}) detected.`,
+                        },
+                      ]
+                    : []),
+                  ...(createdPaymentRecord.upiReference
+                    ? [
+                        {
+                          namespace: 'upi_ref',
+                          key: createdPaymentRecord.upiReference,
+                          message: `Duplicate UPI Reference (${createdPaymentRecord.upiReference}) detected.`,
+                        },
+                      ]
+                    : []),
+                ],
+              });
+
+              if (financeStore && createdPaymentRecord.verificationStatus === 'Confirmed') {
+                createdGlVoucher = financeStore.syncErpPaymentToGl(
+                  createdPaymentRecord.transactionId,
+                  actor.userId
+                );
+                if (createdGlVoucher) {
+                  atomicEntries.push({
+                    collection: 'vouchers',
+                    docId: createdGlVoucher.voucherNo,
+                    record: createdGlVoucher as unknown as Record<string, unknown>,
+                    requireExpectedIfExisting: false,
+                  });
+                }
+              }
+
+              if (cscStore && createdPaymentRecord.verificationStatus === 'Confirmed') {
+                mirroredPvc = cscStore.mirrorApplicationPaymentToPvcOrder({
+                  parentApplicationId: String(application.id),
+                  parentApplicationNo: application.applicationNo,
+                  receiptNumber: createdPaymentRecord.receiptNo,
+                  amount: createdPaymentRecord.amount,
+                  paymentMethod: createdPaymentRecord.paymentMethod,
+                  paymentType: createdPaymentRecord.paymentType,
+                  paymentReference: createdPaymentRecord.upiReference,
+                  paymentDate: createdPaymentRecord.recordedAt.slice(0, 10),
+                  operatorId: actor.userId,
+                  operatorName: actor.fullName || actor.userId,
+                });
+                if (mirroredPvc?.order) {
+                  atomicEntries.push({
+                    collection: 'pvcOrders',
+                    docId: mirroredPvc.order.orderId || String(mirroredPvc.order.id),
+                    record: mirroredPvc.order as unknown as Record<string, unknown>,
+                    requireExpectedIfExisting: false,
+                  });
+                }
+              }
+
+              const payAudit: PaymentAuditLogRecord = {
+                auditId: makeRecId('PAUD'),
+                applicationNo: application.applicationNo,
+                customerId: application.customerId,
+                action: 'PAYMENT_RECORDED',
+                actorUserId: actor.userId,
+                actorName: actor.fullName || actor.userId,
+                actorRole: actor.role,
+                summary: `Recorded ${draftSubmitPayMethod} payment ₹${amt.toFixed(2)} (${receiptNo}) on Draft submit.`,
+                metadata: { transactionId: createdPaymentRecord.transactionId, receiptNo, amount: amt },
+                createdAt: now,
+              };
+              erp.paymentAuditLogs.unshift(payAudit);
+              atomicEntries.push({
+                collection: 'masterSettings',
+                docId: `paymentAuditLog:${payAudit.auditId}`,
+                record: payAudit as unknown as Record<string, unknown>,
+                requireExpectedIfExisting: false,
+              });
+            }
+
+            const stateAfterPay = computeApplicationPaymentState({
+              application,
+              payments: erp.payments,
+              refunds: erp.refunds,
+              corrections: erp.paymentCorrections,
+            });
+            const afterDuePaise = toPaise(stateAfterPay.balanceDue);
+
+            if (toPaise(stateAfterPay.netPayable) === 0 && !application.zeroPayableSettlement) {
+              const zAuditId = makeRecId('PAUD');
+              application.zeroPayableSettlement = {
+                settledAt: now,
+                settledBy: actor.userId,
+                reason: application.discountReason || 'Zero Payable Settlement on Draft submission',
+                auditId: zAuditId,
+              };
+              const zAudit: PaymentAuditLogRecord = {
+                auditId: zAuditId,
+                applicationNo: application.applicationNo,
+                customerId: application.customerId,
+                action: 'ZERO_PAYABLE_SETTLED',
+                actorUserId: actor.userId,
+                actorName: actor.fullName || actor.userId,
+                actorRole: actor.role,
+                summary: `Application ${application.applicationNo} submitted with ₹0 Net Payable (no MCR receipt issued).`,
+                createdAt: now,
+              };
+              erp.paymentAuditLogs.unshift(zAudit);
+              atomicEntries.push({
+                collection: 'masterSettings',
+                docId: `paymentAuditLog:${zAudit.auditId}`,
+                record: zAudit as unknown as Record<string, unknown>,
+                requireExpectedIfExisting: false,
+              });
+            }
+
+            if (afterDuePaise > 0 && resolvedPromisedDate) {
+              application.promisedPaymentDate = resolvedPromisedDate;
+              application.nextFollowUpDate = resolvedNextFollowUpDate;
+              application.draftBillingPlan = null;
+
+              const assignedUid = application.assignedStaffId || actor.userId;
+              const assignedUname = securityStore.findUserByUserId(assignedUid)?.fullName || assignedUid;
+              const promiseRec: CustomerPromiseRecord = {
+                promiseId: makeRecId('PRM'),
+                applicationNo: application.applicationNo,
+                customerId: application.customerId,
+                customerName: application.customerSnapshot.fullName,
+                remainingDueAtPromise: stateAfterPay.balanceDue,
+                previousPromisedDate: null,
+                promisedPaymentDate: resolvedPromisedDate,
+                nextFollowUpDate: resolvedNextFollowUpDate,
+                quickDaysSelected: resolvedQuickDays,
+                notes: sanitizeText(String(b.promiseNotes || 'Set during Draft submission')),
+                assignedUserId: assignedUid,
+                assignedUserName: assignedUname,
+                status: 'Active',
+                source: 'manual',
+                syncNextFollowUp,
+                setBy: actor.userId,
+                setAt: now,
+                createdBy: actor.userId,
+                createdAt: now,
+              };
+              erp.customerPromises.unshift(promiseRec);
+              atomicEntries.push({
+                collection: 'masterSettings',
+                docId: `customerPromise:${promiseRec.promiseId}`,
+                record: promiseRec as unknown as Record<string, unknown>,
+                requireExpectedIfExisting: false,
+              });
+
+              const fuRec: PaymentFollowUpRecord = {
+                followUpId: makeRecId('PFU'),
+                applicationNo: application.applicationNo,
+                customerId: application.customerId,
+                customerName: application.customerSnapshot.fullName,
+                customerMobile: application.customerSnapshot.mobile || '',
+                totalPayable: stateAfterPay.netPayable,
+                cumulativePaid: stateAfterPay.netCollected,
+                remainingDue: stateAfterPay.balanceDue,
+                previousPromisedDate: null,
+                currentPromisedDate: resolvedPromisedDate,
+                lastContactDate: todayKolkata,
+                nextFollowUpDate: resolvedNextFollowUpDate || resolvedPromisedDate,
+                contactMethod: 'In-Person',
+                notes: promiseRec.notes,
+                assignedUserId: assignedUid,
+                assignedUserName: assignedUname,
+                status: resolvedPromisedDate === todayKolkata ? 'Due Today' : 'Customer Promised Payment',
+                history: [
+                  {
+                    entryId: makeRecId('FHE'),
+                    timestamp: now,
+                    actorUserId: actor.userId,
+                    actorName: actor.fullName || actor.userId,
+                    actorRole: actor.role,
+                    contactMethod: 'In-Person',
+                    previousStatus: null,
+                    newStatus: resolvedPromisedDate === todayKolkata ? 'Due Today' : 'Customer Promised Payment',
+                    previousPromisedDate: null,
+                    newPromisedDate: resolvedPromisedDate,
+                    newNextFollowUpDate: resolvedNextFollowUpDate || resolvedPromisedDate,
+                    notes: promiseRec.notes,
+                  },
+                ],
+                createdBy: actor.userId,
+                createdAt: now,
+                updatedAt: now,
+              };
+              erp.recoveryFollowUps.unshift(fuRec);
+              atomicEntries.push({
+                collection: 'masterSettings',
+                docId: `recoveryFollowUp:${fuRec.followUpId}`,
+                record: fuRec as unknown as Record<string, unknown>,
+                requireExpectedIfExisting: false,
+              });
+
+              const prAudit: PaymentAuditLogRecord = {
+                auditId: makeRecId('PAUD'),
+                applicationNo: application.applicationNo,
+                customerId: application.customerId,
+                action: 'PROMISE_SET',
+                actorUserId: actor.userId,
+                actorName: actor.fullName || actor.userId,
+                actorRole: actor.role,
+                summary: `Promised payment date ${resolvedPromisedDate} set on Draft submit.`,
+                metadata: {
+                  promiseId: promiseRec.promiseId,
+                  promisedPaymentDate: resolvedPromisedDate,
+                  nextFollowUpDate: resolvedNextFollowUpDate,
+                },
+                createdAt: now,
+              };
+              erp.paymentAuditLogs.unshift(prAudit);
+              atomicEntries.push({
+                collection: 'masterSettings',
+                docId: `paymentAuditLog:${prAudit.auditId}`,
+                record: prAudit as unknown as Record<string, unknown>,
+                requireExpectedIfExisting: false,
+              });
+            }
           }
+
+          atomicEntries.unshift({
+            collection: 'applications',
+            docId: application.applicationNo,
+            record: application as unknown as Record<string, unknown>,
+          });
+
+          await commitRecordRevisionsAtomic({
+            req,
+            actorUserId: actor.userId,
+            entries: atomicEntries,
+          });
+
+          erp.runAutomationsForEvent({
+            trigger: targetStatus === 'Completed' ? 'APPLICATION_COMPLETED' : 'STATUS_CHANGED',
+            app: application,
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+          });
+
+          if (createdPaymentRecord && customer) {
+            await dispatchPaymentReceivedNotifications({
+              customer,
+              applicationNo: application.applicationNo,
+              receiptNo: createdPaymentRecord.receiptNo,
+              amount: createdPaymentRecord.amount,
+              paymentMethod: createdPaymentRecord.paymentMethod,
+              verificationStatus: createdPaymentRecord.verificationStatus,
+              actorUserId: actor.userId,
+              includeDashboard: true,
+            });
+          }
+
+          if (customer) {
+            const statusNotif = erp.dispatchNotification({
+              customer,
+              applicationNo: application.applicationNo,
+              channel: 'DASHBOARD',
+              eventKey: 'STATUS_CHANGED',
+              consentCategory: 'STATUS_UPDATE_CONSENT',
+              messagePreview: `${application.applicationNo}: ${prevStatus} → ${targetStatus}.`,
+              actorUserId: actor.userId,
+            });
+            await runCoordinatorProtectedDirectWrite({
+              collection: 'notifications',
+              docId: `NOTIF-${statusNotif.id}`,
+              label: 'notifications/application_status',
+              rawBody: req.body,
+              writeFn: () =>
+                syncNotificationToFirebase({
+                  ...statusNotif,
+                  recipientUid: customer.portalUid || '',
+                  recipientUserId: customer.portalUid || '',
+                  createdByUid: actor.firebaseUid || actor.userId,
+                  isRead: false,
+                  readAt: null,
+                }),
+            });
+            if (
+              (targetStatus === 'Completed' || targetStatus === 'Approved') &&
+              customer.consents.find((c) => c.category === 'SMS_CONSENT')?.granted &&
+              customer.mobile
+            ) {
+              void sendFast2SmsTemplateMessage({
+                mobile: customer.mobile,
+                purpose: 'TASK_COMPLETED',
+                variables: [application.applicationNo, application.serviceSnapshot.name],
+                fallbackText: `Dear ${customer.fullName}, your service ${application.applicationNo} (${application.serviceSnapshot.name}) is ${targetStatus} at MUN COMPUTER.`,
+                runtimeConfig: erp.phase03Store.getSmsGatewayConfig(),
+              }).catch((err) => {
+                console.warn('[Fast2SMS Warning] application status SMS:', err instanceof Error ? err.message : String(err));
+              });
+            }
+          }
+
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: 'STATUS_TRANSITION',
+            applicationNo: application.applicationNo,
+            previousValue: prevStatus,
+            newValue: targetStatus,
+            reason: effectiveReason || sanitizeText(String(remarks ?? '')),
+            ipAddress: getIp(req),
+          });
+
+          return {
+            payload: enrichApplication(application, true),
+            prevStatus,
+            targetStatus,
+          };
+        },
+      });
+
+      return ok(
+        res,
+        result.payload,
+        duplicate
+          ? `Application ${application.applicationNo} status transition already processed (idempotent replay).`
+          : `Application ${application.applicationNo} moved from ${result.prevStatus} to ${result.targetStatus}.`
+      );
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        Object.assign(application, prevApp);
+        if (erp.payments.length > prevPaymentsLen) {
+          erp.payments.splice(0, erp.payments.length - prevPaymentsLen);
         }
-        throw err;
+        if (erp.customerPromises.length > prevPromisesLen) {
+          erp.customerPromises.splice(0, erp.customerPromises.length - prevPromisesLen);
+        }
+        if (erp.recoveryFollowUps.length > prevFollowUpsLen) {
+          erp.recoveryFollowUps.splice(0, erp.recoveryFollowUps.length - prevFollowUpsLen);
+        }
+        if (erp.reminderEvents.length > prevRemindersLen) {
+          erp.reminderEvents.splice(0, erp.reminderEvents.length - prevRemindersLen);
+        }
+        if (erp.paymentAuditLogs.length > prevAuditLen) {
+          erp.paymentAuditLogs.splice(0, erp.paymentAuditLogs.length - prevAuditLen);
+        }
+        erp.scratchCards = prevScratchCards;
+        erp.rewardLedger = prevRewardLedger;
+        if (erp.notifications.length > prevNotificationsLen) {
+          erp.notifications.splice(0, erp.notifications.length - prevNotificationsLen);
+        }
+        if (financeStore && prevFinSnap) {
+          financeStore.hydrateSnapshot(prevFinSnap);
+        }
+        if (cscStore && prevCscSnap) {
+          cscStore.hydrateSnapshot(prevCscSnap);
+        }
+        p3.docSequence.restoreState(prevDocSeqState);
       }
-    });
+      throw err;
+    }
   }));
 
   // Update Application Form Data (preserves version schema)
@@ -7178,92 +8161,245 @@ export function registerErpRoutes(
   }));
 
   app.patch('/api/erp/applications/:appNo/discount', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
-    const actor = checkPerm(req, res, 'applications', 'EDIT');
-    if (!actor) return;
+    const actor = req.authUser!;
+    if (actor.role !== 'ADMIN') {
+      return fail(res, 'Forbidden: Only Admin may approve or modify billing discounts.', 403);
+    }
 
     const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
     if (!application) return fail(res, 'Application not found.', 404);
-    if (!canAccessApplication(actor, application)) {
-      return fail(res, 'Forbidden: cannot modify another staff application.', 403);
-    }
 
     const b = req.body ?? {};
-    const subtotalAmount = round2(
+    const subtotalPaise = toPaise(
       application.grossBillAmount ?? application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot
     );
+    const subtotalAmount = fromPaise(subtotalPaise);
     const maxDiscountPercent = p3.globalConfig?.maxDiscountPercent;
-    const requestedDiscountType: DiscountType =
-      String(b.discountType || '').toUpperCase() === 'PERCENT' ? 'PERCENT' : 'FLAT';
-    const requestedDiscountValue =
-      b.discountValue !== undefined
-        ? Number(b.discountValue)
-        : b.discountAmount !== undefined
-        ? Number(b.discountAmount)
-        : 0;
-    const billing = calculateDiscountedBilling({
+    const rawDiscountType =
+      b.discountType !== undefined
+        ? String(b.discountType).toUpperCase()
+        : b.discountMode !== undefined
+          ? String(b.discountMode).toUpperCase()
+          : 'FLAT';
+    const strictBilling = validateAndCalculateBillingPaise({
       subtotal: subtotalAmount,
-      discountType: requestedDiscountType,
-      discountValue: requestedDiscountValue,
+      discountType: rawDiscountType,
+      discountValue:
+        b.discountValue !== undefined && b.discountValue !== null && String(b.discountValue) !== ''
+          ? Number(b.discountValue)
+          : undefined,
       flatDiscountAmount:
-        b.discountAmount !== undefined && b.discountValue === undefined
+        b.discountAmount !== undefined && b.discountValue === undefined && b.discountAmount !== null && String(b.discountAmount) !== ''
           ? Number(b.discountAmount)
           : undefined,
       maxDiscountPercent,
     });
-    if (billing.exceedsMaxCap) {
-      return fail(
-        res,
-        `Discount of ${billing.effectiveDiscountPercent}% exceeds maximum allowed discount cap (${maxDiscountPercent}%).`,
-        422
-      );
+    if (!strictBilling.ok) {
+      return fail(res, strictBilling.error, 422);
     }
 
-    const rewardTotal = round2(
-      Math.max(
-        0,
+    const rewardTotalPaise = Math.max(
+      0,
+      toPaise(
         Number(
           application.totalRewardDiscountAmount ??
             Number(application.scratchDiscountAmount ?? 0) + Number(application.referralDiscountAmount ?? 0)
         )
       )
     );
-    const combinedDiscount = round2(Math.min(subtotalAmount, billing.discountAmount + rewardTotal));
-    const finalNetPayable = round2(Math.max(0, subtotalAmount - combinedDiscount));
+    const combinedDiscountPaise = Math.min(subtotalPaise, strictBilling.discountPaise + rewardTotalPaise);
+    const combinedDiscount = fromPaise(combinedDiscountPaise);
+    const finalNetPayablePaise = Math.max(0, subtotalPaise - combinedDiscountPaise);
+    const finalNetPayable = fromPaise(finalNetPayablePaise);
 
-    const confirmedPaid = round2(
-      erp.payments
-        .filter((p) => p.applicationNo === application.applicationNo && p.verificationStatus === 'Confirmed')
-        .reduce((acc, p) => acc + p.amount, 0)
-    );
-    if (finalNetPayable < confirmedPaid) {
+    const existingManualPaise = toPaise(Number(application.manualDiscountAmount ?? 0));
+    const discountReason = sanitizeText(String(b.discountReason ?? '')).trim().slice(0, 200);
+    if (
+      application.status !== 'Draft' &&
+      existingManualPaise > 0 &&
+      (strictBilling.discountPaise !== existingManualPaise ||
+        strictBilling.discountType !== (application.discountType || 'FLAT')) &&
+      discountReason.length < 3
+    ) {
       return fail(
         res,
-        `Net payable ₹${finalNetPayable} cannot be lower than already confirmed payments ₹${confirmedPaid}.`,
+        'Adjustment reason (min 3 characters) is required when modifying an already-approved discount.',
+        422
+      );
+    }
+
+    const payStateNow = computeApplicationPaymentState({
+      application,
+      payments: erp.payments,
+      refunds: erp.refunds,
+      corrections: erp.paymentCorrections,
+    });
+    const confirmedNetPaidPaise = toPaise(payStateNow.netCollected);
+    if (finalNetPayablePaise < confirmedNetPaidPaise) {
+      return fail(
+        res,
+        `Net payable ₹${finalNetPayable.toFixed(2)} cannot be lower than already collected payments ₹${payStateNow.netCollected.toFixed(2)}.`,
         422
       );
     }
 
     const prevApp = fastCloneSnapshotValue(application);
+    const prevAuditLen = erp.paymentAuditLogs.length;
+    const prevFollowUps = fastCloneSnapshotValue(erp.recoveryFollowUps);
+    const prevReminders = fastCloneSnapshotValue(erp.reminderEvents);
     try {
-      const discountReason = sanitizeText(String(b.discountReason ?? '')).slice(0, 200);
+      const now = new Date().toISOString();
+      const todayKolkata = getKolkataDateStr(now);
+      const makeRecId = (prefix: string) =>
+        `${prefix}-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+      const prevType = application.discountType ?? 'FLAT';
+      const prevVal = Number(application.discountValue ?? application.manualDiscountAmount ?? 0);
+      const prevAmt = Number(application.manualDiscountAmount ?? application.discountAmount ?? 0);
+
       application.grossBillAmount = subtotalAmount;
       application.subtotalAmount = subtotalAmount;
-      application.manualDiscountAmount = billing.discountAmount;
-      application.discountType = billing.discountType;
-      application.discountValue = billing.discountValue;
+      application.manualDiscountAmount = strictBilling.discountAmount;
+      application.discountType = strictBilling.discountType;
+      application.discountMode = strictBilling.discountType;
+      application.discountValue = strictBilling.discountValue;
       application.discountAmount = combinedDiscount;
       application.discountReason = discountReason || undefined;
-      application.serviceSnapshot.profitSnapshot = round2(
-        finalNetPayable - application.serviceSnapshot.serviceCostSnapshot
+      application.discountApprovedBy = application.discountApprovedBy || actor.userId;
+      application.discountApprovedAt = application.discountApprovedAt || now;
+      application.discountUpdatedBy = actor.userId;
+      application.discountUpdatedAt = now;
+      application.discountAdjustments = [
+        ...(application.discountAdjustments ?? []),
+        {
+          adjustmentId: makeRecId('DADJ'),
+          previousType: prevType,
+          previousValue: prevVal,
+          previousAmount: prevAmt,
+          newType: strictBilling.discountType,
+          newValue: strictBilling.discountValue,
+          newAmount: strictBilling.discountAmount,
+          reason: discountReason || 'Admin discount update',
+          adjustedBy: actor.userId,
+          adjustedByRole: actor.role,
+          adjustedAt: now,
+        },
+      ];
+      application.serviceSnapshot.profitSnapshot = fromPaise(
+        finalNetPayablePaise - toPaise(application.serviceSnapshot.serviceCostSnapshot)
       );
-      application.updatedAt = new Date().toISOString();
 
-      await commitRecordRevision({
-        req,
-        collection: 'applications',
-        docId: application.applicationNo,
-        record: application as unknown as Record<string, unknown>,
+      const newBalanceDuePaise = Math.max(0, finalNetPayablePaise - confirmedNetPaidPaise);
+      const newBalanceDue = fromPaise(newBalanceDuePaise);
+      const atomicMasterEntries: Array<{
+        collection: 'masterSettings';
+        docId: string;
+        record: Record<string, unknown>;
+        requireExpectedIfExisting?: boolean;
+      }> = [];
+
+      if (application.status !== 'Draft' && finalNetPayablePaise === 0 && !application.zeroPayableSettlement) {
+        const zAuditId = makeRecId('PAUD');
+        application.zeroPayableSettlement = {
+          settledAt: now,
+          settledBy: actor.userId,
+          reason: discountReason || 'Adjusted to ₹0 Net Payable',
+          auditId: zAuditId,
+        };
+        const zAudit: PaymentAuditLogRecord = {
+          auditId: zAuditId,
+          applicationNo: application.applicationNo,
+          customerId: application.customerId,
+          action: 'ZERO_PAYABLE_SETTLED',
+          actorUserId: actor.userId,
+          actorName: actor.fullName || actor.userId,
+          actorRole: actor.role,
+          summary: `Application ${application.applicationNo} reached ₹0 Net Payable after Admin discount adjustment.`,
+          createdAt: now,
+        };
+        erp.paymentAuditLogs.unshift(zAudit);
+        atomicMasterEntries.push({
+          collection: 'masterSettings',
+          docId: `paymentAuditLog:${zAudit.auditId}`,
+          record: zAudit as unknown as Record<string, unknown>,
+          requireExpectedIfExisting: false,
+        });
+      } else if (finalNetPayablePaise > 0 && application.zeroPayableSettlement) {
+        application.zeroPayableSettlement = null;
+      }
+
+      if (newBalanceDuePaise === 0) {
+        application.promisedPaymentDate = null;
+        application.nextFollowUpDate = null;
+        for (const rem of erp.reminderEvents) {
+          if (rem.applicationNo === application.applicationNo && rem.deliveryStatus !== 'Cancelled' && rem.targetDate >= todayKolkata) {
+            rem.deliveryStatus = 'Cancelled';
+            rem.cancelledReason = 'Balance reached ₹0 after discount adjustment';
+            rem.updatedAt = now;
+            atomicMasterEntries.push({
+              collection: 'masterSettings',
+              docId: `reminderEvent:${rem.reminderId}`,
+              record: rem as unknown as Record<string, unknown>,
+              requireExpectedIfExisting: false,
+            });
+          }
+        }
+      }
+      for (const fu of erp.recoveryFollowUps) {
+        if (fu.applicationNo !== application.applicationNo) continue;
+        fu.totalPayable = finalNetPayable;
+        fu.remainingDue = newBalanceDue;
+        fu.updatedAt = now;
+        if (newBalanceDuePaise === 0 && fu.status !== 'Closed' && fu.status !== 'Payment Received') {
+          fu.status = 'Closed';
+          fu.closedAt = now;
+          fu.closedReason = 'Balance settled after discount adjustment';
+        }
+        atomicMasterEntries.push({
+          collection: 'masterSettings',
+          docId: `recoveryFollowUp:${fu.followUpId}`,
+          record: fu as unknown as Record<string, unknown>,
+          requireExpectedIfExisting: false,
+        });
+      }
+
+      const discAudit: PaymentAuditLogRecord = {
+        auditId: makeRecId('PAUD'),
+        applicationNo: application.applicationNo,
+        customerId: application.customerId,
+        action: existingManualPaise > 0 ? 'DISCOUNT_ADJUSTED' : 'DISCOUNT_APPROVED',
         actorUserId: actor.userId,
+        actorName: actor.fullName || actor.userId,
+        actorRole: actor.role,
+        summary: `Discount updated ${prevType}:${prevVal} (-₹${prevAmt.toFixed(2)}) -> ${strictBilling.discountType}:${strictBilling.discountValue} (-₹${strictBilling.discountAmount.toFixed(2)}). Reason: ${discountReason || 'Admin adjustment'}`,
+        metadata: {
+          previousAmount: prevAmt,
+          newAmount: strictBilling.discountAmount,
+          netPayable: finalNetPayable,
+        },
+        createdAt: now,
+      };
+      erp.paymentAuditLogs.unshift(discAudit);
+      atomicMasterEntries.push({
+        collection: 'masterSettings',
+        docId: `paymentAuditLog:${discAudit.auditId}`,
+        record: discAudit as unknown as Record<string, unknown>,
+        requireExpectedIfExisting: false,
+      });
+
+      application.updatedAt = now;
+
+      await commitRecordRevisionsAtomic({
+        req,
+        actorUserId: actor.userId,
+        entries: [
+          {
+            collection: 'applications',
+            docId: application.applicationNo,
+            record: application as unknown as Record<string, unknown>,
+          },
+          ...atomicMasterEntries,
+        ],
       });
 
       erp.addActivity({
@@ -7271,7 +8407,7 @@ export function registerErpRoutes(
         actorRole: actor.role,
         action: 'UPDATE_APPLICATION_DISCOUNT',
         applicationNo: application.applicationNo,
-        newValue: `${billing.discountType}:${billing.discountValue} (-₹${billing.discountAmount}, total -₹${combinedDiscount})`,
+        newValue: `${strictBilling.discountType}:${strictBilling.discountValue} (-₹${strictBilling.discountAmount}, total -₹${combinedDiscount})`,
         reason: discountReason || 'Billing discount updated',
         ipAddress: getIp(req),
       });
@@ -7280,6 +8416,11 @@ export function registerErpRoutes(
     } catch (err) {
       if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
         Object.assign(application, prevApp);
+        if (erp.paymentAuditLogs.length > prevAuditLen) {
+          erp.paymentAuditLogs.splice(0, erp.paymentAuditLogs.length - prevAuditLen);
+        }
+        erp.recoveryFollowUps = prevFollowUps;
+        erp.reminderEvents = prevReminders;
       }
       throw err;
     }
@@ -8414,6 +9555,19 @@ export function registerErpRoutes(
         erp.incomeVouchers = erp.incomeVouchers.filter((v) => v.applicationNo !== removed.applicationNo);
         erp.feedbacks = erp.feedbacks.filter((f) => f.applicationNo !== removed.applicationNo);
         erp.notifications = erp.notifications.filter((n) => n.applicationNo !== removed.applicationNo);
+        const removedPromises = erp.customerPromises.filter(
+          (pr) => pr.applicationNo === removed.applicationNo
+        );
+        const removedRecoveryFollowUps = erp.recoveryFollowUps.filter(
+          (rf) => rf.applicationNo === removed.applicationNo
+        );
+        const removedReminders = erp.reminderEvents.filter(
+          (re) => re.applicationNo === removed.applicationNo
+        );
+        const removedPaymentAudits = erp.paymentAuditLogs.filter(
+          (log) => log.applicationNo === removed.applicationNo
+        );
+
         erp.customerPromises = erp.customerPromises.filter(
           (pr) => pr.applicationNo !== removed.applicationNo
         );
@@ -8552,6 +9706,10 @@ export function registerErpRoutes(
               ),
               refundIds: linkedRefunds.map((r) => r.refundId),
               correctionIds: removedCorrections.map((c) => c.correctionId),
+              promiseIds: removedPromises.map((p) => p.promiseId),
+              recoveryFollowUpIds: removedRecoveryFollowUps.map((f) => f.followUpId),
+              reminderIds: removedReminders.map((r) => r.reminderId),
+              paymentAuditIds: removedPaymentAudits.map((l) => l.auditId),
               incomeNos: linkedIncome.map((v) => v.incomeNo),
               feedbackDocIds: removedFeedbacks.map((f) => `FB-${String(f.id)}`),
               notificationDocIds: removedNotifications.map((n) => `NOTIF-${String(n.id)}`),
@@ -9065,6 +10223,66 @@ export function registerErpRoutes(
             });
           }
 
+          const postPaymentState = computeApplicationPaymentState({
+            application,
+            payments: erp.payments,
+            refunds: erp.refunds,
+            corrections: erp.paymentCorrections,
+          });
+          const postPayMasterEntries: Array<{
+            collection: 'masterSettings';
+            docId: string;
+            record: Record<string, unknown>;
+            requireExpectedIfExisting?: boolean;
+          }> = [];
+          const payRecToday = getKolkataDateStr(now);
+          for (const fu of erp.recoveryFollowUps) {
+            if (fu.applicationNo !== application.applicationNo) continue;
+            fu.totalPayable = postPaymentState.netPayable;
+            fu.cumulativePaid = postPaymentState.netCollected;
+            fu.remainingDue = postPaymentState.balanceDue;
+            fu.updatedAt = now;
+            if (toPaise(postPaymentState.balanceDue) === 0 && fu.status !== 'Closed' && fu.status !== 'Payment Received') {
+              fu.status = 'Payment Received';
+              fu.closedAt = now;
+              fu.closedReason = 'Balance fully settled via payment receipt';
+            }
+            postPayMasterEntries.push({
+              collection: 'masterSettings',
+              docId: `recoveryFollowUp:${fu.followUpId}`,
+              record: fu as unknown as Record<string, unknown>,
+              requireExpectedIfExisting: false,
+            });
+          }
+          if (toPaise(postPaymentState.balanceDue) === 0) {
+            application.promisedPaymentDate = null;
+            application.nextFollowUpDate = null;
+            for (const pr of erp.customerPromises) {
+              if (pr.applicationNo === application.applicationNo && (pr.status === 'Active' || pr.status === 'Overdue')) {
+                pr.status = 'Fulfilled';
+                postPayMasterEntries.push({
+                  collection: 'masterSettings',
+                  docId: `customerPromise:${pr.promiseId}`,
+                  record: pr as unknown as Record<string, unknown>,
+                  requireExpectedIfExisting: false,
+                });
+              }
+            }
+            for (const rem of erp.reminderEvents) {
+              if (rem.applicationNo === application.applicationNo && rem.deliveryStatus !== 'Cancelled' && rem.targetDate >= payRecToday) {
+                rem.deliveryStatus = 'Cancelled';
+                rem.cancelledReason = 'Application fully paid';
+                rem.updatedAt = now;
+                postPayMasterEntries.push({
+                  collection: 'masterSettings',
+                  docId: `reminderEvent:${rem.reminderId}`,
+                  record: rem as unknown as Record<string, unknown>,
+                  requireExpectedIfExisting: false,
+                });
+              }
+            }
+          }
+
           application.updatedAt = now;
           await commitRecordRevisionsAtomic({
             req,
@@ -9135,6 +10353,7 @@ export function registerErpRoutes(
                     },
                   ]
                 : []),
+              ...postPayMasterEntries,
             ],
           });
 

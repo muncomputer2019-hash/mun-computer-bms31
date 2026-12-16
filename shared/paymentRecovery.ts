@@ -157,6 +157,10 @@ export interface CustomerPromiseRecord {
   assignedUserId: string;
   assignedUserName: string;
   status: 'Active' | 'Rescheduled' | 'Fulfilled' | 'Cancelled' | 'Overdue';
+  source?: 'manual' | 'correction' | 'followup';
+  syncNextFollowUp?: boolean;
+  setBy?: string;
+  setAt?: string;
   createdBy: string;
   createdAt: string;
 }
@@ -243,7 +247,10 @@ export interface PaymentAuditLogRecord {
     | 'REMINDER_TRIGGERED'
     | 'REMINDER_CANCELLED'
     | 'RECONCILIATION_COMPLETED'
-    | 'REPORT_EXPORTED';
+    | 'REPORT_EXPORTED'
+    | 'DISCOUNT_APPROVED'
+    | 'DISCOUNT_ADJUSTED'
+    | 'ZERO_PAYABLE_SETTLED';
   actorUserId: string;
   actorName: string;
   actorRole: string;
@@ -276,6 +283,8 @@ export interface DueRecoveryRow {
   cumulativePaid: number;
   remainingDue: number;
   paymentStatus: RecoveryPaymentStatus;
+  paymentStatusDisplay?: string;
+  isZeroPayableSettled?: boolean;
   promisedPaymentDate: string | null;
   previousPromisedDate: string | null;
   daysRemaining: number | null;
@@ -295,6 +304,7 @@ export interface DueRecoverySummary {
   totalOutstandingAmount: number;
   totalDueCustomers: number;
   dueToday: number;
+  dueThisWeek: number;
   upcomingPayments: number;
   overduePayments: number;
   promisedPaymentsPending: number;
@@ -322,9 +332,19 @@ export interface CustomerRecoverySummary {
   applications: DueRecoveryRow[];
 }
 
+function toPaise(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round((value + Number.EPSILON) * 100);
+}
+
+function fromPaise(paise: number): number {
+  if (!Number.isFinite(paise)) return 0;
+  return Math.round(paise) / 100;
+}
+
 export function roundMoney(value: number): number {
   if (!Number.isFinite(value)) return 0;
-  return Math.round((value + Number.EPSILON) * 100) / 100;
+  return fromPaise(toPaise(value));
 }
 
 /**
@@ -448,9 +468,10 @@ export function computeApplicationPaymentState(
   payments: readonly MinimalPaymentTxn[],
   refunds: readonly MinimalRefundTxn[] = []
 ): ComputedPaymentState {
-  const netPayable = roundMoney(Math.max(0, Number(netPayableRaw) || 0));
-  let grossPaid = 0;
-  let adjustmentSigned = 0;
+  const netPayablePaise = Math.max(0, toPaise(Number(netPayableRaw) || 0));
+  const netPayable = fromPaise(netPayablePaise);
+  let grossPaidPaise = 0;
+  let adjustmentSignedPaise = 0;
   let validPaymentCount = 0;
   let excludedTransactionCount = 0;
   const accountedRefundIds = new Set<string>();
@@ -466,11 +487,11 @@ export function computeApplicationPaymentState(
     if (tid) seenTxnIds.add(tid);
 
     const kind: PaymentEntryKind = p.entryKind || 'PAYMENT';
-    const delta = getEffectivePaymentDelta(p);
+    const deltaPaise = toPaise(getEffectivePaymentDelta(p));
 
     if (kind === 'PAYMENT') {
-      if (delta > 0) {
-        grossPaid += delta;
+      if (deltaPaise > 0) {
+        grossPaidPaise += deltaPaise;
         validPaymentCount += 1;
       } else {
         excludedTransactionCount += 1;
@@ -479,37 +500,36 @@ export function computeApplicationPaymentState(
     }
 
     if (p.refundId) accountedRefundIds.add(String(p.refundId));
-    if (delta !== 0) {
-      adjustmentSigned += delta;
+    if (deltaPaise !== 0) {
+      adjustmentSignedPaise += deltaPaise;
     } else {
       excludedTransactionCount += 1;
     }
   }
 
-  let unlinkedRefundTotal = 0;
+  let unlinkedRefundPaise = 0;
   for (const r of refunds || []) {
     if (!r) continue;
     if (String(r.status || '') !== 'Processed') continue;
     if (r.refundId && accountedRefundIds.has(String(r.refundId))) continue;
-    unlinkedRefundTotal += Math.max(0, Number(r.refundAmount) || 0);
+    unlinkedRefundPaise += Math.max(0, toPaise(Number(r.refundAmount) || 0));
   }
 
-  const netBeforeClamp = grossPaid + adjustmentSigned - unlinkedRefundTotal;
-  const cumulativePaid = roundMoney(Math.max(0, netBeforeClamp));
-  const reversedAmount = roundMoney(Math.max(0, -adjustmentSigned));
-  const refundedAmount = roundMoney(
-    unlinkedRefundTotal +
-      (payments || [])
-        .filter((p) => p && p.entryKind === 'REFUND_ADJUSTMENT' && !p.isVoided && !p.isDuplicate)
-        .reduce((sum, p) => sum + Math.abs(Number(p.signedAmount ?? p.amount) || 0), 0)
-  );
-  const rawDue = roundMoney(netPayable - cumulativePaid);
-  const remainingDue = rawDue <= 0.009 ? 0 : rawDue;
+  const netBeforeClampPaise = grossPaidPaise + adjustmentSignedPaise - unlinkedRefundPaise;
+  const cumulativePaidPaise = Math.max(0, netBeforeClampPaise);
+  const cumulativePaid = fromPaise(cumulativePaidPaise);
+  const reversedAmount = fromPaise(Math.max(0, -adjustmentSignedPaise));
+  const refundAdjPaise = (payments || [])
+    .filter((p) => p && p.entryKind === 'REFUND_ADJUSTMENT' && !p.isVoided && !p.isDuplicate)
+    .reduce((sum, p) => sum + Math.abs(toPaise(Number(p.signedAmount ?? p.amount) || 0)), 0);
+  const refundedAmount = fromPaise(unlinkedRefundPaise + refundAdjPaise);
+  const remainingDuePaise = Math.max(0, netPayablePaise - cumulativePaidPaise);
+  const remainingDue = fromPaise(remainingDuePaise);
 
   let paymentStatus: RecoveryPaymentStatus;
-  if (netPayable <= 0.009 || remainingDue === 0) {
+  if (netPayablePaise === 0 || remainingDuePaise === 0) {
     paymentStatus = 'Fully Paid';
-  } else if (cumulativePaid <= 0.009) {
+  } else if (cumulativePaidPaise === 0) {
     paymentStatus = 'Due';
   } else {
     paymentStatus = 'Partial Paid';
@@ -517,13 +537,13 @@ export function computeApplicationPaymentState(
 
   return {
     netPayable,
-    grossPaid: roundMoney(grossPaid),
+    grossPaid: fromPaise(grossPaidPaise),
     reversedAmount,
     refundedAmount,
     cumulativePaid,
     remainingDue,
     paymentStatus,
-    hasValidPayment: cumulativePaid > 0.009,
+    hasValidPayment: cumulativePaidPaise > 0,
     validPaymentCount,
     excludedTransactionCount,
   };
@@ -565,8 +585,9 @@ export function buildDueRecoverySummary(
 ): DueRecoverySummary {
   const dueCustomerIds = new Set<string>();
   const noResponseIds = new Set<string>();
-  let totalOutstandingAmount = 0;
+  let totalOutstandingPaise = 0;
   let dueToday = 0;
+  let dueThisWeek = 0;
   let upcomingPayments = 0;
   let overduePayments = 0;
   let promisedPaymentsPending = 0;
@@ -575,23 +596,31 @@ export function buildDueRecoverySummary(
   let disputedPayments = 0;
 
   for (const row of rows) {
-    if (row.remainingDue > 0.009) {
-      totalOutstandingAmount += row.remainingDue;
+    const remainingPaise = toPaise(row.remainingDue);
+    if (remainingPaise > 0) {
+      totalOutstandingPaise += remainingPaise;
       dueCustomerIds.add(row.customerId);
     }
 
     if (row.isDisputed) disputedPayments += 1;
-    if (row.isNoResponse && row.remainingDue > 0.009) noResponseIds.add(row.customerId);
+    if (row.isNoResponse && remainingPaise > 0) noResponseIds.add(row.customerId);
 
     if (row.followUpStatus === 'Closed' || row.followUpStatus === 'Payment Received') {
       followUpsCompleted += 1;
     }
 
-    if (row.nextFollowUpDate === todayKolkata && row.remainingDue > 0.009 && row.followUpStatus !== 'Closed') {
+    if (row.nextFollowUpDate === todayKolkata && remainingPaise > 0 && row.followUpStatus !== 'Closed') {
       followUpsScheduledToday += 1;
     }
 
-    if (row.remainingDue > 0.009) {
+    if (remainingPaise > 0) {
+      const targetDueDate = row.promisedPaymentDate || row.nextFollowUpDate;
+      if (targetDueDate && isValidIsoDateStr(targetDueDate)) {
+        const weekDiff = diffKolkataDays(todayKolkata, targetDueDate);
+        if (weekDiff >= 0 && weekDiff <= 7) {
+          dueThisWeek += 1;
+        }
+      }
       if (row.promisedPaymentDate && isValidIsoDateStr(row.promisedPaymentDate)) {
         const diff = diffKolkataDays(todayKolkata, row.promisedPaymentDate);
         if (diff < 0) {
@@ -612,9 +641,10 @@ export function buildDueRecoverySummary(
   }
 
   return {
-    totalOutstandingAmount: roundMoney(totalOutstandingAmount),
+    totalOutstandingAmount: fromPaise(totalOutstandingPaise),
     totalDueCustomers: dueCustomerIds.size,
     dueToday,
+    dueThisWeek,
     upcomingPayments,
     overduePayments,
     promisedPaymentsPending,

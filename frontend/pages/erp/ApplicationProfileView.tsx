@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   CheckCircle2,
@@ -54,7 +54,18 @@ import {
 } from '../../services/storageService';
 import { extractFriendlyErrorMessage } from '../../services/firebase';
 import { useCompanyBranding } from '../../services/companyBranding';
-import { calculateDiscountedBilling, DiscountType } from '../../../shared/billingDiscount';
+import {
+  calculateDiscountedBilling,
+  DiscountType,
+  fromPaise,
+  toPaise,
+  validateAndCalculateBillingPaise,
+} from '../../../shared/billingDiscount';
+import {
+  addKolkataDays,
+  getKolkataDateStr,
+  isValidIsoDateStr,
+} from '../../../shared/paymentRecovery';
 import { PrintDocumentFooter, PrintDocumentHeader, ShopLogoContainer } from '../../components/PrintLayout';
 import { PaymentQrBox } from '../../components/PaymentQrBox';
 import { Button } from '../../components/Button';
@@ -133,13 +144,18 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
   const [fuReason, setFuReason] = useState('');
 
   // Payment, Discount & Refund
-  const [payAmount, setPayAmount] = useState(0);
+  const [payAmountInput, setPayAmountInput] = useState('0');
   const [payMethod, setPayMethod] = useState<'Cash' | 'UPI' | 'Card'>('Cash');
   const [payUpiRef, setPayUpiRef] = useState('');
   const [discountTypeDraft, setDiscountTypeDraft] = useState<DiscountType>('FLAT');
-  const [discountValueDraft, setDiscountValueDraft] = useState<number>(0);
+  const [discountValueInput, setDiscountValueInput] = useState<string>('0');
   const [discountReasonDraft, setDiscountReasonDraft] = useState<string>('');
   const [savingDiscount, setSavingDiscount] = useState(false);
+  const [draftSubmitPromisedDate, setDraftSubmitPromisedDate] = useState<string>('');
+  const [draftSubmitSyncFollowUp, setDraftSubmitSyncFollowUp] = useState<boolean>(true);
+  const [draftSubmitNextFollowUpDate, setDraftSubmitNextFollowUpDate] = useState<string>('');
+  const transitionKeyRef = useRef<string | null>(null);
+  const paymentKeyRef = useRef<string | null>(null);
   const [refundReason, setRefundReason] = useState('');
   const [refundAmount, setRefundAmount] = useState(0);
   const [refundTxnId, setRefundTxnId] = useState('');
@@ -204,25 +220,38 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
       if (loadedServices.length > 0) setCatalogServices(loadedServices);
       const nextOpts = ALLOWED_TRANSITIONS[loadedApp.status] ?? [];
       setNextStatus(nextOpts[0] ?? '');
-      setPayAmount(loadedApp.financialSummary?.balanceDue || 0);
+      setPayAmountInput(String(loadedApp.financialSummary?.balanceDue || 0));
+      paymentKeyRef.current = null;
+      transitionKeyRef.current = null;
       setDiscountTypeDraft(
         loadedApp.discountType ||
           loadedApp.financialSummary?.discountType ||
           'FLAT'
       );
-      setDiscountValueDraft(
-        Number(
-          loadedApp.discountValue ??
-            loadedApp.financialSummary?.discountValue ??
-            loadedApp.discountAmount ??
-            loadedApp.financialSummary?.discountAmount ??
-            0
+      setDiscountValueInput(
+        String(
+          Number(
+            loadedApp.discountValue ??
+              loadedApp.financialSummary?.discountValue ??
+              loadedApp.discountAmount ??
+              loadedApp.financialSummary?.discountAmount ??
+              0
+          )
         )
       );
       setDiscountReasonDraft(
         loadedApp.discountReason ||
           loadedApp.financialSummary?.discountReason ||
           ''
+      );
+      setDraftSubmitPromisedDate(
+        loadedApp.promisedPaymentDate || loadedApp.draftBillingPlan?.promisedPaymentDate || ''
+      );
+      setDraftSubmitSyncFollowUp(
+        loadedApp.draftBillingPlan?.syncNextFollowUp ?? true
+      );
+      setDraftSubmitNextFollowUpDate(
+        loadedApp.nextFollowUpDate || loadedApp.draftBillingPlan?.nextFollowUpDate || ''
       );
       setReceivedBy(loadedApp.customerSnapshot?.fullName || '');
       const reversiblePayments = (loadedApp.payments || []).filter(
@@ -288,17 +317,64 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
       );
       return;
     }
+    const isDraftSubmit = app.status === 'Draft' && nextStatus === 'Submitted';
+    const canSetPromise = currentUser.role === 'ADMIN' || currentUser.role === 'MANAGER';
+    const todayKolkata = getKolkataDateStr();
+    const maxPromiseKolkata = addKolkataDays(todayKolkata, 365);
+    const trimmedPromise =
+      isDraftSubmit && canSetPromise && acknowledgementFinancials.balanceDue > 0
+        ? draftSubmitPromisedDate.trim()
+        : '';
+    if (trimmedPromise) {
+      if (!isValidIsoDateStr(trimmedPromise)) {
+        onShowToast('error', 'Invalid Promised Date', 'Select a valid YYYY-MM-DD promised payment date.');
+        return;
+      }
+      if (trimmedPromise < todayKolkata) {
+        onShowToast('error', 'Past Promised Date Rejected', 'Promised Payment Date cannot be in the past.');
+        return;
+      }
+      if (trimmedPromise > maxPromiseKolkata) {
+        onShowToast('error', 'Promised Date Too Far', 'Promised Payment Date cannot be more than 365 days in the future.');
+        return;
+      }
+    }
+    const effectiveFollowUpDate =
+      trimmedPromise && canSetPromise
+        ? draftSubmitSyncFollowUp
+          ? trimmedPromise
+          : draftSubmitNextFollowUpDate.trim()
+        : '';
+    if (effectiveFollowUpDate && !isValidIsoDateStr(effectiveFollowUpDate)) {
+      onShowToast('error', 'Invalid Follow-up Date', 'Next follow-up date must be a valid YYYY-MM-DD date.');
+      return;
+    }
     const effectiveReason =
       trimmedReason || (nextStatus === 'Completed' ? 'Marked as Completed' : 'Status updated');
+    if (!transitionKeyRef.current) {
+      transitionKeyRef.current = `stat-${app.applicationNo}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    }
+    const idempotencyKey = transitionKeyRef.current;
     setBusyAction('status');
     try {
       let updatedFromExpress: ErpApplicationItem | null = null;
       try {
-        const res = await erpApi.transitionStatus(app.applicationNo, {
-          nextStatus,
-          reason: effectiveReason,
-          remarks: effectiveReason,
-        });
+        const res = await erpApi.transitionStatus(
+          app.applicationNo,
+          {
+            nextStatus,
+            reason: effectiveReason,
+            remarks: effectiveReason,
+            ...(isDraftSubmit && canSetPromise && trimmedPromise
+              ? {
+                  promisedPaymentDate: trimmedPromise,
+                  syncNextFollowUp: draftSubmitSyncFollowUp,
+                  ...(effectiveFollowUpDate ? { nextFollowUpDate: effectiveFollowUpDate } : {}),
+                }
+              : {}),
+          },
+          { idempotencyKey }
+        );
         updatedFromExpress = res.data;
       } catch (err) {
         const msg = err instanceof Error ? err.message.toLowerCase() : '';
@@ -310,6 +386,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
           status: nextSt,
           submissionDate: app.status === 'Draft' && nextSt === 'Submitted' ? app.submissionDate || nowIso : app.submissionDate,
           actualCompletionDate: nextSt === 'Completed' || nextSt === 'Approved' ? app.actualCompletionDate || nowIso : app.actualCompletionDate,
+          ...(trimmedPromise ? { promisedPaymentDate: trimmedPromise } : {}),
+          ...(effectiveFollowUpDate ? { nextFollowUpDate: effectiveFollowUpDate } : {}),
           statusHistory: [
             {
               id: Date.now(),
@@ -328,6 +406,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
       }
       const saved = await saveApplicationToFirestore(updatedFromExpress);
       await saveRuntimeSnapshotNow().catch(() => false);
+      transitionKeyRef.current = null;
       setApp(saved);
       const nextFollowupOpts = ALLOWED_TRANSITIONS[saved.status] ?? [];
       setNextStatus(nextFollowupOpts[0] ?? '');
@@ -625,6 +704,11 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
     const balanceDue = ledgerState.isCancelledOrRejected
       ? 0
       : round2(Math.max(0, netPayable - paidAmount));
+    const isZeroPayableSettled =
+      netPayable === 0 && !ledgerState.isCancelledOrRejected && ledgerState.totalRefunded === 0;
+    const paymentStatusDisplay = isZeroPayableSettled
+      ? 'Fully Paid - Zero Payable'
+      : formatPaymentStatusLabel(ledgerState.paymentStatus);
     const wordsBase = netPayable > 0 ? netPayable : paidAmount;
 
     return {
@@ -641,22 +725,72 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
       totalRefunded: ledgerState.totalRefunded,
       balanceDue,
       pendingVerificationAmount,
-      paymentStatusDisplay: formatPaymentStatusLabel(ledgerState.paymentStatus),
+      isZeroPayableSettled,
+      paymentStatusDisplay,
       isCancelledOrRejected: ledgerState.isCancelledOrRejected,
       amountInWords: formatAmountInWordsINR(wordsBase),
     };
   }, [app, catalogServices]);
 
-  const draftBillingPreview = useMemo(
-    () =>
-      calculateDiscountedBilling({
-        subtotal: acknowledgementFinancials.subtotalAmount,
-        discountType: discountTypeDraft,
-        discountValue: discountValueDraft,
-        maxDiscountPercent,
-      }),
-    [acknowledgementFinancials.subtotalAmount, discountTypeDraft, discountValueDraft, maxDiscountPercent]
-  );
+  const draftBillingValidation = useMemo(() => {
+    const rawStr = discountValueInput.trim();
+    const parsed = rawStr === '' ? 0 : Number(rawStr);
+    if (rawStr !== '' && !Number.isFinite(parsed)) {
+      return {
+        ok: false as const,
+        error: 'Discount must be a valid number.',
+        result: calculateDiscountedBilling({
+          subtotal: acknowledgementFinancials.subtotalAmount,
+          discountType: discountTypeDraft,
+          discountValue: 0,
+          maxDiscountPercent,
+        }),
+      };
+    }
+    const res = validateAndCalculateBillingPaise({
+      subtotal: acknowledgementFinancials.subtotalAmount,
+      discountType: discountTypeDraft,
+      discountValue: parsed,
+      maxDiscountPercent,
+    });
+    if (!res.ok) {
+      return {
+        ok: false as const,
+        error: res.error,
+        result: calculateDiscountedBilling({
+          subtotal: acknowledgementFinancials.subtotalAmount,
+          discountType: discountTypeDraft,
+          discountValue: 0,
+          maxDiscountPercent,
+        }),
+      };
+    }
+    return { ok: true as const, error: '', result: res };
+  }, [acknowledgementFinancials.subtotalAmount, discountTypeDraft, discountValueInput, maxDiscountPercent]);
+
+  const draftBillingPreview = draftBillingValidation.result;
+
+  const payAmountValidation = useMemo(() => {
+    const rawStr = payAmountInput.trim();
+    const parsed = rawStr === '' ? 0 : Number(rawStr);
+    if (rawStr === '' || !Number.isFinite(parsed)) {
+      return { ok: false as const, paise: 0, rupees: 0, error: 'Enter a valid payment amount.' };
+    }
+    const paise = toPaise(parsed);
+    const balPaise = toPaise(acknowledgementFinancials.balanceDue);
+    if (paise <= 0) {
+      return { ok: false as const, paise, rupees: fromPaise(paise), error: 'Payment amount must be greater than ₹0.' };
+    }
+    if (paise > balPaise) {
+      return {
+        ok: false as const,
+        paise,
+        rupees: fromPaise(paise),
+        error: `Payment (${formatCurrency(fromPaise(paise))}) cannot exceed Balance Due (${formatCurrency(fromPaise(balPaise))}).`,
+      };
+    }
+    return { ok: true as const, paise, rupees: fromPaise(paise), error: '' };
+  }, [payAmountInput, acknowledgementFinancials.balanceDue]);
 
   if (!app && loading) {
     return (
@@ -718,9 +852,17 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
             <div>
               <span className="text-neutral-500">Payment: </span>
               <span className="font-mono font-semibold">
-                {app.financialSummary.paymentStatus} ({formatCurrency(acknowledgementFinancials.paidAmount)} / {formatCurrency(acknowledgementFinancials.totalFee)})
+                {acknowledgementFinancials.paymentStatusDisplay} ({formatCurrency(acknowledgementFinancials.paidAmount)} / {formatCurrency(acknowledgementFinancials.totalFee)})
               </span>
             </div>
+            {app.promisedPaymentDate && acknowledgementFinancials.balanceDue > 0 && (
+              <div>
+                <span className="text-neutral-500">Promised Pay: </span>
+                <span className="font-mono font-semibold text-indigo-700 dark:text-indigo-300">
+                  {formatDateIST(app.promisedPaymentDate)}
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -915,6 +1057,93 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                     className="h-9 px-2.5 border rounded bg-white dark:bg-neutral-950"
                   />
                 </div>
+                {app.status === 'Draft' &&
+                  nextStatus === 'Submitted' &&
+                  acknowledgementFinancials.balanceDue > 0 &&
+                  (currentUser.role === 'ADMIN' || currentUser.role === 'MANAGER') && (
+                    <div className="p-2.5 rounded border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/20 space-y-2">
+                      <div className="font-semibold text-[11px] text-indigo-950 dark:text-indigo-200">
+                        Customer Promised Payment Date (Balance Due: {formatCurrency(acknowledgementFinancials.balanceDue)})
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {[
+                          { label: 'Today', days: 0 },
+                          { label: '7 days', days: 7 },
+                          { label: '14 days', days: 14 },
+                          { label: '30 days', days: 30 },
+                        ].map((opt) => {
+                          const target = addKolkataDays(getKolkataDateStr(), opt.days);
+                          return (
+                            <button
+                              key={opt.label}
+                              type="button"
+                              onClick={() => {
+                                setDraftSubmitPromisedDate(target);
+                                if (draftSubmitSyncFollowUp) setDraftSubmitNextFollowUpDate(target);
+                              }}
+                              className={`px-2 py-0.5 text-[11px] font-mono rounded border cursor-pointer ${
+                                draftSubmitPromisedDate === target
+                                  ? 'bg-neutral-950 text-white border-neutral-950 dark:bg-white dark:text-neutral-950'
+                                  : 'bg-white dark:bg-neutral-900 border-neutral-300 dark:border-neutral-700'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                        {draftSubmitPromisedDate && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDraftSubmitPromisedDate('');
+                              setDraftSubmitNextFollowUpDate('');
+                            }}
+                            className="px-2 py-0.5 text-[11px] rounded border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-600 cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          type="date"
+                          value={draftSubmitPromisedDate}
+                          min={getKolkataDateStr()}
+                          max={addKolkataDays(getKolkataDateStr(), 365)}
+                          onChange={(e) => {
+                            const nextVal = e.target.value;
+                            setDraftSubmitPromisedDate(nextVal);
+                            if (draftSubmitSyncFollowUp) setDraftSubmitNextFollowUpDate(nextVal);
+                          }}
+                          className="h-8 px-2 border rounded font-mono bg-white dark:bg-neutral-950"
+                        />
+                        {!draftSubmitSyncFollowUp && (
+                          <input
+                            type="date"
+                            value={draftSubmitNextFollowUpDate}
+                            min={getKolkataDateStr()}
+                            max={addKolkataDays(getKolkataDateStr(), 365)}
+                            onChange={(e) => setDraftSubmitNextFollowUpDate(e.target.value)}
+                            className="h-8 px-2 border rounded font-mono bg-white dark:bg-neutral-950"
+                          />
+                        )}
+                      </div>
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-neutral-700 dark:text-neutral-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={draftSubmitSyncFollowUp}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setDraftSubmitSyncFollowUp(checked);
+                            if (checked && draftSubmitPromisedDate) {
+                              setDraftSubmitNextFollowUpDate(draftSubmitPromisedDate);
+                            }
+                          }}
+                        />
+                        <span>Set next follow-up date same as promised date</span>
+                      </label>
+                    </div>
+                  )}
                 <Button size="sm" variant="primary" loading={busyAction === 'status'} onClick={handleStatusTransition} disabled={!nextStatus || Boolean(busyAction)}>
                   Apply Status Transition
                 </Button>
@@ -1856,176 +2085,227 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                 <div className="font-semibold text-sm text-neutral-950 dark:text-white">
                   Final Bill / Invoice Summary &amp; Discount Control
                 </div>
-                {maxDiscountPercent < 100 && (
-                  <span className="text-[11px] font-mono text-neutral-500">
-                    Max Allowed Cap: {maxDiscountPercent}% ({formatCurrency(draftBillingPreview.maxAllowedDiscountAmount)})
-                  </span>
-                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  {acknowledgementFinancials.isZeroPayableSettled && (
+                    <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 font-mono text-[11px] font-semibold">
+                      Fully Paid - Zero Payable
+                    </span>
+                  )}
+                  {maxDiscountPercent < 100 && (
+                    <span className="text-[11px] font-mono text-neutral-500">
+                      Max Allowed Cap: {maxDiscountPercent}% ({formatCurrency(draftBillingPreview.maxAllowedDiscountAmount)})
+                    </span>
+                  )}
+                </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
-                <div className="sm:col-span-3">
-                  <label className="block font-medium mb-1">Discount Mode</label>
-                  <div className="inline-flex w-full border border-neutral-300 dark:border-neutral-700 rounded overflow-hidden">
-                    <button
-                      type="button"
-                      onClick={() => setDiscountTypeDraft('FLAT')}
-                      className={`flex-1 h-8 font-mono font-semibold cursor-pointer ${
-                        discountTypeDraft === 'FLAT'
-                          ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
-                          : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300'
-                      }`}
-                    >
-                      ₹ Flat
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDiscountTypeDraft('PERCENT')}
-                      className={`flex-1 h-8 font-mono font-semibold cursor-pointer ${
-                        discountTypeDraft === 'PERCENT'
-                          ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
-                          : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300'
-                      }`}
-                    >
-                      % Percent
-                    </button>
-                  </div>
-                </div>
+              {currentUser.role === 'ADMIN' ? (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                    <div className="sm:col-span-3">
+                      <label className="block font-medium mb-1">Discount Mode</label>
+                      <div className="inline-flex w-full border border-neutral-300 dark:border-neutral-700 rounded overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() => setDiscountTypeDraft('FLAT')}
+                          className={`flex-1 h-8 font-mono font-semibold cursor-pointer ${
+                            discountTypeDraft === 'FLAT'
+                              ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+                              : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300'
+                          }`}
+                        >
+                          ₹ Flat
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDiscountTypeDraft('PERCENT')}
+                          className={`flex-1 h-8 font-mono font-semibold cursor-pointer ${
+                            discountTypeDraft === 'PERCENT'
+                              ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+                              : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300'
+                          }`}
+                        >
+                          % Percent
+                        </button>
+                      </div>
+                    </div>
 
-                <div className="sm:col-span-2">
-                  <label htmlFor="profile-discount-value" className="block font-medium mb-1">
-                    {discountTypeDraft === 'PERCENT' ? 'Discount (%)' : 'Discount (₹)'}
-                  </label>
-                  <input
-                    id="profile-discount-value"
-                    type="number"
-                    min={0}
-                    max={discountTypeDraft === 'PERCENT' ? 100 : acknowledgementFinancials.subtotalAmount}
-                    step="0.01"
-                    value={discountValueDraft}
-                    onChange={(e) => setDiscountValueDraft(Math.max(0, Number(e.target.value) || 0))}
-                    className="w-full h-8 px-2.5 border border-neutral-300 dark:border-neutral-700 rounded font-mono bg-white dark:bg-neutral-900"
-                  />
-                </div>
+                    <div className="sm:col-span-2">
+                      <label htmlFor="profile-discount-value" className="block font-medium mb-1">
+                        {discountTypeDraft === 'PERCENT' ? 'Discount (%)' : 'Discount (₹)'}
+                      </label>
+                      <input
+                        id="profile-discount-value"
+                        type="number"
+                        step="0.01"
+                        value={discountValueInput}
+                        onChange={(e) => setDiscountValueInput(e.target.value)}
+                        className="w-full h-8 px-2.5 border border-neutral-300 dark:border-neutral-700 rounded font-mono bg-white dark:bg-neutral-900"
+                      />
+                    </div>
 
-                <div className="sm:col-span-5">
-                  <label htmlFor="profile-discount-reason" className="block font-medium mb-1">
-                    Discount Reason / Note (Optional)
-                  </label>
-                  <input
-                    id="profile-discount-reason"
-                    type="text"
-                    value={discountReasonDraft}
-                    onChange={(e) => setDiscountReasonDraft(e.target.value)}
-                    placeholder="e.g., Regular Customer, Festival Offer, Bundle Adjustment"
-                    className="w-full h-8 px-2.5 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-900"
-                  />
-                </div>
+                    <div className="sm:col-span-5">
+                      <label htmlFor="profile-discount-reason" className="block font-medium mb-1">
+                        {acknowledgementFinancials.discountAmount > 0 && app.status !== 'Draft'
+                          ? 'Adjustment Reason (Required, >= 3 chars)'
+                          : 'Discount Reason / Note'}
+                      </label>
+                      <input
+                        id="profile-discount-reason"
+                        type="text"
+                        value={discountReasonDraft}
+                        onChange={(e) => setDiscountReasonDraft(e.target.value)}
+                        placeholder="e.g., Regular Customer, Festival Offer, Bundle Adjustment"
+                        className="w-full h-8 px-2.5 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-900"
+                      />
+                    </div>
 
-                <div className="sm:col-span-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="primary"
-                    loading={savingDiscount}
-                    disabled={
-                      draftBillingPreview.exceedsMaxCap ||
-                      draftBillingPreview.netPayable < acknowledgementFinancials.paidAmount
-                    }
-                    className="w-full"
-                    onClick={async () => {
-                      if (!app) return;
-                      if (draftBillingPreview.exceedsMaxCap) {
-                        onShowToast(
-                          'error',
-                          'Discount Exceeds Limit',
-                          `Discount exceeds allowed max cap (${maxDiscountPercent}%).`
-                        );
-                        return;
-                      }
-                      if (draftBillingPreview.netPayable < acknowledgementFinancials.paidAmount) {
-                        onShowToast(
-                          'error',
-                          'Discount Too High',
-                          `Net payable (${formatCurrency(draftBillingPreview.netPayable)}) cannot be lower than paid amount (${formatCurrency(acknowledgementFinancials.paidAmount)}).`
-                        );
-                        return;
-                      }
-                      setSavingDiscount(true);
-                      try {
-                        let updatedFromApi: ErpApplicationItem | null = null;
-                        try {
-                          const res = await erpApi.updateApplicationDiscount(app.applicationNo, {
-                            discountType: draftBillingPreview.discountType,
-                            discountValue: draftBillingPreview.discountValue,
-                            discountAmount: draftBillingPreview.discountAmount,
-                            discountReason: discountReasonDraft.trim(),
-                          });
-                          updatedFromApi = res.data;
-                        } catch (err) {
-                          const msg = err instanceof Error ? err.message.toLowerCase() : '';
-                          if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+                    <div className="sm:col-span-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="primary"
+                        loading={savingDiscount}
+                        disabled={
+                          !draftBillingValidation.ok ||
+                          draftBillingPreview.exceedsMaxCap ||
+                          toPaise(draftBillingPreview.netPayable) < toPaise(acknowledgementFinancials.paidAmount)
                         }
-
-                        const nextBal = round2(
-                          Math.max(0, draftBillingPreview.netPayable - acknowledgementFinancials.paidAmount)
-                        );
-                        const saved = updatedFromApi
-                          ? await saveApplicationToFirestore(updatedFromApi)
-                          : await syncMutatedApp((prev) => ({
-                              ...prev,
-                              subtotalAmount: draftBillingPreview.subtotal,
-                              discountType: draftBillingPreview.discountType,
-                              discountValue: draftBillingPreview.discountValue,
-                              discountAmount: draftBillingPreview.discountAmount,
-                              discountReason: discountReasonDraft.trim(),
-                              financialSummary: {
-                                ...prev.financialSummary,
-                                serviceCharge: draftBillingPreview.netPayable,
-                                subtotalAmount: draftBillingPreview.subtotal,
+                        className="w-full"
+                        onClick={async () => {
+                          if (!app) return;
+                          if (!draftBillingValidation.ok) {
+                            onShowToast('error', 'Invalid Discount', draftBillingValidation.error);
+                            return;
+                          }
+                          if (draftBillingPreview.exceedsMaxCap) {
+                            onShowToast(
+                              'error',
+                              'Discount Exceeds Limit',
+                              `Discount exceeds allowed max cap (${maxDiscountPercent}%).`
+                            );
+                            return;
+                          }
+                          if (toPaise(draftBillingPreview.netPayable) < toPaise(acknowledgementFinancials.paidAmount)) {
+                            onShowToast(
+                              'error',
+                              'Discount Too High',
+                              `Net payable (${formatCurrency(draftBillingPreview.netPayable)}) cannot be lower than paid amount (${formatCurrency(acknowledgementFinancials.paidAmount)}).`
+                            );
+                            return;
+                          }
+                          const trimmedReason = discountReasonDraft.trim();
+                          if (
+                            acknowledgementFinancials.discountAmount > 0 &&
+                            app.status !== 'Draft' &&
+                            trimmedReason.length < 3
+                          ) {
+                            onShowToast(
+                              'error',
+                              'Adjustment Reason Required',
+                              'Enter at least 3 characters in Reason when modifying an approved discount.'
+                            );
+                            return;
+                          }
+                          setSavingDiscount(true);
+                          try {
+                            let updatedFromApi: ErpApplicationItem | null = null;
+                            try {
+                              const res = await erpApi.updateApplicationDiscount(app.applicationNo, {
                                 discountType: draftBillingPreview.discountType,
                                 discountValue: draftBillingPreview.discountValue,
                                 discountAmount: draftBillingPreview.discountAmount,
-                                discountReason: discountReasonDraft.trim(),
-                                netPayable: draftBillingPreview.netPayable,
-                                balanceDue: nextBal,
-                                paymentStatus:
-                                  nextBal <= 0
-                                    ? 'Paid'
-                                    : acknowledgementFinancials.paidAmount > 0
-                                      ? 'Partial'
-                                      : 'Unpaid',
-                              },
-                              updatedAt: new Date().toISOString(),
-                            }));
-                        setApp(saved);
-                        setPayAmount(nextBal);
-                        onShowToast(
-                          'success',
-                          'Bill Discount Applied',
-                          `Net Payable: ${formatCurrency(draftBillingPreview.netPayable)}`
-                        );
-                        onUpdated();
-                      } catch (err) {
-                        onShowToast('error', 'Discount Failed', extractFriendlyErrorMessage(err));
-                      } finally {
-                        setSavingDiscount(false);
-                      }
-                    }}
-                  >
-                    Apply Discount
-                  </Button>
-                </div>
-              </div>
+                                discountReason: trimmedReason,
+                              });
+                              updatedFromApi = res.data;
+                            } catch (err) {
+                              const msg = err instanceof Error ? err.message.toLowerCase() : '';
+                              if (!(msg.includes('not found') || msg.includes('404'))) throw err;
+                            }
 
-              {draftBillingPreview.exceedsMaxCap && (
-                <div role="alert" className="text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-800 rounded px-2.5 py-1.5 text-[11px]">
-                  Discount ({draftBillingPreview.effectiveDiscountPercent}%) exceeds configured cap ({maxDiscountPercent}%).
-                </div>
-              )}
-              {draftBillingPreview.netPayable < acknowledgementFinancials.paidAmount && (
-                <div role="alert" className="text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-800 rounded px-2.5 py-1.5 text-[11px]">
-                  Net Payable ({formatCurrency(draftBillingPreview.netPayable)}) cannot be less than already collected payments ({formatCurrency(acknowledgementFinancials.paidAmount)}).
+                            const nextBal = fromPaise(
+                              Math.max(0, toPaise(draftBillingPreview.netPayable) - toPaise(acknowledgementFinancials.paidAmount))
+                            );
+                            const saved = updatedFromApi
+                              ? await saveApplicationToFirestore(updatedFromApi)
+                              : await syncMutatedApp((prev) => {
+                                  const nextZero =
+                                    toPaise(draftBillingPreview.netPayable) === 0 &&
+                                    prev.financialSummary.totalRefunded <= 0;
+                                  const nextStatusLabel =
+                                    nextBal <= 0 ? 'Fully Paid' : acknowledgementFinancials.paidAmount > 0 ? 'Partially Paid' : 'Due';
+                                  return {
+                                    ...prev,
+                                    subtotalAmount: draftBillingPreview.subtotal,
+                                    discountType: draftBillingPreview.discountType,
+                                    discountValue: draftBillingPreview.discountValue,
+                                    discountAmount: draftBillingPreview.discountAmount,
+                                    discountReason: trimmedReason,
+                                    discountApprovedBy: currentUser.userId,
+                                    discountApprovedAt: new Date().toISOString(),
+                                    financialSummary: {
+                                      ...prev.financialSummary,
+                                      serviceCharge: draftBillingPreview.netPayable,
+                                      subtotalAmount: draftBillingPreview.subtotal,
+                                      discountType: draftBillingPreview.discountType,
+                                      discountValue: draftBillingPreview.discountValue,
+                                      discountAmount: draftBillingPreview.discountAmount,
+                                      discountReason: trimmedReason,
+                                      netPayable: draftBillingPreview.netPayable,
+                                      balanceDue: nextBal,
+                                      isZeroPayableSettled: nextZero,
+                                      paymentStatus: nextStatusLabel,
+                                      paymentStatusDisplay: nextZero ? 'Fully Paid - Zero Payable' : nextStatusLabel,
+                                    },
+                                    updatedAt: new Date().toISOString(),
+                                  };
+                                });
+                            setApp(saved);
+                            setPayAmountInput(String(nextBal));
+                            onShowToast(
+                              'success',
+                              'Bill Discount Applied',
+                              `Net Payable: ${formatCurrency(draftBillingPreview.netPayable)}`
+                            );
+                            onUpdated();
+                          } catch (err) {
+                            onShowToast('error', 'Discount Failed', extractFriendlyErrorMessage(err));
+                          } finally {
+                            setSavingDiscount(false);
+                          }
+                        }}
+                      >
+                        Apply Discount
+                      </Button>
+                    </div>
+                  </div>
+
+                  {!draftBillingValidation.ok && (
+                    <div role="alert" className="text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-800 rounded px-2.5 py-1.5 text-[11px]">
+                      {draftBillingValidation.error}
+                    </div>
+                  )}
+                  {draftBillingValidation.ok && draftBillingPreview.exceedsMaxCap && (
+                    <div role="alert" className="text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-800 rounded px-2.5 py-1.5 text-[11px]">
+                      Discount ({draftBillingPreview.effectiveDiscountPercent}%) exceeds configured cap ({maxDiscountPercent}%).
+                    </div>
+                  )}
+                  {draftBillingValidation.ok &&
+                    toPaise(draftBillingPreview.netPayable) < toPaise(acknowledgementFinancials.paidAmount) && (
+                      <div role="alert" className="text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-800 rounded px-2.5 py-1.5 text-[11px]">
+                        Net Payable ({formatCurrency(draftBillingPreview.netPayable)}) cannot be less than already collected payments ({formatCurrency(acknowledgementFinancials.paidAmount)}).
+                      </div>
+                    )}
+                </>
+              ) : (
+                <div className="rounded border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-3 py-2 text-[11px] text-neutral-600 dark:text-neutral-400">
+                  Manual discounts are restricted to <strong>Admin</strong> only.
+                  {acknowledgementFinancials.discountAmount > 0 && (
+                    <span className="ml-2 text-emerald-700 dark:text-emerald-400 font-medium">
+                      Applied discount: {formatCurrency(acknowledgementFinancials.discountAmount)}
+                      {acknowledgementFinancials.discountReason ? ` (${acknowledgementFinancials.discountReason})` : ''}
+                    </span>
+                  )}
                 </div>
               )}
 
@@ -2055,10 +2335,34 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                 <div>
                   <div className="text-neutral-500">Due Balance</div>
                   <div className="font-bold text-amber-700 dark:text-amber-400">
-                    {formatCurrency(Math.max(0, draftBillingPreview.netPayable - acknowledgementFinancials.paidAmount))}
+                    {formatCurrency(fromPaise(Math.max(0, toPaise(draftBillingPreview.netPayable) - toPaise(acknowledgementFinancials.paidAmount))))}
                   </div>
                 </div>
               </div>
+
+              {(app.discountApprovedBy || (app.discountAdjustments && app.discountAdjustments.length > 0)) && (
+                <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800 space-y-1 text-[11px] text-neutral-600 dark:text-neutral-400">
+                  {app.discountApprovedBy && (
+                    <div>
+                      Discount approved by <span className="font-mono font-semibold">{app.discountApprovedBy}</span>
+                      {app.discountApprovedAt ? ` on ${formatDateIST(app.discountApprovedAt)}` : ''}
+                      {app.discountReason ? ` · "${app.discountReason}"` : ''}
+                    </div>
+                  )}
+                  {app.discountAdjustments && app.discountAdjustments.length > 0 && (
+                    <div className="space-y-0.5">
+                      <div className="font-semibold text-neutral-700 dark:text-neutral-300">
+                        Discount Adjustment History ({app.discountAdjustments.length})
+                      </div>
+                      {app.discountAdjustments.map((adj) => (
+                        <div key={adj.adjustmentId} className="font-mono text-[10px]">
+                          {formatDateIST(adj.adjustedAt)} · {adj.adjustedBy}: {formatCurrency(adj.previousAmount)} &rarr; {formatCurrency(adj.newAmount)} ({adj.reason})
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -2073,16 +2377,20 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                 <div className="grid grid-cols-2 gap-2">
                   <input
                     type="number"
-                    min={0}
-                    max={acknowledgementFinancials.balanceDue}
                     step="0.01"
-                    value={payAmount}
-                    onChange={(e) => setPayAmount(Math.max(0, Math.min(acknowledgementFinancials.balanceDue, Number(e.target.value) || 0)))}
+                    value={payAmountInput}
+                    onChange={(e) => {
+                      setPayAmountInput(e.target.value);
+                      paymentKeyRef.current = null;
+                    }}
                     className="h-8 px-2 border rounded font-mono bg-white dark:bg-neutral-950"
                   />
                   <select
                     value={payMethod}
-                    onChange={(e) => setPayMethod(e.target.value as 'Cash' | 'UPI' | 'Card')}
+                    onChange={(e) => {
+                      setPayMethod(e.target.value as 'Cash' | 'UPI' | 'Card');
+                      paymentKeyRef.current = null;
+                    }}
                     className="h-8 px-2 border rounded bg-white dark:bg-neutral-950"
                   >
                     <option value="Cash">Cash</option>
@@ -2090,6 +2398,11 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                     <option value="Card">Card</option>
                   </select>
                 </div>
+                {acknowledgementFinancials.balanceDue > 0 && !payAmountValidation.ok && (
+                  <div role="alert" className="text-[11px] text-red-700 dark:text-red-300">
+                    {payAmountValidation.error}
+                  </div>
+                )}
                 {payMethod === 'UPI' && (
                   <input
                     value={payUpiRef}
@@ -2105,19 +2418,31 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                   disabled={
                     acknowledgementFinancials.isCancelledOrRejected ||
                     acknowledgementFinancials.balanceDue <= 0 ||
+                    !payAmountValidation.ok ||
                     Boolean(busyAction)
                   }
                   onClick={async () => {
+                    if (!payAmountValidation.ok) {
+                      onShowToast('error', 'Invalid Payment', payAmountValidation.error);
+                      return;
+                    }
+                    if (!paymentKeyRef.current) {
+                      paymentKeyRef.current = `pay-${app.applicationNo}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+                    }
+                    const idempotencyKey = paymentKeyRef.current;
                     setBusyAction('payment');
                     try {
                       let paymentItem: ErpPaymentItem | null = null;
                       try {
-                        const res = await erpApi.recordPayment({
-                          applicationNo: app.applicationNo,
-                          amount: payAmount,
-                          paymentMethod: payMethod,
-                          upiReference: payUpiRef,
-                        });
+                        const res = await erpApi.recordPayment(
+                          {
+                            applicationNo: app.applicationNo,
+                            amount: payAmountValidation.rupees,
+                            paymentMethod: payMethod,
+                            upiReference: payUpiRef,
+                          },
+                          { idempotencyKey }
+                        );
                         paymentItem = res.data;
                       } catch (err) {
                         const msg = err instanceof Error ? err.message.toLowerCase() : '';
@@ -2135,10 +2460,10 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                           serviceName: app.serviceSnapshot.name,
                           counterCode: app.assignedCounterCode || 'COUNTER-2',
                           collectedBy: currentUser.userId,
-                          paymentType: payAmount >= acknowledgementFinancials.balanceDue ? 'Full' : 'Partial',
+                          paymentType: payAmountValidation.paise >= toPaise(acknowledgementFinancials.balanceDue) ? 'Full' : 'Partial',
                           paymentMethod: payMethod,
                           upiReference: payMethod === 'UPI' ? payUpiRef : undefined,
-                          amount: Number(payAmount),
+                          amount: payAmountValidation.rupees,
                           verificationStatus: payMethod === 'UPI' ? 'Pending Verification' : 'Confirmed',
                           verifiedBy: payMethod === 'UPI' ? null : currentUser.userId,
                           recordedAt: nowIso,
@@ -2146,10 +2471,11 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                         };
                       }
                       const updatedApp = await syncMutatedApp((prev) => {
-                        const paid = prev.financialSummary.totalPaid + Number(paymentItem!.amount);
-                        const net = paid - prev.financialSummary.totalRefunded;
+                        const paid = fromPaise(toPaise(prev.financialSummary.totalPaid) + toPaise(paymentItem!.amount));
+                        const net = fromPaise(toPaise(paid) - toPaise(prev.financialSummary.totalRefunded));
                         const targetNetPayable = acknowledgementFinancials.netPayable;
-                        const bal = Math.max(0, targetNetPayable - net);
+                        const bal = fromPaise(Math.max(0, toPaise(targetNetPayable) - toPaise(net)));
+                        const statusText = bal <= 0 ? 'Fully Paid' : 'Partially Paid';
                         return {
                           ...prev,
                           payments: [paymentItem!, ...prev.payments],
@@ -2160,12 +2486,15 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                             totalPaid: paid,
                             netCollected: net,
                             balanceDue: bal,
-                            paymentStatus: bal <= 0 ? 'Paid' : 'Partial',
+                            paymentStatus: statusText,
+                            paymentStatusDisplay: statusText,
                           },
                           updatedAt: new Date().toISOString(),
                         };
                       });
                       await savePaymentToFirestore(paymentItem, updatedApp);
+                      paymentKeyRef.current = null;
+                      setPayAmountInput(String(updatedApp.financialSummary?.balanceDue || 0));
                       onShowToast('success', 'Receipt Issued & Saved', paymentItem.receiptNo);
                       onUpdated();
                     } catch (err) {
@@ -2639,6 +2968,14 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                       {app.assignedCounterCode || 'COUNTER-2'} · {app.assignedStaffId || 'Desk'}
                     </span>
                   </div>
+                  {app.promisedPaymentDate && acknowledgementFinancials.balanceDue > 0 && (
+                    <div>
+                      <span className="text-neutral-500">Promised Payment Date: </span>
+                      <span className="font-mono font-semibold">
+                        {formatDateIST(app.promisedPaymentDate)}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
 

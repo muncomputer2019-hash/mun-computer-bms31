@@ -738,6 +738,7 @@ export interface ErpApplication {
   otherChargesAmount?: number;
   grossBillAmount?: number;
   discountType?: 'FLAT' | 'PERCENT';
+  discountMode?: 'FLAT' | 'PERCENT';
   discountValue?: number;
   discountAmount?: number;
   manualDiscountAmount?: number;
@@ -748,8 +749,38 @@ export interface ErpApplication {
   rewardsRedeemedApplied?: boolean;
   rewardAllocationIds?: string[];
   discountReason?: string;
+  discountApprovedBy?: string | null;
+  discountApprovedAt?: string | null;
   discountUpdatedBy?: string | null;
   discountUpdatedAt?: string | null;
+  discountAdjustments?: Array<{
+    adjustmentId: string;
+    previousType: 'FLAT' | 'PERCENT';
+    previousValue: number;
+    previousAmount: number;
+    newType: 'FLAT' | 'PERCENT';
+    newValue: number;
+    newAmount: number;
+    reason: string;
+    adjustedBy: string;
+    adjustedByRole: string;
+    adjustedAt: string;
+  }>;
+  zeroPayableSettlement?: {
+    settledAt: string;
+    settledBy: string;
+    reason: string;
+    auditId?: string;
+  } | null;
+  promisedPaymentDate?: string | null;
+  nextFollowUpDate?: string | null;
+  draftBillingPlan?: {
+    plannedPaymentAmount?: number;
+    paymentMethod?: string;
+    promisedPaymentDate?: string | null;
+    nextFollowUpDate?: string | null;
+    syncNextFollowUp?: boolean;
+  } | null;
   references: ApplicationReferenceEntry[];
   statusHistory: ApplicationStatusHistoryEvent[];
   assignmentHistory: ApplicationAssignmentEvent[];

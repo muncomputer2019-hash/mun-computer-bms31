@@ -78,6 +78,13 @@ export const DueRecoverySection: React.FC<DueRecoverySectionProps> = ({
       icon: <Clock className="h-4 w-4 text-amber-600 dark:text-amber-400" />,
     },
     {
+      key: 'next_7_days',
+      label: 'Due This Week',
+      value: summary.dueThisWeek ?? 0,
+      tone: 'text-indigo-700 dark:text-indigo-400',
+      icon: <CalendarClock className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />,
+    },
+    {
       key: 'next_30_days',
       label: 'Upcoming Payments',
       value: summary.upcomingPayments,

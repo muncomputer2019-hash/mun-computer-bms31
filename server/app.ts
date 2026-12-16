@@ -125,6 +125,7 @@ import { Phase03Store } from './phase03Store.js';
 import { registerPhase03Routes } from './phase03Routes.js';
 import { ErpStore } from './erpStore.js';
 import { registerErpRoutes } from './erpRoutes.js';
+import { registerPaymentRecoveryRoutes } from './paymentRecoveryRoutes.js';
 import { registerRewardsRoutes } from './rewardsRoutes.js';
 import { registerAppointmentRoutes } from './appointmentRoutes.js';
 import { FinanceStore } from './finance/financeStore.js';
@@ -4921,6 +4922,7 @@ export function createApp(
   // ENTERPRISE ERP Q1-51: CUSTOMERS CRM, SERVICES/FORMS, WORKFLOWS & FINANCE
   // ==========================================================================
   registerErpRoutes(app, store, phase03Store, erpStore, requireAuth, financeStore, cscStore);
+  registerPaymentRecoveryRoutes(app, store, erpStore, requireAuth);
   registerRewardsRoutes(
     app,
     store,

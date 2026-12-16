@@ -4128,6 +4128,10 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
           notes: erp.notes,
           cancellationRequests: erp.cancellationRequests,
           paymentCorrections: erp.paymentCorrections,
+          customerPromises: erp.customerPromises,
+          recoveryFollowUps: erp.recoveryFollowUps,
+          reminderEvents: erp.reminderEvents,
+          paymentAuditLogs: erp.paymentAuditLogs,
           activities: erp.activities,
           exportLogs: erp.exportLogs,
           deletedCategoryCodes: Array.from(erp.deletedCategoryCodes),
@@ -4143,6 +4147,38 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
           collection: 'masterSettings',
           id: `paymentCorrection:${corr.correctionId}`,
           data: { ...(corr as unknown as Record<string, unknown>) },
+        });
+      }
+      for (const pr of erp.customerPromises) {
+        if (!pr || !pr.promiseId) continue;
+        ops.push({
+          collection: 'masterSettings',
+          id: `customerPromise:${pr.promiseId}`,
+          data: { ...(pr as unknown as Record<string, unknown>) },
+        });
+      }
+      for (const fu of erp.recoveryFollowUps) {
+        if (!fu || !fu.followUpId) continue;
+        ops.push({
+          collection: 'masterSettings',
+          id: `recoveryFollowUp:${fu.followUpId}`,
+          data: { ...(fu as unknown as Record<string, unknown>) },
+        });
+      }
+      for (const rem of erp.reminderEvents) {
+        if (!rem || !rem.reminderId) continue;
+        ops.push({
+          collection: 'masterSettings',
+          id: `reminderEvent:${rem.reminderId}`,
+          data: { ...(rem as unknown as Record<string, unknown>) },
+        });
+      }
+      for (const log of erp.paymentAuditLogs) {
+        if (!log || !log.auditId) continue;
+        ops.push({
+          collection: 'masterSettings',
+          id: `paymentAuditLog:${log.auditId}`,
+          data: { ...(log as unknown as Record<string, unknown>) },
         });
       }
       ops.push({
@@ -5822,6 +5858,94 @@ export async function hydrateAllStoresFromFirestore(
       );
       return list.length > 0 ? { paymentCorrections: list as never } : {};
     })(),
+    ...(() => {
+      const deletedAppSet = new Set<string>(Array.from(stores.erpStore.deletedApplicationNos));
+      if (Array.isArray(erpAux.deletedApplicationNos)) {
+        for (const a of erpAux.deletedApplicationNos) {
+          if (typeof a === 'string' && a) deletedAppSet.add(a);
+        }
+      }
+      const mergeAuxAndMasterDocs = (
+        auxArr: unknown,
+        prefix: string,
+        idField: string,
+        timeFields: string[]
+      ) => {
+        const merged = new Map<string, Record<string, unknown>>();
+        const list = Array.isArray(auxArr) ? auxArr : [];
+        for (const item of list) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, unknown>;
+          const id = typeof rec[idField] === 'string' ? (rec[idField] as string) : '';
+          const appNo = typeof rec.applicationNo === 'string' ? rec.applicationNo : '';
+          if (!id || (appNo && deletedAppSet.has(appNo))) continue;
+          merged.set(id, rec);
+        }
+        for (const d of masterSettingsDocs) {
+          if (!d.id.startsWith(prefix)) continue;
+          const rec = (d.data || {}) as Record<string, unknown>;
+          const id =
+            typeof rec[idField] === 'string'
+              ? (rec[idField] as string)
+              : d.id.slice(prefix.length);
+          const appNo = typeof rec.applicationNo === 'string' ? rec.applicationNo : '';
+          if (!id || (appNo && deletedAppSet.has(appNo))) continue;
+          const prev = merged.get(id);
+          if (!prev) {
+            merged.set(id, rec);
+            continue;
+          }
+          const prevRev = Number(prev._rev ?? 0);
+          const nextRev = Number(rec._rev ?? 0);
+          const getTime = (r: Record<string, unknown>) => {
+            for (const f of timeFields) {
+              if (typeof r[f] === 'string' && r[f]) return String(r[f]);
+            }
+            return '';
+          };
+          const prevUpd = getTime(prev);
+          const nextUpd = getTime(rec);
+          if (nextRev > prevRev || (nextRev === prevRev && nextUpd >= prevUpd)) {
+            merged.set(id, rec);
+          }
+        }
+        return Array.from(merged.values()).sort((a, b) =>
+          String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? ''))
+        );
+      };
+
+      const customerPromises = mergeAuxAndMasterDocs(
+        erpAux.customerPromises,
+        'customerPromise:',
+        'promiseId',
+        ['updatedAt', 'setAt', 'createdAt']
+      );
+      const recoveryFollowUps = mergeAuxAndMasterDocs(
+        erpAux.recoveryFollowUps,
+        'recoveryFollowUp:',
+        'followUpId',
+        ['updatedAt', 'createdAt']
+      );
+      const reminderEvents = mergeAuxAndMasterDocs(
+        erpAux.reminderEvents,
+        'reminderEvent:',
+        'reminderId',
+        ['updatedAt', 'createdAt']
+      );
+      const paymentAuditLogs = mergeAuxAndMasterDocs(
+        erpAux.paymentAuditLogs,
+        'paymentAuditLog:',
+        'auditId',
+        ['createdAt']
+      );
+
+      return {
+        ...(customerPromises.length > 0 ? { customerPromises: customerPromises as never } : {}),
+        ...(recoveryFollowUps.length > 0 ? { recoveryFollowUps: recoveryFollowUps as never } : {}),
+        ...(reminderEvents.length > 0 ? { reminderEvents: reminderEvents as never } : {}),
+        ...(paymentAuditLogs.length > 0 ? { paymentAuditLogs: paymentAuditLogs as never } : {}),
+      };
+    })(),
     ...(Array.isArray(erpAux.activities) ? { activities: erpAux.activities as never } : {}),
     ...(Array.isArray(erpAux.exportLogs) ? { exportLogs: erpAux.exportLogs as never } : {}),
     ...(Array.isArray(erpAux.deletedCategoryCodes)
@@ -6700,6 +6824,7 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
   if (
     clean === '/api/erp/payments' ||
     clean.startsWith('/api/erp/payments/') ||
+    clean.startsWith('/api/erp/recovery/') ||
     clean === '/api/erp/refunds' ||
     clean.startsWith('/api/erp/refunds/') ||
     clean === '/api/erp/expenses' ||

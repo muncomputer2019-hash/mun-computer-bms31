@@ -4217,33 +4217,52 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                 {profileData.applications.length === 0 ? (
                   <p className="text-neutral-500">No applications linked to this customer yet.</p>
                 ) : (
-                  profileData.applications.map((a) => (
-                    <div key={a.applicationNo} className="border border-neutral-200 dark:border-neutral-800 rounded p-3 flex flex-wrap items-center justify-between gap-3">
-                      <div>
-                        <div className="font-mono font-semibold">{a.applicationNo} · {a.serviceSnapshot.name}</div>
-                        <div className="text-neutral-500">Status: {a.status} · Due: {formatDateIST(a.expectedCompletionDate)}</div>
-                      </div>
-                      <div className="flex items-center gap-3">
-                        <div className="font-mono text-right">
-                          <div>{formatCurrency(a.financialSummary.netCollected)} paid</div>
-                          <div className="text-neutral-500">Fee {formatCurrency(a.financialSummary.serviceCharge)}</div>
+                  profileData.applications.map((a) => {
+                    const discAmt = Number(a.discountAmount ?? a.financialSummary?.discountAmount ?? 0);
+                    const subAmt = Number(a.subtotalAmount ?? a.financialSummary?.subtotalAmount ?? a.financialSummary.serviceCharge);
+                    const statusDisp =
+                      a.financialSummary.paymentStatusDisplay ||
+                      (a.financialSummary.netPayable === 0 || a.financialSummary.isZeroPayableSettled
+                        ? 'Fully Paid - Zero Payable'
+                        : formatPaymentStatusLabel(a.financialSummary.paymentStatus));
+                    return (
+                      <div key={a.applicationNo} className="border border-neutral-200 dark:border-neutral-800 rounded p-3 flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <div className="font-mono font-semibold">{a.applicationNo} · {a.serviceSnapshot.name}</div>
+                          <div className="text-neutral-500">
+                            Status: {a.status} · Target: {formatDateIST(a.expectedCompletionDate)} · Payment: {statusDisp}
+                            {a.promisedPaymentDate && a.financialSummary.balanceDue > 0 ? (
+                              <span className="ml-2 text-indigo-700 dark:text-indigo-400 font-medium">
+                                · Promised: {formatDateIST(a.promisedPaymentDate)}
+                              </span>
+                            ) : null}
+                          </div>
                         </div>
-                        {onOpenApplicationBill && (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => {
-                              setProfileData(null);
-                              onOpenApplicationBill(a.applicationNo);
-                            }}
-                            icon={<Printer className="h-3 w-3" />}
-                          >
-                            View / Print Bill
-                          </Button>
-                        )}
+                        <div className="flex items-center gap-3">
+                          <div className="font-mono text-right">
+                            <div>{formatCurrency(a.financialSummary.netCollected)} paid</div>
+                            <div className="text-neutral-500">
+                              Net {formatCurrency(a.financialSummary.serviceCharge)}
+                              {discAmt > 0 ? ` (Sub ${formatCurrency(subAmt)} - Disc ${formatCurrency(discAmt)})` : ''}
+                            </div>
+                          </div>
+                          {onOpenApplicationBill && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => {
+                                setProfileData(null);
+                                onOpenApplicationBill(a.applicationNo);
+                              }}
+                              icon={<Printer className="h-3 w-3" />}
+                            >
+                              View / Print Bill
+                            </Button>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             )}
@@ -4285,37 +4304,56 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                     {filteredApps.length === 0 ? (
                       <p className="text-neutral-500">No service bills matched.</p>
                     ) : (
-                      filteredApps.map((a) => (
-                        <div key={a.applicationNo} className="border border-neutral-200 dark:border-neutral-800 rounded p-3 flex flex-wrap items-center justify-between gap-3">
-                          <div>
-                            <div className="font-mono font-bold">{a.applicationNo} · {a.serviceSnapshot.name}</div>
-                            <div className="text-neutral-500">
-                              Issued: {formatDateIST((a.submissionDate || a.createdAt).slice(0, 10))} · Status: {a.status} · Payment: {a.financialSummary.paymentStatusDisplay || formatPaymentStatusLabel(a.financialSummary.paymentStatus)}
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-3">
-                            <div className="font-mono text-right tabular-nums">
-                              <div className="font-semibold">{formatCurrency(a.financialSummary.serviceCharge)}</div>
-                              <div className="text-emerald-700 dark:text-emerald-400">
-                                Paid {formatCurrency(a.financialSummary.netCollected)} · Due {formatCurrency(a.financialSummary.balanceDue)}
+                      filteredApps.map((a) => {
+                        const discAmt = Number(a.discountAmount ?? a.financialSummary?.discountAmount ?? 0);
+                        const discReason = a.discountReason || a.financialSummary?.discountReason || '';
+                        const statusDisp =
+                          a.financialSummary.paymentStatusDisplay ||
+                          (a.financialSummary.netPayable === 0 || a.financialSummary.isZeroPayableSettled
+                            ? 'Fully Paid - Zero Payable'
+                            : formatPaymentStatusLabel(a.financialSummary.paymentStatus));
+                        return (
+                          <div key={a.applicationNo} className="border border-neutral-200 dark:border-neutral-800 rounded p-3 flex flex-wrap items-center justify-between gap-3">
+                            <div>
+                              <div className="font-mono font-bold">{a.applicationNo} · {a.serviceSnapshot.name}</div>
+                              <div className="text-neutral-500">
+                                Issued: {formatDateIST((a.submissionDate || a.createdAt).slice(0, 10))} · Status: {a.status} · Payment: {statusDisp}
+                                {a.promisedPaymentDate && a.financialSummary.balanceDue > 0 ? (
+                                  <span className="ml-2 text-indigo-700 dark:text-indigo-400">
+                                    · Promised: {formatDateIST(a.promisedPaymentDate)}
+                                  </span>
+                                ) : null}
                               </div>
+                              {discAmt > 0 && (
+                                <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                                  Discount Applied: -{formatCurrency(discAmt)}{discReason ? ` (${discReason})` : ''}
+                                </div>
+                              )}
                             </div>
-                            {onOpenApplicationBill && (
-                              <Button
-                                size="sm"
-                                variant="primary"
-                                onClick={() => {
-                                  setProfileData(null);
-                                  onOpenApplicationBill(a.applicationNo);
-                                }}
-                                icon={<Printer className="h-3 w-3" />}
-                              >
-                                View / Print Bill
-                              </Button>
-                            )}
+                            <div className="flex items-center gap-3">
+                              <div className="font-mono text-right tabular-nums">
+                                <div className="font-semibold">{formatCurrency(a.financialSummary.serviceCharge)}</div>
+                                <div className="text-emerald-700 dark:text-emerald-400">
+                                  Paid {formatCurrency(a.financialSummary.netCollected)} · Due {formatCurrency(a.financialSummary.balanceDue)}
+                                </div>
+                              </div>
+                              {onOpenApplicationBill && (
+                                <Button
+                                  size="sm"
+                                  variant="primary"
+                                  onClick={() => {
+                                    setProfileData(null);
+                                    onOpenApplicationBill(a.applicationNo);
+                                  }}
+                                  icon={<Printer className="h-3 w-3" />}
+                                >
+                                  View / Print Bill
+                                </Button>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
 

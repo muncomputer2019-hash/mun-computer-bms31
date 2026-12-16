@@ -31,10 +31,12 @@ import {
   type ReportFilterBucket,
   type ReportSortMode,
 } from '../shared/paymentRecovery.js';
+import { fromPaise, toPaise } from '../shared/billingDiscount.js';
 import { sanitizeText } from './crypto.js';
 import type { ErpStore } from './erpStore.js';
 import type { ErpApplication, ErpPaymentRecord } from './erpTypes.js';
 import { isFast2SmsConfigured, sendFast2SmsTemplateMessage } from './fast2smsService.js';
+import { commitRecordRevisionsAtomic } from './firestoreRepo.js';
 import type { SecurityStore } from './securityStore.js';
 import type { ServerUser } from './types.js';
 
@@ -92,19 +94,25 @@ function fail(res: Response, message: string, status = 400, code?: string) {
 }
 
 function getNetPayableForApp(application: ErpApplication): number {
-  const subtotal = roundMoney(
-    application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot
+  const subtotalPaise = Math.max(
+    0,
+    toPaise(Number(application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot ?? 0) || 0)
   );
-  const serviceCharge = roundMoney(application.serviceSnapshot.customerChargeSnapshot ?? subtotal);
-  const govtFee = roundMoney(Math.max(0, Number(application.govtFeeAmount ?? 0) || 0));
-  const otherCharges = roundMoney(Math.max(0, Number(application.otherChargesAmount ?? 0) || 0));
-  const gross = roundMoney(
-    application.grossBillAmount ?? Math.max(subtotal, serviceCharge + govtFee + otherCharges)
+  const serviceChargePaise = Math.max(
+    0,
+    toPaise(Number(application.serviceSnapshot.customerChargeSnapshot ?? 0) || 0)
   );
-  const discount = roundMoney(
-    Math.min(gross, Math.max(0, Number(application.discountAmount ?? 0) || 0))
+  const govtFeePaise = Math.max(0, toPaise(Number(application.govtFeeAmount ?? 0) || 0));
+  const otherChargesPaise = Math.max(0, toPaise(Number(application.otherChargesAmount ?? 0) || 0));
+  const grossPaise =
+    application.grossBillAmount !== undefined && application.grossBillAmount !== null
+      ? Math.max(0, toPaise(Number(application.grossBillAmount) || 0))
+      : Math.max(subtotalPaise, serviceChargePaise + govtFeePaise + otherChargesPaise);
+  const discountPaise = Math.min(
+    grossPaise,
+    Math.max(0, toPaise(Number(application.discountAmount ?? 0) || 0))
   );
-  return roundMoney(Math.max(0, gross - discount));
+  return fromPaise(Math.max(0, grossPaise - discountPaise));
 }
 
 function timingSafeSecretEqual(provided: string, expected: string): boolean {
@@ -176,11 +184,17 @@ export function registerPaymentRecoveryRoutes(
     const followUp = getAppLatestFollowUp(application.applicationNo);
 
     const promisedPaymentDate =
-      followUp?.currentPromisedDate || promise?.promisedPaymentDate || null;
+      followUp?.currentPromisedDate ||
+      promise?.promisedPaymentDate ||
+      application.promisedPaymentDate ||
+      null;
     const previousPromisedDate =
       followUp?.previousPromisedDate || promise?.previousPromisedDate || null;
     const nextFollowUpDate =
-      followUp?.nextFollowUpDate || promise?.nextFollowUpDate || null;
+      followUp?.nextFollowUpDate ||
+      promise?.nextFollowUpDate ||
+      application.nextFollowUpDate ||
+      null;
 
     let daysRemaining: number | null = null;
     let daysOverdue = 0;
@@ -213,6 +227,12 @@ export function registerPaymentRecoveryRoutes(
       )
     );
 
+    const isZeroPayableSettled = Boolean(
+      state.netPayable === 0 &&
+        !['Cancelled', 'Rejected'].includes(String(application.status || '')) &&
+        state.refundedAmount === 0
+    );
+
     return {
       applicationNo: application.applicationNo,
       customerId: application.customerId,
@@ -224,6 +244,8 @@ export function registerPaymentRecoveryRoutes(
       cumulativePaid: state.cumulativePaid,
       remainingDue: state.remainingDue,
       paymentStatus: state.paymentStatus,
+      paymentStatusDisplay: isZeroPayableSettled ? 'Fully Paid - Zero Payable' : state.paymentStatus,
+      isZeroPayableSettled,
       promisedPaymentDate,
       previousPromisedDate,
       daysRemaining,
@@ -806,6 +828,11 @@ export function registerPaymentRecoveryRoutes(
         const customer = erp.customers.find((c) => c.customerId === application.customerId);
         const customerName = customer?.fullName || application.customerSnapshot?.fullName || '';
 
+        const masterEntries: Parameters<typeof commitRecordRevisionsAtomic>[0]['entries'] = [];
+        const touchedPayments: ErpPaymentRecord[] = [];
+        const activeFollowUpsBefore = erp.recoveryFollowUps.filter((f) => f.applicationNo === appNo);
+        const activePromisesBefore = erp.customerPromises.filter((p) => p.applicationNo === appNo);
+
         if (delta < -0.009) {
           const reversalAmount = roundMoney(Math.abs(delta));
           const activePayments = appPayments.filter(
@@ -838,8 +865,9 @@ export function registerPaymentRecoveryRoutes(
                 },
               ];
               linkedTransactionIds.push(orig.transactionId, revId);
+              touchedPayments.push(orig);
 
-              erp.payments.unshift({
+              const revPay: ErpPaymentRecord = {
                 id: erp.nextNumericId('payment'),
                 transactionId: revId,
                 receiptNo: `MCR-REV-${correctionId.slice(-6)}`,
@@ -863,7 +891,9 @@ export function registerPaymentRecoveryRoutes(
                 recordedAt: now,
                 notes: `[REVERSAL of ${orig.transactionId}] ${reason}`,
                 idempotencyKey: idempotencyKey ? `${idempotencyKey}:${revId}` : undefined,
-              });
+              };
+              erp.payments.unshift(revPay);
+              touchedPayments.push(revPay);
             }
           } else {
             correctionType = 'PARTIAL_REVERSAL';
@@ -872,7 +902,7 @@ export function registerPaymentRecoveryRoutes(
             if (activePayments[0]) {
               linkedTransactionIds.push(activePayments[0].transactionId);
             }
-            erp.payments.unshift({
+            const adjPay: ErpPaymentRecord = {
               id: erp.nextNumericId('payment'),
               transactionId: revId,
               receiptNo: `MCR-ADJ-${correctionId.slice(-6)}`,
@@ -896,13 +926,15 @@ export function registerPaymentRecoveryRoutes(
               recordedAt: now,
               notes: `[PARTIAL REVERSAL / ADJUSTMENT] ${reason}`,
               idempotencyKey: idempotencyKey ? `${idempotencyKey}:rev` : undefined,
-            });
+            };
+            erp.payments.unshift(adjPay);
+            touchedPayments.push(adjPay);
           }
         } else if (delta > 0.009) {
           correctionType = 'ADJUSTMENT_UP';
           const payId = `TXN-COR-${Date.now()}-${erp.nextNumericId('payment')}`;
           linkedTransactionIds.push(payId);
-          erp.payments.unshift({
+          const corPay: ErpPaymentRecord = {
             id: erp.nextNumericId('payment'),
             transactionId: payId,
             receiptNo: `MCR-COR-${correctionId.slice(-6)}`,
@@ -925,12 +957,15 @@ export function registerPaymentRecoveryRoutes(
             recordedAt: now,
             notes: `[ADMIN CORRECTION PAYMENT] ${reason}`,
             idempotencyKey: idempotencyKey ? `${idempotencyKey}:pay` : undefined,
-          });
+          };
+          erp.payments.unshift(corPay);
+          touchedPayments.push(corPay);
         }
 
         // Optional Promise Date / Follow-up when new status is Due or Partial Paid
         let promisedDate: string | undefined;
         let nextFollowUpDate: string | undefined;
+        let createdPromise: CustomerPromiseRecord | null = null;
         if (derivedStatus !== 'Fully Paid') {
           if (b.quickDays !== undefined && Number.isFinite(Number(b.quickDays)) && Number(b.quickDays) >= 0) {
             promisedDate = addKolkataDays(
@@ -939,6 +974,12 @@ export function registerPaymentRecoveryRoutes(
             );
           } else if (isValidIsoDateStr(b.promisedPaymentDate)) {
             promisedDate = String(b.promisedPaymentDate).trim();
+          }
+          if (promisedDate && (promisedDate < todayKolkata || promisedDate > addKolkataDays(todayKolkata, 365))) {
+            throw Object.assign(
+              new Error(`Promised payment date (${promisedDate}) must be between ${todayKolkata} and ${addKolkataDays(todayKolkata, 365)}.`),
+              { status: 422, code: 'INVALID_PROMISE_DATE' }
+            );
           }
           if (isValidIsoDateStr(b.nextFollowUpDate)) {
             nextFollowUpDate = String(b.nextFollowUpDate).trim();
@@ -954,7 +995,7 @@ export function registerPaymentRecoveryRoutes(
             );
             const assignedUserName = resolveUserName(assignedUserId);
 
-            erp.customerPromises.unshift({
+            createdPromise = {
               promiseId: makeShortId('PRM'),
               applicationNo: appNo,
               customerId: application.customerId,
@@ -970,9 +1011,16 @@ export function registerPaymentRecoveryRoutes(
               assignedUserId,
               assignedUserName,
               status: 'Active',
+              source: 'correction',
+              syncNextFollowUp: !b.nextFollowUpDate || nextFollowUpDate === promisedDate,
+              setBy: actor.userId,
+              setAt: now,
               createdBy: actor.userId,
               createdAt: now,
-            });
+            };
+            erp.customerPromises.unshift(createdPromise);
+            application.promisedPaymentDate = promisedDate;
+            application.nextFollowUpDate = nextFollowUpDate || promisedDate;
 
             let fu = getAppLatestFollowUp(appNo);
             if (!fu) {
@@ -1057,7 +1105,7 @@ export function registerPaymentRecoveryRoutes(
           correctionRecord as unknown as (typeof erp.paymentCorrections)[number]
         );
 
-        appendAudit({
+        const auditRec = appendAudit({
           applicationNo: appNo,
           customerId: application.customerId,
           action: delta < 0 ? 'PAYMENT_REVERSED' : 'PAYMENT_CORRECTED',
@@ -1069,6 +1117,65 @@ export function registerPaymentRecoveryRoutes(
         });
 
         application.updatedAt = now;
+
+        masterEntries.push({
+          collection: 'applications',
+          docId: application.applicationNo,
+          record: application as unknown as Record<string, unknown>,
+          requireExpectedIfExisting: false,
+        });
+        for (const p of touchedPayments) {
+          masterEntries.push({
+            collection: 'payments',
+            docId: p.transactionId,
+            record: p as unknown as Record<string, unknown>,
+            requireExpectedIfExisting: false,
+          });
+        }
+        masterEntries.push({
+          collection: 'masterSettings',
+          docId: `paymentCorrection:${correctionRecord.correctionId}`,
+          record: correctionRecord as unknown as Record<string, unknown>,
+          requireExpectedIfExisting: false,
+        });
+        masterEntries.push({
+          collection: 'masterSettings',
+          docId: `paymentAuditLog:${auditRec.auditId}`,
+          record: auditRec as unknown as Record<string, unknown>,
+          requireExpectedIfExisting: false,
+        });
+        for (const pr of erp.customerPromises.filter((p) => p.applicationNo === appNo)) {
+          if (pr === createdPromise || activePromisesBefore.includes(pr)) {
+            masterEntries.push({
+              collection: 'masterSettings',
+              docId: `customerPromise:${pr.promiseId}`,
+              record: pr as unknown as Record<string, unknown>,
+              requireExpectedIfExisting: false,
+            });
+          }
+        }
+        for (const fuRec of erp.recoveryFollowUps.filter((f) => f.applicationNo === appNo)) {
+          masterEntries.push({
+            collection: 'masterSettings',
+            docId: `recoveryFollowUp:${fuRec.followUpId}`,
+            record: fuRec as unknown as Record<string, unknown>,
+            requireExpectedIfExisting: false,
+          });
+        }
+        for (const rem of erp.reminderEvents.filter((r) => r.applicationNo === appNo)) {
+          masterEntries.push({
+            collection: 'masterSettings',
+            docId: `reminderEvent:${rem.reminderId}`,
+            record: rem as unknown as Record<string, unknown>,
+            requireExpectedIfExisting: false,
+          });
+        }
+        await commitRecordRevisionsAtomic({
+          req,
+          actorUserId: actor.userId,
+          entries: masterEntries,
+        });
+
         return {
           correction: correctionRecord,
           financialState: newState,
@@ -1109,8 +1216,10 @@ export function registerPaymentRecoveryRoutes(
       }
     }
 
-    const amount = roundMoney(Number(b.amount));
-    if (!Number.isFinite(amount) || amount <= 0 || amount > 10_000_000) {
+    const rawAmount = Number(b.amount);
+    const amountPaise = toPaise(rawAmount);
+    const amount = fromPaise(amountPaise);
+    if (!Number.isFinite(rawAmount) || amountPaise <= 0 || amountPaise > 1_000_000_000) {
       return fail(res, 'Payment amount must be strictly greater than zero.', 422);
     }
 
@@ -1122,7 +1231,8 @@ export function registerPaymentRecoveryRoutes(
         }
 
         const { state: prevState } = getComputedForApp(application);
-        if (amount > prevState.remainingDue + 0.009) {
+        const remainingDuePaise = toPaise(prevState.remainingDue);
+        if (amountPaise > remainingDuePaise) {
           throw Object.assign(
             new Error(
               `Overpayment rejected: payment (₹${amount.toFixed(2)}) exceeds remaining due (₹${prevState.remainingDue.toFixed(2)}).`
@@ -1137,15 +1247,37 @@ export function registerPaymentRecoveryRoutes(
             : 'Cash'
         ) as ErpPaymentRecord['paymentMethod'];
 
+        const cleanUpiRef =
+          paymentMethod === 'UPI' ? sanitizeText(String(b.upiReference || '')).trim() : '';
+        if (
+          paymentMethod === 'UPI' &&
+          cleanUpiRef &&
+          erp.payments.some(
+            (p) =>
+              !p.isVoided &&
+              p.verificationStatus !== 'Rejected' &&
+              p.upiReference?.toLowerCase() === cleanUpiRef.toLowerCase()
+          )
+        ) {
+          throw Object.assign(
+            new Error(`Duplicate UPI Reference (${cleanUpiRef}) already recorded.`),
+            { status: 409, code: 'DUPLICATE_UPI_REFERENCE' }
+          );
+        }
+
         const now = new Date().toISOString();
         const todayKolkata = getKolkataDateStr(now);
         const txnId = `TXN-REC-${Date.now()}-${erp.nextNumericId('payment')}`;
         const customer = erp.customers.find((c) => c.customerId === application.customerId);
         const paySeq = erp.nextNumericId('payment');
+        const receiptNo = await erp.phase03Store.docSequence.allocateNext(
+          'RECEIPT',
+          erp.phase03Store.globalConfig.prefixes.RECEIPT || 'MCR'
+        );
         const payment: ErpPaymentRecord = {
           id: paySeq,
           transactionId: txnId,
-          receiptNo: `MCR-2026-27-${String(paySeq).padStart(6, '0')}`,
+          receiptNo,
           applicationNo: appNo,
           customerId: application.customerId,
           customerName: customer?.fullName || application.customerSnapshot?.fullName || '',
@@ -1153,10 +1285,9 @@ export function registerPaymentRecoveryRoutes(
           serviceName: application.serviceSnapshot.name,
           counterCode: sanitizeText(String(b.counterCode || application.assignedCounterCode || 'C1')),
           collectedBy: actor.userId,
-          paymentType: amount >= prevState.remainingDue - 0.009 ? 'Full' : 'Partial',
+          paymentType: amountPaise >= remainingDuePaise ? 'Full' : 'Partial',
           paymentMethod,
-          upiReference:
-            paymentMethod === 'UPI' ? sanitizeText(String(b.upiReference || '')) : undefined,
+          upiReference: paymentMethod === 'UPI' ? cleanUpiRef : undefined,
           amount,
           signedAmount: amount,
           entryKind: 'PAYMENT',
@@ -1176,6 +1307,13 @@ export function registerPaymentRecoveryRoutes(
 
         // If partial payment & nextFollowUpDate provided, update follow-up schedule without losing history
         if (newState.remainingDue > 0.009 && isValidIsoDateStr(b.nextFollowUpDate)) {
+          if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
+            erp.payments = erp.payments.filter((p) => p.transactionId !== txnId);
+            throw Object.assign(
+              new Error('Forbidden: only ADMIN or MANAGER can set follow-up dates.'),
+              { status: 403 }
+            );
+          }
           const fu = getAppLatestFollowUp(appNo);
           if (fu) {
             const prevNext = fu.nextFollowUpDate;
@@ -1199,7 +1337,7 @@ export function registerPaymentRecoveryRoutes(
           }
         }
 
-        appendAudit({
+        const payAudit = appendAudit({
           applicationNo: appNo,
           customerId: application.customerId,
           action: 'PAYMENT_RECORDED',
@@ -1207,10 +1345,76 @@ export function registerPaymentRecoveryRoutes(
           actorName: actor.fullName,
           actorRole: actor.role,
           summary: `Recorded ${paymentMethod} payment ₹${amount.toFixed(2)}. Status: ${prevState.paymentStatus} → ${newState.paymentStatus}. Due: ₹${newState.remainingDue.toFixed(2)}.`,
-          metadata: { transactionId: txnId, idempotencyKey },
+          metadata: { transactionId: txnId, receiptNo, idempotencyKey },
         });
 
         application.updatedAt = now;
+        const persistEntries: Parameters<typeof commitRecordRevisionsAtomic>[0]['entries'] = [
+          {
+            collection: 'applications',
+            docId: application.applicationNo,
+            record: application as unknown as Record<string, unknown>,
+            requireExpectedIfExisting: false,
+          },
+          {
+            collection: 'payments',
+            docId: payment.transactionId,
+            record: payment as unknown as Record<string, unknown>,
+            requireExpectedIfExisting: false,
+            uniqueRefs: [
+              {
+                namespace: 'receipt_no',
+                key: payment.receiptNo,
+                message: `Duplicate receipt number (${payment.receiptNo}) detected.`,
+              },
+              ...(payment.upiReference
+                ? [
+                    {
+                      namespace: 'upi_ref',
+                      key: payment.upiReference,
+                      message: `Duplicate UPI Reference (${payment.upiReference}) detected.`,
+                    },
+                  ]
+                : []),
+            ],
+          },
+          {
+            collection: 'masterSettings',
+            docId: `paymentAuditLog:${payAudit.auditId}`,
+            record: payAudit as unknown as Record<string, unknown>,
+            requireExpectedIfExisting: false,
+          },
+        ];
+        for (const fuRec of erp.recoveryFollowUps.filter((f) => f.applicationNo === appNo)) {
+          persistEntries.push({
+            collection: 'masterSettings',
+            docId: `recoveryFollowUp:${fuRec.followUpId}`,
+            record: fuRec as unknown as Record<string, unknown>,
+            requireExpectedIfExisting: false,
+          });
+        }
+        for (const prRec of erp.customerPromises.filter((p) => p.applicationNo === appNo)) {
+          persistEntries.push({
+            collection: 'masterSettings',
+            docId: `customerPromise:${prRec.promiseId}`,
+            record: prRec as unknown as Record<string, unknown>,
+            requireExpectedIfExisting: false,
+          });
+        }
+        for (const remRec of erp.reminderEvents.filter((r) => r.applicationNo === appNo)) {
+          persistEntries.push({
+            collection: 'masterSettings',
+            docId: `reminderEvent:${remRec.reminderId}`,
+            record: remRec as unknown as Record<string, unknown>,
+            requireExpectedIfExisting: false,
+          });
+        }
+        await commitRecordRevisionsAtomic({
+          req,
+          actorUserId: actor.userId,
+          entries: persistEntries,
+        });
+
         return {
           payment,
           financialState: newState,
@@ -1246,6 +1450,7 @@ export function registerPaymentRecoveryRoutes(
 
     const now = new Date().toISOString();
     const todayKolkata = getKolkataDateStr(now);
+    const maxPromiseDate = addKolkataDays(todayKolkata, 365);
     const startDate = isValidIsoDateStr(b.startDate) ? String(b.startDate) : todayKolkata;
 
     let promisedPaymentDate = '';
@@ -1263,9 +1468,38 @@ export function registerPaymentRecoveryRoutes(
       return fail(res, 'Valid promisedPaymentDate (YYYY-MM-DD) or quickDays is required.', 422);
     }
 
+    if (promisedPaymentDate < todayKolkata) {
+      return fail(
+        res,
+        `Promised payment date (${promisedPaymentDate}) cannot be in the past (today IST: ${todayKolkata}).`,
+        422,
+        'PAST_PROMISE_DATE'
+      );
+    }
+    if (promisedPaymentDate > maxPromiseDate) {
+      return fail(
+        res,
+        `Promised payment date (${promisedPaymentDate}) cannot be more than 365 days in the future.`,
+        422,
+        'PROMISE_DATE_TOO_FAR'
+      );
+    }
+
+    const syncNextFollowUp =
+      b.syncNextFollowUp !== undefined
+        ? Boolean(b.syncNextFollowUp)
+        : !b.nextFollowUpDate || String(b.nextFollowUpDate).trim() === promisedPaymentDate;
     const nextFollowUpDate = isValidIsoDateStr(b.nextFollowUpDate)
       ? String(b.nextFollowUpDate).trim()
       : promisedPaymentDate;
+    if (nextFollowUpDate < todayKolkata || nextFollowUpDate > maxPromiseDate) {
+      return fail(
+        res,
+        `Next follow-up date (${nextFollowUpDate}) must be between ${todayKolkata} and ${maxPromiseDate}.`,
+        422,
+        'INVALID_FOLLOWUP_DATE'
+      );
+    }
 
     const assignedUserId = sanitizeText(
       String(b.assignedUserId || application.assignedStaffId || actor.userId)
@@ -1279,6 +1513,8 @@ export function registerPaymentRecoveryRoutes(
       prevPromise.status = 'Rescheduled';
     }
 
+    const source =
+      b.source === 'correction' || b.source === 'followup' ? b.source : 'manual';
     const promiseRec: CustomerPromiseRecord = {
       promiseId: makeShortId('PRM'),
       applicationNo: appNo,
@@ -1294,10 +1530,18 @@ export function registerPaymentRecoveryRoutes(
       assignedUserId,
       assignedUserName,
       status: 'Active',
+      source,
+      syncNextFollowUp,
+      setBy: actor.userId,
+      setAt: now,
       createdBy: actor.userId,
       createdAt: now,
     };
     erp.customerPromises.unshift(promiseRec);
+
+    application.promisedPaymentDate = promisedPaymentDate;
+    application.nextFollowUpDate = nextFollowUpDate;
+    application.updatedAt = now;
 
     let fu = getAppLatestFollowUp(appNo);
     if (!fu) {
@@ -1320,7 +1564,7 @@ export function registerPaymentRecoveryRoutes(
         notes: promiseRec.notes,
         assignedUserId,
         assignedUserName,
-        status: 'Customer Promised Payment',
+        status: promisedPaymentDate === todayKolkata ? 'Due Today' : 'Customer Promised Payment',
         history: [],
         createdBy: actor.userId,
         createdAt: now,
@@ -1337,7 +1581,11 @@ export function registerPaymentRecoveryRoutes(
       fu.remainingDue = state.remainingDue;
       fu.assignedUserId = assignedUserId;
       fu.assignedUserName = assignedUserName;
-      fu.status = isReschedule ? 'Follow-up Rescheduled' : 'Customer Promised Payment';
+      fu.status = isReschedule
+        ? 'Follow-up Rescheduled'
+        : promisedPaymentDate === todayKolkata
+          ? 'Due Today'
+          : 'Customer Promised Payment';
       fu.updatedAt = now;
     }
 
@@ -1359,6 +1607,7 @@ export function registerPaymentRecoveryRoutes(
       extensionReason: promiseRec.extensionReason,
     });
 
+    const touchedReminders: ReminderEventRecord[] = [];
     // If rescheduled to a different date, cancel old pending reminders for the previous promise date
     if (prevPromise && prevPromise.promisedPaymentDate !== promisedPaymentDate) {
       for (const rem of erp.reminderEvents) {
@@ -1370,11 +1619,43 @@ export function registerPaymentRecoveryRoutes(
           rem.deliveryStatus = 'Cancelled';
           rem.cancelledReason = `Rescheduled to ${promisedPaymentDate}`;
           rem.updatedAt = now;
+          touchedReminders.push(rem);
         }
       }
     }
 
-    appendAudit({
+    // Auto-create upcoming / due-today reminder if promise is within 3 days
+    const diffDays = diffKolkataDays(todayKolkata, promisedPaymentDate);
+    if (diffDays >= 0 && diffDays <= 3) {
+      const kind: ReminderEventKind = diffDays === 0 ? 'DUE_TODAY' : 'UPCOMING';
+      const eventKey = `${appNo}:${kind}:${promisedPaymentDate}`;
+      if (!erp.reminderEvents.some((r) => r.eventKey === eventKey && r.deliveryStatus !== 'Cancelled')) {
+        const remRec: ReminderEventRecord = {
+          reminderId: makeShortId('REM'),
+          eventKey,
+          kind,
+          applicationNo: appNo,
+          customerId: application.customerId,
+          customerName,
+          customerMobile: customer?.mobile || application.customerSnapshot?.mobile || '',
+          remainingDue: state.remainingDue,
+          targetDate: promisedPaymentDate,
+          assignedUserId,
+          channel: 'IN_APP',
+          deliveryStatus: 'Delivered',
+          message:
+            diffDays === 0
+              ? `DUE TODAY: ${customerName} promised ₹${state.remainingDue.toFixed(2)} today for ${appNo}.`
+              : `UPCOMING: ${customerName} payment of ₹${state.remainingDue.toFixed(2)} is due on ${promisedPaymentDate} for ${appNo}.`,
+          createdAt: now,
+          updatedAt: now,
+        };
+        erp.reminderEvents.unshift(remRec);
+        touchedReminders.push(remRec);
+      }
+    }
+
+    const promiseAudit = appendAudit({
       applicationNo: appNo,
       customerId: application.customerId,
       action: isReschedule ? 'PROMISE_RESCHEDULED' : 'PROMISE_SET',
@@ -1388,7 +1669,55 @@ export function registerPaymentRecoveryRoutes(
         promisedPaymentDate,
         nextFollowUpDate,
         quickDaysSelected,
+        source,
       },
+    });
+
+    await commitRecordRevisionsAtomic({
+      req,
+      actorUserId: actor.userId,
+      entries: [
+        {
+          collection: 'applications',
+          docId: application.applicationNo,
+          record: application as unknown as Record<string, unknown>,
+          requireExpectedIfExisting: false,
+        },
+        ...(prevPromise
+          ? [
+              {
+                collection: 'masterSettings' as const,
+                docId: `customerPromise:${prevPromise.promiseId}`,
+                record: prevPromise as unknown as Record<string, unknown>,
+                requireExpectedIfExisting: false,
+              },
+            ]
+          : []),
+        {
+          collection: 'masterSettings',
+          docId: `customerPromise:${promiseRec.promiseId}`,
+          record: promiseRec as unknown as Record<string, unknown>,
+          requireExpectedIfExisting: false,
+        },
+        {
+          collection: 'masterSettings',
+          docId: `recoveryFollowUp:${fu.followUpId}`,
+          record: fu as unknown as Record<string, unknown>,
+          requireExpectedIfExisting: false,
+        },
+        ...touchedReminders.map((rem) => ({
+          collection: 'masterSettings' as const,
+          docId: `reminderEvent:${rem.reminderId}`,
+          record: rem as unknown as Record<string, unknown>,
+          requireExpectedIfExisting: false,
+        })),
+        {
+          collection: 'masterSettings',
+          docId: `paymentAuditLog:${promiseAudit.auditId}`,
+          record: promiseAudit as unknown as Record<string, unknown>,
+          requireExpectedIfExisting: false,
+        },
+      ],
     });
 
     return ok(res, {
@@ -1401,7 +1730,7 @@ export function registerPaymentRecoveryRoutes(
   // =========================================================================
   // 8. Follow-up Management (10 statuses + separate immutable history entries)
   // =========================================================================
-  app.post('/api/erp/recovery/follow-ups', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/erp/recovery/follow-ups', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const b = req.body ?? {};
     const appNo = sanitizeText(String(b.applicationNo || '')).trim();
@@ -1410,6 +1739,12 @@ export function registerPaymentRecoveryRoutes(
 
     if (actor.role === 'STAFF' && application.assignedStaffId !== actor.userId) {
       return fail(res, 'Forbidden: STAFF can only manage assigned applications.', 403);
+    }
+    if (
+      actor.role === 'STAFF' &&
+      (isValidIsoDateStr(b.currentPromisedDate) || isValidIsoDateStr(b.nextFollowUpDate))
+    ) {
+      return fail(res, 'Forbidden: STAFF cannot set promised payment dates or next follow-up dates.', 403);
     }
 
     const { state } = getComputedForApp(application);
@@ -1428,6 +1763,14 @@ export function registerPaymentRecoveryRoutes(
 
     const now = new Date().toISOString();
     const todayKolkata = getKolkataDateStr(now);
+    const maxDate = addKolkataDays(todayKolkata, 365);
+    if (isValidIsoDateStr(b.currentPromisedDate) && (b.currentPromisedDate < todayKolkata || b.currentPromisedDate > maxDate)) {
+      return fail(res, `Promised payment date must be between ${todayKolkata} and ${maxDate}.`, 422);
+    }
+    if (isValidIsoDateStr(b.nextFollowUpDate) && (b.nextFollowUpDate < todayKolkata || b.nextFollowUpDate > maxDate)) {
+      return fail(res, `Next follow-up date must be between ${todayKolkata} and ${maxDate}.`, 422);
+    }
+
     const customer = erp.customers.find((c) => c.customerId === application.customerId);
     const assignedUserId = sanitizeText(
       String(b.assignedUserId || application.assignedStaffId || actor.userId)
@@ -1443,6 +1786,12 @@ export function registerPaymentRecoveryRoutes(
     const currentPromisedDate = isValidIsoDateStr(b.currentPromisedDate)
       ? String(b.currentPromisedDate)
       : getAppLatestPromise(appNo)?.promisedPaymentDate || null;
+
+    if (isValidIsoDateStr(b.currentPromisedDate)) {
+      application.promisedPaymentDate = currentPromisedDate;
+      if (nextFollowUpDate) application.nextFollowUpDate = nextFollowUpDate;
+      application.updatedAt = now;
+    }
 
     const fu: PaymentFollowUpRecord = {
       followUpId: makeShortId('PFU'),
@@ -1484,7 +1833,7 @@ export function registerPaymentRecoveryRoutes(
     };
     erp.recoveryFollowUps.unshift(fu);
 
-    appendAudit({
+    const fuAudit = appendAudit({
       applicationNo: appNo,
       customerId: application.customerId,
       action: 'FOLLOW_UP_CREATED',
@@ -1494,10 +1843,39 @@ export function registerPaymentRecoveryRoutes(
       summary: `Follow-up ${fu.followUpId} created (${requestedStatus}).`,
     });
 
+    await commitRecordRevisionsAtomic({
+      req,
+      actorUserId: actor.userId,
+      entries: [
+        ...(isValidIsoDateStr(b.currentPromisedDate)
+          ? [
+              {
+                collection: 'applications' as const,
+                docId: application.applicationNo,
+                record: application as unknown as Record<string, unknown>,
+                requireExpectedIfExisting: false,
+              },
+            ]
+          : []),
+        {
+          collection: 'masterSettings',
+          docId: `recoveryFollowUp:${fu.followUpId}`,
+          record: fu as unknown as Record<string, unknown>,
+          requireExpectedIfExisting: false,
+        },
+        {
+          collection: 'masterSettings',
+          docId: `paymentAuditLog:${fuAudit.auditId}`,
+          record: fuAudit as unknown as Record<string, unknown>,
+          requireExpectedIfExisting: false,
+        },
+      ],
+    });
+
     return ok(res, fu, 'Follow-up created.', 201);
   });
 
-  app.post('/api/erp/recovery/follow-ups/:followUpId/entries', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/erp/recovery/follow-ups/:followUpId/entries', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const followUpId = decodeURIComponent(req.params.followUpId).trim();
     const fu = erp.recoveryFollowUps.find((f) => f.followUpId === followUpId);
@@ -1516,6 +1894,14 @@ export function registerPaymentRecoveryRoutes(
       ALL_FOLLOW_UP_STATUSES.includes(b.status) ? b.status : fu.status
     ) as FollowUpStatus;
 
+    if (
+      actor.role === 'STAFF' &&
+      ((isValidIsoDateStr(b.newPromisedDate) && b.newPromisedDate !== fu.currentPromisedDate) ||
+        (isValidIsoDateStr(b.nextFollowUpDate) && b.nextFollowUpDate !== fu.nextFollowUpDate))
+    ) {
+      return fail(res, 'Forbidden: STAFF cannot set or modify promised payment dates or follow-up dates.', 403);
+    }
+
     if (newStatus === 'Payment Received' && !state.hasValidPayment) {
       return fail(
         res,
@@ -1527,6 +1913,7 @@ export function registerPaymentRecoveryRoutes(
 
     const now = new Date().toISOString();
     const todayKolkata = getKolkataDateStr(now);
+    const maxDate = addKolkataDays(todayKolkata, 365);
     const prevStatus = fu.status;
     const prevPromised = fu.currentPromisedDate;
     const prevNext = fu.nextFollowUpDate;
@@ -1538,6 +1925,21 @@ export function registerPaymentRecoveryRoutes(
       return fail(res, 'Follow-up notes are required for every contact entry.', 422);
     }
 
+    if (
+      isValidIsoDateStr(b.newPromisedDate) &&
+      b.newPromisedDate !== prevPromised &&
+      (b.newPromisedDate < todayKolkata || b.newPromisedDate > maxDate)
+    ) {
+      return fail(res, `Promised payment date must be between ${todayKolkata} and ${maxDate}.`, 422);
+    }
+    if (
+      isValidIsoDateStr(b.nextFollowUpDate) &&
+      b.nextFollowUpDate !== prevNext &&
+      (b.nextFollowUpDate < todayKolkata || b.nextFollowUpDate > maxDate)
+    ) {
+      return fail(res, `Next follow-up date must be between ${todayKolkata} and ${maxDate}.`, 422);
+    }
+
     fu.totalPayable = state.netPayable;
     fu.cumulativePaid = state.cumulativePaid;
     fu.remainingDue = state.remainingDue;
@@ -1547,12 +1949,14 @@ export function registerPaymentRecoveryRoutes(
     fu.notes = notes;
     fu.updatedAt = now;
 
+    let newPromiseRec: CustomerPromiseRecord | null = null;
+    let prevPromiseRec: CustomerPromiseRecord | null = null;
     if (isValidIsoDateStr(b.newPromisedDate) && b.newPromisedDate !== prevPromised) {
       fu.previousPromisedDate = prevPromised;
       fu.currentPromisedDate = String(b.newPromisedDate);
-      const latestPr = getAppLatestPromise(fu.applicationNo);
-      if (latestPr) latestPr.status = 'Rescheduled';
-      erp.customerPromises.unshift({
+      prevPromiseRec = getAppLatestPromise(fu.applicationNo);
+      if (prevPromiseRec) prevPromiseRec.status = 'Rescheduled';
+      newPromiseRec = {
         promiseId: makeShortId('PRM'),
         applicationNo: fu.applicationNo,
         customerId: fu.customerId,
@@ -1568,13 +1972,22 @@ export function registerPaymentRecoveryRoutes(
         assignedUserId: fu.assignedUserId,
         assignedUserName: fu.assignedUserName,
         status: 'Active',
+        source: 'followup',
+        syncNextFollowUp: !b.nextFollowUpDate || b.nextFollowUpDate === fu.currentPromisedDate,
+        setBy: actor.userId,
+        setAt: now,
         createdBy: actor.userId,
         createdAt: now,
-      });
+      };
+      erp.customerPromises.unshift(newPromiseRec);
+      application.promisedPaymentDate = fu.currentPromisedDate;
+      application.updatedAt = now;
     }
 
     if (isValidIsoDateStr(b.nextFollowUpDate)) {
       fu.nextFollowUpDate = String(b.nextFollowUpDate);
+      application.nextFollowUpDate = fu.nextFollowUpDate;
+      application.updatedAt = now;
     }
 
     if (b.assignedUserId && (actor.role === 'ADMIN' || actor.role === 'MANAGER')) {
@@ -1610,7 +2023,7 @@ export function registerPaymentRecoveryRoutes(
       extensionReason: sanitizeText(String(b.extensionReason || '')),
     });
 
-    appendAudit({
+    const entryAudit = appendAudit({
       applicationNo: fu.applicationNo,
       customerId: fu.customerId,
       action:
@@ -1623,6 +2036,55 @@ export function registerPaymentRecoveryRoutes(
       actorName: actor.fullName,
       actorRole: actor.role,
       summary: `Follow-up ${fu.followUpId}: ${prevStatus} → ${newStatus} (${contactMethod}).`,
+    });
+
+    await commitRecordRevisionsAtomic({
+      req,
+      actorUserId: actor.userId,
+      entries: [
+        ...(newPromiseRec || isValidIsoDateStr(b.nextFollowUpDate)
+          ? [
+              {
+                collection: 'applications' as const,
+                docId: application.applicationNo,
+                record: application as unknown as Record<string, unknown>,
+                requireExpectedIfExisting: false,
+              },
+            ]
+          : []),
+        ...(prevPromiseRec
+          ? [
+              {
+                collection: 'masterSettings' as const,
+                docId: `customerPromise:${prevPromiseRec.promiseId}`,
+                record: prevPromiseRec as unknown as Record<string, unknown>,
+                requireExpectedIfExisting: false,
+              },
+            ]
+          : []),
+        ...(newPromiseRec
+          ? [
+              {
+                collection: 'masterSettings' as const,
+                docId: `customerPromise:${newPromiseRec.promiseId}`,
+                record: newPromiseRec as unknown as Record<string, unknown>,
+                requireExpectedIfExisting: false,
+              },
+            ]
+          : []),
+        {
+          collection: 'masterSettings',
+          docId: `recoveryFollowUp:${fu.followUpId}`,
+          record: fu as unknown as Record<string, unknown>,
+          requireExpectedIfExisting: false,
+        },
+        {
+          collection: 'masterSettings',
+          docId: `paymentAuditLog:${entryAudit.auditId}`,
+          record: entryAudit as unknown as Record<string, unknown>,
+          requireExpectedIfExisting: false,
+        },
+      ],
     });
 
     return ok(res, fu, 'Follow-up history entry saved.');
@@ -1651,12 +2113,34 @@ export function registerPaymentRecoveryRoutes(
     if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
       return fail(res, 'Forbidden: running reminder sweeps requires ADMIN or MANAGER role.', 403);
     }
+    const prevAuditLen = erp.paymentAuditLogs.length;
     const result = await runReminderSweep({
       actorUserId: actor.userId,
       actorName: actor.fullName,
       actorRole: actor.role,
       sendExternalSms: Boolean(req.body?.sendExternalSms),
     });
+    if (result.reminders.length > 0) {
+      const addedAudits = erp.paymentAuditLogs.slice(0, erp.paymentAuditLogs.length - prevAuditLen);
+      await commitRecordRevisionsAtomic({
+        req,
+        actorUserId: actor.userId,
+        entries: [
+          ...result.reminders.map((rem) => ({
+            collection: 'masterSettings' as const,
+            docId: `reminderEvent:${rem.reminderId}`,
+            record: rem as unknown as Record<string, unknown>,
+            requireExpectedIfExisting: false,
+          })),
+          ...addedAudits.map((aud) => ({
+            collection: 'masterSettings' as const,
+            docId: `paymentAuditLog:${aud.auditId}`,
+            record: aud as unknown as Record<string, unknown>,
+            requireExpectedIfExisting: false,
+          })),
+        ],
+      });
+    }
     return ok(res, result, `Reminder sweep completed (${result.createdCount} new, ${result.skippedDuplicates} duplicates prevented).`);
   });
 
@@ -1670,12 +2154,34 @@ export function registerPaymentRecoveryRoutes(
     if (!timingSafeSecretEqual(token, cronSecret)) {
       return fail(res, 'Unauthorized cron invocation.', 401);
     }
+    const prevAuditLen = erp.paymentAuditLogs.length;
     const result = await runReminderSweep({
       actorUserId: 'CRON_SCHEDULER',
       actorName: 'Scheduled Reminder Cron',
       actorRole: 'SYSTEM',
       sendExternalSms: true,
     });
+    if (result.reminders.length > 0) {
+      const addedAudits = erp.paymentAuditLogs.slice(0, erp.paymentAuditLogs.length - prevAuditLen);
+      await commitRecordRevisionsAtomic({
+        req,
+        actorUserId: 'CRON_SCHEDULER',
+        entries: [
+          ...result.reminders.map((rem) => ({
+            collection: 'masterSettings' as const,
+            docId: `reminderEvent:${rem.reminderId}`,
+            record: rem as unknown as Record<string, unknown>,
+            requireExpectedIfExisting: false,
+          })),
+          ...addedAudits.map((aud) => ({
+            collection: 'masterSettings' as const,
+            docId: `paymentAuditLog:${aud.auditId}`,
+            record: aud as unknown as Record<string, unknown>,
+            requireExpectedIfExisting: false,
+          })),
+        ],
+      });
+    }
     return ok(res, result, 'Scheduled payment reminder cron completed.');
   });
 

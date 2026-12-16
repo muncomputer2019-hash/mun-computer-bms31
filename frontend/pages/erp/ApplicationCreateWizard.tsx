@@ -17,7 +17,18 @@ import {
   resolveFarmerIdCustomerAutoFillValue,
 } from '../../../shared/farmerFormHelpers';
 import { dedupeServicesByNormalizedName } from '../../../shared/serviceDedupe';
-import { calculateDiscountedBilling, DiscountType } from '../../../shared/billingDiscount';
+import {
+  DiscountType,
+  StrictBillingResult,
+  fromPaise,
+  toPaise,
+  validateAndCalculateBillingPaise,
+} from '../../../shared/billingDiscount';
+import {
+  addKolkataDays,
+  getKolkataDateStr,
+  isValidIsoDateStr,
+} from '../../../shared/paymentRecovery';
 import type { WholesaleShop } from '../../../shared/cscTypes';
 import { erpApi } from '../../services/erpApi';
 import { cscApi, PvcLinesQuoteResult } from '../../services/cscApi';
@@ -520,12 +531,18 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
     Array<{ applicationNo: string; status: string }>
   >([]);
   const [duplicateOverrideReason, setDuplicateOverrideReason] = useState('');
-  const [paymentAmount, setPaymentAmount] = useState(0);
+  const [paymentAmountInput, setPaymentAmountInput] = useState<string>('0');
   const [discountType, setDiscountType] = useState<DiscountType>('FLAT');
-  const [discountValue, setDiscountValue] = useState<number>(0);
+  const [discountInput, setDiscountInput] = useState<string>('0');
   const [discountReason, setDiscountReason] = useState<string>('');
   const [paymentMethod, setPaymentMethod] = useState<'Cash' | 'UPI' | 'Card'>('Cash');
   const [upiReference, setUpiReference] = useState('');
+  const [promisedPaymentDate, setPromisedPaymentDate] = useState<string>('');
+  const [promiseQuickDays, setPromiseQuickDays] = useState<number | null>(null);
+  const [customPromiseDaysInput, setCustomPromiseDaysInput] = useState<string>('');
+  const [syncNextFollowUp, setSyncNextFollowUp] = useState<boolean>(true);
+  const [nextFollowUpDate, setNextFollowUpDate] = useState<string>('');
+  const [promiseNotes, setPromiseNotes] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
 
   // Server-authoritative PVC combined-quantity pricing & approved wholesale shop state
@@ -539,6 +556,8 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
   const lastServiceKeyRef = useRef<string>('');
   const lastCustomerIdRef = useRef<string>('');
   const lastNetPayableRef = useRef<number>(-1);
+  const paymentAmountTouchedRef = useRef<boolean>(false);
+  const submitAttemptKeyRef = useRef<{ signature: string; key: string } | null>(null);
   const manuallyEditedKeysRef = useRef<Set<string>>(new Set());
   const nextRowSeqRef = useRef<number>(2);
   const rowSelectRefs = useRef<Record<string, HTMLSelectElement | null>>({});
@@ -909,24 +928,128 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
     });
   };
 
-  const billingCalc = useMemo(
+  const isAdmin = currentUser.role === 'ADMIN';
+  const canSetPromiseDate = currentUser.role === 'ADMIN' || currentUser.role === 'MANAGER';
+  const todayKolkata = useMemo(() => getKolkataDateStr(), []);
+  const maxPromiseDate = useMemo(() => addKolkataDays(todayKolkata, 365), [todayKolkata]);
+
+  const parsedDiscountInput = useMemo(() => {
+    if (!isAdmin) return 0;
+    const raw = discountInput.trim();
+    if (raw === '') return 0;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : Number.NaN;
+  }, [discountInput, isAdmin]);
+
+  const billingValidation = useMemo(
     () =>
-      calculateDiscountedBilling({
+      validateAndCalculateBillingPaise({
         subtotal: combinedServiceTotal,
-        discountType,
-        discountValue,
+        discountType: isAdmin ? discountType : 'FLAT',
+        discountValue: parsedDiscountInput,
         maxDiscountPercent,
       }),
-    [combinedServiceTotal, discountType, discountValue, maxDiscountPercent]
+    [combinedServiceTotal, discountType, parsedDiscountInput, maxDiscountPercent, isAdmin]
   );
 
-  // Sync net payable total into initial payment amount whenever services or discount change
+  const billingCalc: StrictBillingResult = useMemo(() => {
+    if (billingValidation.ok) return billingValidation;
+    const subtotalPaise = Math.max(0, toPaise(Number(combinedServiceTotal || 0)));
+    const subtotal = fromPaise(subtotalPaise);
+    return {
+      ok: true,
+      subtotal,
+      discountType: isAdmin ? discountType : 'FLAT',
+      discountValue: 0,
+      discountAmount: 0,
+      effectiveDiscountPercent: 0,
+      netPayable: subtotal,
+      exceedsMaxCap: false,
+      maxAllowedPercent: maxDiscountPercent,
+      maxAllowedDiscountAmount: fromPaise(Math.round((subtotalPaise * maxDiscountPercent) / 100)),
+      subtotalPaise,
+      discountPaise: 0,
+      netPayablePaise: subtotalPaise,
+    };
+  }, [billingValidation, combinedServiceTotal, discountType, isAdmin, maxDiscountPercent]);
+
+  const parsedPaymentInput = useMemo(() => {
+    const raw = paymentAmountInput.trim();
+    if (raw === '') return 0;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : Number.NaN;
+  }, [paymentAmountInput]);
+
+  const enteredPaymentPaise = useMemo(() => {
+    if (!Number.isFinite(parsedPaymentInput)) return 0;
+    return toPaise(parsedPaymentInput);
+  }, [parsedPaymentInput]);
+
+  const paymentValidationError = useMemo(() => {
+    if (!Number.isFinite(parsedPaymentInput)) {
+      return 'Payment Collected Now must be a valid number.';
+    }
+    if (enteredPaymentPaise < 0) {
+      return 'Payment Collected Now cannot be negative.';
+    }
+    if (enteredPaymentPaise > billingCalc.netPayablePaise) {
+      return `Payment Collected Now (${formatCurrency(fromPaise(enteredPaymentPaise))}) cannot exceed Net Payable (${formatCurrency(billingCalc.netPayable)}).`;
+    }
+    if (enteredPaymentPaise > 0 && paymentMethod === 'UPI' && upiReference.trim().length < 3) {
+      return 'UPI Reference ID is required when collecting UPI payment.';
+    }
+    return null;
+  }, [parsedPaymentInput, enteredPaymentPaise, billingCalc.netPayablePaise, billingCalc.netPayable, paymentMethod, upiReference]);
+
+  const liveBalanceDuePaise = useMemo(
+    () => Math.max(0, billingCalc.netPayablePaise - Math.max(0, enteredPaymentPaise)),
+    [billingCalc.netPayablePaise, enteredPaymentPaise]
+  );
+  const liveBalanceDue = fromPaise(liveBalanceDuePaise);
+
+  const promiseValidationError = useMemo(() => {
+    if (!canSetPromiseDate || liveBalanceDuePaise <= 0) return null;
+    if (promisedPaymentDate) {
+      if (!isValidIsoDateStr(promisedPaymentDate)) {
+        return 'Promised payment date must be a valid YYYY-MM-DD date.';
+      }
+      if (promisedPaymentDate < todayKolkata) {
+        return `Promised payment date cannot be before today (${todayKolkata} IST).`;
+      }
+      if (promisedPaymentDate > maxPromiseDate) {
+        return `Promised payment date cannot exceed ${maxPromiseDate}.`;
+      }
+    }
+    const effNext = syncNextFollowUp ? promisedPaymentDate : nextFollowUpDate;
+    if (effNext) {
+      if (!isValidIsoDateStr(effNext)) {
+        return 'Next follow-up date must be a valid YYYY-MM-DD date.';
+      }
+      if (effNext < todayKolkata || effNext > maxPromiseDate) {
+        return `Next follow-up date must be between ${todayKolkata} and ${maxPromiseDate}.`;
+      }
+    }
+    return null;
+  }, [canSetPromiseDate, liveBalanceDuePaise, promisedPaymentDate, syncNextFollowUp, nextFollowUpDate, todayKolkata, maxPromiseDate]);
+
+  // Only auto-initialize payment amount while user hasn't manually edited it (fixes overwrite bug!)
   useEffect(() => {
-    if (lastNetPayableRef.current !== billingCalc.netPayable) {
-      setPaymentAmount(billingCalc.netPayable);
+    if (!paymentAmountTouchedRef.current && lastNetPayableRef.current !== billingCalc.netPayable) {
+      setPaymentAmountInput(String(billingCalc.netPayable));
       lastNetPayableRef.current = billingCalc.netPayable;
     }
   }, [billingCalc.netPayable]);
+
+  // Automatically clear & hide Phase 11 promise state whenever Balance Due reaches ₹0
+  useEffect(() => {
+    if (liveBalanceDuePaise <= 0 && (promisedPaymentDate || nextFollowUpDate || promiseQuickDays !== null)) {
+      setPromisedPaymentDate('');
+      setPromiseQuickDays(null);
+      setCustomPromiseDaysInput('');
+      setNextFollowUpDate('');
+      setPromiseNotes('');
+    }
+  }, [liveBalanceDuePaise, promisedPaymentDate, nextFollowUpDate, promiseQuickDays]);
 
   // Sync default & customer auto-populated form fields on service/customer change without clobbering manual edits
   useEffect(() => {
@@ -1066,12 +1189,20 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
         return;
       }
     }
-    if (billingCalc.exceedsMaxCap) {
+    if (!billingValidation.ok) {
       onShowToast(
         'error',
-        'Discount Exceeds Limit',
-        `Discount of ${billingCalc.effectiveDiscountPercent}% exceeds maximum allowed discount cap (${maxDiscountPercent}%).`
+        'Invalid Discount',
+        billingValidation.error || 'Please correct the discount amount before continuing.'
       );
+      return;
+    }
+    if (submitMode === 'Submitted' && paymentValidationError) {
+      onShowToast('error', 'Invalid Payment Amount', paymentValidationError);
+      return;
+    }
+    if (submitMode === 'Submitted' && promiseValidationError) {
+      onShowToast('error', 'Invalid Promise Date', promiseValidationError);
       return;
     }
 
@@ -1112,30 +1243,59 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
               unitCharge: item.unitCharge,
             }
       );
-      const cleanPaymentAmt = Math.round(
-        Math.max(0, Math.min(billingCalc.netPayable, Number(paymentAmount || 0))) * 100
-      ) / 100;
+      const cleanPaymentAmt =
+        submitMode === 'Submitted' ? fromPaise(Math.max(0, enteredPaymentPaise)) : 0;
+      const effectiveNextFollowUp =
+        canSetPromiseDate && liveBalanceDuePaise > 0 && promisedPaymentDate
+          ? syncNextFollowUp
+            ? promisedPaymentDate
+            : nextFollowUpDate || promisedPaymentDate
+          : undefined;
 
-      let createdApp: ErpApplicationItem;
-      const appPayload = {
+      const appPayload: Record<string, unknown> = {
         customerId: activeCustomerId,
         serviceId: primaryService.serviceId,
         serviceItems: serviceItemsPayload,
         wholesaleShopId: hasPvcSelected && selectedWholesaleShopId ? selectedWholesaleShopId : undefined,
         submitMode,
         formData,
-        discountType: billingCalc.discountType,
-        discountValue: billingCalc.discountValue,
-        discountAmount: billingCalc.discountAmount,
-        discountReason: discountReason.trim() || undefined,
+        discountType: isAdmin ? billingCalc.discountType : 'FLAT',
+        discountValue: isAdmin ? billingCalc.discountValue : 0,
+        discountAmount: isAdmin ? billingCalc.discountAmount : 0,
+        discountReason: isAdmin ? discountReason.trim() || undefined : undefined,
         duplicateOverrideReason: duplicateOverrideReason || undefined,
         initialPayment:
-          cleanPaymentAmt > 0
-            ? { amount: cleanPaymentAmt, paymentMethod, upiReference: upiReference.trim() || undefined }
+          submitMode === 'Submitted' && cleanPaymentAmt > 0
+            ? {
+                amount: cleanPaymentAmt,
+                paymentMethod,
+                upiReference: paymentMethod === 'UPI' ? upiReference.trim() || undefined : undefined,
+              }
             : undefined,
+        ...(submitMode === 'Submitted' && canSetPromiseDate && liveBalanceDuePaise > 0 && promisedPaymentDate
+          ? {
+              promisedPaymentDate,
+              promiseQuickDays: promiseQuickDays ?? undefined,
+              nextFollowUpDate: effectiveNextFollowUp,
+              syncNextFollowUp,
+              promiseNotes: promiseNotes.trim() || undefined,
+            }
+          : {}),
       };
+
+      const attemptSig = JSON.stringify(appPayload);
+      if (!submitAttemptKeyRef.current || submitAttemptKeyRef.current.signature !== attemptSig) {
+        const randKey =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? `app-create-${crypto.randomUUID()}`
+            : `app-create-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        submitAttemptKeyRef.current = { signature: attemptSig, key: randKey };
+      }
+      const idempotencyKey = submitAttemptKeyRef.current.key;
+
+      let createdApp: ErpApplicationItem;
       try {
-        const res = await erpApi.createApplication(appPayload);
+        const res = await erpApi.createApplication(appPayload, { idempotencyKey });
         createdApp = res.data;
       } catch (apiErr) {
         const msg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
@@ -1147,12 +1307,13 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
           msg.includes('no customer id is bound');
         if (isMissingCustomerSyncable && selectedCustomer) {
           await erpApi.syncCustomers([selectedCustomer]);
-          const retryRes = await erpApi.createApplication(appPayload);
+          const retryRes = await erpApi.createApplication(appPayload, { idempotencyKey });
           createdApp = retryRes.data;
         } else {
           throw apiErr;
         }
       }
+      submitAttemptKeyRef.current = null;
       const savedApp = await saveApplicationToFirestore(createdApp, {
         customerFallback: selectedCustomer ?? undefined,
         serviceFallback: primaryService ?? undefined,
@@ -1830,104 +1991,125 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
               <h3 className="text-sm font-bold text-neutral-950 dark:text-white">
                 Final Bill Discount, Initial Payment &amp; MCR Receipt
               </h3>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <span className="text-[11px] text-neutral-500">
                   Net Payable:{' '}
                   <strong className="font-mono text-neutral-900 dark:text-neutral-100">
                     {formatCurrency(billingCalc.netPayable)}
                   </strong>
                 </span>
-                {paymentAmount !== billingCalc.netPayable && (
+                {enteredPaymentPaise !== billingCalc.netPayablePaise && (
                   <button
                     type="button"
-                    onClick={() => setPaymentAmount(billingCalc.netPayable)}
+                    onClick={() => {
+                      paymentAmountTouchedRef.current = true;
+                      setPaymentAmountInput(String(billingCalc.netPayable));
+                    }}
                     className="text-[11px] font-medium text-neutral-700 dark:text-neutral-300 underline cursor-pointer"
                   >
                     Match Net Payable
                   </button>
                 )}
+                {enteredPaymentPaise > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      paymentAmountTouchedRef.current = true;
+                      setPaymentAmountInput('0');
+                    }}
+                    className="text-[11px] font-medium text-neutral-500 hover:text-neutral-900 dark:hover:text-white underline cursor-pointer"
+                  >
+                    Pay ₹0 (Credit/Due)
+                  </button>
+                )}
               </div>
             </div>
 
-            {/* Discount Configuration Block */}
+            {/* Discount Configuration Block (ADMIN only; read-only notice for non-Admins) */}
             <div className="p-3.5 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-950 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-semibold text-neutral-900 dark:text-white">
-                  Bill Discount (Optional)
+                  Bill Discount {isAdmin ? '(Admin Control)' : '(Admin Only)'}
                 </span>
-                {maxDiscountPercent < 100 && (
+                {isAdmin && maxDiscountPercent < 100 && (
                   <span className="text-[11px] font-mono text-neutral-500">
                     Max Allowed Cap: {maxDiscountPercent}% ({formatCurrency(billingCalc.maxAllowedDiscountAmount)})
                   </span>
                 )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
-                <div className="sm:col-span-3">
-                  <label className="block font-medium mb-1">Discount Mode</label>
-                  <div className="inline-flex w-full border border-neutral-300 dark:border-neutral-700 rounded overflow-hidden">
-                    <button
-                      type="button"
-                      onClick={() => setDiscountType('FLAT')}
-                      className={`flex-1 h-9 font-mono font-semibold cursor-pointer ${
-                        discountType === 'FLAT'
-                          ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
-                          : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300'
-                      }`}
-                    >
-                      ₹ Flat
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDiscountType('PERCENT')}
-                      className={`flex-1 h-9 font-mono font-semibold cursor-pointer ${
-                        discountType === 'PERCENT'
-                          ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
-                          : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300'
-                      }`}
-                    >
-                      % Percent
-                    </button>
+              {isAdmin ? (
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                  <div className="sm:col-span-3">
+                    <label className="block font-medium mb-1">Discount Mode</label>
+                    <div className="inline-flex w-full border border-neutral-300 dark:border-neutral-700 rounded overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() => setDiscountType('FLAT')}
+                        className={`flex-1 h-9 font-mono font-semibold cursor-pointer ${
+                          discountType === 'FLAT'
+                            ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+                            : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300'
+                        }`}
+                      >
+                        ₹ Flat
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDiscountType('PERCENT')}
+                        className={`flex-1 h-9 font-mono font-semibold cursor-pointer ${
+                          discountType === 'PERCENT'
+                            ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+                            : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300'
+                        }`}
+                      >
+                        % Percent
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="sm:col-span-3">
+                    <label htmlFor="wizard-discount-value" className="block font-medium mb-1">
+                      {discountType === 'PERCENT' ? 'Discount (%)' : 'Discount (₹)'}
+                    </label>
+                    <input
+                      id="wizard-discount-value"
+                      type="number"
+                      min={0}
+                      max={discountType === 'PERCENT' ? 100 : combinedServiceTotal}
+                      step="0.01"
+                      value={discountInput}
+                      onChange={(e) => setDiscountInput(e.target.value)}
+                      className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded font-mono bg-white dark:bg-neutral-900"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-6">
+                    <label htmlFor="wizard-discount-reason" className="block font-medium mb-1">
+                      Discount Reason / Note (Optional)
+                    </label>
+                    <input
+                      id="wizard-discount-reason"
+                      type="text"
+                      value={discountReason}
+                      onChange={(e) => setDiscountReason(e.target.value)}
+                      placeholder="e.g., Regular Customer, Festival Offer, Bundle Adjustment"
+                      className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-900"
+                    />
                   </div>
                 </div>
-
-                <div className="sm:col-span-3">
-                  <label htmlFor="wizard-discount-value" className="block font-medium mb-1">
-                    {discountType === 'PERCENT' ? 'Discount (%)' : 'Discount (₹)'}
-                  </label>
-                  <input
-                    id="wizard-discount-value"
-                    type="number"
-                    min={0}
-                    max={discountType === 'PERCENT' ? 100 : combinedServiceTotal}
-                    step="0.01"
-                    value={discountValue}
-                    onChange={(e) => setDiscountValue(Math.max(0, Number(e.target.value) || 0))}
-                    className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded font-mono bg-white dark:bg-neutral-900"
-                  />
+              ) : (
+                <div className="px-3 py-2 rounded border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-[11px] text-neutral-500">
+                  Final bill discounts require Administrator authorization. Standard published tariff applies ({formatCurrency(billingCalc.subtotal)}).
                 </div>
+              )}
 
-                <div className="sm:col-span-6">
-                  <label htmlFor="wizard-discount-reason" className="block font-medium mb-1">
-                    Discount Reason / Note (Optional)
-                  </label>
-                  <input
-                    id="wizard-discount-reason"
-                    type="text"
-                    value={discountReason}
-                    onChange={(e) => setDiscountReason(e.target.value)}
-                    placeholder="e.g., Regular Customer, Festival Offer, Bundle Adjustment"
-                    className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-900"
-                  />
-                </div>
-              </div>
-
-              {billingCalc.exceedsMaxCap && (
+              {!billingValidation.ok && (
                 <div
                   role="alert"
                   className="px-2.5 py-1.5 rounded border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 text-[11px] font-medium"
                 >
-                  Discount of {billingCalc.effectiveDiscountPercent}% exceeds configured max discount limit ({maxDiscountPercent}%). Reduce discount before submitting.
+                  {billingValidation.error}
                 </div>
               )}
 
@@ -1950,11 +2132,16 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
                 </div>
                 <div>
                   <div className="text-neutral-500">Balance Due</div>
-                  <div className="font-bold text-amber-700 dark:text-amber-400">
-                    {formatCurrency(Math.max(0, billingCalc.netPayable - Math.max(0, Number(paymentAmount || 0))))}
+                  <div className={`font-bold ${liveBalanceDuePaise > 0 ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-700 dark:text-emerald-400'}`}>
+                    {formatCurrency(liveBalanceDue)}
                   </div>
                 </div>
               </div>
+              {billingCalc.netPayablePaise === 0 && (
+                <div className="px-2.5 py-1.5 rounded border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 text-[11px] font-medium">
+                  Net Payable is ₹0.00 — status on submit: <strong>Fully Paid - Zero Payable</strong> (no MCR cash receipt required).
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1968,8 +2155,11 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
                   min={0}
                   max={billingCalc.netPayable}
                   step="0.01"
-                  value={paymentAmount}
-                  onChange={(e) => setPaymentAmount(Math.max(0, Math.min(billingCalc.netPayable, Number(e.target.value) || 0)))}
+                  value={paymentAmountInput}
+                  onChange={(e) => {
+                    paymentAmountTouchedRef.current = true;
+                    setPaymentAmountInput(e.target.value);
+                  }}
                   className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded font-mono bg-white dark:bg-neutral-950"
                 />
               </div>
@@ -1990,10 +2180,19 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
               </div>
             </div>
 
-            {paymentMethod === 'UPI' && (
+            {paymentValidationError && (
+              <div
+                role="alert"
+                className="px-2.5 py-1.5 rounded border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 text-[11px] font-medium"
+              >
+                {paymentValidationError}
+              </div>
+            )}
+
+            {paymentMethod === 'UPI' && enteredPaymentPaise > 0 && (
               <div>
                 <label htmlFor="initial-upi-reference" className="block font-medium mb-1">
-                  UPI Reference ID
+                  UPI Reference ID *
                 </label>
                 <input
                   id="initial-upi-reference"
@@ -2005,31 +2204,198 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
               </div>
             )}
 
-            <div className="pt-2 flex flex-wrap justify-end gap-2">
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={
-                  submitting ||
-                  billingCalc.exceedsMaxCap ||
-                  (hasPvcSelected && (pvcQuoteLoading || Boolean(pvcQuoteError) || !pvcQuoteData?.hasPvcLines))
-                }
-                onClick={() => handleSubmit('Draft')}
-              >
-                Save Draft
-              </Button>
-              <Button
-                size="sm"
-                variant="primary"
-                loading={submitting}
-                disabled={
-                  billingCalc.exceedsMaxCap ||
-                  (hasPvcSelected && (pvcQuoteLoading || Boolean(pvcQuoteError) || !pvcQuoteData?.hasPvcLines))
-                }
-                onClick={() => handleSubmit('Submitted')}
-              >
-                Submit Application
-              </Button>
+            {/* Phase 11: Customer Promised Payment Date (shown only when Balance Due > 0 for ADMIN/MANAGER) */}
+            {canSetPromiseDate && liveBalanceDuePaise > 0 && (
+              <div className="p-3.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50/60 dark:bg-amber-950/20 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-semibold text-neutral-950 dark:text-white">
+                      Customer Promised Payment Date (Due: {formatCurrency(liveBalanceDue)})
+                    </div>
+                    <div className="text-[11px] text-neutral-600 dark:text-neutral-400">
+                      Track when the customer commits to pay the remaining balance (Asia/Kolkata).
+                    </div>
+                  </div>
+                  {promisedPaymentDate && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPromisedPaymentDate('');
+                        setPromiseQuickDays(null);
+                        setCustomPromiseDaysInput('');
+                        setNextFollowUpDate('');
+                      }}
+                      className="text-[11px] font-semibold text-neutral-600 dark:text-neutral-300 hover:underline cursor-pointer"
+                    >
+                      Clear Date
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    { label: 'Today', days: 0 },
+                    { label: '7 days', days: 7 },
+                    { label: '14 days', days: 14 },
+                    { label: '30 days', days: 30 },
+                  ].map((preset) => {
+                    const targetDate = addKolkataDays(todayKolkata, preset.days);
+                    const active = promiseQuickDays === preset.days && promisedPaymentDate === targetDate;
+                    return (
+                      <button
+                        key={preset.days}
+                        type="button"
+                        onClick={() => {
+                          setPromiseQuickDays(preset.days);
+                          setCustomPromiseDaysInput(String(preset.days));
+                          setPromisedPaymentDate(targetDate);
+                          if (syncNextFollowUp) {
+                            setNextFollowUpDate(targetDate);
+                          }
+                        }}
+                        className={`px-2.5 py-1 rounded border text-[11px] font-medium cursor-pointer ${
+                          active
+                            ? 'bg-neutral-950 text-white border-neutral-950 dark:bg-white dark:text-neutral-950'
+                            : 'bg-white dark:bg-neutral-900 border-neutral-300 dark:border-neutral-700 text-neutral-800 dark:text-neutral-200'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                  <div className="inline-flex items-center gap-1 ml-1">
+                    <input
+                      type="number"
+                      min={0}
+                      max={365}
+                      value={customPromiseDaysInput}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setCustomPromiseDaysInput(raw);
+                        const days = Number(raw);
+                        if (raw.trim() !== '' && Number.isFinite(days) && days >= 0 && days <= 365) {
+                          const whole = Math.trunc(days);
+                          const target = addKolkataDays(todayKolkata, whole);
+                          setPromiseQuickDays(whole);
+                          setPromisedPaymentDate(target);
+                          if (syncNextFollowUp) {
+                            setNextFollowUpDate(target);
+                          }
+                        }
+                      }}
+                      placeholder="Custom days"
+                      aria-label="Custom promise days"
+                      className="h-7 w-24 px-2 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-900 font-mono text-[11px]"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="wizard-promise-date" className="block font-medium mb-1">
+                      Promised Payment Date
+                    </label>
+                    <input
+                      id="wizard-promise-date"
+                      type="date"
+                      min={todayKolkata}
+                      max={maxPromiseDate}
+                      value={promisedPaymentDate}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setPromisedPaymentDate(val);
+                        setPromiseQuickDays(null);
+                        setCustomPromiseDaysInput('');
+                        if (syncNextFollowUp) {
+                          setNextFollowUpDate(val);
+                        }
+                      }}
+                      className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded font-mono bg-white dark:bg-neutral-950"
+                    />
+                    {promisedPaymentDate && isValidIsoDateStr(promisedPaymentDate) && (
+                      <div className="mt-1 text-[11px] font-mono text-amber-800 dark:text-amber-300">
+                        {promiseQuickDays !== null ? `${promiseQuickDays} days → ` : 'Selected → '}
+                        {new Date(`${promisedPaymentDate}T00:00:00Z`).toLocaleDateString('en-IN', {
+                          day: '2-digit',
+                          month: 'short',
+                          year: 'numeric',
+                          timeZone: 'UTC',
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="flex items-center gap-2 font-medium mb-1 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={syncNextFollowUp}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setSyncNextFollowUp(checked);
+                          if (checked && promisedPaymentDate) {
+                            setNextFollowUpDate(promisedPaymentDate);
+                          }
+                        }}
+                      />
+                      <span>Set next follow-up date same as promised date</span>
+                    </label>
+                    <input
+                      type="date"
+                      min={todayKolkata}
+                      max={maxPromiseDate}
+                      disabled={syncNextFollowUp}
+                      value={syncNextFollowUp ? promisedPaymentDate : nextFollowUpDate}
+                      onChange={(e) => setNextFollowUpDate(e.target.value)}
+                      aria-label="Next follow-up date"
+                      className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded font-mono bg-white dark:bg-neutral-950 disabled:opacity-60"
+                    />
+                  </div>
+                </div>
+
+                {promiseValidationError && (
+                  <div
+                    role="alert"
+                    className="px-2.5 py-1.5 rounded border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 text-[11px] font-medium"
+                  >
+                    {promiseValidationError}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="pt-2 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] text-neutral-500">
+                Save Draft stores the application without recording any payment, MCR receipt, or reminder.
+              </span>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={
+                    submitting ||
+                    !billingValidation.ok ||
+                    (hasPvcSelected && (pvcQuoteLoading || Boolean(pvcQuoteError) || !pvcQuoteData?.hasPvcLines))
+                  }
+                  onClick={() => handleSubmit('Draft')}
+                >
+                  Save Draft
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={submitting}
+                  disabled={
+                    !billingValidation.ok ||
+                    Boolean(paymentValidationError) ||
+                    Boolean(promiseValidationError) ||
+                    (hasPvcSelected && (pvcQuoteLoading || Boolean(pvcQuoteError) || !pvcQuoteData?.hasPvcLines))
+                  }
+                  onClick={() => handleSubmit('Submitted')}
+                >
+                  Submit Application
+                </Button>
+              </div>
             </div>
           </div>
         </div>

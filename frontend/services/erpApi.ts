@@ -512,9 +512,15 @@ export const erpApi = {
     });
   },
 
-  createApplication: (payload: Record<string, unknown>) =>
+  createApplication: (
+    payload: Record<string, unknown>,
+    options?: { idempotencyKey?: string }
+  ) =>
     securityRequest<ErpApplicationItem>('/api/erp/applications', {
       method: 'POST',
+      headers: options?.idempotencyKey
+        ? { 'Idempotency-Key': options.idempotencyKey }
+        : undefined,
       body: JSON.stringify(payload),
     }),
 
@@ -524,11 +530,30 @@ export const erpApi = {
       nextStatus: string;
       reason?: string;
       remarks?: string;
-    }
+      initialPayment?: {
+        amount: number;
+        paymentMethod: 'Cash' | 'UPI' | 'Card';
+        upiReference?: string;
+      };
+      discountType?: 'FLAT' | 'PERCENT';
+      discountValue?: number;
+      discountReason?: string;
+      promisedPaymentDate?: string;
+      promiseQuickDays?: number;
+      nextFollowUpDate?: string;
+      syncNextFollowUp?: boolean;
+    },
+    options?: { idempotencyKey?: string }
   ) =>
     securityRequest<ErpApplicationItem>(
       `/api/erp/applications/${encodeURIComponent(appNo)}/status`,
-      { method: 'POST', body: JSON.stringify(payload) }
+      {
+        method: 'POST',
+        headers: options?.idempotencyKey
+          ? { 'Idempotency-Key': options.idempotencyKey }
+          : undefined,
+        body: JSON.stringify(payload),
+      }
     ),
 
   updateFormData: (appNo: string, formData: Record<string, unknown>) =>
@@ -715,9 +740,15 @@ export const erpApi = {
       body: JSON.stringify({ decision, reason }),
     }),
 
-  recordPayment: (payload: Record<string, unknown>) =>
+  recordPayment: (
+    payload: Record<string, unknown>,
+    options?: { idempotencyKey?: string }
+  ) =>
     securityRequest<ErpPaymentItem>('/api/erp/payments', {
       method: 'POST',
+      headers: options?.idempotencyKey
+        ? { 'Idempotency-Key': options.idempotencyKey }
+        : undefined,
       body: JSON.stringify(payload),
     }),
 
