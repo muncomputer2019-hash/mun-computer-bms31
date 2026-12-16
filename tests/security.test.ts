@@ -650,37 +650,11 @@ test('15. Password update & reset clear mustChangePassword, trim whitespace, and
         otp: step1Email.body.data.sandboxOtpPreview,
       });
       assert.equal(stepSms.status, 200);
-      assert.equal(stepSms.body.data.nextStep, 'TOTP');
-      assert.equal(stepSms.cookies.mun_session, undefined);
-
-      const adminBeforeStep4 = store2.findUserByUserId('MC2627110001')!;
-      const existingTotpSecret = decryptTotpSecret(
-        adminBeforeStep4.totpSecretEncrypted!,
-        adminBeforeStep4.userId
-      );
-      const loginTotp = new OTPAuth.TOTP({
-        issuer: 'MUN COMPUTER',
-        label: String(stepSms.body.data.accountLabel || adminBeforeStep4.userId),
-        algorithm: 'SHA1',
-        digits: 6,
-        period: 30,
-        secret: OTPAuth.Secret.fromBase32(existingTotpSecret),
-      });
-      const step4Code = loginTotp.generate({
-        timestamp:
-          adminBeforeStep4.lastTotpStepUsed === Math.floor(Date.now() / 30_000)
-            ? (Math.floor(Date.now() / 30_000) + 1) * 30_000
-            : Date.now(),
-      });
-      const stepTotp = await requestJson(baseUrl2, 'POST', '/api/auth/verify-totp', {
-        challengeId: stepSms.body.data.challengeId,
-        code: step4Code,
-      });
-      assert.equal(stepTotp.status, 200);
-      assert.equal(stepTotp.body.data.user.userId, 'MC2627110001');
-      assert.equal(stepTotp.body.data.user.mustChangePassword, false);
-      assert.equal(stepTotp.body.data.user.passwordMigrationRequired, false);
-      const reLoginCookies = stepTotp.cookies;
+      assert.ok(stepSms.cookies.mun_session, 'Expected HttpOnly mun_session after 3-layer SMS OTP login');
+      assert.equal(stepSms.body.data.user.userId, 'MC2627110001');
+      assert.equal(stepSms.body.data.user.mustChangePassword, false);
+      assert.equal(stepSms.body.data.user.passwordMigrationRequired, false);
+      const reLoginCookies = stepSms.cookies;
 
       // Enroll TOTP post-login so Forgot Password enforces authenticator verification
       const setupRes = await requestJson(baseUrl2, 'POST', '/api/auth/totp/setup', {}, reLoginCookies);
@@ -1016,35 +990,11 @@ test('18. Profile password change persists mustChangePassword=false across disk 
         otp: step1.body.data.sandboxOtpPreview,
       });
       assert.equal(stepSms.status, 200);
-      assert.equal(stepSms.body.data.nextStep, 'TOTP');
-      assert.equal(stepSms.cookies.mun_session, undefined);
+      assert.ok(stepSms.cookies.mun_session, 'Expected HttpOnly mun_session after 3-layer SMS OTP login');
+      assert.equal(stepSms.body.data.user.mustChangePassword, false);
+      assert.equal(stepSms.body.data.user.passwordMigrationRequired, false);
 
       const persistedAdmin = store2.findUserByUserId('MC2627110001')!;
-      const existingTotpSecret = decryptTotpSecret(
-        persistedAdmin.totpSecretEncrypted!,
-        persistedAdmin.userId
-      );
-      const loginTotp = new OTPAuth.TOTP({
-        issuer: 'MUN COMPUTER',
-        label: String(stepSms.body.data.accountLabel || persistedAdmin.userId),
-        algorithm: 'SHA1',
-        digits: 6,
-        period: 30,
-        secret: OTPAuth.Secret.fromBase32(existingTotpSecret),
-      });
-      const stepTotp = await requestJson(baseUrl2, 'POST', '/api/auth/verify-totp', {
-        challengeId: stepSms.body.data.challengeId,
-        code: loginTotp.generate({
-          timestamp:
-            persistedAdmin.lastTotpStepUsed === Math.floor(Date.now() / 30_000)
-              ? (Math.floor(Date.now() / 30_000) + 1) * 30_000
-              : Date.now(),
-        }),
-      });
-      assert.equal(stepTotp.status, 200);
-      assert.equal(stepTotp.body.data.user.mustChangePassword, false);
-      assert.equal(stepTotp.body.data.user.passwordMigrationRequired, false);
-
       assert.equal(persistedAdmin.mustChangePassword, false);
       assert.equal(persistedAdmin.passwordMigrationRequired, false);
 
@@ -1053,7 +1003,7 @@ test('18. Profile password change persists mustChangePassword=false across disk 
         'GET',
         '/api/auth/session-status',
         undefined,
-        stepTotp.cookies
+        stepSms.cookies
       );
       assert.equal(statusRes.status, 200);
       assert.equal(statusRes.body.data.user.mustChangePassword, false);
@@ -1063,7 +1013,7 @@ test('18. Profile password change persists mustChangePassword=false across disk 
         'GET',
         '/api/users',
         undefined,
-        stepTotp.cookies
+        stepSms.cookies
       );
       assert.equal(usersRes.status, 200);
     });
@@ -1508,30 +1458,15 @@ test('23. OTP security lifecycle: missing/wrong creds, SMS failure 502, resend c
     assert.equal(badOtpRes.status, 401);
     assert.match(badOtpRes.body.message, /attempt\(s\) remaining/i);
 
-    // 7. Valid OTP advances MC2627110002 to Stage 4 TOTP without issuing early session, completes Step 4, and burns ch2Id against cold-start replay
+    // 7. Valid OTP completes 3-layer login for MC2627110002 (mandatory login TOTP removed) and burns ch2Id against cold-start replay
     const goodOtpRes = await requestJson(baseUrl, 'POST', '/api/auth/verify-sms-otp', {
       challengeId: ch2Id,
       otp: capturedOtpSent,
     });
     assert.equal(goodOtpRes.status, 200);
-    assert.equal(goodOtpRes.body.data.nextStep, 'TOTP');
-    assert.equal(goodOtpRes.body.data.accessToken, undefined);
-    assert.equal(goodOtpRes.cookies.mun_session, undefined);
-    const mgrStep4Totp = new OTPAuth.TOTP({
-      issuer: 'MUN COMPUTER',
-      label: String(goodOtpRes.body.data.accountLabel || 'MC2627110002'),
-      algorithm: 'SHA1',
-      digits: 6,
-      period: 30,
-      secret: OTPAuth.Secret.fromBase32(String(goodOtpRes.body.data.manualSecret)),
-    });
-    const goodTotpRes = await requestJson(baseUrl, 'POST', '/api/auth/verify-totp', {
-      challengeId: goodOtpRes.body.data.challengeId,
-      code: mgrStep4Totp.generate(),
-    });
-    assert.equal(goodTotpRes.status, 200);
-    assert.ok(goodTotpRes.body.data.accessToken);
-    assert.equal(goodTotpRes.body.data.user.userId, 'MC2627110002');
+    assert.ok(goodOtpRes.body.data.accessToken);
+    assert.ok(goodOtpRes.cookies.mun_session);
+    assert.equal(goodOtpRes.body.data.user.userId, 'MC2627110002');
 
     store.authChallenges.clear(); // Simulate serverless cold-start eviction of in-memory Map
     const replayOtpRes = await requestJson(baseUrl, 'POST', '/api/auth/verify-sms-otp', {
@@ -1900,64 +1835,73 @@ test('27. Step 2 OTP status message & optional post-login TOTP otpauth://totp/ U
       otp: step2Res.body.data.sandboxOtpPreview,
     });
     assert.equal(step3Res.status, 200);
-    assert.equal(step3Res.body.data.nextStep, 'TOTP');
-    assert.equal(step3Res.body.data.requiresSetup, true);
-    assert.equal(step3Res.cookies.mun_session, undefined);
-    assert.equal(step3Res.body.data.issuer, 'MUN COMPUTER');
+    assert.equal(step3Res.body.data.user.userId, 'MC2627110002');
+    assert.ok(step3Res.cookies.mun_session);
+
+    // Optional post-login TOTP setup generates scannable PNG QR code, otpauth URI, and recovery codes
+    const setupRes = await requestJson(baseUrl, 'POST', '/api/auth/totp/setup', {}, step3Res.cookies);
+    assert.equal(setupRes.status, 200);
+    assert.equal(setupRes.body.data.issuer, 'MUN COMPUTER');
     assert.ok(
-      typeof step3Res.body.data.otpauthUri === 'string' &&
-        step3Res.body.data.otpauthUri.startsWith('otpauth://totp/'),
-      'Expected valid otpauth://totp/ URI on Stage 4 TOTP setup handoff'
+      typeof setupRes.body.data.otpauthUri === 'string' &&
+        setupRes.body.data.otpauthUri.startsWith('otpauth://totp/'),
+      'Expected valid otpauth://totp/ URI on post-login TOTP setup'
     );
     assert.ok(
-      step3Res.body.data.otpauthUri.includes('issuer=MUN%20COMPUTER'),
+      setupRes.body.data.otpauthUri.includes('issuer=MUN%20COMPUTER'),
       'Expected issuer=MUN%20COMPUTER in otpauth URI'
     );
     assert.ok(
-      typeof step3Res.body.data.qrCodeDataUrl === 'string' &&
-        step3Res.body.data.qrCodeDataUrl.startsWith('data:image/png;base64,'),
+      typeof setupRes.body.data.qrCodeDataUrl === 'string' &&
+        setupRes.body.data.qrCodeDataUrl.startsWith('data:image/png;base64,'),
       'Expected scannable PNG QR code data URL'
     );
     assert.ok(
-      typeof step3Res.body.data.manualSecret === 'string' &&
-        step3Res.body.data.manualSecret.length >= 16,
+      typeof setupRes.body.data.manualSecret === 'string' &&
+        setupRes.body.data.manualSecret.length >= 16,
       'Expected manual setup key'
     );
 
-    const parsedTotp = OTPAuth.URI.parse(step3Res.body.data.otpauthUri) as OTPAuth.TOTP;
+    const parsedTotp = OTPAuth.URI.parse(setupRes.body.data.otpauthUri) as OTPAuth.TOTP;
     assert.equal(parsedTotp.issuer, 'MUN COMPUTER');
     const step1Time = Date.now() - 30_000;
     const code = parsedTotp.generate({ timestamp: step1Time });
     const invalidCode = code === '000000' ? '111111' : '000000';
 
-    const invalidConfirmRes = await requestJson(baseUrl, 'POST', '/api/auth/verify-totp', {
-      challengeId: step3Res.body.data.challengeId,
-      code: invalidCode,
-    });
-    assert.equal(invalidConfirmRes.status, 401);
-    assert.equal(invalidConfirmRes.cookies.mun_session, undefined);
+    const invalidConfirmRes = await requestJson(
+      baseUrl,
+      'POST',
+      '/api/auth/totp/confirm-setup',
+      { code: invalidCode },
+      step3Res.cookies
+    );
+    assert.equal(invalidConfirmRes.status, 422);
 
-    const step4Res = await requestJson(baseUrl, 'POST', '/api/auth/verify-totp', {
-      challengeId: step3Res.body.data.challengeId,
-      code,
-    });
-    assert.equal(step4Res.status, 200);
-    assert.equal(step4Res.body.data.user.userId, 'MC2627110002');
-    assert.equal(step4Res.body.data.user.totpEnabled, true);
-    assert.ok(step4Res.cookies.mun_session);
-    assert.ok(Array.isArray(step4Res.body.data.recoveryCodes) && step4Res.body.data.recoveryCodes.length === 8);
+    const confirmRes = await requestJson(
+      baseUrl,
+      'POST',
+      '/api/auth/totp/confirm-setup',
+      { code },
+      step3Res.cookies
+    );
+    assert.equal(confirmRes.status, 200);
+    assert.equal(confirmRes.body.data.totpEnabled, true);
+    assert.ok(
+      Array.isArray(confirmRes.body.data.recoveryCodes) && confirmRes.body.data.recoveryCodes.length === 8
+    );
 
     const erpAccessRes = await requestJson(
       baseUrl,
       'GET',
       '/api/auth/me',
       undefined,
-      step4Res.cookies
+      step3Res.cookies
     );
     assert.equal(erpAccessRes.status, 200);
     assert.equal(erpAccessRes.body.data.user.userId, 'MC2627110002');
+    assert.equal(erpAccessRes.body.data.user.totpEnabled, true);
 
-    // Subsequent login completes via Stage 4 TOTP without regenerating QR/setup, while enrolled recovery codes remain valid on /reset-password
+    // Subsequent 3-layer login completes cleanly on /verify-sms-otp while enrolled recovery codes remain valid on /reset-password
     const credRes2 = await requestJson(baseUrl, 'POST', '/api/auth/login-credentials', {
       userId: 'MC2627110002',
       password: 'Manager@2026!',
@@ -1977,18 +1921,8 @@ test('27. Step 2 OTP status message & optional post-login TOTP otpauth://totp/ U
       otp: step2Res2.body.data.sandboxOtpPreview,
     });
     assert.equal(step3Res2.status, 200);
-    assert.equal(step3Res2.body.data.nextStep, 'TOTP');
-    assert.equal(step3Res2.body.data.requiresSetup, false);
-    assert.equal(step3Res2.body.data.totpEnabled, true);
-    assert.equal(step3Res2.body.data.otpauthUri, undefined);
-    assert.equal(step3Res2.body.data.qrCodeDataUrl, undefined);
-
-    const step4Res2 = await requestJson(baseUrl, 'POST', '/api/auth/verify-totp', {
-      challengeId: step3Res2.body.data.challengeId,
-      code: parsedTotp.generate({ timestamp: Date.now() }),
-    });
-    assert.equal(step4Res2.status, 200);
-    assert.equal(step4Res2.body.data.user.totpEnabled, true);
+    assert.equal(step3Res2.body.data.user.totpEnabled, true);
+    assert.ok(step3Res2.cookies.mun_session);
 
     const fpRes = await requestJson(baseUrl, 'POST', '/api/auth/forgot-password', { userId: 'MC2627110002' });
     assert.equal(fpRes.status, 200);
@@ -1996,7 +1930,7 @@ test('27. Step 2 OTP status message & optional post-login TOTP otpauth://totp/ U
     const recResetRes = await requestJson(baseUrl, 'POST', '/api/auth/reset-password', {
       challengeId: fpRes.body.data.challengeId,
       otp: fpRes.body.data.sandboxOtpPreview,
-      totpCode: step4Res.body.data.recoveryCodes[0],
+      totpCode: confirmRes.body.data.recoveryCodes[0],
       newPassword: 'ManagerRecovery#2026!',
       confirmPassword: 'ManagerRecovery#2026!',
     });

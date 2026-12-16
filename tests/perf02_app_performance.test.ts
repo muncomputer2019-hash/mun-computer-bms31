@@ -220,7 +220,7 @@ test('PERF-02 (1): Customer pagination, compact photo offloading, lazy endpoints
     customerName: 'Perf Customer 1',
     serviceId: svc.serviceId,
     serviceName: svc.name,
-    counterCode: 'CTR-01',
+    counterCode: 'COUNTER-2',
     collectedBy: 'MC2627110001',
     paymentType: 'Partial',
     amount: 300,

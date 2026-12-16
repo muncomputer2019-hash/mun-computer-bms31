@@ -151,36 +151,14 @@ test('SL-04/05/06/11/12/13: Constant-time unknown user login, single-use challen
       otp,
     });
     assert.equal(step3.status, 200);
-    assert.equal(step3.json.data.nextStep, 'TOTP');
-    assert.equal(step3.cookies.mun_session, undefined, 'SMS OTP alone must not issue mun_session before TOTP');
+    assert.ok(step3.cookies.mun_session, 'Expected HttpOnly mun_session cookie on 3-layer verify-sms-otp');
 
-    const ch3Id = String(step3.json.data.challengeId);
-    const mgrTotp = new OTPAuth.TOTP({
-      issuer: 'MUN COMPUTER',
-      label: String(step3.json.data.accountLabel || 'MC2627110002'),
-      algorithm: 'SHA1',
-      digits: 6,
-      period: 30,
-      secret: OTPAuth.Secret.fromBase32(String(step3.json.data.manualSecret)),
-    });
-    const step4 = await reqApi(baseUrl, 'POST', '/api/auth/verify-totp', {
-      challengeId: ch3Id,
-      code: mgrTotp.generate(),
-    });
-    assert.equal(step4.status, 200);
-    assert.ok(step4.cookies.mun_session, 'Expected HttpOnly mun_session cookie on verify-totp');
-
-    // Replaying ch2 and ch3 must fail
+    // Replaying ch2 must fail
     const replayCh2 = await reqApi(baseUrl, 'POST', '/api/auth/verify-sms-otp', {
       challengeId: ch2Id,
       otp,
     });
     assert.ok(replayCh2.status === 400 || replayCh2.status === 403);
-    const replayCh3 = await reqApi(baseUrl, 'POST', '/api/auth/verify-totp', {
-      challengeId: ch3Id,
-      code: mgrTotp.generate(),
-    });
-    assert.ok(replayCh3.status === 401 || replayCh3.status === 403);
 
     // 3. Legacy endpoints strictly return 410 Gone
     for (const legacyPath of [

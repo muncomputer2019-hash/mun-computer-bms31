@@ -432,7 +432,7 @@ test('P3-6. Daily Cash Closing: formula, mandatory difference reason, variance a
       'POST',
       '/api/daily-cash',
       {
-        counterCode: 'CTR-01',
+        counterCode: 'COUNTER-2',
         closingDate: '16/11/2026',
         openingCash: 1000,
         cashReceived: 2500,

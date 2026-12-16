@@ -212,7 +212,7 @@ test('D1.2: Partial payments, VOID correction (preserved receipt, GL contra, rew
         applicationNo: app0.applicationNo,
         amount: 250,
         paymentMethod: 'Cash',
-        counterCode: 'CTR-01',
+        counterCode: 'COUNTER-2',
       },
       adminCookies,
       { 'Idempotency-Key': 'd1-pay2-001' }
@@ -339,7 +339,7 @@ test('D1.2: Partial payments, VOID correction (preserved receipt, GL contra, rew
         applicationNo: app0.applicationNo,
         amount: 250,
         paymentMethod: 'Cash',
-        counterCode: 'CTR-01',
+        counterCode: 'COUNTER-2',
       },
       adminCookies,
       { 'Idempotency-Key': 'd1-pay3-001' }
@@ -763,7 +763,7 @@ test('D1.5: Multi-application customer isolation, Cancelled/Rejected 0 due, Dash
       amount: 100,
       paymentMethod: 'Cash',
       verificationStatus: 'Confirmed',
-      counterCode: 'CTR-01',
+      counterCode: 'COUNTER-2',
       notes: 'Legacy duplicate entry on App 1',
       recordedBy: 'MC2627110001',
       recordedAt: new Date().toISOString(),

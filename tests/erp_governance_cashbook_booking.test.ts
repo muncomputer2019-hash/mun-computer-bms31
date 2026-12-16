@@ -15,9 +15,9 @@ import {
   normalizeCounterCode,
   runCounterConsolidationMigration,
 } from '../server/finance/counterMigration';
-import { computeCanonicalCatalogCounts } from '../shared/catalogStats';
-import { formatAmountInWordsINR } from '../shared/amountInWords';
-import { performFourLayerLogin } from './testAuthHelper';
+import { computeCanonicalCatalogCounts, formatCatalogCountSummary } from '../shared/catalogStats';
+import { formatAmountInWordsINR } from '../frontend/services/formatters';
+import { createTestUser, performFourLayerLogin } from './testAuthHelper';
 
 interface HttpResult {
   status: number;
@@ -60,19 +60,8 @@ function createHarness() {
   const phase03Store = new Phase03Store();
   const erpStore = new ErpStore(securityStore, phase03Store);
   const cscStore = new CscStore();
-  const financeStore = new FinanceStore(phase03Store, erpStore);
+  const financeStore = new FinanceStore(securityStore, phase03Store, erpStore);
   const reportStore = new ReportStore();
-
-  // Grant Staff user receipts.ADD & expenses.ADD so we can test maker-checker governance
-  const staff = securityStore.users.find((u) => u.role === 'STAFF');
-  if (staff) {
-    staff.permissions = {
-      ...staff.permissions,
-      expenses: ['VIEW', 'ADD'],
-      receipts: ['VIEW', 'ADD', 'PRINT'],
-      daily_cash: ['VIEW', 'ADD', 'PRINT'],
-    };
-  }
 
   const app = createApp(securityStore, {
     enableRateLimit: false,
@@ -90,7 +79,7 @@ test('Step 1 Counter Consolidation: idempotent mapping, GL 1002/1003 transfer to
   const securityStore = new SecurityStore();
   const phase03Store = new Phase03Store();
   const erpStore = new ErpStore(securityStore, phase03Store);
-  const financeStore = new FinanceStore(phase03Store, erpStore);
+  const financeStore = new FinanceStore(securityStore, phase03Store, erpStore);
 
   assert.equal(normalizeCounterCode('CTR-01'), COUNTER_2_SHOP);
   assert.equal(normalizeCounterCode('CTR-02'), COUNTER_2_SHOP);
@@ -98,29 +87,37 @@ test('Step 1 Counter Consolidation: idempotent mapping, GL 1002/1003 transfer to
   assert.equal(normalizeCounterCode('PNB-CSP-01'), COUNTER_1_KIOSK);
 
   // Seed legacy GL 1002 & GL 1003 accounts with non-zero debit balance and historical records
-  financeStore.accounts.push(
+  financeStore.chartOfAccounts.push(
     {
       accountCode: '1002',
       accountName: 'Cash Drawer Counter 2 (Legacy)',
       accountType: 'Asset',
+      subType: 'Cash & Bank',
+      parentCode: '1000',
       normalBalance: 'Debit',
+      isGroup: false,
+      isSystemLocked: false,
+      entityScope: 'ENT-MAIN',
+      gstApplicable: false,
       openingBalance: 1200,
-      currentBalance: 1200,
-      isSystemAccount: false,
-      active: true,
-      entityCode: 'ENT-MAIN',
-    } as any,
+      openingSide: 'Debit',
+      status: 'active',
+    },
     {
       accountCode: '1003',
       accountName: 'Petty Cash Box (Legacy)',
       accountType: 'Asset',
+      subType: 'Cash & Bank',
+      parentCode: '1000',
       normalBalance: 'Debit',
+      isGroup: false,
+      isSystemLocked: false,
+      entityScope: 'ENT-MAIN',
+      gstApplicable: false,
       openingBalance: 300,
-      currentBalance: 300,
-      isSystemAccount: false,
-      active: true,
-      entityCode: 'ENT-MAIN',
-    } as any
+      openingSide: 'Debit',
+      status: 'active',
+    }
   );
 
   erpStore.expenses.push({
@@ -162,12 +159,12 @@ test('Step 1 Counter Consolidation: idempotent mapping, GL 1002/1003 transfer to
   assert.equal(firstRun.transferredGl1003, 300);
   assert.ok(firstRun.transferVoucherNo);
 
-  const gl1002 = financeStore.accounts.find((a) => a.accountCode === '1002')!;
-  const gl1003 = financeStore.accounts.find((a) => a.accountCode === '1003')!;
-  assert.equal(gl1002.active, false);
-  assert.equal(gl1003.active, false);
-  assert.equal(gl1002.currentBalance, 0);
-  assert.equal(gl1003.currentBalance, 0);
+  const gl1002 = financeStore.chartOfAccounts.find((a) => a.accountCode === '1002')!;
+  const gl1003 = financeStore.chartOfAccounts.find((a) => a.accountCode === '1003')!;
+  assert.equal(gl1002.status, 'archived');
+  assert.equal(gl1003.status, 'archived');
+  assert.equal(financeStore.getAccountBalance('1002', 'ENT-MAIN'), 0);
+  assert.equal(financeStore.getAccountBalance('1003', 'ENT-MAIN'), 0);
 
   // Remapped records preserved (never deleted)
   assert.equal(erpStore.expenses.find((e) => e.voucherNo === 'EXP-LEG-01')?.counterCode, 'COUNTER-2');
@@ -181,7 +178,9 @@ test('Step 1 Counter Consolidation: idempotent mapping, GL 1002/1003 transfer to
     phase03Store,
     actorUserId: 'MC2627110001',
   });
-  assert.equal(secondRun.transferVoucherNo, null);
+  assert.equal(secondRun.transferVoucherNo, firstRun.transferVoucherNo);
+  assert.equal(secondRun.transferredGl1002, 0);
+  assert.equal(secondRun.transferredGl1003, 0);
   assert.equal(financeStore.vouchers.length, voucherCountAfterFirst);
 });
 
@@ -201,15 +200,28 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
       baseUrl,
       securityStore,
       'MC2627110002',
-      '8101352105'
+      'Manager@2026!'
     );
-    const staffUser = securityStore.users.find((u) => u.role === 'STAFF')!;
+    const createdStaff = await createTestUser(baseUrl, adminSession.cookies, { role: 'STAFF' });
+    const staffUser = securityStore.findUserByUserId(createdStaff.userId)!;
     assert.ok(staffUser);
+    staffUser.customPermissions = {
+      ...staffUser.customPermissions,
+      'expenses.VIEW': true,
+      'expenses.ADD': true,
+      'expenses.EDIT': true,
+      'receipts.VIEW': true,
+      'receipts.ADD': true,
+      'receipts.PRINT': true,
+      'daily_cash.VIEW': true,
+      'daily_cash.ADD': true,
+      'daily_cash.PRINT': true,
+    };
     const staffSession = await performFourLayerLogin(
       baseUrl,
       securityStore,
-      staffUser.userId,
-      staffUser.mobile
+      createdStaff.userId,
+      createdStaff.password
     );
 
     const adminCookies = adminSession.cookies;
@@ -249,9 +261,9 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
     )!;
     assert.ok(cashGl);
     assert.equal(cashGl.lines[0].accountCode, '1001');
-    assert.equal(cashGl.lines[0].debit, 250);
+    assert.equal(cashGl.lines[0].debitAmount, 250);
     assert.equal(cashGl.lines[1].accountCode, '4001');
-    assert.equal(cashGl.lines[1].credit, 250);
+    assert.equal(cashGl.lines[1].creditAmount, 250);
 
     const preIncomeUpiRes = await apiReq(
       baseUrl,
@@ -288,8 +300,8 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
       status: 'Approved',
       createdAt: `${todayIst}T09:00:00.000Z`,
     });
-    const backfillCount1 = financeStore.syncPendingErpIncomeToGl('MC2627110001');
-    const backfillCount2 = financeStore.syncPendingErpIncomeToGl('MC2627110001');
+    const backfillCount1 = financeStore.backfillIncomeVouchersToGl('MC2627110001');
+    const backfillCount2 = financeStore.backfillIncomeVouchersToGl('MC2627110001');
     assert.equal(backfillCount1, 1);
     assert.equal(backfillCount2, 0);
 
@@ -431,10 +443,10 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
     assert.equal(rejectOk.status, 200);
     assert.equal(rejectOk.body.data.status, 'Rejected');
 
-    // Operating Expenses ledger endpoint must count ONLY Approved expenses (exp1 = 320, NOT rejected exp2 = 150)
-    const ledgerRes = await apiReq(baseUrl, 'GET', '/api/erp/finance-ledger', undefined, adminCookies);
+    // Operating Expenses KPI endpoint must count ONLY Approved expenses (exp1 = 320, NOT rejected exp2 = 150)
+    const ledgerRes = await apiReq(baseUrl, 'GET', '/api/erp/dashboard-summary', undefined, adminCookies);
     assert.equal(ledgerRes.status, 200);
-    assert.equal(ledgerRes.body.data.summary.totalExpenses, 320);
+    assert.equal(ledgerRes.body.data.kpis.totalExpenses, 320);
 
     // Reverse Approved expense with mandatory reason -> removes from Approved Operating Expenses & logs audit
     const revOk = await apiReq(
@@ -448,8 +460,9 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
     assert.equal(revOk.body.data.status, 'Reversed');
     assert.ok(revOk.body.data.reversalVoucherNo);
 
-    const ledgerAfterRev = await apiReq(baseUrl, 'GET', '/api/erp/finance-ledger', undefined, adminCookies);
-    assert.equal(ledgerAfterRev.body.data.summary.totalExpenses, 0);
+    const ledgerAfterRev = await apiReq(baseUrl, 'GET', '/api/erp/dashboard-summary', undefined, adminCookies);
+    assert.equal(ledgerAfterRev.status, 200);
+    assert.equal(ledgerAfterRev.body.data.kpis.totalExpenses, 0);
 
     // =========================================================================
     // STEP 3: Cashbook 4-Section Daily Cash Counting, Guards & DMT Cash-In Formula
@@ -468,7 +481,7 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
         amount: 20,
         expenseDate: todayIst,
       },
-      adminCookies
+      staffCookies
     );
     assert.equal(expCashRes.status, 201);
     const expCashApprove = await apiReq(
@@ -487,11 +500,10 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
       '/api/finance/pnb-csp',
       {
         txnType: 'Money Transfer (DMT)',
-        amount: 1000,
+        principalAmount: 1000,
         commissionIncome: 10,
-        customerName: 'DMT Kiosk Customer',
-        referenceNo: 'DMT-TODAY-1',
-        txnDate: todayIst,
+        customerRef: 'DMT Kiosk Customer · DMT-TODAY-1',
+        remarks: 'DMT Kiosk test',
       },
       adminCookies
     );
@@ -503,11 +515,10 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
       '/api/finance/pnb-csp',
       {
         txnType: 'AEPS Cash Out',
-        amount: 300,
+        principalAmount: 300,
         commissionIncome: 5,
-        customerName: 'AEPS Out Customer',
-        referenceNo: 'AEPS-TODAY-1',
-        txnDate: todayIst,
+        customerRef: 'AEPS Out Customer · AEPS-TODAY-1',
+        remarks: 'AEPS Cash Out test',
       },
       adminCookies
     );
@@ -537,7 +548,7 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
         entryType: 'OPENING',
         counterCode: 'COUNTER-2',
         closingDate: todayIst,
-        denominationBreakdown: { notes500: 1 },
+        denominationBreakdown: { n500: 1 },
       },
       adminCookies
     );
@@ -554,7 +565,7 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
         entryType: 'OPENING',
         counterCode: 'COUNTER-2',
         closingDate: todayIst,
-        denominationBreakdown: { notes500: 1 },
+        denominationBreakdown: { n500: 1 },
       },
       adminCookies
     );
@@ -599,7 +610,7 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
         entryType: 'OPENING',
         counterCode: 'COUNTER-1',
         closingDate: todayIst,
-        denominationBreakdown: { notes500: 4 },
+        denominationBreakdown: { n500: 4 },
       },
       adminCookies
     );
@@ -617,14 +628,14 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
     const shopStatus = statusRes.body.data.counters['COUNTER-2'];
     // COUNTER-2 Opening (600) + Cash Income today (250 + 120) - Approved Cash Expense today (20) = 950
     assert.equal(shopStatus.openingCash, 600);
-    assert.equal(shopStatus.breakdown.cashExpenseOut, 20);
+    assert.equal(shopStatus.breakdown.cashExpenses, 20);
     assert.equal(shopStatus.expectedClosing, 950);
 
     const kioskStatus = statusRes.body.data.counters['COUNTER-1'];
     // COUNTER-1 Opening (2000) + DMT (1000) - AEPS Cash Out (300) = 2700
     assert.equal(kioskStatus.openingCash, 2000);
-    assert.equal(kioskStatus.breakdown.dmtCashIn, 1000);
-    assert.equal(kioskStatus.breakdown.aepsOut, 300);
+    assert.equal(kioskStatus.breakdown.dmt, 1000);
+    assert.equal(kioskStatus.breakdown.aeps, 300);
     assert.equal(kioskStatus.expectedClosing, 2700);
 
     // Balanced Closing auto-approves
@@ -690,14 +701,16 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
     // =========================================================================
     // STEP 4: Canonical Catalog Count Parity & Booking Fee Live Sync (CMO Complaint -> ₹50.00)
     // =========================================================================
-    const [statsRes, catalogRes, unifiedRes] = await Promise.all([
+    const [statsRes, catalogRes, servicesListRes, erpServicesRes] = await Promise.all([
       apiReq(baseUrl, 'GET', '/api/stats', undefined, adminCookies),
       apiReq(baseUrl, 'GET', '/api/services/catalog', undefined, adminCookies),
-      apiReq(baseUrl, 'GET', '/api/unified-catalog', undefined, adminCookies),
+      apiReq(baseUrl, 'GET', '/api/services', undefined, adminCookies),
+      apiReq(baseUrl, 'GET', '/api/erp/services', undefined, adminCookies),
     ]);
     assert.equal(statsRes.status, 200);
     assert.equal(catalogRes.status, 200);
-    assert.equal(unifiedRes.status, 200);
+    assert.equal(servicesListRes.status, 200);
+    assert.equal(erpServicesRes.status, 200);
 
     const canonicalCounts = computeCanonicalCatalogCounts({
       categories: catalogRes.body.data.categories,
@@ -707,11 +720,13 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
     assert.equal(statsRes.body.data.categories, canonicalCounts.categories);
     assert.equal(statsRes.body.data.subcategories, canonicalCounts.subcategories);
     assert.equal(statsRes.body.data.totalServices, canonicalCounts.totalServices);
-    assert.equal(unifiedRes.body.data.summary.totalCategories, canonicalCounts.categories);
-    assert.equal(unifiedRes.body.data.summary.subcategories, canonicalCounts.subcategories);
-    assert.equal(unifiedRes.body.data.summary.totalServices, canonicalCounts.totalServices);
+    assert.equal(catalogRes.body.data.stats.totalCategories, canonicalCounts.categories);
+    assert.equal(catalogRes.body.data.stats.subcategories, canonicalCounts.subcategories);
+    assert.equal(catalogRes.body.data.stats.totalServices, canonicalCounts.totalServices);
+    assert.equal(servicesListRes.body.meta.stats.totalServices, canonicalCounts.totalServices);
+    assert.equal((erpServicesRes.body.data as any[]).length, canonicalCounts.totalServices);
     assert.equal(
-      unifiedRes.body.data.summary.summaryLabel,
+      formatCatalogCountSummary(statsRes.body.data),
       `${canonicalCounts.categories} Categories · ${canonicalCounts.subcategories} Subcategories · ${canonicalCounts.totalServices} Services`
     );
 

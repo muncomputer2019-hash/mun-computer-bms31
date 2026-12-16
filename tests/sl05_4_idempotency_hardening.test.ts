@@ -412,7 +412,7 @@ describe('SL-05.4 Idempotency Hardening — 13 Adversarial Scenarios', () => {
         },
         body: JSON.stringify({
           notes: 'SL-05.4 test',
-          counterCode: 'CTR-01',
+          counterCode: 'COUNTER-2',
           amount: 100,
           paymentMethod: 'Cash',
           applicationNo: targetApp.applicationNo,
@@ -442,7 +442,7 @@ describe('SL-05.4 Idempotency Hardening — 13 Adversarial Scenarios', () => {
           applicationNo: targetApp.applicationNo,
           paymentMethod: 'Cash',
           amount: 120,
-          counterCode: 'CTR-01',
+          counterCode: 'COUNTER-2',
           notes: 'SL-05.4 test',
         }),
       });
@@ -464,7 +464,7 @@ describe('SL-05.4 Idempotency Hardening — 13 Adversarial Scenarios', () => {
           applicationNo: targetApp.applicationNo,
           paymentMethod: 'Cash',
           amount: 100,
-          counterCode: 'CTR-01',
+          counterCode: 'COUNTER-2',
           notes: 'SL-05.4 test',
         }),
       });
@@ -479,7 +479,7 @@ describe('SL-05.4 Idempotency Hardening — 13 Adversarial Scenarios', () => {
 
   test('Scenario 4, 5, 6, 7: Concurrent in-flight 409, FAILED_BEFORE_COMMIT clean retry, expired IN_PROGRESS reconciliation block, and unsafe state blocks', async () => {
     const actorUserId = 'MC2627110001';
-    const body = { amount: 250, category: 'Office', counterCode: 'CTR-01' };
+    const body = { amount: 250, category: 'Office', counterCode: 'COUNTER-2' };
     const reqHash = computeCanonicalRequestHash({
       method: 'POST',
       path: '/api/erp/expenses',
@@ -533,7 +533,7 @@ describe('SL-05.4 Idempotency Hardening — 13 Adversarial Scenarios', () => {
       const preBody = {
         category: 'Stationery',
         description: 'Retryable paper box',
-        counterCode: 'CTR-01',
+        counterCode: 'COUNTER-2',
         amount: 220,
       };
       const preHash = computeCanonicalRequestHash({
@@ -680,7 +680,7 @@ describe('SL-05.4 Idempotency Hardening — 13 Adversarial Scenarios', () => {
           applicationNo: targetApp.applicationNo,
           paymentMethod: 'Cash',
           amount: 110,
-          counterCode: 'CTR-01',
+          counterCode: 'COUNTER-2',
         }),
       });
       assert.equal(r1.status, 503);
@@ -708,7 +708,7 @@ describe('SL-05.4 Idempotency Hardening — 13 Adversarial Scenarios', () => {
           applicationNo: targetApp.applicationNo,
           paymentMethod: 'Cash',
           amount: 110,
-          counterCode: 'CTR-01',
+          counterCode: 'COUNTER-2',
         }),
       });
       assert.equal(r2.status, 200);
@@ -745,7 +745,7 @@ describe('SL-05.4 Idempotency Hardening — 13 Adversarial Scenarios', () => {
             paymentMethod: 'UPI',
             upiReference: 'UTR-SL054-998877',
             amount: 50,
-            counterCode: 'CTR-01',
+            counterCode: 'COUNTER-2',
           }),
         }),
         fetch(`${srv.baseUrl}/api/erp/payments`, {
@@ -761,7 +761,7 @@ describe('SL-05.4 Idempotency Hardening — 13 Adversarial Scenarios', () => {
             paymentMethod: 'UPI',
             upiReference: 'UTR-SL054-998877',
             amount: 50,
-            counterCode: 'CTR-01',
+            counterCode: 'COUNTER-2',
           }),
         }),
       ]);
@@ -784,7 +784,7 @@ describe('SL-05.4 Idempotency Hardening — 13 Adversarial Scenarios', () => {
             paymentMethod: 'Cash',
             clientTxnRef: 'EXT-CASH-REF-001',
             amount: 50,
-            counterCode: 'CTR-01',
+            counterCode: 'COUNTER-2',
           }),
         }),
         fetch(`${srv.baseUrl}/api/erp/payments`, {
@@ -800,7 +800,7 @@ describe('SL-05.4 Idempotency Hardening — 13 Adversarial Scenarios', () => {
             paymentMethod: 'Cash',
             clientTxnRef: 'EXT-CASH-REF-001',
             amount: 50,
-            counterCode: 'CTR-01',
+            counterCode: 'COUNTER-2',
           }),
         }),
       ]);
@@ -863,7 +863,7 @@ describe('SL-05.4 Idempotency Hardening — 13 Adversarial Scenarios', () => {
           applicationNo: targetApp.applicationNo,
           paymentMethod: 'Cash',
           amount: 40,
-          counterCode: 'CTR-01',
+          counterCode: 'COUNTER-2',
         }),
       });
       assert.equal(cash2Res.status, 201);

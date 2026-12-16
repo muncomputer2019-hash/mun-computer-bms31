@@ -38652,6 +38652,10 @@ var ErpStore = class {
     this.rewardLedger = [];
     this.referralEarnings = [];
     this.campaignAuditLogs = [];
+    this.customerPromises = [];
+    this.recoveryFollowUps = [];
+    this.reminderEvents = [];
+    this.paymentAuditLogs = [];
     this.rewardMutex = Promise.resolve();
     this.serviceCodeSequences = {};
     this.issuedServiceCodes = /* @__PURE__ */ new Set();
@@ -39034,7 +39038,11 @@ var ErpStore = class {
       scratchCards: this.scratchCards,
       rewardLedger: this.rewardLedger,
       referralEarnings: this.referralEarnings,
-      campaignAuditLogs: this.campaignAuditLogs
+      campaignAuditLogs: this.campaignAuditLogs,
+      customerPromises: this.customerPromises,
+      recoveryFollowUps: this.recoveryFollowUps,
+      reminderEvents: this.reminderEvents,
+      paymentAuditLogs: this.paymentAuditLogs
     };
   }
   hydrateSnapshot(snapshot, opts) {
@@ -39170,6 +39178,10 @@ var ErpStore = class {
     if (Array.isArray(snapshot.notifications)) this.notifications = snapshot.notifications;
     if (Array.isArray(snapshot.activities)) this.activities = snapshot.activities;
     if (Array.isArray(snapshot.exportLogs)) this.exportLogs = snapshot.exportLogs;
+    if (Array.isArray(snapshot.customerPromises)) this.customerPromises = snapshot.customerPromises;
+    if (Array.isArray(snapshot.recoveryFollowUps)) this.recoveryFollowUps = snapshot.recoveryFollowUps;
+    if (Array.isArray(snapshot.reminderEvents)) this.reminderEvents = snapshot.reminderEvents;
+    if (Array.isArray(snapshot.paymentAuditLogs)) this.paymentAuditLogs = snapshot.paymentAuditLogs;
     if (snapshot.nextIds && typeof snapshot.nextIds === "object") {
       for (const [k, v] of Object.entries(snapshot.nextIds)) {
         if (k in this.nextIds && typeof v === "number" && Number.isFinite(v)) {
@@ -39611,7 +39623,7 @@ var ErpStore = class {
             updatedAt: (/* @__PURE__ */ new Date()).toISOString()
           });
         } else if (rule.actionType === "ASSIGN_COUNTER" && !params.app.assignedCounterCode) {
-          params.app.assignedCounterCode = rule.actionParam || "CTR-01";
+          params.app.assignedCounterCode = rule.actionParam || "COUNTER-2";
         } else if (rule.actionType === "GENERATE_NOTIFICATION") {
           const customer = this.customers.find((c) => c.customerId === params.app.customerId);
           if (customer) {
@@ -52003,7 +52015,7 @@ function resolveDomainsForApiPath(method, reqPath) {
   if (clean.startsWith("/api/erp/services") || clean.startsWith("/api/services")) {
     return ["erp", "phase03", "csc", "phase08"];
   }
-  if (clean === "/api/erp/payments" || clean.startsWith("/api/erp/payments/") || clean === "/api/erp/refunds" || clean.startsWith("/api/erp/refunds/") || clean === "/api/erp/expenses" || clean.startsWith("/api/erp/expenses/")) {
+  if (clean === "/api/erp/payments" || clean.startsWith("/api/erp/payments/") || clean === "/api/erp/refunds" || clean.startsWith("/api/erp/refunds/") || clean === "/api/erp/expenses" || clean.startsWith("/api/erp/expenses/") || clean === "/api/erp/income" || clean.startsWith("/api/erp/income/")) {
     return ["finance", "erp", "phase08"];
   }
   if (clean === "/api/erp/customers/reserve-id" || clean === "/api/erp/customers/verify-reservation") {
@@ -57769,16 +57781,16 @@ var Phase03Store = class {
       {
         id: 1,
         branchId: 1,
-        counterCode: "CTR-01",
-        name: "Counter 01 \u2013 Front Desk & Applications",
-        assignedUserId: "MC2627110002",
+        counterCode: "COUNTER-1",
+        name: "Counter 1 \u2013 Kiosk Banking / PNB CSP",
+        assignedUserId: "MC2627110001",
         status: "active"
       },
       {
         id: 2,
         branchId: 1,
-        counterCode: "CTR-02",
-        name: "Counter 02 \u2013 Hardware & Service Desk",
+        counterCode: "COUNTER-2",
+        name: "Counter 2 \u2013 Shop Cash Drawer",
         assignedUserId: "MC2627110002",
         status: "active"
       }
@@ -58283,6 +58295,647 @@ var Phase03Store = class {
 // server/phase03Routes.ts
 var import_node_crypto10 = __toESM(require("node:crypto"), 1);
 
+// server/finance/accountingEngine.ts
+function round2(n) {
+  return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+}
+function derivePeriodCode(isoDate) {
+  const clean = isoDate.slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+    return clean.slice(0, 7);
+  }
+  return (/* @__PURE__ */ new Date()).toISOString().slice(0, 7);
+}
+function deriveFyCode(isoDate) {
+  const clean = isoDate.slice(0, 10);
+  const now = /* @__PURE__ */ new Date();
+  const year = Number(clean.slice(0, 4)) || now.getFullYear();
+  const month = Number(clean.slice(5, 7)) || now.getMonth() + 1;
+  const startYear = month >= 4 ? year : year - 1;
+  const endShort = String((startYear + 1) % 100).padStart(2, "0");
+  return `FY ${startYear}-${endShort}`;
+}
+function validateAndBuildVoucher(params) {
+  const currencyCode = (params.currencyCode || "INR").toUpperCase();
+  const exchangeRate = Number(params.exchangeRate ?? 1);
+  if (Number.isNaN(exchangeRate) || exchangeRate <= 0) {
+    throw new Error("Exchange rate must be greater than zero.");
+  }
+  if (!params.lines || params.lines.length < 2) {
+    throw new Error("Double-entry voucher requires at least 2 balanced journal lines.");
+  }
+  const periodCode = derivePeriodCode(params.voucherDate);
+  const fyCode = deriveFyCode(params.voucherDate);
+  const period = params.periods.find((p) => p.periodCode === periodCode);
+  if (period && (period.status === "Closed" || period.status === "Soft_Locked") && !params.allowClosedPeriodOverride) {
+    throw new Error(
+      `Fiscal period ${periodCode} is ${period.status}. Posting blocked unless Admin reopens period with an audit reason.`
+    );
+  }
+  const accountMap = new Map(params.accounts.map((a) => [a.accountCode, a]));
+  const builtLines = [];
+  let totalDebit = 0;
+  let totalCredit = 0;
+  params.lines.forEach((line, idx) => {
+    const acc = accountMap.get(line.accountCode);
+    if (!acc) {
+      throw new Error(`Chart of Accounts code '${line.accountCode}' does not exist.`);
+    }
+    if (acc.status !== "active") {
+      throw new Error(`Account '${acc.accountCode} - ${acc.accountName}' is archived.`);
+    }
+    if (acc.isGroup) {
+      throw new Error(`Cannot post directly to summary group account '${acc.accountCode} - ${acc.accountName}'.`);
+    }
+    const dr = round2(Number(line.debitAmount || 0));
+    const cr = round2(Number(line.creditAmount || 0));
+    if (Number.isNaN(dr) || Number.isNaN(cr) || dr < 0 || cr < 0) {
+      throw new Error("Debit and Credit amounts must be non-negative.");
+    }
+    if (dr === 0 && cr === 0 || dr > 0 && cr > 0) {
+      throw new Error(`Line ${idx + 1} (${acc.accountCode}) must carry either Debit OR Credit > 0.`);
+    }
+    totalDebit = round2(totalDebit + dr);
+    totalCredit = round2(totalCredit + cr);
+    builtLines.push({
+      id: idx + 1,
+      lineNo: idx + 1,
+      accountCode: acc.accountCode,
+      accountName: acc.accountName,
+      accountType: acc.accountType,
+      partyType: line.partyType ?? "NONE",
+      partyId: line.partyId,
+      costCenter: line.costCenter || params.costCenter || "GENERAL",
+      debitAmount: dr,
+      creditAmount: cr,
+      fxAmount: line.fxAmount,
+      description: line.description || params.narration
+    });
+  });
+  if (Math.abs(totalDebit - totalCredit) > 0.01) {
+    throw new Error(
+      `Unbalanced double-entry voucher blocked: Total Debit \u20B9${totalDebit.toFixed(2)} !== Total Credit \u20B9${totalCredit.toFixed(2)}.`
+    );
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  return {
+    voucherNo: params.voucherNo,
+    idempotencyKey: params.idempotencyKey,
+    entityCode: params.entityCode,
+    branchCode: params.branchCode || "BR-01",
+    costCenter: params.costCenter || "GENERAL",
+    fyCode,
+    periodCode,
+    voucherDate: params.voucherDate.slice(0, 10),
+    voucherType: params.voucherType,
+    referenceType: params.referenceType,
+    referenceId: params.referenceId,
+    narration: params.narration,
+    currencyCode,
+    exchangeRate,
+    totalDebit,
+    totalCredit,
+    status: params.status,
+    reversedVoucherNo: null,
+    reversalOfVoucherNo: null,
+    createdBy: params.createdBy,
+    approvedBy: params.approvedBy ?? null,
+    postedAt: params.status === "Posted" ? now : null,
+    createdAt: now,
+    lines: builtLines
+  };
+}
+function computeFinancialStatements(params) {
+  const entityCode = params.entityCode || "ENT-MAIN";
+  const postableAccounts = params.accounts.filter((a) => !a.isGroup && a.status === "active");
+  const postedVouchers = params.vouchers.filter((v) => {
+    if (v.status !== "Posted" && v.status !== "Reversed") return false;
+    if (entityCode === "ALL") {
+      return v.entityCode !== "ENT-PNB-CSP";
+    }
+    return v.entityCode === entityCode;
+  });
+  const periodDrMap = /* @__PURE__ */ new Map();
+  const periodCrMap = /* @__PURE__ */ new Map();
+  const ccIncome = /* @__PURE__ */ new Map();
+  const ccCost = /* @__PURE__ */ new Map();
+  for (const v of postedVouchers) {
+    for (const l of v.lines) {
+      if (params.eliminateIntercompany && (l.accountCode === "2190" || l.accountCode === "1190")) {
+        continue;
+      }
+      periodDrMap.set(l.accountCode, round2((periodDrMap.get(l.accountCode) ?? 0) + l.debitAmount));
+      periodCrMap.set(l.accountCode, round2((periodCrMap.get(l.accountCode) ?? 0) + l.creditAmount));
+      const cc = l.costCenter || v.costCenter || "GENERAL";
+      if (l.accountType === "Income") {
+        ccIncome.set(cc, round2((ccIncome.get(cc) ?? 0) + (l.creditAmount - l.debitAmount)));
+      } else if (l.accountType === "COGS" || l.accountType === "Expense") {
+        ccCost.set(cc, round2((ccCost.get(cc) ?? 0) + (l.debitAmount - l.creditAmount)));
+      }
+    }
+  }
+  const rows = [];
+  let totalOpeningDebit = 0;
+  let totalOpeningCredit = 0;
+  let totalPeriodDebit = 0;
+  let totalPeriodCredit = 0;
+  let totalClosingDebit = 0;
+  let totalClosingCredit = 0;
+  for (const acc of postableAccounts) {
+    if (entityCode !== "ALL" && acc.entityScope !== "ALL" && acc.entityScope !== entityCode) {
+      continue;
+    }
+    if (entityCode === "ALL" && acc.entityScope === "ENT-PNB-CSP") {
+      continue;
+    }
+    const includeOpening = entityCode === "ENT-MAIN" || entityCode === "ALL" || acc.entityScope === entityCode;
+    const opDr = includeOpening && acc.openingSide === "Debit" ? round2(acc.openingBalance) : 0;
+    const opCr = includeOpening && acc.openingSide === "Credit" ? round2(acc.openingBalance) : 0;
+    const pDr = round2(periodDrMap.get(acc.accountCode) ?? 0);
+    const pCr = round2(periodCrMap.get(acc.accountCode) ?? 0);
+    const netDrMinusCr = round2(opDr + pDr - (opCr + pCr));
+    const clDr = netDrMinusCr >= 0 ? netDrMinusCr : 0;
+    const clCr = netDrMinusCr < 0 ? round2(-netDrMinusCr) : 0;
+    if (opDr === 0 && opCr === 0 && pDr === 0 && pCr === 0) {
+      continue;
+    }
+    totalOpeningDebit = round2(totalOpeningDebit + opDr);
+    totalOpeningCredit = round2(totalOpeningCredit + opCr);
+    totalPeriodDebit = round2(totalPeriodDebit + pDr);
+    totalPeriodCredit = round2(totalPeriodCredit + pCr);
+    totalClosingDebit = round2(totalClosingDebit + clDr);
+    totalClosingCredit = round2(totalClosingCredit + clCr);
+    const netBalance = acc.normalBalance === "Debit" ? round2(clDr - clCr) : round2(clCr - clDr);
+    rows.push({
+      accountCode: acc.accountCode,
+      accountName: acc.accountName,
+      accountType: acc.accountType,
+      subType: acc.subType,
+      openingDebit: opDr,
+      openingCredit: opCr,
+      periodDebit: pDr,
+      periodCredit: pCr,
+      closingDebit: clDr,
+      closingCredit: clCr,
+      netBalance
+    });
+  }
+  const tbDiff = round2(Math.abs(totalClosingDebit - totalClosingCredit));
+  const incomeRows = rows.filter((r) => r.accountType === "Income").map((r) => ({ accountCode: r.accountCode, accountName: r.accountName, amount: r.netBalance }));
+  const cogsRows = rows.filter((r) => r.accountType === "COGS").map((r) => ({ accountCode: r.accountCode, accountName: r.accountName, amount: r.netBalance }));
+  const expenseRows = rows.filter((r) => r.accountType === "Expense").map((r) => ({ accountCode: r.accountCode, accountName: r.accountName, amount: r.netBalance }));
+  const totalIncome = round2(incomeRows.reduce((s2, r) => s2 + r.amount, 0));
+  const totalCogs = round2(cogsRows.reduce((s2, r) => s2 + r.amount, 0));
+  const grossProfit = round2(totalIncome - totalCogs);
+  const totalExpenses = round2(expenseRows.reduce((s2, r) => s2 + r.amount, 0));
+  const netProfit = round2(grossProfit - totalExpenses);
+  const assetRows = rows.filter((r) => r.accountType === "Asset").map((r) => ({
+    accountCode: r.accountCode,
+    accountName: r.accountName,
+    subType: r.subType,
+    amount: r.netBalance
+  }));
+  const liabilityRows = rows.filter((r) => r.accountType === "Liability").map((r) => ({
+    accountCode: r.accountCode,
+    accountName: r.accountName,
+    subType: r.subType,
+    amount: r.netBalance
+  }));
+  const equityRows = rows.filter((r) => r.accountType === "Equity").map((r) => ({
+    accountCode: r.accountCode,
+    accountName: r.accountName,
+    subType: r.subType,
+    amount: r.netBalance
+  }));
+  const totalAssets = round2(assetRows.reduce((s2, r) => s2 + r.amount, 0));
+  const totalLiabilities = round2(liabilityRows.reduce((s2, r) => s2 + r.amount, 0));
+  const baseEquity = round2(equityRows.reduce((s2, r) => s2 + r.amount, 0));
+  const totalEquityIncludingNetProfit = round2(baseEquity + netProfit);
+  const equationDifference = round2(
+    Math.abs(totalAssets - (totalLiabilities + totalEquityIncludingNetProfit))
+  );
+  const cashAndBankAccounts = /* @__PURE__ */ new Set(["1001", "1002", "1003", "1010", "1011"]);
+  const closingCashAndBank = round2(
+    assetRows.filter((a) => cashAndBankAccounts.has(a.accountCode) || a.subType === "Cash & Bank").reduce((s2, a) => s2 + a.amount, 0)
+  );
+  let investingCashFlow = 0;
+  let financingCashFlow = 0;
+  let operatingCashFlow = 0;
+  for (const v of postedVouchers) {
+    if (v.voucherType === "Opening") continue;
+    let cashDelta = 0;
+    const hasInvesting = v.lines.some((l) => l.accountType === "Asset" && (l.accountCode.startsWith("15") || l.accountCode.startsWith("16")));
+    const hasFinancing = v.lines.some((l) => l.accountCode.startsWith("23") || l.accountCode.startsWith("30"));
+    for (const l of v.lines) {
+      if (cashAndBankAccounts.has(l.accountCode)) {
+        cashDelta += l.debitAmount - l.creditAmount;
+      }
+    }
+    if (Math.abs(cashDelta) > 0) {
+      if (hasInvesting) investingCashFlow = round2(investingCashFlow + cashDelta);
+      else if (hasFinancing) financingCashFlow = round2(financingCashFlow + cashDelta);
+      else operatingCashFlow = round2(operatingCashFlow + cashDelta);
+    }
+  }
+  const ccSet = /* @__PURE__ */ new Set([...ccIncome.keys(), ...ccCost.keys()]);
+  const costCenterProfitability = Array.from(ccSet).map((cc) => {
+    const inc = round2(ccIncome.get(cc) ?? 0);
+    const cost = round2(ccCost.get(cc) ?? 0);
+    return {
+      costCenter: cc,
+      income: inc,
+      directAndOperatingCost: cost,
+      netContribution: round2(inc - cost)
+    };
+  });
+  return {
+    entityCode,
+    generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    trialBalance: {
+      rows,
+      totalOpeningDebit,
+      totalOpeningCredit,
+      totalPeriodDebit,
+      totalPeriodCredit,
+      totalClosingDebit,
+      totalClosingCredit,
+      isBalanced: tbDiff < 0.05,
+      difference: tbDiff
+    },
+    profitAndLoss: {
+      incomeRows,
+      cogsRows,
+      expenseRows,
+      totalIncome,
+      totalCogs,
+      grossProfit,
+      totalExpenses,
+      netProfit
+    },
+    balanceSheet: {
+      assetRows,
+      liabilityRows,
+      equityRows,
+      totalAssets,
+      totalLiabilities,
+      totalEquityIncludingNetProfit,
+      isBalanced: equationDifference < 0.05,
+      equationDifference
+    },
+    cashFlowStatement: {
+      operatingCashFlow,
+      investingCashFlow,
+      financingCashFlow,
+      netCashChange: round2(operatingCashFlow + investingCashFlow + financingCashFlow),
+      closingCashAndBank
+    },
+    costCenterProfitability
+  };
+}
+function calculateInventorySaleCogs(item, saleQty, mutateBatches = false) {
+  const totalQtyAvailable = item.batches.reduce((s2, b) => s2 + b.qtyRemaining, 0);
+  if (saleQty <= 0) {
+    throw new Error("Sale quantity must be positive.");
+  }
+  if (saleQty > totalQtyAvailable) {
+    throw new Error(`Insufficient stock for ${item.sku}: available ${totalQtyAvailable}, requested ${saleQty}.`);
+  }
+  if (item.valuationMethod === "WAC") {
+    const totalValue = item.batches.reduce((s2, b) => s2 + b.qtyRemaining * b.unitCost, 0);
+    const wac = totalValue / totalQtyAvailable;
+    const cogsTotal2 = round2(wac * saleQty);
+    if (mutateBatches) {
+      let rem2 = saleQty;
+      for (const batch of item.batches) {
+        if (rem2 <= 0) break;
+        const take = Math.min(batch.qtyRemaining, rem2);
+        batch.qtyRemaining -= take;
+        rem2 -= take;
+      }
+      item.batches = item.batches.filter((b) => b.qtyRemaining > 0);
+    }
+    return { cogsTotal: cogsTotal2, unitCogsAvg: round2(wac), totalQtyAvailable };
+  }
+  let rem = saleQty;
+  let cogsTotal = 0;
+  for (const batch of item.batches) {
+    if (rem <= 0) break;
+    const take = Math.min(batch.qtyRemaining, rem);
+    cogsTotal += take * batch.unitCost;
+    if (mutateBatches) {
+      batch.qtyRemaining -= take;
+    }
+    rem -= take;
+  }
+  if (mutateBatches) {
+    item.batches = item.batches.filter((b) => b.qtyRemaining > 0);
+  }
+  cogsTotal = round2(cogsTotal);
+  return {
+    cogsTotal,
+    unitCogsAvg: round2(cogsTotal / saleQty),
+    totalQtyAvailable
+  };
+}
+function calculateAnnualOrMonthlyDepreciation(asset, months = 1) {
+  const nbv = Math.max(0, round2(asset.costAmount - asset.accumulatedDepreciation));
+  const depreciableBase = Math.max(0, round2(nbv - asset.salvageValue));
+  if (depreciableBase <= 0 || asset.status !== "Active") return 0;
+  let annualDep = 0;
+  if (asset.depreciationMethod === "SLM") {
+    const base = Math.max(0, asset.costAmount - asset.salvageValue);
+    annualDep = asset.usefulLifeYears > 0 ? base / asset.usefulLifeYears : base * (asset.ratePct / 100);
+  } else {
+    annualDep = nbv * (asset.ratePct / 100);
+  }
+  const periodDep = round2(annualDep * months / 12);
+  return Math.min(periodDep, depreciableBase);
+}
+function splitLoanEmi(outstandingPrincipal, annualRatePct, emiAmount) {
+  const monthlyRate = annualRatePct / 12 / 100;
+  const interestPart = round2(outstandingPrincipal * monthlyRate);
+  const principalPart = Math.min(outstandingPrincipal, round2(Math.max(0, emiAmount - interestPart)));
+  const closingPrincipal = round2(Math.max(0, outstandingPrincipal - principalPart));
+  return { interestPart, principalPart, closingPrincipal };
+}
+
+// server/finance/counterMigration.ts
+var COUNTER_1_KIOSK = "COUNTER-1";
+var COUNTER_2_SHOP = "COUNTER-2";
+var LEGACY_COUNTER_MAP = {
+  "CTR-01": COUNTER_2_SHOP,
+  "CTR-02": COUNTER_2_SHOP,
+  "PETTY-01": COUNTER_2_SHOP,
+  "PNB-CSP-01": COUNTER_1_KIOSK,
+  "COUNTER-1": COUNTER_1_KIOSK,
+  "COUNTER-2": COUNTER_2_SHOP
+};
+function normalizeCounterCode(raw, fallback = COUNTER_2_SHOP) {
+  const key = String(raw || "").trim().toUpperCase();
+  if (!key) return fallback;
+  if (LEGACY_COUNTER_MAP[key]) return LEGACY_COUNTER_MAP[key];
+  if (key.includes("CSP") || key.includes("KIOSK") || key === "1") {
+    return COUNTER_1_KIOSK;
+  }
+  return fallback;
+}
+function runCounterConsolidationMigration(params) {
+  const { financeStore, erpStore, phase03Store, actorUserId = "SYSTEM_MIGRATION" } = params;
+  let remappedRecords = 0;
+  for (const xfer of financeStore.cashTransfers) {
+    const nextFrom = normalizeCounterCode(xfer.fromCounterCode, COUNTER_2_SHOP);
+    if (xfer.fromCounterCode !== nextFrom) {
+      xfer.fromCounterCode = nextFrom;
+      remappedRecords++;
+    }
+    if (xfer.toTargetType === "COUNTER" || xfer.toTargetType === "PETTY_CASH") {
+      const nextTo = normalizeCounterCode(xfer.toTargetCode, COUNTER_2_SHOP);
+      if (xfer.toTargetCode !== nextTo) {
+        xfer.toTargetCode = nextTo;
+        remappedRecords++;
+      }
+    }
+  }
+  for (const csp of financeStore.pnbCspLedger) {
+    const nextCsp = normalizeCounterCode(csp.cspCounterCode, COUNTER_1_KIOSK);
+    if (csp.cspCounterCode !== nextCsp) {
+      csp.cspCounterCode = nextCsp;
+      remappedRecords++;
+    }
+  }
+  if (erpStore) {
+    for (const a of erpStore.applications) {
+      if (a.assignedCounterCode) {
+        const next = normalizeCounterCode(a.assignedCounterCode, COUNTER_2_SHOP);
+        if (a.assignedCounterCode !== next) {
+          a.assignedCounterCode = next;
+          remappedRecords++;
+        }
+      }
+      if (Array.isArray(a.assignmentHistory)) {
+        for (const h of a.assignmentHistory) {
+          if (h.previousCounterCode) {
+            const pNext = normalizeCounterCode(h.previousCounterCode, COUNTER_2_SHOP);
+            if (h.previousCounterCode !== pNext) {
+              h.previousCounterCode = pNext;
+              remappedRecords++;
+            }
+          }
+          if (h.newCounterCode) {
+            const nNext = normalizeCounterCode(h.newCounterCode, COUNTER_2_SHOP);
+            if (h.newCounterCode !== nNext) {
+              h.newCounterCode = nNext;
+              remappedRecords++;
+            }
+          }
+        }
+      }
+    }
+    for (const p of erpStore.payments) {
+      const next = normalizeCounterCode(p.counterCode, COUNTER_2_SHOP);
+      if (p.counterCode !== next) {
+        p.counterCode = next;
+        remappedRecords++;
+      }
+    }
+    for (const e of erpStore.expenses) {
+      const next = normalizeCounterCode(e.counterCode, COUNTER_2_SHOP);
+      if (e.counterCode !== next) {
+        e.counterCode = next;
+        remappedRecords++;
+      }
+    }
+    for (const inc of erpStore.incomeVouchers) {
+      const next = normalizeCounterCode(inc.counterCode, COUNTER_2_SHOP);
+      if (inc.counterCode !== next) {
+        inc.counterCode = next;
+        remappedRecords++;
+      }
+    }
+    for (const ap of erpStore.appointments) {
+      if (ap.assignedCounterCode) {
+        const next = normalizeCounterCode(ap.assignedCounterCode, COUNTER_2_SHOP);
+        if (ap.assignedCounterCode !== next) {
+          ap.assignedCounterCode = next;
+          remappedRecords++;
+        }
+      }
+    }
+    for (const svc of erpStore.services) {
+      if (Array.isArray(svc.automationRules)) {
+        for (const r of svc.automationRules) {
+          if (r.actionType === "ASSIGN_COUNTER" && r.actionParam) {
+            const next = normalizeCounterCode(r.actionParam, COUNTER_2_SHOP);
+            if (r.actionParam !== next) {
+              r.actionParam = next;
+              remappedRecords++;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (phase03Store) {
+    for (const dcc of phase03Store.dailyCashClosings) {
+      const next = normalizeCounterCode(dcc.counterCode, COUNTER_2_SHOP);
+      if (dcc.counterCode !== next) {
+        dcc.counterCode = next;
+        remappedRecords++;
+      }
+    }
+    const existingKiosk = phase03Store.counters.find(
+      (c) => normalizeCounterCode(c.counterCode, COUNTER_2_SHOP) === COUNTER_1_KIOSK
+    );
+    const existingShop = phase03Store.counters.find(
+      (c) => normalizeCounterCode(c.counterCode, COUNTER_2_SHOP) === COUNTER_2_SHOP
+    );
+    phase03Store.counters = [
+      {
+        id: 1,
+        branchId: 1,
+        counterCode: COUNTER_1_KIOSK,
+        name: "Counter 1 \u2013 Kiosk Banking / PNB CSP",
+        assignedUserId: existingKiosk?.assignedUserId || "MC2627110001",
+        status: "active"
+      },
+      {
+        id: 2,
+        branchId: 1,
+        counterCode: COUNTER_2_SHOP,
+        name: "Counter 2 \u2013 Shop Cash Drawer",
+        assignedUserId: existingShop?.assignedUserId || "MC2627110002",
+        status: "active"
+      }
+    ];
+  }
+  const transferKey = "migration:counter-consolidation:gl-transfer";
+  let existingJv = financeStore.vouchers.find((v) => v.idempotencyKey === transferKey);
+  const bal1002 = round2(financeStore.getAccountBalance("1002", "ENT-MAIN"));
+  const bal1003 = round2(financeStore.getAccountBalance("1003", "ENT-MAIN"));
+  let transferredGl1002 = 0;
+  let transferredGl1003 = 0;
+  if (!existingJv && (Math.abs(bal1002) >= 0.01 || Math.abs(bal1003) >= 0.01)) {
+    const lines = [];
+    let netTo1001 = 0;
+    if (Math.abs(bal1002) >= 0.01) {
+      transferredGl1002 = bal1002;
+      netTo1001 = round2(netTo1001 + bal1002);
+      if (bal1002 > 0) {
+        lines.push({
+          accountCode: "1002",
+          debitAmount: 0,
+          creditAmount: bal1002,
+          description: "Consolidate legacy GL 1002 balance to GL 1001 (COUNTER-2)"
+        });
+      } else {
+        lines.push({
+          accountCode: "1002",
+          debitAmount: Math.abs(bal1002),
+          creditAmount: 0,
+          description: "Clear negative legacy GL 1002 balance to GL 1001 (COUNTER-2)"
+        });
+      }
+    }
+    if (Math.abs(bal1003) >= 0.01) {
+      transferredGl1003 = bal1003;
+      netTo1001 = round2(netTo1001 + bal1003);
+      if (bal1003 > 0) {
+        lines.push({
+          accountCode: "1003",
+          debitAmount: 0,
+          creditAmount: bal1003,
+          description: "Consolidate legacy GL 1003 Petty Cash balance to GL 1001 (COUNTER-2)"
+        });
+      } else {
+        lines.push({
+          accountCode: "1003",
+          debitAmount: Math.abs(bal1003),
+          creditAmount: 0,
+          description: "Clear negative legacy GL 1003 balance to GL 1001 (COUNTER-2)"
+        });
+      }
+    }
+    if (Math.abs(netTo1001) >= 0.01) {
+      if (netTo1001 > 0) {
+        lines.unshift({
+          accountCode: "1001",
+          debitAmount: netTo1001,
+          creditAmount: 0,
+          description: "Consolidated Shop Cash Drawer (COUNTER-2) transfer-in"
+        });
+      } else {
+        lines.push({
+          accountCode: "1001",
+          debitAmount: 0,
+          creditAmount: Math.abs(netTo1001),
+          description: "Consolidated Shop Cash Drawer (COUNTER-2) net adjustment"
+        });
+      }
+    }
+    if (lines.length >= 2) {
+      const todayIso = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+      existingJv = financeStore.postSystemVoucher({
+        idempotencyKey: transferKey,
+        entityCode: "ENT-MAIN",
+        costCenter: "TREASURY",
+        voucherDate: todayIso,
+        voucherType: "Journal",
+        referenceType: "COUNTER_CONSOLIDATION_MIGRATION",
+        referenceId: COUNTER_2_SHOP,
+        narration: "One-time idempotent consolidation of legacy cash drawers (GL 1002 & GL 1003) into COUNTER-2 (GL 1001)",
+        createdBy: actorUserId,
+        approvedBy: actorUserId,
+        allowClosedPeriodOverride: true,
+        lines
+      });
+    }
+  }
+  for (const acc of financeStore.chartOfAccounts) {
+    if (acc.accountCode === "1001") {
+      acc.accountName = "Cash Drawer \u2014 COUNTER-2 (Shop)";
+      acc.status = "active";
+    } else if (acc.accountCode === "1002" || acc.accountCode === "1003") {
+      acc.status = "archived";
+    }
+  }
+  const existingCsp = financeStore.cashCounters.find((c) => c.isCspCounter || normalizeCounterCode(c.counterCode, COUNTER_2_SHOP) === COUNTER_1_KIOSK);
+  const existingShopCounters = financeStore.cashCounters.filter((c) => !c.isCspCounter && normalizeCounterCode(c.counterCode, COUNTER_2_SHOP) === COUNTER_2_SHOP);
+  const shopOpeningSum = round2(
+    existingShopCounters.reduce((sum, c) => sum + Number(c.openingBalance || 0), 0)
+  );
+  financeStore.cashCounters = [
+    {
+      counterCode: COUNTER_1_KIOSK,
+      counterName: "COUNTER-1 \xB7 Kiosk Banking / PNB CSP (Isolated)",
+      entityCode: "ENT-PNB-CSP",
+      custodianUserId: existingCsp?.custodianUserId || "MC2627110001",
+      coaAccountCode: "ISOLATED-CSP",
+      openingBalance: round2(Number(existingCsp?.openingBalance || 0)),
+      currentBalance: round2(Number(existingCsp?.currentBalance || 0)),
+      isCspCounter: true,
+      status: "Open"
+    },
+    {
+      counterCode: COUNTER_2_SHOP,
+      counterName: "COUNTER-2 \xB7 Shop Cash Drawer (GL 1001)",
+      entityCode: "ENT-MAIN",
+      custodianUserId: existingShopCounters[0]?.custodianUserId || "MC2627110002",
+      coaAccountCode: "1001",
+      openingBalance: shopOpeningSum,
+      currentBalance: 0,
+      isCspCounter: false,
+      status: "Open"
+    }
+  ];
+  financeStore.recomputeCounterBalances();
+  return {
+    transferredGl1002,
+    transferredGl1003,
+    transferVoucherNo: existingJv?.voucherNo ?? null,
+    remappedRecords
+  };
+}
+
 // shared/paymentQr.ts
 var SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
 function sanitizePaymentQrImageUrl(raw) {
@@ -58717,6 +59370,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
           changedBy: actor.userId,
           approvedBy: actor.userId
         });
+        req.app?.locals?.unifiedServicesStore?.syncFromPhase03Rate?.(existing, actor.userId);
         return apiOk(res, existing, `Updated ${existing.serviceCode} to v${nextVer}.`);
       }
       const newRate = {
@@ -58746,6 +59400,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
         ]
       };
       p3.serviceRates.unshift(newRate);
+      req.app?.locals?.unifiedServicesStore?.syncFromPhase03Rate?.(newRate, actor.userId);
       return apiOk(res, newRate, `Created service rate ${newRate.serviceCode}.`, 201);
     }
   );
@@ -59094,6 +59749,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
           approvedBy: actor.userId,
           createdAt: now
         });
+        req.app?.locals?.unifiedServicesStore?.syncFromPhase03Rate?.(rate, actor.userId);
       } else if (proposal.settingModule === "Notification Settings") {
         if (!pvObj) {
           return apiFail(res, "Proposed value object is required for Notification Settings.", 422);
@@ -59477,6 +60133,181 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     persistSecurityState?.();
     return apiOk(res, target, `Counter ${target.counterCode} updated.`);
   });
+  const round2Cash = (n) => Math.round((Number(n) || 0) * 100) / 100;
+  const getTodayIstYmd = () => {
+    try {
+      return new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Kolkata",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit"
+      }).format(/* @__PURE__ */ new Date());
+    } catch {
+      return new Date(Date.now() + 330 * 60 * 1e3).toISOString().slice(0, 10);
+    }
+  };
+  const normalizeDateYmd = (raw) => {
+    const s2 = String(raw ?? "").trim();
+    if (!s2) return getTodayIstYmd();
+    if (/^\d{4}-\d{2}-\d{2}/.test(s2)) return s2.slice(0, 10);
+    const dmy = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(s2);
+    if (dmy) return `${dmy[3]}-${dmy[2]}-${dmy[1]}`;
+    return getTodayIstYmd();
+  };
+  const normalizeCashCounter = (raw) => {
+    const norm = normalizeCounterCode(String(raw ?? "").trim() || "COUNTER-2");
+    return norm === "COUNTER-1" ? "COUNTER-1" : "COUNTER-2";
+  };
+  const normalizeDenominations = (raw) => {
+    const obj = raw && typeof raw === "object" ? raw : {};
+    const nonNegInt = (v) => {
+      const n = Math.floor(Number(v) || 0);
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    };
+    const coins = round2Cash(Math.max(0, Number(obj.coins) || 0));
+    return {
+      n500: nonNegInt(obj.n500),
+      n200: nonNegInt(obj.n200),
+      n100: nonNegInt(obj.n100),
+      n50: nonNegInt(obj.n50),
+      n20: nonNegInt(obj.n20),
+      n10: nonNegInt(obj.n10),
+      coins
+    };
+  };
+  const computeDenominationTotal = (b) => round2Cash(
+    b.n500 * 500 + b.n200 * 200 + b.n100 * 100 + b.n50 * 50 + b.n20 * 20 + b.n10 * 10 + b.coins
+  );
+  const computeCounterCashStatus = (counterCode, dateYmd) => {
+    const openingRecord = p3.dailyCashClosings.find(
+      (r) => normalizeCashCounter(r.counterCode) === counterCode && normalizeDateYmd(r.closingDate) === dateYmd && r.entryType === "OPENING"
+    ) || null;
+    const closingRecord = p3.dailyCashClosings.find(
+      (r) => normalizeCashCounter(r.counterCode) === counterCode && normalizeDateYmd(r.closingDate) === dateYmd && (r.entryType === "CLOSING" || !r.entryType)
+    ) || null;
+    const priorApprovedClosings = p3.dailyCashClosings.filter(
+      (r) => normalizeCashCounter(r.counterCode) === counterCode && (r.entryType === "CLOSING" || !r.entryType) && normalizeDateYmd(r.closingDate) < dateYmd && (r.approvalStatus === "Approved" || r.approvalStatus === "Locked" || r.approvalStatus === "Saved")
+    ).sort(
+      (a, b) => normalizeDateYmd(b.closingDate).localeCompare(normalizeDateYmd(a.closingDate))
+    );
+    const previousApprovedClosing = priorApprovedClosings.length > 0 ? round2Cash(priorApprovedClosings[0].actualCashCount) : null;
+    const openingCash = openingRecord ? round2Cash(openingRecord.actualCashCount) : previousApprovedClosing ?? 0;
+    if (counterCode === "COUNTER-2") {
+      const paymentById = new Map((erpStore?.payments ?? []).map((p) => [p.transactionId, p]));
+      const cashPaymentsBase = (erpStore?.payments ?? []).filter(
+        (p) => !p.isVoided && p.verificationStatus === "Confirmed" && p.paymentMethod === "Cash" && normalizeCashCounter(p.counterCode) === "COUNTER-2" && normalizeDateYmd(p.recordedAt) === dateYmd
+      ).reduce((s2, p) => s2 + Number(p.amount || 0), 0);
+      const corrIncrease = (erpStore?.paymentCorrections ?? []).filter((c) => {
+        if (c.status !== "Approved" || c.correctionType !== "ADJUSTMENT" || c.adjustmentDirection !== "INCREASE") {
+          return false;
+        }
+        const linked = paymentById.get(c.linkedTransactionId);
+        return linked && linked.paymentMethod === "Cash" && normalizeCashCounter(linked.counterCode) === "COUNTER-2" && normalizeDateYmd(c.approvedAt || c.createdAt) === dateYmd;
+      }).reduce((s2, c) => s2 + Number(c.amount || 0), 0);
+      const cashPayments = round2Cash(cashPaymentsBase + corrIncrease);
+      const cashIncome = round2Cash(
+        (erpStore?.incomeVouchers ?? []).filter(
+          (i) => i.status !== "Pending" && i.paymentMethod === "Cash" && normalizeCashCounter(i.counterCode) === "COUNTER-2" && normalizeDateYmd(i.incomeDate) === dateYmd
+        ).reduce((s2, i) => s2 + Number(i.amount || 0), 0)
+      );
+      const cashExpenses = round2Cash(
+        (erpStore?.expenses ?? []).filter(
+          (e) => e.status === "Approved" && normalizeCashCounter(e.counterCode) === "COUNTER-2" && normalizeDateYmd(e.expenseDate) === dateYmd
+        ).reduce((s2, e) => s2 + Number(e.amount || 0), 0)
+      );
+      const directCashRefunds = (erpStore?.refunds ?? []).filter(
+        (r) => r.status === "Processed" && r.refundMethod === "Cash" && normalizeDateYmd(r.processedAt || r.createdAt) === dateYmd
+      ).reduce((s2, r) => s2 + Number(r.refundAmount || 0), 0);
+      const corrOutflow = (erpStore?.paymentCorrections ?? []).filter((c) => {
+        if (c.status !== "Approved") return false;
+        if (c.correctionType === "ADJUSTMENT" && c.adjustmentDirection === "INCREASE") return false;
+        const linked = paymentById.get(c.linkedTransactionId);
+        if (!linked || normalizeCashCounter(linked.counterCode) !== "COUNTER-2") return false;
+        const outMethod = c.correctionType === "REFUND" && c.refundMethod && c.refundMethod !== "Original Mode" ? c.refundMethod : linked.paymentMethod;
+        return outMethod === "Cash" && normalizeDateYmd(c.approvedAt || c.createdAt) === dateYmd;
+      }).reduce((s2, c) => s2 + Number(c.amount || 0), 0);
+      const cashRefunds = round2Cash(directCashRefunds + corrOutflow);
+      let cashTransfersNet = 0;
+      for (const tr of extraDeps?.financeStore?.cashTransfers ?? []) {
+        if (normalizeDateYmd(tr.transferDate) !== dateYmd) continue;
+        if (tr.toTargetType === "COUNTER" && normalizeCashCounter(tr.toTargetCode) === "COUNTER-2") {
+          cashTransfersNet += Number(tr.amount || 0);
+        }
+        if (normalizeCashCounter(tr.fromCounterCode) === "COUNTER-2") {
+          cashTransfersNet -= Number(tr.amount || 0);
+        }
+      }
+      cashTransfersNet = round2Cash(cashTransfersNet);
+      const cashIn2 = round2Cash(
+        cashPayments + cashIncome + Math.max(0, cashTransfersNet)
+      );
+      const cashOut2 = round2Cash(
+        cashExpenses + cashRefunds + Math.max(0, -cashTransfersNet)
+      );
+      const expectedClosing2 = round2Cash(
+        openingCash + cashPayments + cashIncome - cashExpenses - cashRefunds + cashTransfersNet
+      );
+      return {
+        counterCode,
+        date: dateYmd,
+        previousApprovedClosing,
+        openingRecord,
+        closingRecord,
+        openingSaved: Boolean(openingRecord),
+        closingSaved: Boolean(closingRecord),
+        openingCash,
+        expectedClosing: expectedClosing2,
+        breakdown: {
+          cashPayments,
+          cashIncome,
+          cashExpenses,
+          cashRefunds,
+          cashTransfersNet,
+          cashIn: cashIn2,
+          cashOut: cashOut2
+        }
+      };
+    }
+    const cspRows = (extraDeps?.financeStore?.pnbCspLedger ?? []).filter(
+      (entry) => normalizeDateYmd(entry.txnDate) === dateYmd
+    );
+    let deposits = 0;
+    let settlements = 0;
+    let dmt = 0;
+    let withdrawals = 0;
+    let aeps = 0;
+    for (const entry of cspRows) {
+      const amt = Number(entry.principalAmount || 0);
+      if (entry.txnType === "Customer Deposit") deposits += amt;
+      else if (entry.txnType === "Bank Settlement Transfer") settlements += amt;
+      else if (entry.txnType === "Money Transfer (DMT)") dmt += amt;
+      else if (entry.txnType === "Customer Withdrawal") withdrawals += amt;
+      else if (entry.txnType === "AEPS Cash Out") aeps += amt;
+    }
+    const cashIn = round2Cash(deposits + settlements + dmt);
+    const cashOut = round2Cash(withdrawals + aeps);
+    const expectedClosing = round2Cash(openingCash + cashIn - cashOut);
+    return {
+      counterCode,
+      date: dateYmd,
+      previousApprovedClosing,
+      openingRecord,
+      closingRecord,
+      openingSaved: Boolean(openingRecord),
+      closingSaved: Boolean(closingRecord),
+      openingCash,
+      expectedClosing,
+      breakdown: {
+        deposits: round2Cash(deposits),
+        settlements: round2Cash(settlements),
+        dmt: round2Cash(dmt),
+        withdrawals: round2Cash(withdrawals),
+        aeps: round2Cash(aeps),
+        cashIn,
+        cashOut
+      }
+    };
+  };
   app.get("/api/daily-cash", requireAuth, (req, res) => {
     const user = req.authUser;
     if (!securityStore.hasPermission(user, "daily_cash", "VIEW")) {
@@ -59490,21 +60321,196 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     );
     return apiOk(res, filtered);
   });
+  app.get("/api/daily-cash/status", requireAuth, (req, res) => {
+    const user = req.authUser;
+    if (!securityStore.hasPermission(user, "daily_cash", "VIEW")) {
+      return apiFail(res, "Forbidden: Missing daily_cash.VIEW permission.", 403);
+    }
+    const dateYmd = normalizeDateYmd(req.query.date);
+    const shop = computeCounterCashStatus("COUNTER-2", dateYmd);
+    const kiosk = computeCounterCashStatus("COUNTER-1", dateYmd);
+    const shopOpening = shop.openingRecord ? round2Cash(shop.openingRecord.actualCashCount) : 0;
+    const shopClosing = shop.closingRecord ? round2Cash(shop.closingRecord.actualCashCount) : 0;
+    const kioskOpening = kiosk.openingRecord ? round2Cash(kiosk.openingRecord.actualCashCount) : 0;
+    const kioskClosing = kiosk.closingRecord ? round2Cash(kiosk.closingRecord.actualCashCount) : 0;
+    const grandOpeningTotal = round2Cash(shopOpening + kioskOpening);
+    const grandClosingTotal = round2Cash(shopClosing + kioskClosing);
+    const grandTotal = round2Cash(
+      (shop.closingRecord ? shopClosing : shopOpening) + (kiosk.closingRecord ? kioskClosing : kioskOpening)
+    );
+    return apiOk(res, {
+      date: dateYmd,
+      counters: {
+        "COUNTER-2": shop,
+        "COUNTER-1": kiosk
+      },
+      grandSummary: {
+        shopOpening,
+        shopClosing,
+        kioskOpening,
+        kioskClosing,
+        grandOpeningTotal,
+        grandClosingTotal,
+        grandTotal
+      }
+    });
+  });
   app.post("/api/daily-cash", requireAuth, async (req, res) => {
     const actor = req.authUser;
     if (!securityStore.hasPermission(actor, "daily_cash", "ADD")) {
       return apiFail(res, "Forbidden: Missing daily_cash.ADD permission.", 403);
     }
-    const { counterCode, closingDate, openingCash, cashReceived, cashExpenses, actualCashCount, differenceReason } = req.body ?? {};
-    const open = Number(openingCash);
-    const received = Number(cashReceived);
-    const expenses = Number(cashExpenses);
-    const actual = Number(actualCashCount);
+    const {
+      entryType,
+      counterCode,
+      closingDate,
+      denominationBreakdown,
+      openingCash,
+      cashReceived,
+      cashExpenses,
+      actualCashCount,
+      differenceReason
+    } = req.body ?? {};
+    const isStructuredEntry = entryType === "OPENING" || entryType === "CLOSING";
+    const normCounter = isStructuredEntry ? normalizeCashCounter(counterCode) : sanitizeText(String(counterCode || "COUNTER-2"));
+    const normDate = isStructuredEntry ? normalizeDateYmd(closingDate) : sanitizeText(String(closingDate || getTodayIstYmd()));
+    const normalizedDenom = denominationBreakdown && typeof denominationBreakdown === "object" ? normalizeDenominations(denominationBreakdown) : void 0;
+    if (isStructuredEntry) {
+      const targetCounter = normCounter;
+      const existingDup = p3.dailyCashClosings.find(
+        (r) => normalizeCashCounter(r.counterCode) === targetCounter && normalizeDateYmd(r.closingDate) === normDate && (entryType === "OPENING" ? r.entryType === "OPENING" : r.entryType === "CLOSING" || !r.entryType)
+      );
+      if (existingDup) {
+        return apiFail(
+          res,
+          `${entryType === "OPENING" ? "Opening" : "Closing"} cash is already recorded for ${targetCounter} on ${normDate}. Duplicate entries are blocked; Admin/Manager can edit with a mandatory reason.`,
+          409
+        );
+      }
+      const statusInfo = computeCounterCashStatus(targetCounter, normDate);
+      if (entryType === "CLOSING" && !statusInfo.openingSaved) {
+        return apiFail(
+          res,
+          `Opening cash must be saved for ${targetCounter} on ${normDate} before saving Closing cash.`,
+          422
+        );
+      }
+      const actual2 = normalizedDenom ? computeDenominationTotal(normalizedDenom) : round2Cash(Number(actualCashCount));
+      if (Number.isNaN(actual2) || actual2 < 0) {
+        return apiFail(res, "Counted cash amount must be a valid non-negative number.", 422);
+      }
+      const expected2 = entryType === "OPENING" ? statusInfo.previousApprovedClosing !== null ? round2Cash(statusInfo.previousApprovedClosing) : actual2 : statusInfo.expectedClosing;
+      const diff2 = round2Cash(actual2 - expected2);
+      const cleanReason = sanitizeText(String(differenceReason || ""));
+      if ((entryType === "OPENING" && statusInfo.previousApprovedClosing !== null && diff2 !== 0 || entryType === "CLOSING" && diff2 !== 0) && !cleanReason) {
+        return apiFail(
+          res,
+          "Reason is mandatory whenever Counted Cash differs from Expected Cash.",
+          422,
+          { differenceReason: ["Provide an explanation for the cash difference."] }
+        );
+      }
+      const openVal = entryType === "OPENING" ? actual2 : statusInfo.openingCash;
+      const inVal = entryType === "OPENING" ? 0 : statusInfo.breakdown.cashIn;
+      const outVal = entryType === "OPENING" ? 0 : statusInfo.breakdown.cashOut;
+      const approvalStatus = entryType === "OPENING" ? "Locked" : diff2 !== 0 ? "Pending Admin Approval" : "Approved";
+      const isLocked = entryType === "OPENING" || diff2 === 0;
+      const prevClosingsSnap2 = structuredClone(p3.dailyCashClosings);
+      try {
+        const { duplicate, result } = await executeIdempotentMutation({
+          req,
+          res,
+          scope: `phase03:daily-cash:create:${entryType}`,
+          actorUserId: actor.userId,
+          run: async () => {
+            const now = (/* @__PURE__ */ new Date()).toISOString();
+            const record = {
+              id: p3.dailyCashClosings.length + 1,
+              closingCode: p3.nextClosingCode(),
+              branchId: 1,
+              counterCode: targetCounter,
+              closingDate: normDate,
+              entryType,
+              ...normalizedDenom ? { denominationBreakdown: normalizedDenom } : {},
+              openingCash: openVal,
+              cashReceived: inVal,
+              cashExpenses: outVal,
+              expectedCash: expected2,
+              actualCashCount: actual2,
+              cashDifference: diff2,
+              differenceReason: cleanReason || (diff2 === 0 ? "Balanced" : "No prior closing"),
+              submittedBy: actor.userId,
+              approvedBy: approvalStatus === "Pending Admin Approval" ? null : actor.userId,
+              approvalStatus,
+              isLocked,
+              createdAt: now,
+              correctionAudit: [
+                {
+                  action: entryType === "OPENING" ? diff2 === 0 ? "OPENING_LOCKED" : "OPENING_LOCKED_WITH_DIFFERENCE" : diff2 === 0 ? "CLOSING_APPROVED_BALANCED" : "CLOSING_PENDING_VARIANCE",
+                  actor: actor.userId,
+                  note: diff2 === 0 ? `${entryType} Counted \u20B9${actual2} (Expected \u20B9${expected2})` : `${entryType} Difference \u20B9${diff2}: ${cleanReason}`,
+                  at: now
+                }
+              ]
+            };
+            const structuredType = entryType === "OPENING" ? "OPENING" : "CLOSING";
+            const cashAuditAction = structuredType === "OPENING" ? "CASHBOOK_OPENING_SAVED" : "CASHBOOK_CLOSING_SAVED";
+            p3.dailyCashClosings.unshift(record);
+            erpStore?.addActivity({
+              actorUserId: actor.userId,
+              actorRole: actor.role,
+              action: cashAuditAction,
+              newValue: `${targetCounter} ${normDate} \u20B9${actual2} (${approvalStatus})`,
+              reason: cleanReason || "Balanced",
+              ipAddress: req.socket?.remoteAddress || "127.0.0.1"
+            });
+            securityStore.addSecurityLog({
+              actorUserId: actor.userId,
+              eventType: cashAuditAction,
+              result: "SUCCESS",
+              ipAddress: req.socket?.remoteAddress || "127.0.0.1",
+              deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+              summary: `${entryType} Cash ${record.closingCode} (${targetCounter} \xB7 ${normDate}) = \u20B9${actual2}, Diff \u20B9${diff2}, Status=${approvalStatus}`
+            });
+            await commitRecordRevision({
+              req,
+              collection: "dailyCashClosings",
+              docId: record.closingCode,
+              record,
+              actorUserId: actor.userId,
+              requireExpectedIfExisting: false
+            });
+            return record;
+          }
+        });
+        if (duplicate) {
+          return apiOk(res, result, `Cash record ${result.closingCode} already recorded (idempotent replay).`, 200);
+        }
+        return apiOk(
+          res,
+          result,
+          entryType === "OPENING" ? "Opening cash counted and locked." : diff2 !== 0 ? "Closing cash recorded; variance requires Admin approval." : "Closing cash balanced and approved.",
+          201
+        );
+      } catch (err) {
+        if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+          p3.dailyCashClosings = prevClosingsSnap2;
+        }
+        if (err instanceof FirestorePersistenceError) {
+          return apiFail(res, err.message, err.statusCode);
+        }
+        return apiFail(res, err instanceof Error ? err.message : "Failed to save daily cash count.", 503);
+      }
+    }
+    const open = round2Cash(Number(openingCash));
+    const received = round2Cash(Number(cashReceived));
+    const expenses = round2Cash(Number(cashExpenses));
+    const actual = normalizedDenom ? computeDenominationTotal(normalizedDenom) : round2Cash(Number(actualCashCount));
     if ([open, received, expenses, actual].some((n) => Number.isNaN(n) || n < 0)) {
       return apiFail(res, "All cash fields must be valid non-negative numbers.", 422);
     }
-    const expected = open + received - expenses;
-    const diff = actual - expected;
+    const expected = round2Cash(open + received - expenses);
+    const diff = round2Cash(actual - expected);
     if (diff !== 0 && !String(differenceReason || "").trim()) {
       return apiFail(
         res,
@@ -59527,8 +60533,10 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
             id: p3.dailyCashClosings.length + 1,
             closingCode: p3.nextClosingCode(),
             branchId: 1,
-            counterCode: sanitizeText(String(counterCode || "CTR-01")),
-            closingDate: sanitizeText(String(closingDate || "16/11/2026")),
+            counterCode: normCounter,
+            closingDate: normDate,
+            entryType: "CLOSING",
+            ...normalizedDenom ? { denominationBreakdown: normalizedDenom } : {},
             openingCash: open,
             cashReceived: received,
             cashExpenses: expenses,
@@ -59539,6 +60547,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
             submittedBy: actor.userId,
             approvedBy: requiresAdminApproval ? null : actor.userId,
             approvalStatus: requiresAdminApproval ? "Pending Admin Approval" : "Approved",
+            isLocked: !requiresAdminApproval,
             createdAt: now,
             correctionAudit: [
               {
@@ -59580,6 +60589,142 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       return apiFail(res, err instanceof Error ? err.message : "Failed to record daily cash closing.", 503);
     }
   });
+  app.put("/api/daily-cash/:code", requireAuth, async (req, res) => {
+    const actor = req.authUser;
+    const canEditLocked = actor.role === "ADMIN" || actor.role === "MANAGER" || securityStore.hasPermission(actor, "daily_cash", "APPROVE");
+    if (!canEditLocked) {
+      logUnauthorized(actor, req);
+      return apiFail(
+        res,
+        "Forbidden: Only Admin or Manager can edit locked Daily Cash Counting records.",
+        403
+      );
+    }
+    const record = p3.dailyCashClosings.find((c) => c.closingCode === req.params.code);
+    if (!record) return apiFail(res, "Cash counting record not found.", 404);
+    const { denominationBreakdown, actualCashCount, editReason, differenceReason } = req.body ?? {};
+    const cleanEditReason = sanitizeText(String(editReason || ""));
+    if (cleanEditReason.length < 3) {
+      return apiFail(
+        res,
+        "Edit reason (minimum 3 characters) is mandatory to modify a locked cash record.",
+        422,
+        { editReason: ["Provide an audit reason for modifying this locked cash record."] }
+      );
+    }
+    const normalizedDenom = denominationBreakdown && typeof denominationBreakdown === "object" ? normalizeDenominations(denominationBreakdown) : void 0;
+    const nextActual = normalizedDenom ? computeDenominationTotal(normalizedDenom) : round2Cash(Number(actualCashCount ?? record.actualCashCount));
+    if (Number.isNaN(nextActual) || nextActual < 0) {
+      return apiFail(res, "Counted cash amount must be a valid non-negative number.", 422);
+    }
+    const targetCounter = normalizeCashCounter(record.counterCode);
+    const normDate = normalizeDateYmd(record.closingDate);
+    const statusInfo = computeCounterCashStatus(targetCounter, normDate);
+    const prevSnap = structuredClone(p3.dailyCashClosings);
+    try {
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const prevActual = record.actualCashCount;
+      if (normalizedDenom) record.denominationBreakdown = normalizedDenom;
+      record.actualCashCount = nextActual;
+      if (record.entryType === "OPENING") {
+        record.openingCash = nextActual;
+        record.expectedCash = statusInfo.previousApprovedClosing !== null ? round2Cash(statusInfo.previousApprovedClosing) : nextActual;
+        record.cashDifference = round2Cash(nextActual - record.expectedCash);
+        record.approvalStatus = "Locked";
+        record.isLocked = true;
+      } else {
+        const refreshedStatus = computeCounterCashStatus(targetCounter, normDate);
+        record.openingCash = refreshedStatus.openingCash;
+        record.cashReceived = refreshedStatus.breakdown.cashIn;
+        record.cashExpenses = refreshedStatus.breakdown.cashOut;
+        record.expectedCash = refreshedStatus.expectedClosing;
+        record.cashDifference = round2Cash(nextActual - record.expectedCash);
+        record.approvalStatus = record.cashDifference !== 0 ? "Pending Admin Approval" : "Approved";
+        record.isLocked = record.cashDifference === 0;
+        record.approvedBy = record.cashDifference !== 0 ? null : actor.userId;
+      }
+      if (typeof differenceReason === "string" && differenceReason.trim()) {
+        record.differenceReason = sanitizeText(differenceReason);
+      } else if (record.cashDifference === 0) {
+        record.differenceReason = "Balanced";
+      } else {
+        record.differenceReason = cleanEditReason;
+      }
+      record.editedBy = actor.userId;
+      record.editedAt = now;
+      record.editReason = cleanEditReason;
+      record.correctionAudit.push({
+        action: `ADMIN_EDITED_${record.entryType || "CLOSING"}`,
+        actor: actor.userId,
+        note: `\u20B9${prevActual} -> \u20B9${nextActual} | Reason: ${cleanEditReason}`,
+        at: now
+      });
+      let linkedClosingToCommit = null;
+      if (record.entryType === "OPENING") {
+        const siblingClosing = p3.dailyCashClosings.find(
+          (c) => c.closingCode !== record.closingCode && normalizeCashCounter(c.counterCode) === targetCounter && normalizeDateYmd(c.closingDate) === normDate && (c.entryType === "CLOSING" || !c.entryType)
+        );
+        if (siblingClosing) {
+          const updatedStatus = computeCounterCashStatus(targetCounter, normDate);
+          siblingClosing.openingCash = updatedStatus.openingCash;
+          siblingClosing.expectedCash = updatedStatus.expectedClosing;
+          siblingClosing.cashDifference = round2Cash(
+            siblingClosing.actualCashCount - siblingClosing.expectedCash
+          );
+          siblingClosing.approvalStatus = siblingClosing.cashDifference !== 0 ? "Pending Admin Approval" : "Approved";
+          siblingClosing.correctionAudit.push({
+            action: "RECOMPUTED_FROM_OPENING_EDIT",
+            actor: actor.userId,
+            note: `Opening updated to \u20B9${nextActual}; Expected Closing recalculated to \u20B9${siblingClosing.expectedCash}`,
+            at: now
+          });
+          linkedClosingToCommit = siblingClosing;
+        }
+      }
+      erpStore?.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: `CASHBOOK_${record.entryType || "CLOSING"}_EDITED`,
+        previousValue: `\u20B9${prevActual}`,
+        newValue: `\u20B9${nextActual}`,
+        reason: cleanEditReason,
+        ipAddress: req.socket?.remoteAddress || "127.0.0.1"
+      });
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: `CASHBOOK_${record.entryType || "CLOSING"}_EDITED`,
+        result: "SUCCESS",
+        ipAddress: req.socket?.remoteAddress || "127.0.0.1",
+        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+        summary: `Edited ${record.closingCode} (${targetCounter} \xB7 ${normDate}) \u20B9${prevActual} -> \u20B9${nextActual}: ${cleanEditReason}`
+      });
+      await commitRecordRevision({
+        req,
+        collection: "dailyCashClosings",
+        docId: record.closingCode,
+        record,
+        actorUserId: actor.userId
+      });
+      if (linkedClosingToCommit) {
+        await commitRecordRevision({
+          req,
+          collection: "dailyCashClosings",
+          docId: linkedClosingToCommit.closingCode,
+          record: linkedClosingToCommit,
+          actorUserId: actor.userId
+        });
+      }
+      return apiOk(res, record, `Cash record ${record.closingCode} updated and audited.`);
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        p3.dailyCashClosings = prevSnap;
+      }
+      if (err instanceof FirestorePersistenceError) {
+        return apiFail(res, err.message, err.statusCode);
+      }
+      return apiFail(res, err instanceof Error ? err.message : "Failed to edit daily cash record.", 503);
+    }
+  });
   app.post(
     "/api/daily-cash/:code/approve",
     requireAuth,
@@ -59591,12 +60736,21 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       const prevSnap = structuredClone(record);
       try {
         record.approvalStatus = "Approved";
+        record.isLocked = true;
         record.approvedBy = actor.userId;
         record.correctionAudit.push({
           action: "ADMIN_APPROVED_VARIANCE",
           actor: actor.userId,
           note: sanitizeText(String(req.body?.note || "Variance approved by Admin")),
           at: (/* @__PURE__ */ new Date()).toISOString()
+        });
+        securityStore.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: "CASHBOOK_VARIANCE_APPROVED",
+          result: "SUCCESS",
+          ipAddress: req.socket?.remoteAddress || "127.0.0.1",
+          deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+          summary: `Approved cash closing ${record.closingCode} (${record.counterCode} \xB7 ${record.closingDate})`
         });
         await commitRecordRevision({
           req,
@@ -60688,7 +61842,7 @@ async function flushPendingRewardExpiryWrites(erp) {
     ]
   });
 }
-function round2(n) {
+function round22(n) {
   return Math.round((Number.isFinite(Number(n)) ? Number(n) : 0) * 100) / 100;
 }
 function resolveCustomerFirebaseUid(erp, customerId) {
@@ -60808,7 +61962,7 @@ function expireDueScratchCardsForCustomer(erp, customerId, nowIso = (/* @__PURE_
     if (card.status === "EXPIRED" || card.status === "REVERSED") continue;
     const expMs = Date.parse(card.expiresAt);
     if (!Number.isFinite(expMs) || expMs > nowMs) continue;
-    const remaining = round2(Math.max(0, card.remainingAmount));
+    const remaining = round22(Math.max(0, card.remainingAmount));
     const ownerUid = card.customerUid || resolveCustomerFirebaseUid(erp, card.customerId);
     if (ownerUid && !card.customerUid) card.customerUid = ownerUid;
     card.status = "EXPIRED";
@@ -60818,7 +61972,7 @@ function expireDueScratchCardsForCustomer(erp, customerId, nowIso = (/* @__PURE_
       const idemKey = `EXPIRY:${card.cardId}`;
       if (!erp.rewardLedger.some((e) => e.idempotencyKey === idemKey)) {
         const currentBal = getWalletBalanceFromLedger(erp, card.customerId, "SCRATCH");
-        const nextBal = round2(Math.max(0, currentBal - remaining));
+        const nextBal = round22(Math.max(0, currentBal - remaining));
         createdExpiryLedger = {
           ledgerId: `LED-${Date.now()}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: card.customerId,
@@ -60862,15 +62016,15 @@ function getWalletBalanceFromLedger(erp, customerId, walletType) {
   const sum = erp.rewardLedger.filter(
     (e) => e.customerId === customerId && e.walletType === walletType && e.status !== "PENDING"
   ).reduce((acc, e) => acc + (Number(e.signedAmount) || 0), 0);
-  return round2(Math.max(0, sum));
+  return round22(Math.max(0, sum));
 }
 function getCustomerAvailableScratchBalance(erp, customerId, nowIso = (/* @__PURE__ */ new Date()).toISOString()) {
   expireDueScratchCardsForCustomer(erp, customerId, nowIso);
   const nowMs = Date.parse(nowIso) || Date.now();
   const cardSum = erp.scratchCards.filter(
     (c) => c.customerId === customerId && c.status === "SCRATCHED" && c.outcome === "WON" && c.remainingAmount > 0 && Date.parse(c.expiresAt) > nowMs
-  ).reduce((acc, c) => acc + round2(c.remainingAmount), 0);
-  return round2(Math.max(0, cardSum));
+  ).reduce((acc, c) => acc + round22(c.remainingAmount), 0);
+  return round22(Math.max(0, cardSum));
 }
 function getCustomerAvailableReferralBalance(erp, customerId) {
   return getWalletBalanceFromLedger(erp, customerId, "REFERRAL");
@@ -60883,16 +62037,16 @@ function computeWalletSummary(erp, customerId, walletType, nowIso = (/* @__PURE_
   const entries = erp.rewardLedger.filter(
     (e) => e.customerId === customerId && e.walletType === walletType
   );
-  const totalEarned = round2(
+  const totalEarned = round22(
     entries.filter((e) => (e.entryType === "EARN" || e.entryType === "ADJUSTMENT" && e.signedAmount > 0) && e.status !== "PENDING").reduce((acc, e) => acc + Math.max(0, e.signedAmount), 0)
   );
-  const totalRedeemed = round2(
+  const totalRedeemed = round22(
     entries.filter((e) => e.entryType === "REDEEM").reduce((acc, e) => acc + Math.abs(e.signedAmount), 0)
   );
-  const expiredAmount = round2(
+  const expiredAmount = round22(
     entries.filter((e) => e.entryType === "EXPIRY").reduce((acc, e) => acc + Math.abs(e.signedAmount), 0)
   );
-  const reversedAmount = round2(
+  const reversedAmount = round22(
     entries.filter((e) => e.entryType === "REVERSAL").reduce((acc, e) => acc + Math.abs(e.signedAmount), 0)
   );
   let availableBalance = 0;
@@ -60902,8 +62056,8 @@ function computeWalletSummary(erp, customerId, walletType, nowIso = (/* @__PURE_
     const activeCards = erp.scratchCards.filter(
       (c) => c.customerId === customerId && c.status === "SCRATCHED" && c.outcome === "WON" && c.remainingAmount > 0 && Date.parse(c.expiresAt) > nowMs
     );
-    availableBalance = round2(activeCards.reduce((acc, c) => acc + c.remainingAmount, 0));
-    pendingBalance = round2(
+    availableBalance = round22(activeCards.reduce((acc, c) => acc + c.remainingAmount, 0));
+    pendingBalance = round22(
       erp.scratchCards.filter(
         (c) => c.customerId === customerId && c.status === "UNSCRATCHED" && c.outcome === "WON" && Date.parse(c.expiresAt) > nowMs
       ).reduce((acc, c) => acc + c.prizeAmount, 0)
@@ -60913,7 +62067,7 @@ function computeWalletSummary(erp, customerId, walletType, nowIso = (/* @__PURE_
     }
   } else {
     availableBalance = getCustomerAvailableReferralBalance(erp, customerId);
-    pendingBalance = round2(
+    pendingBalance = round22(
       erp.referralEarnings.filter((r) => r.referrerCustomerId === customerId && r.status === "PENDING").reduce((acc, r) => acc + r.earnedAmount, 0)
     );
   }
@@ -60948,7 +62102,7 @@ function getCustomerRewardsOverview(erp, customerId) {
     referredCustomersCount,
     scratchWallet,
     referralWallet,
-    combinedAvailableBalance: round2(scratchWallet.availableBalance + referralWallet.availableBalance),
+    combinedAvailableBalance: round22(scratchWallet.availableBalance + referralWallet.availableBalance),
     scratchCards: erp.scratchCards.filter((c) => c.customerId === customerId).sort((a, b) => Date.parse(b.issuedAt) - Date.parse(a.issuedAt)),
     referralEarnings: erp.referralEarnings.filter((r) => r.referrerCustomerId === customerId).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)),
     ledgerEntries: erp.rewardLedger.filter((e) => e.customerId === customerId).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
@@ -60976,12 +62130,12 @@ function isServiceEligibleForRewards(settings, serviceIds) {
 }
 function previewInvoiceRewards(erp, params) {
   const settings = erp.rewardCampaignSettings;
-  const serviceChargeAmount = round2(Math.max(0, Number(params.serviceChargeAmount || 0)));
-  const govtFeeAmount = round2(Math.max(0, Number(params.govtFeeAmount || 0)));
-  const otherChargesAmount = round2(Math.max(0, Number(params.otherChargesAmount || 0)));
-  const grossBillAmount = round2(serviceChargeAmount + govtFeeAmount + otherChargesAmount);
+  const serviceChargeAmount = round22(Math.max(0, Number(params.serviceChargeAmount || 0)));
+  const govtFeeAmount = round22(Math.max(0, Number(params.govtFeeAmount || 0)));
+  const otherChargesAmount = round22(Math.max(0, Number(params.otherChargesAmount || 0)));
+  const grossBillAmount = round22(serviceChargeAmount + govtFeeAmount + otherChargesAmount);
   const manualRaw = Math.max(0, Number(params.manualDiscountValue || 0));
-  const manualDiscountAmount = round2(
+  const manualDiscountAmount = round22(
     Math.min(
       grossBillAmount,
       params.manualDiscountType === "PERCENT" ? grossBillAmount * Math.min(100, manualRaw) / 100 : manualRaw
@@ -61004,14 +62158,14 @@ function previewInvoiceRewards(erp, params) {
   const defaultApply = params.applyRewards !== void 0 ? Boolean(params.applyRewards) : settings.applyMode === "AUTO";
   const wantScratch = params.useScratchReward !== void 0 ? Boolean(params.useScratchReward) : defaultApply;
   const wantReferral = params.useReferralReward !== void 0 ? Boolean(params.useReferralReward) : defaultApply;
-  const remainingAfterManual = round2(Math.max(0, grossBillAmount - manualDiscountAmount));
-  const maxRewardCap = settings.maxDiscountPerInvoice !== null && settings.maxDiscountPerInvoice !== void 0 && Number(settings.maxDiscountPerInvoice) > 0 ? round2(Math.min(remainingAfterManual, Number(settings.maxDiscountPerInvoice))) : remainingAfterManual;
+  const remainingAfterManual = round22(Math.max(0, grossBillAmount - manualDiscountAmount));
+  const maxRewardCap = settings.maxDiscountPerInvoice !== null && settings.maxDiscountPerInvoice !== void 0 && Number(settings.maxDiscountPerInvoice) > 0 ? round22(Math.min(remainingAfterManual, Number(settings.maxDiscountPerInvoice))) : remainingAfterManual;
   let scratchDiscountAmount = 0;
   let referralDiscountAmount = 0;
   const allocations = [];
   if (eligibleForRewards && maxRewardCap > 0) {
-    const potentialScratch = wantScratch && settings.scratchEnabled ? round2(Math.min(availableScratchBalance, maxRewardCap)) : 0;
-    const potentialReferral = wantReferral && settings.referralEnabled ? round2(Math.min(availableReferralBalance, maxRewardCap)) : 0;
+    const potentialScratch = wantScratch && settings.scratchEnabled ? round22(Math.min(availableScratchBalance, maxRewardCap)) : 0;
+    const potentialReferral = wantReferral && settings.referralEnabled ? round22(Math.min(availableReferralBalance, maxRewardCap)) : 0;
     if (!settings.allowStacking) {
       if (potentialScratch >= potentialReferral && potentialScratch > 0) {
         scratchDiscountAmount = potentialScratch;
@@ -61020,8 +62174,8 @@ function previewInvoiceRewards(erp, params) {
       }
     } else {
       scratchDiscountAmount = potentialScratch;
-      const remCap = round2(Math.max(0, maxRewardCap - scratchDiscountAmount));
-      referralDiscountAmount = round2(Math.min(potentialReferral, remCap));
+      const remCap = round22(Math.max(0, maxRewardCap - scratchDiscountAmount));
+      referralDiscountAmount = round22(Math.min(potentialReferral, remCap));
     }
     if (scratchDiscountAmount > 0) {
       let left = scratchDiscountAmount;
@@ -61030,21 +62184,21 @@ function previewInvoiceRewards(erp, params) {
       ).sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
       for (const card of activeCards) {
         if (left <= 0) break;
-        const take = round2(Math.min(left, card.remainingAmount));
+        const take = round22(Math.min(left, card.remainingAmount));
         if (!settings.allowPartialRedemption && take < card.remainingAmount) {
           continue;
         }
         if (take > 0) {
           allocations.push({ walletType: "SCRATCH", sourceId: card.cardId, amount: take });
-          left = round2(left - take);
+          left = round22(left - take);
         }
       }
-      scratchDiscountAmount = round2(
+      scratchDiscountAmount = round22(
         allocations.filter((a) => a.walletType === "SCRATCH").reduce((s2, a) => s2 + a.amount, 0)
       );
       if (settings.allowStacking && wantReferral && settings.referralEnabled) {
-        const remCap = round2(Math.max(0, maxRewardCap - scratchDiscountAmount));
-        referralDiscountAmount = round2(Math.min(availableReferralBalance, remCap));
+        const remCap = round22(Math.max(0, maxRewardCap - scratchDiscountAmount));
+        referralDiscountAmount = round22(Math.min(availableReferralBalance, remCap));
       }
     }
     if (referralDiscountAmount > 0) {
@@ -61055,11 +62209,11 @@ function previewInvoiceRewards(erp, params) {
       });
     }
   }
-  const totalRewardDiscountAmount = round2(scratchDiscountAmount + referralDiscountAmount);
-  const totalDiscountAmount = round2(
+  const totalRewardDiscountAmount = round22(scratchDiscountAmount + referralDiscountAmount);
+  const totalDiscountAmount = round22(
     Math.min(grossBillAmount, manualDiscountAmount + totalRewardDiscountAmount)
   );
-  const finalPayableAmount = round2(Math.max(0, grossBillAmount - totalDiscountAmount));
+  const finalPayableAmount = round22(Math.max(0, grossBillAmount - totalDiscountAmount));
   return {
     serviceChargeAmount,
     govtFeeAmount,
@@ -61096,8 +62250,8 @@ async function redeemRewardsForInvoice(erp, params) {
     expireDueScratchCardsForCustomer(erp, params.customerId, nowIso, params.actorUserId);
     await flushPendingRewardExpiryWrites(erp);
     const ownerUid = resolveCustomerFirebaseUid(erp, params.customerId);
-    const targetScratch = round2(Math.max(0, params.scratchDiscountAmount));
-    const targetReferral = round2(Math.max(0, params.referralDiscountAmount));
+    const targetScratch = round22(Math.max(0, params.scratchDiscountAmount));
+    const targetReferral = round22(Math.max(0, params.referralDiscountAmount));
     const touchedCards = [];
     const createdLedgerEntries = [];
     let scratchRedeemed = 0;
@@ -61114,7 +62268,7 @@ async function redeemRewardsForInvoice(erp, params) {
       ).sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
       for (const card of activeCards) {
         if (remainingNeed <= 0) break;
-        const deduct = round2(Math.min(remainingNeed, card.remainingAmount));
+        const deduct = round22(Math.min(remainingNeed, card.remainingAmount));
         if (deduct <= 0) continue;
         touchedCards.push({
           card,
@@ -61123,15 +62277,15 @@ async function redeemRewardsForInvoice(erp, params) {
           prevRedemptionStatus: card.redemptionStatus
         });
         if (ownerUid && !card.customerUid) card.customerUid = ownerUid;
-        card.redeemedAmount = round2(card.redeemedAmount + deduct);
-        card.remainingAmount = round2(Math.max(0, card.remainingAmount - deduct));
+        card.redeemedAmount = round22(card.redeemedAmount + deduct);
+        card.remainingAmount = round22(Math.max(0, card.remainingAmount - deduct));
         card.redemptionStatus = card.remainingAmount <= 0 ? "REDEEMED" : "PARTIALLY_REDEEMED";
-        remainingNeed = round2(remainingNeed - deduct);
-        scratchRedeemed = round2(scratchRedeemed + deduct);
+        remainingNeed = round22(remainingNeed - deduct);
+        scratchRedeemed = round22(scratchRedeemed + deduct);
       }
       if (scratchRedeemed > 0) {
         const currBal = getWalletBalanceFromLedger(erp, params.customerId, "SCRATCH");
-        const balAfter = round2(Math.max(0, currBal - scratchRedeemed));
+        const balAfter = round22(Math.max(0, currBal - scratchRedeemed));
         const ledgerEntry = {
           ledgerId: `LED-${Date.now()}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: params.customerId,
@@ -61172,7 +62326,7 @@ async function redeemRewardsForInvoice(erp, params) {
         );
       }
       referralRedeemed = targetReferral;
-      const balAfter = round2(Math.max(0, availableReferral - referralRedeemed));
+      const balAfter = round22(Math.max(0, availableReferral - referralRedeemed));
       const refEntry = {
         ledgerId: `LED-${Date.now()}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`,
         customerId: params.customerId,
@@ -61238,10 +62392,10 @@ function getDailyScratchPoolStats(erp, campaignDate = getTodayIstDateStr()) {
     (c) => c.campaignDate === campaignDate && c.status !== "REVERSED"
   );
   const wonCards = todaysCards.filter((c) => c.outcome === "WON");
-  const totalAllocatedToday = round2(wonCards.reduce((s2, c) => s2 + c.prizeAmount, 0));
-  const remainingBudget = round2(Math.max(0, settings.dailyPoolAmount - totalAllocatedToday));
+  const totalAllocatedToday = round22(wonCards.reduce((s2, c) => s2 + c.prizeAmount, 0));
+  const remainingBudget = round22(Math.max(0, settings.dailyPoolAmount - totalAllocatedToday));
   const tierStats = settings.prizeTiers.map((tier) => {
-    const used = wonCards.filter((c) => round2(c.prizeAmount) === round2(tier.amount)).length;
+    const used = wonCards.filter((c) => round22(c.prizeAmount) === round22(tier.amount)).length;
     return {
       ...tier,
       usedCount: used,
@@ -61295,7 +62449,7 @@ async function issueScratchCardForInvoice(erp, params) {
     for (const ts of stats.tierStats) {
       if (ts.amount > 0 && ts.amount <= stats.remainingBudget) {
         for (let i = 0; i < ts.remainingCount; i += 1) {
-          remainingPrizes.push(round2(ts.amount));
+          remainingPrizes.push(round22(ts.amount));
         }
       }
     }
@@ -61394,7 +62548,7 @@ async function revealScratchCard(erp, cardId, actorUserId) {
       const idemKey = `EARN-SCRATCH:${card.cardId}`;
       if (!erp.rewardLedger.some((e) => e.idempotencyKey === idemKey)) {
         const currentBal = getWalletBalanceFromLedger(erp, card.customerId, "SCRATCH");
-        const nextBal = round2(currentBal + card.prizeAmount);
+        const nextBal = round22(currentBal + card.prizeAmount);
         createdLedger = {
           ledgerId: `LED-${Date.now()}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: card.customerId,
@@ -61496,7 +62650,7 @@ async function creditReferralIncomeForInvoice(erp, params) {
     if (rateValue <= 0) {
       return { earning: null, alreadyCredited: false, skippedReason: "Referral rate is 0." };
     }
-    const earnedAmount = round2(
+    const earnedAmount = round22(
       settings.referralRateType === "PERCENT" ? params.invoiceNetAmount * Math.min(100, rateValue) / 100 : rateValue
     );
     if (earnedAmount <= 0) {
@@ -61517,7 +62671,7 @@ async function creditReferralIncomeForInvoice(erp, params) {
       paymentTxnId: params.paymentTxnId,
       serviceId: params.serviceIds[0],
       serviceName: params.serviceName,
-      invoiceNetAmount: round2(params.invoiceNetAmount),
+      invoiceNetAmount: round22(params.invoiceNetAmount),
       rateType: settings.referralRateType,
       rateValue,
       earnedAmount,
@@ -61527,7 +62681,7 @@ async function creditReferralIncomeForInvoice(erp, params) {
     };
     erp.referralEarnings.unshift(earning);
     const prevBal = getWalletBalanceFromLedger(erp, referrer.customerId, "REFERRAL");
-    const nextBal = round2(prevBal + earnedAmount);
+    const nextBal = round22(prevBal + earnedAmount);
     const ledgerEntry = {
       ledgerId: `LED-${Date.now()}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`,
       customerId: referrer.customerId,
@@ -61592,7 +62746,7 @@ async function reverseRewardsForInvoice(erp, params) {
     for (const entry of redeemEntries) {
       const idemKey = `REDEEM-REV:${entry.ledgerId}`;
       if (erp.rewardLedger.some((x) => x.idempotencyKey === idemKey)) continue;
-      const revAmount = round2(Math.abs(entry.signedAmount));
+      const revAmount = round22(Math.abs(entry.signedAmount));
       if (revAmount <= 0) continue;
       const ownerUid = entry.customerUid || resolveCustomerFirebaseUid(erp, entry.customerId);
       if (entry.walletType === "SCRATCH") {
@@ -61600,13 +62754,13 @@ async function reverseRewardsForInvoice(erp, params) {
         const candidateCards = erp.scratchCards.filter((c) => c.customerId === entry.customerId && c.outcome === "WON" && c.redeemedAmount > 0 && c.status !== "REVERSED").sort((a, b) => Date.parse(b.expiresAt) - Date.parse(a.expiresAt));
         for (const card of candidateCards) {
           if (left <= 0) break;
-          const restore = round2(Math.min(left, card.redeemedAmount));
-          card.redeemedAmount = round2(card.redeemedAmount - restore);
-          card.remainingAmount = round2(card.remainingAmount + restore);
+          const restore = round22(Math.min(left, card.redeemedAmount));
+          card.redeemedAmount = round22(card.redeemedAmount - restore);
+          card.remainingAmount = round22(card.remainingAmount + restore);
           card.redemptionStatus = Date.parse(card.expiresAt) <= Date.parse(nowIso) ? "EXPIRED" : card.redeemedAmount > 0 ? "PARTIALLY_REDEEMED" : "AVAILABLE";
           if (ownerUid && !card.customerUid) card.customerUid = ownerUid;
           touchedCards.push(card);
-          left = round2(left - restore);
+          left = round22(left - restore);
         }
       }
       const currBal = getWalletBalanceFromLedger(erp, entry.customerId, entry.walletType);
@@ -61618,7 +62772,7 @@ async function reverseRewardsForInvoice(erp, params) {
         entryType: "REVERSAL",
         amount: revAmount,
         signedAmount: revAmount,
-        balanceAfter: round2(currBal + revAmount),
+        balanceAfter: round22(currBal + revAmount),
         sourceRef: params.invoiceRef,
         invoiceNo: entry.invoiceNo,
         applicationNo: entry.applicationNo,
@@ -61630,7 +62784,7 @@ async function reverseRewardsForInvoice(erp, params) {
       };
       erp.rewardLedger.unshift(revLedger);
       createdLedgerEntries.push(revLedger);
-      reversedRedemptions = round2(reversedRedemptions + revAmount);
+      reversedRedemptions = round22(reversedRedemptions + revAmount);
     }
     const refEarnings = erp.referralEarnings.filter(
       (r) => r.status === "CREDITED" && (r.applicationNo === params.invoiceRef || r.cscOrderId === params.invoiceRef || r.invoiceNo === params.invoiceRef || r.idempotencyKey === `REFERRAL-EARN:${params.invoiceRef}`)
@@ -61646,7 +62800,7 @@ async function reverseRewardsForInvoice(erp, params) {
       }
       touchedEarnings.push(earning);
       const currBal = getWalletBalanceFromLedger(erp, earning.referrerCustomerId, "REFERRAL");
-      const nextBal = round2(Math.max(0, currBal - earning.earnedAmount));
+      const nextBal = round22(Math.max(0, currBal - earning.earnedAmount));
       const revLedger = {
         ledgerId: `LED-${Date.now()}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`,
         customerId: earning.referrerCustomerId,
@@ -61668,14 +62822,14 @@ async function reverseRewardsForInvoice(erp, params) {
       };
       erp.rewardLedger.unshift(revLedger);
       createdLedgerEntries.push(revLedger);
-      reversedReferralEarnings = round2(reversedReferralEarnings + earning.earnedAmount);
+      reversedReferralEarnings = round22(reversedReferralEarnings + earning.earnedAmount);
     }
     const issuedCards = erp.scratchCards.filter(
       (c) => c.status !== "REVERSED" && (c.applicationNo === params.invoiceRef || c.cscOrderId === params.invoiceRef || c.invoiceNo === params.invoiceRef || c.idempotencyKey === `SCRATCH-CARD:${params.invoiceRef}`)
     );
     for (const card of issuedCards) {
       const prevStatus = card.status;
-      const revAmt = round2(card.remainingAmount);
+      const revAmt = round22(card.remainingAmount);
       const ownerUid = card.customerUid || resolveCustomerFirebaseUid(erp, card.customerId);
       if (ownerUid && !card.customerUid) card.customerUid = ownerUid;
       card.status = "REVERSED";
@@ -61694,7 +62848,7 @@ async function reverseRewardsForInvoice(erp, params) {
             entryType: "REVERSAL",
             amount: revAmt,
             signedAmount: -revAmt,
-            balanceAfter: round2(Math.max(0, currBal - revAmt)),
+            balanceAfter: round22(Math.max(0, currBal - revAmt)),
             sourceRef: params.invoiceRef,
             invoiceNo: card.invoiceNo,
             applicationNo: card.applicationNo,
@@ -61761,17 +62915,17 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
   return erp.runRewardAtomic(async () => {
     const prev = erp.rewardCampaignSettings;
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-    const dailyPoolAmount = input.dailyPoolAmount !== void 0 ? round2(Number(input.dailyPoolAmount)) : prev.dailyPoolAmount;
+    const dailyPoolAmount = input.dailyPoolAmount !== void 0 ? round22(Number(input.dailyPoolAmount)) : prev.dailyPoolAmount;
     if (!Number.isFinite(dailyPoolAmount) || dailyPoolAmount < 0) {
       throw new Error("Daily reward pool budget cannot be negative.");
     }
     const prizeTiers = Array.isArray(input.prizeTiers) ? input.prizeTiers.map((t, idx) => ({
       id: sanitizeText(String(t.id || `TIER-${idx + 1}`)),
       label: sanitizeText(String(t.label || `\u20B9${t.amount} Prize`)),
-      amount: round2(Math.max(0, Number(t.amount || 0))),
+      amount: round22(Math.max(0, Number(t.amount || 0))),
       count: Math.max(0, Math.floor(Number(t.count || 0)))
     })) : prev.prizeTiers;
-    const scheduledWinnerSum = round2(
+    const scheduledWinnerSum = round22(
       prizeTiers.reduce((sum, tier) => sum + tier.amount * tier.count, 0)
     );
     if (scheduledWinnerSum > dailyPoolAmount + 1e-3) {
@@ -61781,13 +62935,13 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
     }
     const scratchExpiryDays = input.scratchExpiryDays !== void 0 ? Math.max(1, Math.min(3650, Math.round(Number(input.scratchExpiryDays)))) : prev.scratchExpiryDays;
     const referralRateType = input.referralRateType === "PERCENT" || input.referralRateType === "FIXED" ? input.referralRateType : prev.referralRateType;
-    const referralRateValue = input.referralRateValue !== void 0 ? round2(Math.max(0, Number(input.referralRateValue))) : prev.referralRateValue;
+    const referralRateValue = input.referralRateValue !== void 0 ? round22(Math.max(0, Number(input.referralRateValue))) : prev.referralRateValue;
     if (referralRateType === "PERCENT" && referralRateValue > 100) {
       throw new Error("Percentage referral rate cannot exceed 100%.");
     }
     const referralRatePolicy = input.referralRatePolicy === "LIFETIME_RECALCULATION" || input.referralRatePolicy === "FUTURE_ONLY" ? input.referralRatePolicy : prev.referralRatePolicy;
     const referralRateEffectiveDate = typeof input.referralRateEffectiveDate === "string" && input.referralRateEffectiveDate.trim() ? sanitizeText(input.referralRateEffectiveDate.trim()).slice(0, 10) : getTodayIstDateStr();
-    const maxDiscountPerInvoice = input.maxDiscountPerInvoice === null ? null : input.maxDiscountPerInvoice !== void 0 ? round2(Math.max(0, Number(input.maxDiscountPerInvoice))) : prev.maxDiscountPerInvoice;
+    const maxDiscountPerInvoice = input.maxDiscountPerInvoice === null ? null : input.maxDiscountPerInvoice !== void 0 ? round22(Math.max(0, Number(input.maxDiscountPerInvoice))) : prev.maxDiscountPerInvoice;
     const updated = {
       ...prev,
       ...input,
@@ -61796,7 +62950,7 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
       consolationPoolSlots: input.consolationPoolSlots !== void 0 ? Math.max(0, Math.round(Number(input.consolationPoolSlots))) : prev.consolationPoolSlots,
       consolationMessage: input.consolationMessage !== void 0 ? sanitizeText(String(input.consolationMessage)) : prev.consolationMessage,
       scratchExpiryDays,
-      minInvoiceAmount: input.minInvoiceAmount !== void 0 ? round2(Math.max(0, Number(input.minInvoiceAmount))) : prev.minInvoiceAmount,
+      minInvoiceAmount: input.minInvoiceAmount !== void 0 ? round22(Math.max(0, Number(input.minInvoiceAmount))) : prev.minInvoiceAmount,
       maxDiscountPerInvoice,
       referralRateType,
       referralRateValue,
@@ -61805,7 +62959,7 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
       updatedAt: nowIso,
       updatedBy: actorUserId
     };
-    const rateChanged = prev.referralRateType !== updated.referralRateType || round2(prev.referralRateValue) !== round2(updated.referralRateValue);
+    const rateChanged = prev.referralRateType !== updated.referralRateType || round22(prev.referralRateValue) !== round22(updated.referralRateValue);
     const reason = sanitizeText(
       String(input.reason || (rateChanged ? "Referral rate configuration updated" : "Campaign settings updated"))
     );
@@ -61825,10 +62979,10 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
             continue;
           }
         }
-        const newAmt = round2(
+        const newAmt = round22(
           updated.referralRateType === "PERCENT" ? earning.invoiceNetAmount * Math.min(100, updated.referralRateValue) / 100 : updated.referralRateValue
         );
-        const delta = round2(newAmt - earning.earnedAmount);
+        const delta = round22(newAmt - earning.earnedAmount);
         if (Math.abs(delta) < 0.01) continue;
         const referrerUid = earning.referrerUid || resolveCustomerFirebaseUid(erp, earning.referrerCustomerId);
         if (referrerUid && !earning.referrerUid) {
@@ -61842,7 +62996,7 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
           prevVal: earning.rateValue
         });
         const currBal = getWalletBalanceFromLedger(erp, earning.referrerCustomerId, "REFERRAL");
-        const nextBal = round2(Math.max(0, currBal + delta));
+        const nextBal = round22(Math.max(0, currBal + delta));
         const adjEntry = {
           ledgerId: `LED-${Date.now()}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: earning.referrerCustomerId,
@@ -61868,7 +63022,7 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
         earning.rateType = updated.referralRateType;
         earning.rateValue = updated.referralRateValue;
         affectedEarnings += 1;
-        totalAdjustmentDelta = round2(totalAdjustmentDelta + delta);
+        totalAdjustmentDelta = round22(totalAdjustmentDelta + delta);
         affectedReferrers.add(earning.referrerCustomerId);
       }
       lifetimeAdjustmentSummary = {
@@ -61948,7 +63102,7 @@ async function manualAdjustCustomerWallet(erp, params) {
     const customer = erp.customers.find((c) => c.customerId === params.customerId && !c.deletedAt);
     if (!customer) throw new Error("Customer not found.");
     const ownerUid = resolveCustomerFirebaseUid(erp, customer.customerId);
-    const amount = round2(Number(params.amount));
+    const amount = round22(Number(params.amount));
     if (!Number.isFinite(amount) || amount <= 0) {
       throw new Error("Adjustment amount must be greater than zero.");
     }
@@ -61994,7 +63148,7 @@ async function manualAdjustCustomerWallet(erp, params) {
         ).sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
         for (const card of activeCards) {
           if (left <= 0) break;
-          const take = round2(Math.min(left, card.remainingAmount));
+          const take = round22(Math.min(left, card.remainingAmount));
           touchedCards.push({
             card,
             prevRem: card.remainingAmount,
@@ -62002,10 +63156,10 @@ async function manualAdjustCustomerWallet(erp, params) {
             prevSt: card.redemptionStatus
           });
           if (ownerUid && !card.customerUid) card.customerUid = ownerUid;
-          card.remainingAmount = round2(card.remainingAmount - take);
-          card.redeemedAmount = round2(card.redeemedAmount + take);
+          card.remainingAmount = round22(card.remainingAmount - take);
+          card.redeemedAmount = round22(card.redeemedAmount + take);
           card.redemptionStatus = card.remainingAmount <= 0 ? "REDEEMED" : "PARTIALLY_REDEEMED";
-          left = round2(left - take);
+          left = round22(left - take);
         }
       }
     } else {
@@ -62015,7 +63169,7 @@ async function manualAdjustCustomerWallet(erp, params) {
       }
     }
     const currBal = getWalletBalanceFromLedger(erp, customer.customerId, params.walletType);
-    const nextBal = round2(Math.max(0, currBal + signedAmount));
+    const nextBal = round22(Math.max(0, currBal + signedAmount));
     const entry = {
       ledgerId: `LED-${Date.now()}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`,
       customerId: customer.customerId,
@@ -62097,20 +63251,20 @@ function resolveApplicationPaymentAndRewardsHooks(params) {
   const { erp, application, actorUserId, paymentTxnId, invoiceNo } = params;
   return (async () => {
     if (application.status === "Cancelled" || application.status === "Rejected") return;
-    const confirmedPaid = round2(
+    const confirmedPaid = round22(
       erp.payments.filter((p) => p.applicationNo === application.applicationNo && p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0)
     );
-    const gross = round2(
+    const gross = round22(
       application.grossBillAmount ?? application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot
     );
-    const totalDisc = round2(Math.min(gross, Number(application.discountAmount ?? 0)));
-    const finalPayable = round2(Math.max(0, gross - totalDisc));
+    const totalDisc = round22(Math.min(gross, Number(application.discountAmount ?? 0)));
+    const finalPayable = round22(Math.max(0, gross - totalDisc));
     const isPaidEnough = confirmedPaid > 0 && confirmedPaid >= finalPayable;
     if (!isPaidEnough && !(finalPayable === 0 && totalDisc > 0 && application.status !== "Draft")) {
       return;
     }
-    const scratchDisc = round2(Math.max(0, Number(application.scratchDiscountAmount ?? 0)));
-    const referralDisc = round2(Math.max(0, Number(application.referralDiscountAmount ?? 0)));
+    const scratchDisc = round22(Math.max(0, Number(application.scratchDiscountAmount ?? 0)));
+    const referralDisc = round22(Math.max(0, Number(application.referralDiscountAmount ?? 0)));
     const resolvedInv = invoiceNo || erp.payments.find((p) => p.applicationNo === application.applicationNo && p.invoiceNo)?.invoiceNo || application.applicationNo;
     if ((scratchDisc > 0 || referralDisc > 0) && !application.rewardsRedeemedApplied) {
       await redeemRewardsForInvoice(erp, {
@@ -62220,7 +63374,7 @@ function filterFeedbacksForActor(erp, actor, query = {}) {
     feedbacks: list,
     analytics: {
       totalCount: list.length,
-      averageRating: list.length > 0 ? round2(sum / list.length) : 0,
+      averageRating: list.length > 0 ? round22(sum / list.length) : 0,
       reviewedCount,
       pendingCount: Math.max(0, list.length - reviewedCount),
       ratingDistribution: dist
@@ -62306,7 +63460,7 @@ function validateCustomerMobileValue(raw) {
 function isSafeRemoteHttpsUrl(val) {
   return isSafeExistingHttpsUrl(val) || isPrivateBackendStorageUrl(val);
 }
-function round22(n) {
+function round23(n) {
   return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 }
 var HttpValidationError = class extends Error {
@@ -62904,8 +64058,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const data = targetSlice.map((c) => {
       const sanitized = erp.sanitizePublicCustomer(c);
       const appStat = appStatsByCustomer.get(c.customerId);
-      const totalBilled = round22(appStat?.totalBilled ?? 0);
-      const totalPaid = round22(paidByCustomer.get(c.customerId) ?? 0);
+      const totalBilled = round23(appStat?.totalBilled ?? 0);
+      const totalPaid = round23(paidByCustomer.get(c.customerId) ?? 0);
       const rawPhoto = sanitized.photoDownloadURL || sanitized.photoUrl;
       const offloadInlineBase64 = compactMode && isInlineBase64DataUrl(rawPhoto) && String(rawPhoto).length > 512;
       const compactPhotoUrl = offloadInlineBase64 ? `/api/erp/customers/${encodeURIComponent(c.customerId)}/photo` : rawPhoto;
@@ -62929,7 +64083,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           applicationCount: appStat?.applicationCount ?? 0,
           activeApplications: appStat?.activeApplications ?? 0,
           totalPaid,
-          pendingBalance: round22(Math.max(0, totalBilled - totalPaid))
+          pendingBalance: round23(Math.max(0, totalBilled - totalPaid))
         }
       };
     });
@@ -66749,9 +67903,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         todayRevenue -= r.refundAmount;
       }
     }
-    totalRevenue = round22(Math.max(0, totalRevenue));
-    todayRevenue = round22(Math.max(0, todayRevenue));
-    const totalExpenses = erp.expenses.reduce((s2, e) => s2 + e.amount, 0);
+    totalRevenue = round23(Math.max(0, totalRevenue));
+    todayRevenue = round23(Math.max(0, todayRevenue));
+    const totalExpenses = round23(
+      erp.expenses.filter((e) => e.status === "Approved").reduce((s2, e) => s2 + e.amount, 0)
+    );
     const paymentsByApp = groupArrayByAppNo(erp.payments);
     const refundsByApp = groupArrayByAppNo(erp.refunds);
     const correctionsByApp = groupArrayByAppNo(erp.paymentCorrections);
@@ -66763,7 +67919,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         refunds: refundsByApp.get(appItem.applicationNo) ?? [],
         corrections: correctionsByApp.get(appItem.applicationNo) ?? []
       });
-      totalOutstanding = round22(totalOutstanding + st.balanceDue);
+      totalOutstanding = round23(totalOutstanding + st.balanceDue);
     }
     return ok(res, {
       kpis: {
@@ -66969,13 +68125,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       }
       const unifiedMatch = req.app?.locals?.unifiedServicesStore?.getServiceById?.(svc.serviceId);
       const baseCharge = unifiedMatch && Number(svc.customerCharge || 0) === 0 && Number(unifiedMatch.price || 0) > 0 ? Number(unifiedMatch.price) : Number(svc.customerCharge || 0);
-      let effectiveUnitCharge = round22(baseCharge);
+      let effectiveUnitCharge = round23(baseCharge);
       if (rawItem?.unitCharge !== void 0 && rawItem?.unitCharge !== null && !Number.isNaN(Number(rawItem.unitCharge))) {
         const overrideCharge = Number(rawItem.unitCharge);
         if (!Number.isFinite(overrideCharge) || overrideCharge < 0) {
           return fail(res, "Unit charge override must be a valid non-negative number.", 422);
         }
-        effectiveUnitCharge = round22(overrideCharge);
+        effectiveUnitCharge = round23(overrideCharge);
       }
       const formVer = svc.formVersions.find((v) => v.versionNo === svc.currentFormVersion) ?? svc.formVersions[svc.formVersions.length - 1];
       resolvedItems.push({
@@ -67055,16 +68211,16 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       appliedFormVersion: item.formVersion.versionNo,
       quantity: item.quantity,
       unitCharge: item.unitCharge,
-      lineTotal: round22(item.unitCharge * item.quantity),
+      lineTotal: round23(item.unitCharge * item.quantity),
       unitCost: item.service.serviceCost,
-      unitProfit: round22(item.unitCharge - item.service.serviceCost)
+      unitProfit: round23(item.unitCharge - item.service.serviceCost)
     }));
-    const totalCustomerCharge = round22(
+    const totalCustomerCharge = round23(
       serviceItemsSnapshot.reduce((sum, item) => sum + item.lineTotal, 0)
     );
-    const govtFeeAmount = round22(Math.max(0, Number(b.govtFeeAmount ?? 0) || 0));
-    const otherChargesAmount = round22(Math.max(0, Number(b.otherChargesAmount ?? 0) || 0));
-    const grossBillAmount = round22(totalCustomerCharge + govtFeeAmount + otherChargesAmount);
+    const govtFeeAmount = round23(Math.max(0, Number(b.govtFeeAmount ?? 0) || 0));
+    const otherChargesAmount = round23(Math.max(0, Number(b.otherChargesAmount ?? 0) || 0));
+    const grossBillAmount = round23(totalCustomerCharge + govtFeeAmount + otherChargesAmount);
     const maxDiscountPercent = p3.globalConfig?.maxDiscountPercent;
     const requestedDiscountType = String(b.discountType || "").toUpperCase() === "PERCENT" ? "PERCENT" : "FLAT";
     const requestedDiscountValue = b.discountValue !== void 0 ? Number(b.discountValue) : b.discountAmount !== void 0 ? Number(b.discountAmount) : 0;
@@ -67098,15 +68254,15 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const scratchDiscountAmount = rewardsPreview.scratchDiscountAmount;
     const referralDiscountAmount = rewardsPreview.referralDiscountAmount;
     const totalRewardDiscountAmount = rewardsPreview.totalRewardDiscountAmount;
-    const combinedDiscountAmount = round22(
+    const combinedDiscountAmount = round23(
       Math.min(grossBillAmount, manualDiscountAmount + totalRewardDiscountAmount)
     );
-    const finalNetPayable = round22(Math.max(0, grossBillAmount - combinedDiscountAmount));
+    const finalNetPayable = round23(Math.max(0, grossBillAmount - combinedDiscountAmount));
     const discountReason = sanitizeText(String(b.discountReason ?? "")).slice(0, 200);
-    const totalServiceCost = round22(
+    const totalServiceCost = round23(
       serviceItemsSnapshot.reduce((sum, item) => sum + item.unitCost * item.quantity, 0)
     );
-    const totalProfitAmount = round22(finalNetPayable - totalServiceCost);
+    const totalProfitAmount = round23(finalNetPayable - totalServiceCost);
     const combinedServiceName = serviceItemsSnapshot.map((item) => item.quantity > 1 ? `${item.name} \xD7 ${item.quantity}` : item.name).join(" + ");
     const prevDocSeqState = fastCloneSnapshotValue(p3.docSequence.exportState());
     const prevAppsLen = erp.applications.length;
@@ -67136,7 +68292,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           );
           const expectedCompletionDate = addDaysIso(now, expectedDays);
           const assignedStaffId = b.assignedStaffId ? sanitizeText(String(b.assignedStaffId)) : actor.userId;
-          const assignedCounterCode = b.assignedCounterCode ? sanitizeText(String(b.assignedCounterCode)) : "CTR-01";
+          const assignedCounterCode = b.assignedCounterCode ? sanitizeText(String(b.assignedCounterCode)) : "COUNTER-2";
           const newApp = {
             id: erp.nextNumericId("app"),
             applicationNo,
@@ -67262,7 +68418,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           let initialPaymentConfirmed = false;
           let createdPaymentRecord = null;
           if (b.initialPayment && Number(b.initialPayment.amount) > 0) {
-            const amt = round22(Math.min(finalNetPayable, Number(b.initialPayment.amount)));
+            const amt = round23(Math.min(finalNetPayable, Number(b.initialPayment.amount)));
             if (Number.isFinite(amt) && amt > 0 && amt <= 1e7) {
               const method = ["Cash", "UPI", "Card", "Bank Transfer", "Other"].includes(
                 String(b.initialPayment.paymentMethod)
@@ -67675,7 +68831,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       return fail(res, "Forbidden: cannot modify another staff application.", 403);
     }
     const b = req.body ?? {};
-    const subtotalAmount = round22(
+    const subtotalAmount = round23(
       application.grossBillAmount ?? application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot
     );
     const maxDiscountPercent = p3.globalConfig?.maxDiscountPercent;
@@ -67695,7 +68851,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         422
       );
     }
-    const rewardTotal = round22(
+    const rewardTotal = round23(
       Math.max(
         0,
         Number(
@@ -67703,9 +68859,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         )
       )
     );
-    const combinedDiscount = round22(Math.min(subtotalAmount, billing.discountAmount + rewardTotal));
-    const finalNetPayable = round22(Math.max(0, subtotalAmount - combinedDiscount));
-    const confirmedPaid = round22(
+    const combinedDiscount = round23(Math.min(subtotalAmount, billing.discountAmount + rewardTotal));
+    const finalNetPayable = round23(Math.max(0, subtotalAmount - combinedDiscount));
+    const confirmedPaid = round23(
       erp.payments.filter((p) => p.applicationNo === application.applicationNo && p.verificationStatus === "Confirmed").reduce((acc, p) => acc + p.amount, 0)
     );
     if (finalNetPayable < confirmedPaid) {
@@ -67725,7 +68881,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       application.discountValue = billing.discountValue;
       application.discountAmount = combinedDiscount;
       application.discountReason = discountReason || void 0;
-      application.serviceSnapshot.profitSnapshot = round22(
+      application.serviceSnapshot.profitSnapshot = round23(
         finalNetPayable - application.serviceSnapshot.serviceCostSnapshot
       );
       application.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -67768,7 +68924,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       try {
         const prevStaff = application.assignedStaffId;
         application.assignedStaffId = actor.userId;
-        application.assignedCounterCode = assignedCounterCode || application.assignedCounterCode || "CTR-01";
+        application.assignedCounterCode = assignedCounterCode || application.assignedCounterCode || "COUNTER-2";
         application.updatedAt = now;
         application.assignmentHistory.unshift({
           id: erp.nextNumericId("assign"),
@@ -68670,11 +69826,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         continue;
       }
       const paySummary = paidByApp.get(appItem.applicationNo);
-      const paidAmount = round22(paySummary?.paidAmount ?? 0);
-      const subtotal = round22(appItem.subtotalAmount ?? appItem.serviceSnapshot.customerChargeSnapshot ?? 0);
-      const discountAmount = round22(Math.max(0, Number(appItem.discountAmount ?? 0) || 0));
-      const netTotal = round22(Math.max(0, subtotal - discountAmount));
-      const balanceDue = round22(Math.max(0, netTotal - paidAmount));
+      const paidAmount = round23(paySummary?.paidAmount ?? 0);
+      const subtotal = round23(appItem.subtotalAmount ?? appItem.serviceSnapshot.customerChargeSnapshot ?? 0);
+      const discountAmount = round23(Math.max(0, Number(appItem.discountAmount ?? 0) || 0));
+      const netTotal = round23(Math.max(0, subtotal - discountAmount));
+      const balanceDue = round23(Math.max(0, netTotal - paidAmount));
       const invoiceNo = paySummary?.invoiceNo || `INV-${appItem.applicationNo}`;
       const status = appItem.status === "Cancelled" ? "Cancelled" : balanceDue <= 0 ? "Paid" : paidAmount > 0 ? "Partial" : "Unpaid";
       byInvoiceNo.set(invoiceNo, {
@@ -68754,7 +69910,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (application.status === "Cancelled" || application.status === "Rejected") {
       return fail(res, `Cannot record payment for ${application.status} application ${application.applicationNo}.`, 422);
     }
-    const amt = round22(Number(amount));
+    const amt = round23(Number(amount));
     if (!Number.isFinite(amt) || amt <= 0) {
       return fail(res, "Payment amount must be greater than zero.", 422);
     }
@@ -68831,7 +69987,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             customerName: application.customerSnapshot.fullName,
             serviceId: application.serviceId,
             serviceName: application.serviceSnapshot.name,
-            counterCode: sanitizeText(String(counterCode || application.assignedCounterCode || "CTR-01")),
+            counterCode: sanitizeText(String(counterCode || application.assignedCounterCode || "COUNTER-2")),
             collectedBy: actor.userId,
             paymentType: ["Advance", "Partial", "Full"].includes(String(paymentType)) ? paymentType : becomesFull ? "Full" : "Partial",
             paymentMethod: method,
@@ -69125,7 +70281,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       return fail(res, `Receipt ${payment.receiptNo} has been voided and is locked against edits.`, 422);
     }
     const b = req.body ?? {};
-    if (b.amount !== void 0 && round22(Number(b.amount)) !== round22(Number(payment.amount))) {
+    if (b.amount !== void 0 && round23(Number(b.amount)) !== round23(Number(payment.amount))) {
       return fail(
         res,
         "PUT /api/erp/payments/:transactionId is metadata-only. Amount cannot be edited in place; create a linked Payment Correction via POST /api/erp/payments/corrections.",
@@ -69300,7 +70456,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       return fail(res, "Refund reason is mandatory.", 422);
     }
     const cleanExtRef = sanitizeText(String(clientTxnRef ?? externalRef ?? "")).trim().slice(0, 120);
-    const amt = round22(Number(refundAmount));
+    const amt = round23(Number(refundAmount));
     if (!Number.isFinite(amt) || amt < 0) {
       return fail(res, "Refund amount cannot be negative.", 422);
     }
@@ -69622,12 +70778,12 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             refunds: erp.refunds,
             corrections: erp.paymentCorrections
           });
-          const requestedAmt = correctionType === "VOID" ? round22(payment.amount) : round22(Number(b.amount));
+          const requestedAmt = correctionType === "VOID" ? round23(payment.amount) : round23(Number(b.amount));
           if (!Number.isFinite(requestedAmt) || requestedAmt <= 0) {
             throw new HttpValidationError("Correction amount must be greater than zero.", 422);
           }
           if (correctionType === "VOID") {
-            if (remainingReversible < round22(payment.amount)) {
+            if (remainingReversible < round23(payment.amount)) {
               throw new HttpValidationError(
                 `Cannot VOID ${payment.receiptNo}: partial refunds or downward adjustments have already been applied (remaining \u20B9${remainingReversible} of \u20B9${payment.amount}). Use REFUND or ADJUSTMENT for the remaining balance.`,
                 422
@@ -69874,7 +71030,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
               )
             });
             if (correction.correctionType === "VOID") {
-              if (remainingExcludingSelf < round22(payment.amount)) {
+              if (remainingExcludingSelf < round23(payment.amount)) {
                 throw new HttpValidationError(
                   `Cannot approve VOID on ${payment.receiptNo}: partial refunds/adjustments already applied.`,
                   422
@@ -70024,8 +71180,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   app.post("/api/erp/expenses", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "expenses", "ADD");
     if (!actor) return;
-    const { category, description, counterCode, amount, expenseDate, clientTxnRef, externalRef } = req.body ?? {};
-    const amt = round22(Number(amount));
+    const { category, description, counterCode, amount, expenseDate, clientTxnRef, externalRef, requireApproval, status: requestedStatus } = req.body ?? {};
+    const amt = round23(Number(amount));
     if (!category || !description || !Number.isFinite(amt) || amt <= 0) {
       return fail(res, "Category, description, and positive amount are required.", 422);
     }
@@ -70054,18 +71210,24 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           }
           const now = (/* @__PURE__ */ new Date()).toISOString();
           const expId = erp.nextNumericId("expense");
+          const canApprove = securityStore.hasPermission(actor, "expenses", "APPROVE");
+          const wantsPending = requireApproval === true || requestedStatus === "Pending";
+          const resolvedStatus = canApprove && !wantsPending ? "Approved" : "Pending";
           const exp = {
             id: expId,
             voucherNo: `EXP-${now.slice(0, 10).replace(/-/g, "")}-${String(expId).padStart(3, "0")}`,
             category: sanitizeText(String(category)),
             description: sanitizeText(String(description)),
-            counterCode: sanitizeText(String(counterCode || "CTR-01")),
+            counterCode: sanitizeText(String(counterCode || "COUNTER-2")),
             amount: amt,
-            expenseDate: sanitizeText(String(expenseDate || now.slice(0, 10))),
+            expenseDate: sanitizeText(String(expenseDate || now.slice(0, 10))).slice(0, 10),
             recordedBy: actor.userId,
             ...cleanExpExtRef ? { clientTxnRef: cleanExpExtRef } : {},
-            status: securityStore.hasPermission(actor, "expenses", "APPROVE") ? "Approved" : "Pending",
-            createdAt: now
+            status: resolvedStatus,
+            approvedBy: resolvedStatus === "Approved" ? actor.userId : null,
+            approvedAt: resolvedStatus === "Approved" ? now : null,
+            createdAt: now,
+            updatedAt: now
           };
           createdVoucherNo = exp.voucherNo;
           erp.expenses.unshift(exp);
@@ -70100,18 +71262,340 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
               }
             ]
           });
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: "CREATE_EXPENSE",
+            newValue: `${exp.voucherNo} \xB7 \u20B9${amt} (${exp.status})`,
+            ipAddress: getClientIp(req)
+          });
+          securityStore.addSecurityLog({
+            actorUserId: actor.userId,
+            eventType: "EXPENSE_CREATED",
+            result: "SUCCESS",
+            ipAddress: getClientIp(req),
+            deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+            summary: `Created Expense ${exp.voucherNo} (\u20B9${amt}, ${exp.category}) with status ${exp.status}.`
+          });
           return exp;
         }
       });
       if (duplicate) {
         return ok(res, result, `Expense voucher ${result.voucherNo} already logged (idempotent replay).`, 200);
       }
-      return ok(res, result, `Expense voucher ${result.voucherNo} logged.`, 201);
+      return ok(res, result, `Expense voucher ${result.voucherNo} logged (${result.status}).`, 201);
     } catch (err) {
       if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
         if (erp.expenses.length > prevExpensesLen && createdVoucherNo) {
           erp.expenses = erp.expenses.filter((e) => e.voucherNo !== createdVoucherNo);
         }
+        if (financeStore && prevFinSnap) {
+          financeStore.hydrateSnapshot(prevFinSnap);
+        }
+      }
+      throw err;
+    }
+  }));
+  app.post("/api/erp/expenses/:voucherNo/approve", requireAuth, safeAsyncHandler(async (req, res) => {
+    const actor = checkPerm(req, res, "expenses", "APPROVE");
+    if (!actor) return;
+    const voucherNo = sanitizeText(String(req.params.voucherNo || "")).trim();
+    const exp = erp.expenses.find((e) => e.voucherNo === voucherNo);
+    if (!exp) return fail(res, "Expense voucher not found.", 404);
+    if (exp.status !== "Pending") {
+      return fail(res, `Only Pending expenses can be approved (current status: ${exp.status}).`, 409);
+    }
+    const prevExpSnap = fastCloneSnapshotValue(exp);
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
+    try {
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      exp.status = "Approved";
+      exp.approvedBy = actor.userId;
+      exp.approvedAt = now;
+      exp.updatedAt = now;
+      if (financeStore) {
+        try {
+          financeStore.syncErpExpenseToGl(exp.voucherNo, actor.userId);
+        } catch (err) {
+          throw new HttpValidationError(
+            err instanceof Error ? err.message : "GL Period Lock blocked expense posting.",
+            422
+          );
+        }
+      }
+      await commitRecordRevisionsAtomic({
+        req,
+        actorUserId: actor.userId,
+        entries: [
+          {
+            collection: "expenses",
+            docId: exp.voucherNo,
+            record: exp,
+            requireExpectedIfExisting: false
+          }
+        ]
+      });
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: "APPROVE_EXPENSE",
+        previousValue: "Pending",
+        newValue: `${exp.voucherNo} Approved (\u20B9${exp.amount})`,
+        ipAddress: getClientIp(req)
+      });
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: "EXPENSE_APPROVED",
+        result: "SUCCESS",
+        ipAddress: getClientIp(req),
+        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+        summary: `Approved Expense ${exp.voucherNo} (\u20B9${exp.amount}) and posted to General Ledger.`
+      });
+      return ok(res, exp, `Expense voucher ${exp.voucherNo} approved and posted to GL.`);
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        Object.assign(exp, prevExpSnap);
+        if (financeStore && prevFinSnap) {
+          financeStore.hydrateSnapshot(prevFinSnap);
+        }
+      }
+      throw err;
+    }
+  }));
+  app.post("/api/erp/expenses/:voucherNo/reject", requireAuth, safeAsyncHandler(async (req, res) => {
+    const actor = req.authUser;
+    if (!securityStore.hasPermission(actor, "expenses", "APPROVE") && !securityStore.hasPermission(actor, "expenses", "REJECT")) {
+      return fail(res, "Forbidden: Missing expenses.APPROVE or expenses.REJECT permission.", 403);
+    }
+    const voucherNo = sanitizeText(String(req.params.voucherNo || "")).trim();
+    const exp = erp.expenses.find((e) => e.voucherNo === voucherNo);
+    if (!exp) return fail(res, "Expense voucher not found.", 404);
+    if (exp.status !== "Pending") {
+      return fail(res, `Only Pending expenses can be rejected (current status: ${exp.status}).`, 409);
+    }
+    const reason = sanitizeText(String(req.body?.reason || "")).trim();
+    if (reason.length < 3) {
+      return fail(res, "Mandatory rejection reason (at least 3 characters) is required.", 422);
+    }
+    const prevExpSnap = fastCloneSnapshotValue(exp);
+    try {
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      exp.status = "Rejected";
+      exp.rejectedBy = actor.userId;
+      exp.rejectedAt = now;
+      exp.rejectionReason = reason;
+      exp.updatedAt = now;
+      await commitRecordRevisionsAtomic({
+        req,
+        actorUserId: actor.userId,
+        entries: [
+          {
+            collection: "expenses",
+            docId: exp.voucherNo,
+            record: exp,
+            requireExpectedIfExisting: false
+          }
+        ]
+      });
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: "REJECT_EXPENSE",
+        previousValue: "Pending",
+        newValue: `${exp.voucherNo} Rejected (\u20B9${exp.amount})`,
+        reason,
+        ipAddress: getClientIp(req)
+      });
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: "EXPENSE_REJECTED",
+        result: "SUCCESS",
+        ipAddress: getClientIp(req),
+        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+        summary: `Rejected Expense ${exp.voucherNo} (\u20B9${exp.amount}). Reason: ${reason}`
+      });
+      return ok(res, exp, `Expense voucher ${exp.voucherNo} rejected.`);
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        Object.assign(exp, prevExpSnap);
+      }
+      throw err;
+    }
+  }));
+  app.put("/api/erp/expenses/:voucherNo", requireAuth, safeAsyncHandler(async (req, res) => {
+    const actor = req.authUser;
+    const voucherNo = sanitizeText(String(req.params.voucherNo || "")).trim();
+    const exp = erp.expenses.find((e) => e.voucherNo === voucherNo);
+    if (!exp) return fail(res, "Expense voucher not found.", 404);
+    if (exp.status !== "Pending") {
+      return fail(res, `Cannot edit ${exp.status} expense voucher ${exp.voucherNo}. Approved expenses must be reversed instead.`, 409);
+    }
+    const isAdminOrManager = actor.role === "ADMIN" || actor.role === "MANAGER";
+    const isCreator = exp.recordedBy === actor.userId;
+    if (!isCreator && !isAdminOrManager) {
+      return fail(res, "Forbidden: Only the creator or Admin/Manager can edit a Pending expense.", 403);
+    }
+    const { category, description, counterCode, amount, expenseDate } = req.body ?? {};
+    const prevExpSnap = fastCloneSnapshotValue(exp);
+    try {
+      const nextAmt = amount !== void 0 ? round23(Number(amount)) : exp.amount;
+      if (!Number.isFinite(nextAmt) || nextAmt <= 0) {
+        return fail(res, "Expense amount must be greater than zero.", 422);
+      }
+      const nextCat = category !== void 0 ? sanitizeText(String(category)).trim() : exp.category;
+      const nextDesc = description !== void 0 ? sanitizeText(String(description)).trim() : exp.description;
+      if (!nextCat || !nextDesc) {
+        return fail(res, "Category and description cannot be empty.", 422);
+      }
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      exp.category = nextCat;
+      exp.description = nextDesc;
+      if (counterCode !== void 0) exp.counterCode = sanitizeText(String(counterCode || "COUNTER-2"));
+      exp.amount = nextAmt;
+      if (expenseDate !== void 0) exp.expenseDate = sanitizeText(String(expenseDate)).slice(0, 10);
+      exp.editedBy = actor.userId;
+      exp.editedAt = now;
+      exp.updatedAt = now;
+      await commitRecordRevisionsAtomic({
+        req,
+        actorUserId: actor.userId,
+        entries: [
+          {
+            collection: "expenses",
+            docId: exp.voucherNo,
+            record: exp,
+            requireExpectedIfExisting: false
+          }
+        ]
+      });
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: "EDIT_EXPENSE",
+        previousValue: `${prevExpSnap.category} \xB7 \u20B9${prevExpSnap.amount}`,
+        newValue: `${exp.voucherNo} \xB7 ${exp.category} \xB7 \u20B9${exp.amount}`,
+        ipAddress: getClientIp(req)
+      });
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: "EXPENSE_EDITED",
+        result: "SUCCESS",
+        ipAddress: getClientIp(req),
+        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+        summary: `Edited Pending Expense ${exp.voucherNo} (\u20B9${prevExpSnap.amount} -> \u20B9${exp.amount}).`
+      });
+      return ok(res, exp, `Expense voucher ${exp.voucherNo} updated.`);
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        Object.assign(exp, prevExpSnap);
+      }
+      throw err;
+    }
+  }));
+  app.delete("/api/erp/expenses/:voucherNo", requireAuth, safeAsyncHandler(async (req, res) => {
+    const actor = req.authUser;
+    const voucherNo = sanitizeText(String(req.params.voucherNo || "")).trim();
+    const exp = erp.expenses.find((e) => e.voucherNo === voucherNo);
+    if (!exp) return fail(res, "Expense voucher not found.", 404);
+    if (exp.status === "Approved" || exp.status === "Reversed") {
+      return fail(res, `Approved/Reversed expense voucher ${exp.voucherNo} cannot be deleted. Use reverse with a mandatory reason instead.`, 409);
+    }
+    const isAdminOrManager = actor.role === "ADMIN" || actor.role === "MANAGER";
+    const isCreator = exp.recordedBy === actor.userId;
+    if (!isCreator && !isAdminOrManager) {
+      return fail(res, "Forbidden: Only the creator or Admin/Manager can delete a Pending expense.", 403);
+    }
+    const idx = erp.expenses.findIndex((e) => e.voucherNo === voucherNo);
+    if (idx !== -1) {
+      erp.expenses.splice(idx, 1);
+    }
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: "DELETE_PENDING_EXPENSE",
+      previousValue: `${exp.voucherNo} \xB7 \u20B9${exp.amount} (${exp.status})`,
+      ipAddress: getClientIp(req)
+    });
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      eventType: "EXPENSE_DELETED",
+      result: "SUCCESS",
+      ipAddress: getClientIp(req),
+      deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+      summary: `Deleted ${exp.status} Expense ${exp.voucherNo} (\u20B9${exp.amount}).`
+    });
+    return ok(res, { voucherNo, deleted: true }, `Expense voucher ${voucherNo} deleted.`);
+  }));
+  app.post("/api/erp/expenses/:voucherNo/reverse", requireAuth, safeAsyncHandler(async (req, res) => {
+    const actor = req.authUser;
+    if (!securityStore.hasPermission(actor, "expenses", "APPROVE") && actor.role !== "ADMIN" && actor.role !== "MANAGER") {
+      return fail(res, "Forbidden: Missing permission to reverse an Approved expense.", 403);
+    }
+    const voucherNo = sanitizeText(String(req.params.voucherNo || "")).trim();
+    const exp = erp.expenses.find((e) => e.voucherNo === voucherNo);
+    if (!exp) return fail(res, "Expense voucher not found.", 404);
+    if (exp.status !== "Approved") {
+      return fail(res, `Only Approved expenses can be reversed (current status: ${exp.status}).`, 409);
+    }
+    const reason = sanitizeText(String(req.body?.reason || "")).trim();
+    if (reason.length < 3) {
+      return fail(res, "Mandatory reversal reason (at least 3 characters) is required.", 422);
+    }
+    const prevExpSnap = fastCloneSnapshotValue(exp);
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
+    try {
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      let reversalVoucherNo = "";
+      if (financeStore) {
+        try {
+          const rev = financeStore.reverseErpExpenseGl(exp.voucherNo, reason, actor.userId);
+          reversalVoucherNo = rev?.voucherNo || "";
+        } catch (err) {
+          throw new HttpValidationError(
+            err instanceof Error ? err.message : "GL Period Lock blocked expense reversal.",
+            422
+          );
+        }
+      }
+      exp.status = "Reversed";
+      exp.reversedBy = actor.userId;
+      exp.reversedAt = now;
+      exp.reversalReason = reason;
+      if (reversalVoucherNo) exp.reversalVoucherNo = reversalVoucherNo;
+      exp.updatedAt = now;
+      await commitRecordRevisionsAtomic({
+        req,
+        actorUserId: actor.userId,
+        entries: [
+          {
+            collection: "expenses",
+            docId: exp.voucherNo,
+            record: exp,
+            requireExpectedIfExisting: false
+          }
+        ]
+      });
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: "REVERSE_EXPENSE",
+        previousValue: `Approved (\u20B9${exp.amount})`,
+        newValue: `${exp.voucherNo} Reversed${reversalVoucherNo ? ` \xB7 GL ${reversalVoucherNo}` : ""}`,
+        reason,
+        ipAddress: getClientIp(req)
+      });
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: "EXPENSE_REVERSED",
+        result: "SUCCESS",
+        ipAddress: getClientIp(req),
+        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+        summary: `Reversed Approved Expense ${exp.voucherNo} (\u20B9${exp.amount}). Reason: ${reason}`
+      });
+      return ok(res, exp, `Expense voucher ${exp.voucherNo} reversed in GL.`);
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        Object.assign(exp, prevExpSnap);
         if (financeStore && prevFinSnap) {
           financeStore.hydrateSnapshot(prevFinSnap);
         }
@@ -70131,12 +71615,15 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   app.post("/api/erp/income", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "receipts", "ADD");
     if (!actor) return;
-    const { category, description, counterCode, paymentMethod, amount, incomeDate, customerId, applicationNo } = req.body ?? {};
-    const amt = round22(Number(amount));
+    const { category, description, counterCode, paymentMethod, amount, serviceCost, incomeDate, customerId, applicationNo } = req.body ?? {};
+    const amt = round23(Number(amount));
     if (!category || !description || !Number.isFinite(amt) || amt <= 0) {
       return fail(res, "Category, description, and positive amount are required.", 422);
     }
+    const hasServiceCost = serviceCost !== void 0 && serviceCost !== null && serviceCost !== "" && Number.isFinite(Number(serviceCost));
+    const parsedServiceCost = hasServiceCost ? round23(Math.max(0, Number(serviceCost))) : void 0;
     const prevIncomeLen = erp.incomeVouchers.length;
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
     let createdIncomeNo = "";
     try {
       const { duplicate, result } = await executeIdempotentMutation({
@@ -70159,9 +71646,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             description: sanitizeText(String(description)),
             ...customerId ? { customerId: sanitizeText(String(customerId)) } : {},
             ...applicationNo ? { applicationNo: sanitizeText(String(applicationNo)) } : {},
-            counterCode: sanitizeText(String(counterCode || "CTR-01")),
+            counterCode: sanitizeText(String(counterCode || "COUNTER-2")),
             paymentMethod: method,
             amount: amt,
+            ...parsedServiceCost !== void 0 ? {
+              serviceCost: parsedServiceCost,
+              profitAmount: round23(amt - parsedServiceCost)
+            } : {},
             incomeDate: sanitizeText(String(incomeDate || now.slice(0, 10))).slice(0, 10),
             recordedBy: actor.userId,
             status: "Approved",
@@ -70169,19 +71660,36 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             updatedAt: now
           };
           erp.incomeVouchers.unshift(record);
-          await commitRecordRevision({
+          if (financeStore) {
+            try {
+              const glVoucher = financeStore.syncErpIncomeToGl(record.incomeNo, actor.userId);
+              if (glVoucher) {
+                record.glVoucherNo = glVoucher.voucherNo;
+              }
+            } catch (err) {
+              throw new HttpValidationError(
+                err instanceof Error ? err.message : "GL Period Lock blocked direct income posting.",
+                422
+              );
+            }
+          }
+          await commitRecordRevisionsAtomic({
             req,
-            collection: "income",
-            docId: incomeNo,
-            record,
             actorUserId: actor.userId,
-            requireExpectedIfExisting: false
+            entries: [
+              {
+                collection: "income",
+                docId: incomeNo,
+                record,
+                requireExpectedIfExisting: false
+              }
+            ]
           });
           erp.addActivity({
             actorUserId: actor.userId,
             actorRole: actor.role,
             action: "RECORD_DIRECT_INCOME",
-            newValue: `${incomeNo} \xB7 \u20B9${amt} (${method})`,
+            newValue: `${incomeNo} \xB7 \u20B9${amt} (${method})${record.glVoucherNo ? ` \xB7 GL ${record.glVoucherNo}` : ""}`,
             ipAddress: getClientIp(req)
           });
           return record;
@@ -70190,11 +71698,14 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       if (duplicate) {
         return ok(res, result, `Direct income voucher ${result.incomeNo} already saved (idempotent replay).`, 200);
       }
-      return ok(res, result, `Direct income voucher ${result.incomeNo} saved.`, 201);
+      return ok(res, result, `Direct income voucher ${result.incomeNo} saved and posted to GL.`, 201);
     } catch (err) {
       if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
         if (erp.incomeVouchers.length > prevIncomeLen && createdIncomeNo) {
           erp.incomeVouchers = erp.incomeVouchers.filter((v) => v.incomeNo !== createdIncomeNo);
+        }
+        if (financeStore && prevFinSnap) {
+          financeStore.hydrateSnapshot(prevFinSnap);
         }
       }
       throw err;
@@ -70542,8 +72053,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           refunds: refundsByApp.get(appItem.applicationNo) ?? [],
           corrections: correctionsByApp.get(appItem.applicationNo) ?? []
         });
-        vEntry.revenue = round22(vEntry.revenue + payState.netCollected);
-        vEntry.profit = round22(vEntry.profit + payState.profitAmount);
+        vEntry.revenue = round23(vEntry.revenue + payState.netCollected);
+        vEntry.profit = round23(vEntry.profit + payState.profitAmount);
       }
       svcMap.set(appItem.serviceId, vEntry);
     }
@@ -70981,7 +72492,7 @@ function fail2(res, message2, status = 400) {
     meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
   });
 }
-function round23(n) {
+function round24(n) {
   return Math.round((Number.isFinite(Number(n)) ? Number(n) : 0) * 100) / 100;
 }
 function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersistRuntime, cscStore) {
@@ -71025,17 +72536,17 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
     const today = typeof req.query.date === "string" && req.query.date.trim() ? req.query.date.trim() : getTodayIstDateStr();
     const dailyPoolStats = getDailyScratchPoolStats(erp, today);
     const wonCards = erp.scratchCards.filter((c) => c.outcome === "WON" && c.status !== "REVERSED");
-    const totalScratchWonAmount = round23(wonCards.reduce((s2, c) => s2 + c.prizeAmount, 0));
-    const totalScratchRedeemedAmount = round23(
+    const totalScratchWonAmount = round24(wonCards.reduce((s2, c) => s2 + c.prizeAmount, 0));
+    const totalScratchRedeemedAmount = round24(
       erp.rewardLedger.filter((e) => e.walletType === "SCRATCH" && e.entryType === "REDEEM").reduce((s2, e) => s2 + Math.abs(e.signedAmount), 0)
     );
-    const totalScratchExpiredAmount = round23(
+    const totalScratchExpiredAmount = round24(
       erp.rewardLedger.filter((e) => e.walletType === "SCRATCH" && e.entryType === "EXPIRY").reduce((s2, e) => s2 + Math.abs(e.signedAmount), 0)
     );
-    const totalReferralEarnedAmount = round23(
+    const totalReferralEarnedAmount = round24(
       erp.referralEarnings.filter((r) => r.status === "CREDITED").reduce((s2, r) => s2 + r.earnedAmount, 0)
     );
-    const totalReferralRedeemedAmount = round23(
+    const totalReferralRedeemedAmount = round24(
       erp.rewardLedger.filter((e) => e.walletType === "REFERRAL" && e.entryType === "REDEEM").reduce((s2, e) => s2 + Math.abs(e.signedAmount), 0)
     );
     const totalReferredCustomers = erp.customers.filter(
@@ -71287,14 +72798,14 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
         earningEvents: 0
       };
       if (r.status === "CREDITED") {
-        cur.totalCredited = round23(cur.totalCredited + r.earnedAmount);
+        cur.totalCredited = round24(cur.totalCredited + r.earnedAmount);
         cur.earningEvents += 1;
       } else if (r.status === "REVERSED") {
-        cur.totalReversed = round23(cur.totalReversed + r.earnedAmount);
+        cur.totalReversed = round24(cur.totalReversed + r.earnedAmount);
       }
       referrerMap.set(r.referrerCustomerId, cur);
     }
-    const totalRewardDiscountGranted = round23(
+    const totalRewardDiscountGranted = round24(
       discountedApps.reduce((s2, a) => s2 + Number(a.totalRewardDiscountAmount ?? 0), 0) + discountedCscOrders.reduce((s2, o) => s2 + Number(o.totalRewardDiscountAmount ?? 0), 0)
     );
     return ok2(res, {
@@ -71307,23 +72818,23 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
         unscratchedCount: cards.filter((c) => c.status === "UNSCRATCHED").length,
         expiredCount: cards.filter((c) => c.status === "EXPIRED").length,
         reversedCount: cards.filter((c) => c.status === "REVERSED").length,
-        totalWonAmount: round23(cards.filter((c) => c.outcome === "WON" && c.status !== "REVERSED").reduce((s2, c) => s2 + c.prizeAmount, 0)),
-        totalRedeemedAmount: round23(cards.reduce((s2, c) => s2 + c.redeemedAmount, 0)),
-        totalRemainingAmount: round23(cards.filter((c) => c.status === "SCRATCHED" && c.outcome === "WON").reduce((s2, c) => s2 + c.remainingAmount, 0))
+        totalWonAmount: round24(cards.filter((c) => c.outcome === "WON" && c.status !== "REVERSED").reduce((s2, c) => s2 + c.prizeAmount, 0)),
+        totalRedeemedAmount: round24(cards.reduce((s2, c) => s2 + c.redeemedAmount, 0)),
+        totalRemainingAmount: round24(cards.filter((c) => c.status === "SCRATCHED" && c.outcome === "WON").reduce((s2, c) => s2 + c.remainingAmount, 0))
       },
       referralSummary: {
         totalEarningEvents: referrals.length,
-        totalCreditedAmount: round23(referrals.filter((r) => r.status === "CREDITED").reduce((s2, r) => s2 + r.earnedAmount, 0)),
-        totalReversedAmount: round23(referrals.filter((r) => r.status === "REVERSED").reduce((s2, r) => s2 + r.earnedAmount, 0)),
+        totalCreditedAmount: round24(referrals.filter((r) => r.status === "CREDITED").reduce((s2, r) => s2 + r.earnedAmount, 0)),
+        totalReversedAmount: round24(referrals.filter((r) => r.status === "REVERSED").reduce((s2, r) => s2 + r.earnedAmount, 0)),
         referrers: Array.from(referrerMap.values()).sort((a, b) => b.totalCredited - a.totalCredited)
       },
       discountSummary: {
         discountedInvoicesCount: discountedApps.length + discountedCscOrders.length,
         totalRewardDiscountGranted,
-        totalScratchDiscountGranted: round23(
+        totalScratchDiscountGranted: round24(
           discountedApps.reduce((s2, a) => s2 + Number(a.scratchDiscountAmount ?? 0), 0) + discountedCscOrders.reduce((s2, o) => s2 + Number(o.scratchDiscountAmount ?? 0), 0)
         ),
-        totalReferralDiscountGranted: round23(
+        totalReferralDiscountGranted: round24(
           discountedApps.reduce((s2, a) => s2 + Number(a.referralDiscountAmount ?? 0), 0) + discountedCscOrders.reduce((s2, o) => s2 + Number(o.referralDiscountAmount ?? 0), 0)
         )
       },
@@ -71343,370 +72854,6 @@ var import_qrcode2 = __toESM(require_lib3(), 1);
 // server/reports/pdfExportService.ts
 var import_node_fs3 = __toESM(require("node:fs"), 1);
 var import_node_path3 = __toESM(require("node:path"), 1);
-
-// server/finance/accountingEngine.ts
-function round24(n) {
-  return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
-}
-function derivePeriodCode(isoDate) {
-  const clean = isoDate.slice(0, 10);
-  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
-    return clean.slice(0, 7);
-  }
-  return (/* @__PURE__ */ new Date()).toISOString().slice(0, 7);
-}
-function deriveFyCode(isoDate) {
-  const clean = isoDate.slice(0, 10);
-  const now = /* @__PURE__ */ new Date();
-  const year = Number(clean.slice(0, 4)) || now.getFullYear();
-  const month = Number(clean.slice(5, 7)) || now.getMonth() + 1;
-  const startYear = month >= 4 ? year : year - 1;
-  const endShort = String((startYear + 1) % 100).padStart(2, "0");
-  return `FY ${startYear}-${endShort}`;
-}
-function validateAndBuildVoucher(params) {
-  const currencyCode = (params.currencyCode || "INR").toUpperCase();
-  const exchangeRate = Number(params.exchangeRate ?? 1);
-  if (Number.isNaN(exchangeRate) || exchangeRate <= 0) {
-    throw new Error("Exchange rate must be greater than zero.");
-  }
-  if (!params.lines || params.lines.length < 2) {
-    throw new Error("Double-entry voucher requires at least 2 balanced journal lines.");
-  }
-  const periodCode = derivePeriodCode(params.voucherDate);
-  const fyCode = deriveFyCode(params.voucherDate);
-  const period = params.periods.find((p) => p.periodCode === periodCode);
-  if (period && (period.status === "Closed" || period.status === "Soft_Locked") && !params.allowClosedPeriodOverride) {
-    throw new Error(
-      `Fiscal period ${periodCode} is ${period.status}. Posting blocked unless Admin reopens period with an audit reason.`
-    );
-  }
-  const accountMap = new Map(params.accounts.map((a) => [a.accountCode, a]));
-  const builtLines = [];
-  let totalDebit = 0;
-  let totalCredit = 0;
-  params.lines.forEach((line, idx) => {
-    const acc = accountMap.get(line.accountCode);
-    if (!acc) {
-      throw new Error(`Chart of Accounts code '${line.accountCode}' does not exist.`);
-    }
-    if (acc.status !== "active") {
-      throw new Error(`Account '${acc.accountCode} - ${acc.accountName}' is archived.`);
-    }
-    if (acc.isGroup) {
-      throw new Error(`Cannot post directly to summary group account '${acc.accountCode} - ${acc.accountName}'.`);
-    }
-    const dr = round24(Number(line.debitAmount || 0));
-    const cr = round24(Number(line.creditAmount || 0));
-    if (Number.isNaN(dr) || Number.isNaN(cr) || dr < 0 || cr < 0) {
-      throw new Error("Debit and Credit amounts must be non-negative.");
-    }
-    if (dr === 0 && cr === 0 || dr > 0 && cr > 0) {
-      throw new Error(`Line ${idx + 1} (${acc.accountCode}) must carry either Debit OR Credit > 0.`);
-    }
-    totalDebit = round24(totalDebit + dr);
-    totalCredit = round24(totalCredit + cr);
-    builtLines.push({
-      id: idx + 1,
-      lineNo: idx + 1,
-      accountCode: acc.accountCode,
-      accountName: acc.accountName,
-      accountType: acc.accountType,
-      partyType: line.partyType ?? "NONE",
-      partyId: line.partyId,
-      costCenter: line.costCenter || params.costCenter || "GENERAL",
-      debitAmount: dr,
-      creditAmount: cr,
-      fxAmount: line.fxAmount,
-      description: line.description || params.narration
-    });
-  });
-  if (Math.abs(totalDebit - totalCredit) > 0.01) {
-    throw new Error(
-      `Unbalanced double-entry voucher blocked: Total Debit \u20B9${totalDebit.toFixed(2)} !== Total Credit \u20B9${totalCredit.toFixed(2)}.`
-    );
-  }
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  return {
-    voucherNo: params.voucherNo,
-    idempotencyKey: params.idempotencyKey,
-    entityCode: params.entityCode,
-    branchCode: params.branchCode || "BR-01",
-    costCenter: params.costCenter || "GENERAL",
-    fyCode,
-    periodCode,
-    voucherDate: params.voucherDate.slice(0, 10),
-    voucherType: params.voucherType,
-    referenceType: params.referenceType,
-    referenceId: params.referenceId,
-    narration: params.narration,
-    currencyCode,
-    exchangeRate,
-    totalDebit,
-    totalCredit,
-    status: params.status,
-    reversedVoucherNo: null,
-    reversalOfVoucherNo: null,
-    createdBy: params.createdBy,
-    approvedBy: params.approvedBy ?? null,
-    postedAt: params.status === "Posted" ? now : null,
-    createdAt: now,
-    lines: builtLines
-  };
-}
-function computeFinancialStatements(params) {
-  const entityCode = params.entityCode || "ENT-MAIN";
-  const postableAccounts = params.accounts.filter((a) => !a.isGroup && a.status === "active");
-  const postedVouchers = params.vouchers.filter((v) => {
-    if (v.status !== "Posted" && v.status !== "Reversed") return false;
-    if (entityCode === "ALL") {
-      return v.entityCode !== "ENT-PNB-CSP";
-    }
-    return v.entityCode === entityCode;
-  });
-  const periodDrMap = /* @__PURE__ */ new Map();
-  const periodCrMap = /* @__PURE__ */ new Map();
-  const ccIncome = /* @__PURE__ */ new Map();
-  const ccCost = /* @__PURE__ */ new Map();
-  for (const v of postedVouchers) {
-    for (const l of v.lines) {
-      if (params.eliminateIntercompany && (l.accountCode === "2190" || l.accountCode === "1190")) {
-        continue;
-      }
-      periodDrMap.set(l.accountCode, round24((periodDrMap.get(l.accountCode) ?? 0) + l.debitAmount));
-      periodCrMap.set(l.accountCode, round24((periodCrMap.get(l.accountCode) ?? 0) + l.creditAmount));
-      const cc = l.costCenter || v.costCenter || "GENERAL";
-      if (l.accountType === "Income") {
-        ccIncome.set(cc, round24((ccIncome.get(cc) ?? 0) + (l.creditAmount - l.debitAmount)));
-      } else if (l.accountType === "COGS" || l.accountType === "Expense") {
-        ccCost.set(cc, round24((ccCost.get(cc) ?? 0) + (l.debitAmount - l.creditAmount)));
-      }
-    }
-  }
-  const rows = [];
-  let totalOpeningDebit = 0;
-  let totalOpeningCredit = 0;
-  let totalPeriodDebit = 0;
-  let totalPeriodCredit = 0;
-  let totalClosingDebit = 0;
-  let totalClosingCredit = 0;
-  for (const acc of postableAccounts) {
-    if (entityCode !== "ALL" && acc.entityScope !== "ALL" && acc.entityScope !== entityCode) {
-      continue;
-    }
-    if (entityCode === "ALL" && acc.entityScope === "ENT-PNB-CSP") {
-      continue;
-    }
-    const includeOpening = entityCode === "ENT-MAIN" || entityCode === "ALL" || acc.entityScope === entityCode;
-    const opDr = includeOpening && acc.openingSide === "Debit" ? round24(acc.openingBalance) : 0;
-    const opCr = includeOpening && acc.openingSide === "Credit" ? round24(acc.openingBalance) : 0;
-    const pDr = round24(periodDrMap.get(acc.accountCode) ?? 0);
-    const pCr = round24(periodCrMap.get(acc.accountCode) ?? 0);
-    const netDrMinusCr = round24(opDr + pDr - (opCr + pCr));
-    const clDr = netDrMinusCr >= 0 ? netDrMinusCr : 0;
-    const clCr = netDrMinusCr < 0 ? round24(-netDrMinusCr) : 0;
-    if (opDr === 0 && opCr === 0 && pDr === 0 && pCr === 0) {
-      continue;
-    }
-    totalOpeningDebit = round24(totalOpeningDebit + opDr);
-    totalOpeningCredit = round24(totalOpeningCredit + opCr);
-    totalPeriodDebit = round24(totalPeriodDebit + pDr);
-    totalPeriodCredit = round24(totalPeriodCredit + pCr);
-    totalClosingDebit = round24(totalClosingDebit + clDr);
-    totalClosingCredit = round24(totalClosingCredit + clCr);
-    const netBalance = acc.normalBalance === "Debit" ? round24(clDr - clCr) : round24(clCr - clDr);
-    rows.push({
-      accountCode: acc.accountCode,
-      accountName: acc.accountName,
-      accountType: acc.accountType,
-      subType: acc.subType,
-      openingDebit: opDr,
-      openingCredit: opCr,
-      periodDebit: pDr,
-      periodCredit: pCr,
-      closingDebit: clDr,
-      closingCredit: clCr,
-      netBalance
-    });
-  }
-  const tbDiff = round24(Math.abs(totalClosingDebit - totalClosingCredit));
-  const incomeRows = rows.filter((r) => r.accountType === "Income").map((r) => ({ accountCode: r.accountCode, accountName: r.accountName, amount: r.netBalance }));
-  const cogsRows = rows.filter((r) => r.accountType === "COGS").map((r) => ({ accountCode: r.accountCode, accountName: r.accountName, amount: r.netBalance }));
-  const expenseRows = rows.filter((r) => r.accountType === "Expense").map((r) => ({ accountCode: r.accountCode, accountName: r.accountName, amount: r.netBalance }));
-  const totalIncome = round24(incomeRows.reduce((s2, r) => s2 + r.amount, 0));
-  const totalCogs = round24(cogsRows.reduce((s2, r) => s2 + r.amount, 0));
-  const grossProfit = round24(totalIncome - totalCogs);
-  const totalExpenses = round24(expenseRows.reduce((s2, r) => s2 + r.amount, 0));
-  const netProfit = round24(grossProfit - totalExpenses);
-  const assetRows = rows.filter((r) => r.accountType === "Asset").map((r) => ({
-    accountCode: r.accountCode,
-    accountName: r.accountName,
-    subType: r.subType,
-    amount: r.netBalance
-  }));
-  const liabilityRows = rows.filter((r) => r.accountType === "Liability").map((r) => ({
-    accountCode: r.accountCode,
-    accountName: r.accountName,
-    subType: r.subType,
-    amount: r.netBalance
-  }));
-  const equityRows = rows.filter((r) => r.accountType === "Equity").map((r) => ({
-    accountCode: r.accountCode,
-    accountName: r.accountName,
-    subType: r.subType,
-    amount: r.netBalance
-  }));
-  const totalAssets = round24(assetRows.reduce((s2, r) => s2 + r.amount, 0));
-  const totalLiabilities = round24(liabilityRows.reduce((s2, r) => s2 + r.amount, 0));
-  const baseEquity = round24(equityRows.reduce((s2, r) => s2 + r.amount, 0));
-  const totalEquityIncludingNetProfit = round24(baseEquity + netProfit);
-  const equationDifference = round24(
-    Math.abs(totalAssets - (totalLiabilities + totalEquityIncludingNetProfit))
-  );
-  const cashAndBankAccounts = /* @__PURE__ */ new Set(["1001", "1002", "1003", "1010", "1011"]);
-  const closingCashAndBank = round24(
-    assetRows.filter((a) => cashAndBankAccounts.has(a.accountCode) || a.subType === "Cash & Bank").reduce((s2, a) => s2 + a.amount, 0)
-  );
-  let investingCashFlow = 0;
-  let financingCashFlow = 0;
-  let operatingCashFlow = 0;
-  for (const v of postedVouchers) {
-    if (v.voucherType === "Opening") continue;
-    let cashDelta = 0;
-    const hasInvesting = v.lines.some((l) => l.accountType === "Asset" && (l.accountCode.startsWith("15") || l.accountCode.startsWith("16")));
-    const hasFinancing = v.lines.some((l) => l.accountCode.startsWith("23") || l.accountCode.startsWith("30"));
-    for (const l of v.lines) {
-      if (cashAndBankAccounts.has(l.accountCode)) {
-        cashDelta += l.debitAmount - l.creditAmount;
-      }
-    }
-    if (Math.abs(cashDelta) > 0) {
-      if (hasInvesting) investingCashFlow = round24(investingCashFlow + cashDelta);
-      else if (hasFinancing) financingCashFlow = round24(financingCashFlow + cashDelta);
-      else operatingCashFlow = round24(operatingCashFlow + cashDelta);
-    }
-  }
-  const ccSet = /* @__PURE__ */ new Set([...ccIncome.keys(), ...ccCost.keys()]);
-  const costCenterProfitability = Array.from(ccSet).map((cc) => {
-    const inc = round24(ccIncome.get(cc) ?? 0);
-    const cost = round24(ccCost.get(cc) ?? 0);
-    return {
-      costCenter: cc,
-      income: inc,
-      directAndOperatingCost: cost,
-      netContribution: round24(inc - cost)
-    };
-  });
-  return {
-    entityCode,
-    generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
-    trialBalance: {
-      rows,
-      totalOpeningDebit,
-      totalOpeningCredit,
-      totalPeriodDebit,
-      totalPeriodCredit,
-      totalClosingDebit,
-      totalClosingCredit,
-      isBalanced: tbDiff < 0.05,
-      difference: tbDiff
-    },
-    profitAndLoss: {
-      incomeRows,
-      cogsRows,
-      expenseRows,
-      totalIncome,
-      totalCogs,
-      grossProfit,
-      totalExpenses,
-      netProfit
-    },
-    balanceSheet: {
-      assetRows,
-      liabilityRows,
-      equityRows,
-      totalAssets,
-      totalLiabilities,
-      totalEquityIncludingNetProfit,
-      isBalanced: equationDifference < 0.05,
-      equationDifference
-    },
-    cashFlowStatement: {
-      operatingCashFlow,
-      investingCashFlow,
-      financingCashFlow,
-      netCashChange: round24(operatingCashFlow + investingCashFlow + financingCashFlow),
-      closingCashAndBank
-    },
-    costCenterProfitability
-  };
-}
-function calculateInventorySaleCogs(item, saleQty, mutateBatches = false) {
-  const totalQtyAvailable = item.batches.reduce((s2, b) => s2 + b.qtyRemaining, 0);
-  if (saleQty <= 0) {
-    throw new Error("Sale quantity must be positive.");
-  }
-  if (saleQty > totalQtyAvailable) {
-    throw new Error(`Insufficient stock for ${item.sku}: available ${totalQtyAvailable}, requested ${saleQty}.`);
-  }
-  if (item.valuationMethod === "WAC") {
-    const totalValue = item.batches.reduce((s2, b) => s2 + b.qtyRemaining * b.unitCost, 0);
-    const wac = totalValue / totalQtyAvailable;
-    const cogsTotal2 = round24(wac * saleQty);
-    if (mutateBatches) {
-      let rem2 = saleQty;
-      for (const batch of item.batches) {
-        if (rem2 <= 0) break;
-        const take = Math.min(batch.qtyRemaining, rem2);
-        batch.qtyRemaining -= take;
-        rem2 -= take;
-      }
-      item.batches = item.batches.filter((b) => b.qtyRemaining > 0);
-    }
-    return { cogsTotal: cogsTotal2, unitCogsAvg: round24(wac), totalQtyAvailable };
-  }
-  let rem = saleQty;
-  let cogsTotal = 0;
-  for (const batch of item.batches) {
-    if (rem <= 0) break;
-    const take = Math.min(batch.qtyRemaining, rem);
-    cogsTotal += take * batch.unitCost;
-    if (mutateBatches) {
-      batch.qtyRemaining -= take;
-    }
-    rem -= take;
-  }
-  if (mutateBatches) {
-    item.batches = item.batches.filter((b) => b.qtyRemaining > 0);
-  }
-  cogsTotal = round24(cogsTotal);
-  return {
-    cogsTotal,
-    unitCogsAvg: round24(cogsTotal / saleQty),
-    totalQtyAvailable
-  };
-}
-function calculateAnnualOrMonthlyDepreciation(asset, months = 1) {
-  const nbv = Math.max(0, round24(asset.costAmount - asset.accumulatedDepreciation));
-  const depreciableBase = Math.max(0, round24(nbv - asset.salvageValue));
-  if (depreciableBase <= 0 || asset.status !== "Active") return 0;
-  let annualDep = 0;
-  if (asset.depreciationMethod === "SLM") {
-    const base = Math.max(0, asset.costAmount - asset.salvageValue);
-    annualDep = asset.usefulLifeYears > 0 ? base / asset.usefulLifeYears : base * (asset.ratePct / 100);
-  } else {
-    annualDep = nbv * (asset.ratePct / 100);
-  }
-  const periodDep = round24(annualDep * months / 12);
-  return Math.min(periodDep, depreciableBase);
-}
-function splitLoanEmi(outstandingPrincipal, annualRatePct, emiAmount) {
-  const monthlyRate = annualRatePct / 12 / 100;
-  const interestPart = round24(outstandingPrincipal * monthlyRate);
-  const principalPart = Math.min(outstandingPrincipal, round24(Math.max(0, emiAmount - interestPart)));
-  const closingPrincipal = round24(Math.max(0, outstandingPrincipal - principalPart));
-  return { interestPart, principalPart, closingPrincipal };
-}
 
 // server/cscStore.ts
 var FORBIDDEN_FIELD_REGEX = /^(otp|aadhaar_?otp|upi_?pin|atm_?pin|pin|cvv|card_?cvv|bank_?password|netbanking_?password|mpin)$/i;
@@ -71738,11 +72885,11 @@ function computePaymentStatus(totalAmount, totalPaid, refundedAmount = 0, explic
   if (refundedAmount > 0 && refundedAmount >= totalPaid && totalPaid > 0) {
     return "Refunded";
   }
-  const netPaid = round24(Math.max(0, totalPaid - refundedAmount));
+  const netPaid = round2(Math.max(0, totalPaid - refundedAmount));
   if (totalAmount <= 0) {
     return netPaid > 0 ? "Paid" : "Unpaid";
   }
-  if (netPaid >= round24(totalAmount)) return "Paid";
+  if (netPaid >= round2(totalAmount)) return "Paid";
   if (netPaid > 0) return "Partial";
   return explicitDueFlag ? "Due" : "Unpaid";
 }
@@ -72040,7 +73187,7 @@ var CscStore = class _CscStore {
     if (!ALL_UNIT_TYPES.includes(input.unitType)) {
       throw new Error("Invalid Unit Type selected.");
     }
-    const totalAmount = round24(serviceCharge + govtFee);
+    const totalAmount = round2(serviceCharge + govtFee);
     const effectiveDate = input.effectiveDate ? sanitizeText(input.effectiveDate) : (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const historyEntry = {
@@ -72051,9 +73198,9 @@ var CscStore = class _CscStore {
       categoryName: svc.categoryName,
       adminId: actorId,
       oldServiceCharge: svc.serviceCharge,
-      newServiceCharge: round24(serviceCharge),
+      newServiceCharge: round2(serviceCharge),
       oldGovtFee: svc.govtFee,
-      newGovtFee: round24(govtFee),
+      newGovtFee: round2(govtFee),
       oldTotalAmount: svc.totalAmount,
       newTotalAmount: totalAmount,
       oldUnitType: svc.unitType,
@@ -72062,8 +73209,8 @@ var CscStore = class _CscStore {
       changeReason: sanitizeText(input.changeReason || "Rate configuration updated"),
       changedAt: now
     };
-    svc.serviceCharge = round24(serviceCharge);
-    svc.govtFee = round24(govtFee);
+    svc.serviceCharge = round2(serviceCharge);
+    svc.govtFee = round2(govtFee);
     svc.totalAmount = totalAmount;
     svc.unitType = input.unitType;
     svc.rateConfigured = true;
@@ -72116,7 +73263,7 @@ var CscStore = class _CscStore {
   savePvcRateSlab(input, actorId) {
     const minQty = Number(input.minQty);
     const maxQty = Number(input.maxQty);
-    const ratePerCard = round24(Number(input.ratePerCard));
+    const ratePerCard = round2(Number(input.ratePerCard));
     const isActive = input.active !== void 0 ? Boolean(input.active) : true;
     if (!Number.isInteger(minQty) || minQty < 1) {
       throw new Error("Minimum card quantity must be a whole number >= 1.");
@@ -72242,7 +73389,7 @@ var CscStore = class _CscStore {
     if (pinCode && !/^\d{6}$/.test(pinCode)) {
       throw new Error("PIN Code must be a valid 6-digit Indian postal code.");
     }
-    const customRate = input.customRatePerCard !== void 0 && input.customRatePerCard !== null && String(input.customRatePerCard).trim() !== "" ? round24(Number(input.customRatePerCard)) : null;
+    const customRate = input.customRatePerCard !== void 0 && input.customRatePerCard !== null && String(input.customRatePerCard).trim() !== "" ? round2(Number(input.customRatePerCard)) : null;
     if (customRate !== null && (!Number.isFinite(customRate) || customRate < 0)) {
       throw new Error("Shop custom rate per card must be >= 0.");
     }
@@ -72293,7 +73440,7 @@ var CscStore = class _CscStore {
       shop.gstNumber = gst || void 0;
     }
     if (patch.customRatePerCard !== void 0) {
-      const nextRate = patch.customRatePerCard === null || String(patch.customRatePerCard).trim() === "" ? null : round24(Number(patch.customRatePerCard));
+      const nextRate = patch.customRatePerCard === null || String(patch.customRatePerCard).trim() === "" ? null : round2(Number(patch.customRatePerCard));
       if (nextRate !== null && (!Number.isFinite(nextRate) || nextRate < 0)) {
         throw new Error("Shop custom rate per card must be >= 0.");
       }
@@ -72341,9 +73488,9 @@ var CscStore = class _CscStore {
     const shopOrders = this.pvcOrders.filter((o) => o.shopId === shopId);
     const totalOrders = shopOrders.length;
     const totalCardsPrinted = shopOrders.reduce((s2, o) => s2 + o.totalCards, 0);
-    const totalAmount = round24(shopOrders.reduce((s2, o) => s2 + o.grandTotal, 0));
-    const totalPaid = round24(shopOrders.reduce((s2, o) => s2 + o.totalPaid, 0));
-    const pendingDue = round24(shopOrders.reduce((s2, o) => s2 + o.remainingDue, 0));
+    const totalAmount = round2(shopOrders.reduce((s2, o) => s2 + o.grandTotal, 0));
+    const totalPaid = round2(shopOrders.reduce((s2, o) => s2 + o.totalPaid, 0));
+    const pendingDue = round2(shopOrders.reduce((s2, o) => s2 + o.remainingDue, 0));
     return {
       shop,
       totalOrders,
@@ -72375,14 +73522,14 @@ var CscStore = class _CscStore {
         throw new Error(`Invalid card quantity at line ${idx + 1}.`);
       }
       if (useShopCustomRate && shop) {
-        const ratePerCard = round24(Number(shop.customRatePerCard));
+        const ratePerCard = round2(Number(shop.customRatePerCard));
         return {
           lineId: `PVL-${idx + 1}`,
           cardTypeId: line.cardTypeId,
           cardTypeName: cardType?.name || line.cardTypeId,
           quantity: qty,
           ratePerCard,
-          lineTotal: round24(qty * ratePerCard),
+          lineTotal: round2(qty * ratePerCard),
           slabId: "SHOP_CUSTOM"
         };
       }
@@ -72393,12 +73540,12 @@ var CscStore = class _CscStore {
         cardTypeName: cardType?.name || line.cardTypeId,
         quantity: qty,
         ratePerCard: slab.ratePerCard,
-        lineTotal: round24(qty * slab.ratePerCard),
+        lineTotal: round2(qty * slab.ratePerCard),
         slabId: slab.id
       };
     });
     const totalCards = quotedLines.reduce((s2, l) => s2 + l.quantity, 0);
-    const subtotalAmount = round24(quotedLines.reduce((s2, l) => s2 + l.lineTotal, 0));
+    const subtotalAmount = round2(quotedLines.reduce((s2, l) => s2 + l.lineTotal, 0));
     const billing = calculateDiscountedBilling({
       subtotal: subtotalAmount,
       discountType: input.discountType,
@@ -72481,14 +73628,14 @@ var CscStore = class _CscStore {
     const subtotalAmount = quoted.subtotalAmount;
     const discountAmount = quoted.discountAmount;
     const grandTotal = quoted.grandTotal;
-    const advancePayment = round24(Math.max(0, Number(input.advancePayment ?? 0)));
+    const advancePayment = round2(Math.max(0, Number(input.advancePayment ?? 0)));
     if (advancePayment > grandTotal) {
       throw new Error("Advance payment cannot exceed Grand Total.");
     }
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const orderId = this.nextPvcOrderId(input.orderMode);
     const orderDate = input.orderDate ? sanitizeText(input.orderDate) : now.slice(0, 10);
-    const remainingDue = round24(Math.max(0, grandTotal - advancePayment));
+    const remainingDue = round2(Math.max(0, grandTotal - advancePayment));
     const payments = [];
     if (advancePayment > 0) {
       payments.push({
@@ -72601,11 +73748,11 @@ var CscStore = class _CscStore {
       };
       existing.totalOrders += 1;
       existing.totalCards += ord.totalCards;
-      existing.totalDiscount = round24(existing.totalDiscount + (ord.discountAmount || 0));
+      existing.totalDiscount = round2(existing.totalDiscount + (ord.discountAmount || 0));
       if (ord.deliveryStatus !== "Cancelled") {
-        existing.totalBilled = round24(existing.totalBilled + ord.grandTotal);
-        existing.totalPaid = round24(existing.totalPaid + ord.totalPaid);
-        existing.pendingDue = round24(existing.pendingDue + ord.remainingDue);
+        existing.totalBilled = round2(existing.totalBilled + ord.grandTotal);
+        existing.totalPaid = round2(existing.totalPaid + ord.totalPaid);
+        existing.pendingDue = round2(existing.pendingDue + ord.remainingDue);
       }
       if (!existing.lastOrderDate || ord.orderDate > existing.lastOrderDate) {
         existing.lastOrderDate = ord.orderDate;
@@ -72626,11 +73773,11 @@ var CscStore = class _CscStore {
       return true;
     });
     const activeOrders = orders.filter((o) => o.deliveryStatus !== "Cancelled");
-    const totalRevenue = round24(activeOrders.reduce((s2, o) => s2 + o.grandTotal, 0));
-    const totalCollected = round24(activeOrders.reduce((s2, o) => s2 + o.totalPaid, 0));
-    const totalDue = round24(activeOrders.reduce((s2, o) => s2 + o.remainingDue, 0));
+    const totalRevenue = round2(activeOrders.reduce((s2, o) => s2 + o.grandTotal, 0));
+    const totalCollected = round2(activeOrders.reduce((s2, o) => s2 + o.totalPaid, 0));
+    const totalDue = round2(activeOrders.reduce((s2, o) => s2 + o.remainingDue, 0));
     const totalCards = activeOrders.reduce((s2, o) => s2 + o.totalCards, 0);
-    const totalDiscount = round24(activeOrders.reduce((s2, o) => s2 + (o.discountAmount || 0), 0));
+    const totalDiscount = round2(activeOrders.reduce((s2, o) => s2 + (o.discountAmount || 0), 0));
     const summary = {
       totalOrders: activeOrders.length,
       totalCards,
@@ -72657,11 +73804,11 @@ var CscStore = class _CscStore {
           };
           cur.orders += 1;
           cur.cards += o.totalCards;
-          cur.subtotal = round24(cur.subtotal + (o.subtotalAmount ?? o.grandTotal));
-          cur.discount = round24(cur.discount + (o.discountAmount ?? 0));
-          cur.billed = round24(cur.billed + o.grandTotal);
-          cur.paid = round24(cur.paid + o.totalPaid);
-          cur.due = round24(cur.due + o.remainingDue);
+          cur.subtotal = round2(cur.subtotal + (o.subtotalAmount ?? o.grandTotal));
+          cur.discount = round2(cur.discount + (o.discountAmount ?? 0));
+          cur.billed = round2(cur.billed + o.grandTotal);
+          cur.paid = round2(cur.paid + o.totalPaid);
+          cur.due = round2(cur.due + o.remainingDue);
           byDay.set(day, cur);
         }
         return {
@@ -72677,10 +73824,10 @@ var CscStore = class _CscStore {
         const rows = ["INDIVIDUAL", "WHOLESALE"].map((mode) => {
           const list = activeOrders.filter((o) => o.orderMode === mode);
           const cards = list.reduce((s2, o) => s2 + o.totalCards, 0);
-          const billed = round24(list.reduce((s2, o) => s2 + o.grandTotal, 0));
-          const paid = round24(list.reduce((s2, o) => s2 + o.totalPaid, 0));
-          const due = round24(list.reduce((s2, o) => s2 + o.remainingDue, 0));
-          const avgRate = cards > 0 ? round24(billed / cards) : 0;
+          const billed = round2(list.reduce((s2, o) => s2 + o.grandTotal, 0));
+          const paid = round2(list.reduce((s2, o) => s2 + o.totalPaid, 0));
+          const due = round2(list.reduce((s2, o) => s2 + o.remainingDue, 0));
+          const avgRate = cards > 0 ? round2(billed / cards) : 0;
           return [mode, list.length, cards, avgRate, billed, paid, due];
         });
         return {
@@ -72704,7 +73851,7 @@ var CscStore = class _CscStore {
             };
             cur.orders += 1;
             cur.qty += it.quantity;
-            cur.revenue = round24(cur.revenue + it.lineTotal);
+            cur.revenue = round2(cur.revenue + it.lineTotal);
             byType.set(it.cardTypeName, cur);
           }
         }
@@ -72718,7 +73865,7 @@ var CscStore = class _CscStore {
             r.name,
             r.orders,
             r.qty,
-            totalCards > 0 ? `${round24(r.qty / totalCards * 100)}%` : "0%",
+            totalCards > 0 ? `${round2(r.qty / totalCards * 100)}%` : "0%",
             r.revenue
           ])
         };
@@ -72731,7 +73878,7 @@ var CscStore = class _CscStore {
             const cur = bySlab.get(label) ?? { label, lines: 0, cards: 0, revenue: 0 };
             cur.lines += 1;
             cur.cards += it.quantity;
-            cur.revenue = round24(cur.revenue + it.lineTotal);
+            cur.revenue = round2(cur.revenue + it.lineTotal);
             bySlab.set(label, cur);
           }
         }
@@ -72826,8 +73973,8 @@ var CscStore = class _CscStore {
               st,
               list.length,
               list.reduce((s2, o) => s2 + o.totalCards, 0),
-              round24(list.reduce((s2, o) => s2 + o.grandTotal, 0)),
-              round24(list.reduce((s2, o) => s2 + o.remainingDue, 0))
+              round2(list.reduce((s2, o) => s2 + o.grandTotal, 0)),
+              round2(list.reduce((s2, o) => s2 + o.remainingDue, 0))
             ];
           })
         };
@@ -72838,7 +73985,7 @@ var CscStore = class _CscStore {
     assertNoForbiddenSensitiveFields(input);
     const order = this.pvcOrders.find((o) => o.orderId === orderId || o.id === orderId);
     if (!order) throw new Error("PVC Order not found.");
-    const amount = round24(Number(input.amount));
+    const amount = round2(Number(input.amount));
     if (!Number.isFinite(amount) || amount <= 0) {
       throw new Error("Payment amount must be greater than zero.");
     }
@@ -72865,9 +74012,9 @@ var CscStore = class _CscStore {
       createdAt: now
     };
     order.payments.push(receipt);
-    order.additionalPayments = round24(order.additionalPayments + amount);
-    order.totalPaid = round24(order.totalPaid + amount);
-    order.remainingDue = round24(Math.max(0, order.grandTotal - order.totalPaid));
+    order.additionalPayments = round2(order.additionalPayments + amount);
+    order.totalPaid = round2(order.totalPaid + amount);
+    order.remainingDue = round2(Math.max(0, order.grandTotal - order.totalPaid));
     order.paymentStatus = computePaymentStatus(order.grandTotal, order.totalPaid);
     order.updatedAt = now;
     return { order, receipt };
@@ -72990,9 +74137,9 @@ var CscStore = class _CscStore {
         );
       }
       const qty = Math.max(1, Math.floor(Number(line.quantity ?? 1)));
-      const lineServiceCharge = round24(svc.serviceCharge * qty);
-      const lineGovtFee = round24(svc.govtFee * qty);
-      const lineTotal = round24(lineServiceCharge + lineGovtFee);
+      const lineServiceCharge = round2(svc.serviceCharge * qty);
+      const lineGovtFee = round2(svc.govtFee * qty);
+      const lineTotal = round2(lineServiceCharge + lineGovtFee);
       return {
         lineId: `ORDL-${idx + 1}`,
         categoryId: svc.categoryId,
@@ -73013,9 +74160,9 @@ var CscStore = class _CscStore {
     });
     const primarySnap = snapshots[0];
     const primarySvc = this.services.find((s2) => s2.id === primarySnap.serviceId);
-    const totalServiceCharge = round24(snapshots.reduce((s2, i) => s2 + i.lineServiceCharge, 0));
-    const totalGovtFee = round24(snapshots.reduce((s2, i) => s2 + i.lineGovtFee, 0));
-    const subtotalAmount = round24(totalServiceCharge + totalGovtFee);
+    const totalServiceCharge = round2(snapshots.reduce((s2, i) => s2 + i.lineServiceCharge, 0));
+    const totalGovtFee = round2(snapshots.reduce((s2, i) => s2 + i.lineGovtFee, 0));
+    const subtotalAmount = round2(totalServiceCharge + totalGovtFee);
     const billing = calculateDiscountedBilling({
       subtotal: subtotalAmount,
       discountType: input.discountType,
@@ -73029,26 +74176,26 @@ var CscStore = class _CscStore {
       );
     }
     const manualDiscountAmount = billing.discountAmount;
-    const scratchDiscountAmount = round24(Math.max(0, input.rewardPreview?.scratchDiscountAmount ?? 0));
-    const referralDiscountAmount = round24(Math.max(0, input.rewardPreview?.referralDiscountAmount ?? 0));
-    const totalRewardDiscountAmount = round24(
+    const scratchDiscountAmount = round2(Math.max(0, input.rewardPreview?.scratchDiscountAmount ?? 0));
+    const referralDiscountAmount = round2(Math.max(0, input.rewardPreview?.referralDiscountAmount ?? 0));
+    const totalRewardDiscountAmount = round2(
       Math.min(
         Math.max(0, subtotalAmount - manualDiscountAmount),
         scratchDiscountAmount + referralDiscountAmount
       )
     );
-    const combinedDiscount = round24(
+    const combinedDiscount = round2(
       Math.min(subtotalAmount, manualDiscountAmount + totalRewardDiscountAmount)
     );
-    const totalAmount = round24(Math.max(0, subtotalAmount - combinedDiscount));
-    const advancePayment = round24(Math.max(0, Number(input.advancePayment ?? 0)));
+    const totalAmount = round2(Math.max(0, subtotalAmount - combinedDiscount));
+    const advancePayment = round2(Math.max(0, Number(input.advancePayment ?? 0)));
     if (advancePayment > totalAmount) {
       throw new Error(`Advance payment \u20B9${advancePayment} cannot exceed order Net Payable \u20B9${totalAmount}.`);
     }
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const orderId = this.nextOrderId();
     const orderDate = input.orderDate ? sanitizeText(input.orderDate) : now.slice(0, 10);
-    const remainingDue = round24(Math.max(0, totalAmount - advancePayment));
+    const remainingDue = round2(Math.max(0, totalAmount - advancePayment));
     const sanitizedDetails = {};
     if (input.applicationDetails && typeof input.applicationDetails === "object") {
       for (const [k, v] of Object.entries(input.applicationDetails)) {
@@ -73197,13 +74344,13 @@ var CscStore = class _CscStore {
     assertNoForbiddenSensitiveFields(input);
     const order = this.orders.find((o) => o.orderId === orderId || o.id === orderId);
     if (!order) throw new Error("CSC Order not found.");
-    const amount = round24(Number(input.amount));
+    const amount = round2(Number(input.amount));
     if (!Number.isFinite(amount) || amount <= 0) {
       throw new Error("Amount must be greater than zero.");
     }
     const now = (/* @__PURE__ */ new Date()).toISOString();
     if (input.isRefund) {
-      const netPaid = round24(order.totalPaid - order.refundedAmount);
+      const netPaid = round2(order.totalPaid - order.refundedAmount);
       if (amount > netPaid) {
         throw new Error(`Refund \u20B9${amount} exceeds net paid \u20B9${netPaid}.`);
       }
@@ -73226,9 +74373,9 @@ var CscStore = class _CscStore {
         createdAt: now
       };
       order.payments.push(receipt2);
-      order.refundedAmount = round24(order.refundedAmount + amount);
-      const effectivePaid2 = round24(Math.max(0, order.totalPaid - order.refundedAmount));
-      order.remainingDue = round24(Math.max(0, order.totalAmount - effectivePaid2));
+      order.refundedAmount = round2(order.refundedAmount + amount);
+      const effectivePaid2 = round2(Math.max(0, order.totalPaid - order.refundedAmount));
+      order.remainingDue = round2(Math.max(0, order.totalAmount - effectivePaid2));
       order.paymentStatus = computePaymentStatus(
         order.totalAmount,
         order.totalPaid,
@@ -73259,10 +74406,10 @@ var CscStore = class _CscStore {
       createdAt: now
     };
     order.payments.push(receipt);
-    order.additionalPayments = round24(order.additionalPayments + amount);
-    order.totalPaid = round24(order.totalPaid + amount);
-    const effectivePaid = round24(Math.max(0, order.totalPaid - order.refundedAmount));
-    order.remainingDue = round24(Math.max(0, order.totalAmount - effectivePaid));
+    order.additionalPayments = round2(order.additionalPayments + amount);
+    order.totalPaid = round2(order.totalPaid + amount);
+    const effectivePaid = round2(Math.max(0, order.totalPaid - order.refundedAmount));
+    order.remainingDue = round2(Math.max(0, order.totalAmount - effectivePaid));
     order.paymentStatus = computePaymentStatus(order.totalAmount, order.totalPaid, order.refundedAmount);
     order.updatedAt = now;
     return { order, receipt };
@@ -73389,10 +74536,10 @@ var CscStore = class _CscStore {
     if (customerName.length < 2 || mobile.length < 8 || complaintSubject.length < 3) {
       throw new Error("Customer name, mobile, and complaint subject are required.");
     }
-    const serviceCharge = round24(Math.max(0, Number(input.serviceCharge ?? 0)));
-    const govtFee = round24(Math.max(0, Number(input.govtFee ?? 0)));
-    const totalAmount = round24(serviceCharge + govtFee);
-    const paidAmount = round24(Math.max(0, Number(input.paidAmount ?? 0)));
+    const serviceCharge = round2(Math.max(0, Number(input.serviceCharge ?? 0)));
+    const govtFee = round2(Math.max(0, Number(input.govtFee ?? 0)));
+    const totalAmount = round2(serviceCharge + govtFee);
+    const paidAmount = round2(Math.max(0, Number(input.paidAmount ?? 0)));
     if (paidAmount > totalAmount) {
       throw new Error("Paid amount cannot exceed Total Grievance Fee.");
     }
@@ -73426,7 +74573,7 @@ var CscStore = class _CscStore {
       govtFee,
       totalAmount,
       paidAmount,
-      remainingDue: round24(Math.max(0, totalAmount - paidAmount)),
+      remainingDue: round2(Math.max(0, totalAmount - paidAmount)),
       paymentStatus: computePaymentStatus(totalAmount, paidAmount),
       submissionDate: now.slice(0, 10),
       followUpDate: input.followUpDate ? sanitizeText(input.followUpDate) : new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10),
@@ -73472,12 +74619,12 @@ var CscStore = class _CscStore {
     if (input.followUpDate) grv.followUpDate = sanitizeText(input.followUpDate);
     if (input.adminRemarks !== void 0) grv.adminRemarks = sanitizeText(input.adminRemarks);
     if (input.paymentAmount !== void 0 && Number(input.paymentAmount) > 0) {
-      const addAmt = round24(Number(input.paymentAmount));
+      const addAmt = round2(Number(input.paymentAmount));
       if (addAmt > grv.remainingDue) {
         throw new Error(`Payment \u20B9${addAmt} exceeds remaining grievance due \u20B9${grv.remainingDue}.`);
       }
-      grv.paidAmount = round24(grv.paidAmount + addAmt);
-      grv.remainingDue = round24(Math.max(0, grv.totalAmount - grv.paidAmount));
+      grv.paidAmount = round2(grv.paidAmount + addAmt);
+      grv.remainingDue = round2(Math.max(0, grv.totalAmount - grv.paidAmount));
       grv.paymentStatus = computePaymentStatus(grv.totalAmount, grv.paidAmount);
     }
     const noteText = input.followUpNotes ?? input.followUpNote;
@@ -73519,7 +74666,7 @@ var CscStore = class _CscStore {
       const p = ord.payments.find((pay) => pay.receiptNumber === receiptNumber);
       if (p) {
         if (incrementReprint) p.reprintCount += 1;
-        const paidAmt = round24(ord.totalPaid - ord.refundedAmount);
+        const paidAmt = round2(ord.totalPaid - ord.refundedAmount);
         return {
           receipt: p,
           center: _CscStore.DEFAULT_CENTER,
@@ -73535,7 +74682,7 @@ var CscStore = class _CscStore {
               govtFee: it.govtFeeSnapshot,
               total: it.lineTotal
             })),
-            subtotalAmount: ord.subtotalAmount ?? round24(ord.serviceCharge + ord.govtFee),
+            subtotalAmount: ord.subtotalAmount ?? round2(ord.serviceCharge + ord.govtFee),
             discountType: ord.discountType,
             discountValue: ord.discountValue,
             discountAmount: ord.discountAmount ?? 0,
@@ -73693,21 +74840,21 @@ var CscStore = class _CscStore {
     const orderSales = filteredOrders.filter((o) => o.applicationStatus !== "Cancelled").reduce((s2, o) => s2 + o.totalAmount, 0);
     const pvcSales = filteredPvc.filter((p) => p.deliveryStatus !== "Cancelled").reduce((s2, p) => s2 + p.grandTotal, 0);
     const grvSales = filteredGrievances.reduce((s2, g) => s2 + g.totalAmount, 0);
-    const totalSales = round24(orderSales + pvcSales + grvSales);
+    const totalSales = round2(orderSales + pvcSales + grvSales);
     const orderCollection = filteredOrders.reduce(
       (s2, o) => s2 + Math.max(0, o.totalPaid - o.refundedAmount),
       0
     );
     const pvcCollection = filteredPvc.reduce((s2, p) => s2 + p.totalPaid, 0);
     const grvCollection = filteredGrievances.reduce((s2, g) => s2 + g.paidAmount, 0);
-    const totalCollection = round24(orderCollection + pvcCollection + grvCollection);
-    const totalDue = round24(
+    const totalCollection = round2(orderCollection + pvcCollection + grvCollection);
+    const totalDue = round2(
       filteredOrders.filter((o) => o.applicationStatus !== "Cancelled").reduce((s2, o) => s2 + o.remainingDue, 0) + filteredPvc.filter((p) => p.deliveryStatus !== "Cancelled").reduce((s2, p) => s2 + p.remainingDue, 0) + filteredGrievances.reduce((s2, g) => s2 + g.remainingDue, 0)
     );
-    const todaysSales = round24(
+    const todaysSales = round2(
       this.orders.filter((o) => o.orderDate === todayIso && o.applicationStatus !== "Cancelled").reduce((s2, o) => s2 + o.totalAmount, 0) + this.pvcOrders.filter((p) => p.orderDate === todayIso && p.deliveryStatus !== "Cancelled").reduce((s2, p) => s2 + p.grandTotal, 0)
     );
-    const monthlySales = round24(
+    const monthlySales = round2(
       this.orders.filter((o) => o.orderDate.startsWith(monthPrefix) && o.applicationStatus !== "Cancelled").reduce((s2, o) => s2 + o.totalAmount, 0) + this.pvcOrders.filter((p) => p.orderDate.startsWith(monthPrefix) && p.deliveryStatus !== "Cancelled").reduce((s2, p) => s2 + p.grandTotal, 0)
     );
     const statusBreakdown = {};
@@ -73722,21 +74869,21 @@ var CscStore = class _CscStore {
         sales: 0
       };
       cur.orders += 1;
-      cur.sales = round24(cur.sales + o.totalAmount);
+      cur.sales = round2(cur.sales + o.totalAmount);
       catMap.set(o.selectedCategoryName, cur);
     }
     const dayMap = /* @__PURE__ */ new Map();
     for (const o of filteredOrders) {
       const cur = dayMap.get(o.orderDate) ?? { date: o.orderDate, sales: 0, collection: 0, orders: 0 };
-      cur.sales = round24(cur.sales + o.totalAmount);
-      cur.collection = round24(cur.collection + Math.max(0, o.totalPaid - o.refundedAmount));
+      cur.sales = round2(cur.sales + o.totalAmount);
+      cur.collection = round2(cur.collection + Math.max(0, o.totalPaid - o.refundedAmount));
       cur.orders += 1;
       dayMap.set(o.orderDate, cur);
     }
     for (const p of filteredPvc) {
       const cur = dayMap.get(p.orderDate) ?? { date: p.orderDate, sales: 0, collection: 0, orders: 0 };
-      cur.sales = round24(cur.sales + p.grandTotal);
-      cur.collection = round24(cur.collection + p.totalPaid);
+      cur.sales = round2(cur.sales + p.grandTotal);
+      cur.collection = round2(cur.collection + p.totalPaid);
       cur.orders += 1;
       dayMap.set(p.orderDate, cur);
     }
@@ -74019,10 +75166,10 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
         };
         cur.orders += 1;
         cur.qty += o.items.reduce((s2, it) => s2 + it.quantity, 0);
-        cur.serviceCharge = round24(cur.serviceCharge + o.serviceCharge);
-        cur.govtFee = round24(cur.govtFee + o.govtFee);
-        cur.totalSales = round24(cur.totalSales + o.totalAmount);
-        cur.collected = round24(cur.collected + Math.max(0, o.totalPaid - o.refundedAmount));
+        cur.serviceCharge = round2(cur.serviceCharge + o.serviceCharge);
+        cur.govtFee = round2(cur.govtFee + o.govtFee);
+        cur.totalSales = round2(cur.totalSales + o.totalAmount);
+        cur.collected = round2(cur.collected + Math.max(0, o.totalPaid - o.refundedAmount));
         map.set(o.selectedCategoryName, cur);
       }
       const rows = Array.from(map.values()).sort((a, b) => b.totalSales - a.totalSales);
@@ -74040,8 +75187,8 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
         rows,
         totals: {
           categories: rows.length,
-          totalSales: round24(rows.reduce((s2, r) => s2 + r.totalSales, 0)),
-          collected: round24(rows.reduce((s2, r) => s2 + r.collected, 0))
+          totalSales: round2(rows.reduce((s2, r) => s2 + r.totalSales, 0)),
+          collected: round2(rows.reduce((s2, r) => s2 + r.collected, 0))
         }
       };
     }
@@ -74077,7 +75224,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           { key: "status", label: "Status", type: "status" }
         ],
         rows,
-        totals: { lines: rows.length, total: round24(rows.reduce((s2, r) => s2 + r.lineTotal, 0)) }
+        totals: { lines: rows.length, total: round2(rows.reduce((s2, r) => s2 + r.lineTotal, 0)) }
       };
     }
     case "CSC_RPT_03":
@@ -74105,21 +75252,21 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
         const k = isMonthly ? o.orderDate.slice(0, 7) : o.orderDate;
         const cur = touch(k);
         cur.cscOrders += 1;
-        cur.serviceCharge = round24(cur.serviceCharge + o.serviceCharge);
-        cur.govtFee = round24(cur.govtFee + o.govtFee);
-        cur.totalSales = round24(cur.totalSales + o.totalAmount);
-        cur.collected = round24(cur.collected + Math.max(0, o.totalPaid - o.refundedAmount));
-        cur.due = round24(cur.due + o.remainingDue);
+        cur.serviceCharge = round2(cur.serviceCharge + o.serviceCharge);
+        cur.govtFee = round2(cur.govtFee + o.govtFee);
+        cur.totalSales = round2(cur.totalSales + o.totalAmount);
+        cur.collected = round2(cur.collected + Math.max(0, o.totalPaid - o.refundedAmount));
+        cur.due = round2(cur.due + o.remainingDue);
       }
       for (const p of pvcOrders) {
         if (p.deliveryStatus === "Cancelled") continue;
         const k = isMonthly ? p.orderDate.slice(0, 7) : p.orderDate;
         const cur = touch(k);
         cur.pvcOrders += 1;
-        cur.pvcSales = round24(cur.pvcSales + p.grandTotal);
-        cur.totalSales = round24(cur.totalSales + p.grandTotal);
-        cur.collected = round24(cur.collected + p.totalPaid);
-        cur.due = round24(cur.due + p.remainingDue);
+        cur.pvcSales = round2(cur.pvcSales + p.grandTotal);
+        cur.totalSales = round2(cur.totalSales + p.grandTotal);
+        cur.collected = round2(cur.collected + p.totalPaid);
+        cur.due = round2(cur.due + p.remainingDue);
       }
       const rows = Array.from(bucket.values()).sort((a, b) => a.period.localeCompare(b.period));
       return {
@@ -74138,9 +75285,9 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
         rows,
         totals: {
           periods: rows.length,
-          totalSales: round24(rows.reduce((s2, r) => s2 + r.totalSales, 0)),
-          collected: round24(rows.reduce((s2, r) => s2 + r.collected, 0)),
-          due: round24(rows.reduce((s2, r) => s2 + r.due, 0))
+          totalSales: round2(rows.reduce((s2, r) => s2 + r.totalSales, 0)),
+          collected: round2(rows.reduce((s2, r) => s2 + r.collected, 0)),
+          due: round2(rows.reduce((s2, r) => s2 + r.due, 0))
         }
       };
     }
@@ -74173,7 +75320,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           { key: "operatorName", label: "Operator", type: "text" }
         ],
         rows,
-        totals: { receipts: rows.length, totalCollected: round24(rows.reduce((s2, r) => s2 + r.amount, 0)) }
+        totals: { receipts: rows.length, totalCollected: round2(rows.reduce((s2, r) => s2 + r.amount, 0)) }
       };
     }
     case "CSC_RPT_07": {
@@ -74184,7 +75331,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           customerName: o.customerName,
           mobile: o.mobile,
           totalAmount: o.totalAmount,
-          totalPaid: round24(o.totalPaid - o.refundedAmount),
+          totalPaid: round2(o.totalPaid - o.refundedAmount),
           remainingDue: o.remainingDue,
           paymentStatus: o.paymentStatus,
           orderDate: o.orderDate
@@ -74226,7 +75373,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           { key: "orderDate", label: "Date", type: "date" }
         ],
         rows,
-        totals: { dueCount: rows.length, totalDue: round24(rows.reduce((s2, r) => s2 + r.remainingDue, 0)) }
+        totals: { dueCount: rows.length, totalDue: round2(rows.reduce((s2, r) => s2 + r.remainingDue, 0)) }
       };
     }
     case "CSC_RPT_08": {
@@ -74257,7 +75404,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           { key: "remarks", label: "Remarks", type: "text" }
         ],
         rows,
-        totals: { cases: rows.length, totalRefunded: round24(rows.reduce((s2, r) => s2 + r.refundedAmount, 0)) }
+        totals: { cases: rows.length, totalRefunded: round2(rows.reduce((s2, r) => s2 + r.refundedAmount, 0)) }
       };
     }
     case "CSC_RPT_09": {
@@ -74270,7 +75417,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
         serviceCharge: o.serviceCharge,
         govtFee: o.govtFee,
         totalAmount: o.totalAmount,
-        centerMarginPct: o.totalAmount > 0 ? round24(o.serviceCharge / o.totalAmount * 100) : 0
+        centerMarginPct: o.totalAmount > 0 ? round2(o.serviceCharge / o.totalAmount * 100) : 0
       }));
       return {
         ...base,
@@ -74287,9 +75434,9 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
         ],
         rows,
         totals: {
-          serviceChargeTotal: round24(rows.reduce((s2, r) => s2 + r.serviceCharge, 0)),
-          govtFeeTotal: round24(rows.reduce((s2, r) => s2 + r.govtFee, 0)),
-          grandTotal: round24(rows.reduce((s2, r) => s2 + r.totalAmount, 0))
+          serviceChargeTotal: round2(rows.reduce((s2, r) => s2 + r.serviceCharge, 0)),
+          govtFeeTotal: round2(rows.reduce((s2, r) => s2 + r.govtFee, 0)),
+          grandTotal: round2(rows.reduce((s2, r) => s2 + r.totalAmount, 0))
         }
       };
     }
@@ -74307,9 +75454,9 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           };
           cur.lineCount += 1;
           cur.totalQty += it.quantity;
-          cur.serviceCharge = round24(cur.serviceCharge + it.lineServiceCharge);
-          cur.govtFee = round24(cur.govtFee + it.lineGovtFee);
-          cur.totalAmount = round24(cur.totalAmount + it.lineTotal);
+          cur.serviceCharge = round2(cur.serviceCharge + it.lineServiceCharge);
+          cur.govtFee = round2(cur.govtFee + it.lineGovtFee);
+          cur.totalAmount = round2(cur.totalAmount + it.lineTotal);
           uMap.set(it.unitType, cur);
         }
       }
@@ -74325,7 +75472,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           { key: "totalAmount", label: "Total Billed (\u20B9)", type: "currency", align: "right" }
         ],
         rows,
-        totals: { unitTypes: rows.length, totalBilled: round24(rows.reduce((s2, r) => s2 + r.totalAmount, 0)) }
+        totals: { unitTypes: rows.length, totalBilled: round2(rows.reduce((s2, r) => s2 + r.totalAmount, 0)) }
       };
     }
     case "CSC_RPT_11": {
@@ -74376,8 +75523,8 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           billedSum += p.grandTotal;
           paidSum += p.totalPaid;
         }
-        const totalBilled = round24(billedSum);
-        const totalPaid = round24(paidSum);
+        const totalBilled = round2(billedSum);
+        const totalPaid = round2(paidSum);
         return {
           customerId: c.customerId,
           fullName: c.fullName,
@@ -74391,7 +75538,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           pvcOrders: custPvcSet.size,
           totalBilled,
           totalPaid,
-          due: round24(Math.max(0, totalBilled - totalPaid)),
+          due: round2(Math.max(0, totalBilled - totalPaid)),
           accountStatus: c.accountStatus
         };
       });
@@ -74411,7 +75558,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           { key: "accountStatus", label: "Status", type: "status" }
         ],
         rows,
-        totals: { customers: rows.length, totalBilled: round24(rows.reduce((s2, r) => s2 + r.totalBilled, 0)) }
+        totals: { customers: rows.length, totalBilled: round2(rows.reduce((s2, r) => s2 + r.totalBilled, 0)) }
       };
     }
     case "CSC_RPT_12": {
@@ -74442,7 +75589,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
       }
       for (const r of csc.listAllReceipts().filter((rec) => rec.paymentType !== "Refund" && inDateRangeCsc(rec.paymentDate, filters))) {
         const cur = touchOp(r.operatorId, r.operatorName);
-        cur.totalCollected = round24(cur.totalCollected + r.amount);
+        cur.totalCollected = round2(cur.totalCollected + r.amount);
       }
       const rows = Array.from(opMap.values());
       return {
@@ -74457,7 +75604,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           { key: "totalCollected", label: "Collected (\u20B9)", type: "currency", align: "right" }
         ],
         rows,
-        totals: { operators: rows.length, totalCollected: round24(rows.reduce((s2, r) => s2 + r.totalCollected, 0)) }
+        totals: { operators: rows.length, totalCollected: round2(rows.reduce((s2, r) => s2 + r.totalCollected, 0)) }
       };
     }
     case "CSC_RPT_13": {
@@ -74488,7 +75635,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           { key: "operatorName", label: "Operator", type: "text" }
         ],
         rows,
-        totals: { orders: rows.length, totalValue: round24(rows.reduce((s2, r) => s2 + r.totalAmount, 0)) }
+        totals: { orders: rows.length, totalValue: round2(rows.reduce((s2, r) => s2 + r.totalAmount, 0)) }
       };
     }
     case "CSC_RPT_14": {
@@ -74590,7 +75737,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
         totals: {
           orders: rows.length,
           totalCards: rows.reduce((s2, r) => s2 + r.totalCards, 0),
-          grandTotal: round24(rows.reduce((s2, r) => s2 + r.grandTotal, 0))
+          grandTotal: round2(rows.reduce((s2, r) => s2 + r.grandTotal, 0))
         }
       };
     }
@@ -74618,9 +75765,9 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           mobile: shop.mobile,
           totalOrders: prof?.totalOrders ?? 0,
           totalCardsPrinted: prof?.totalCardsPrinted ?? 0,
-          totalAmount: round24(prof?.totalAmount ?? 0),
-          totalPaid: round24(prof?.totalPaid ?? 0),
-          pendingDue: round24(prof?.pendingDue ?? 0),
+          totalAmount: round2(prof?.totalAmount ?? 0),
+          totalPaid: round2(prof?.totalPaid ?? 0),
+          pendingDue: round2(prof?.pendingDue ?? 0),
           status: shop.active ? "Active" : "Inactive"
         };
       });
@@ -74641,8 +75788,8 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
         rows,
         totals: {
           shops: rows.length,
-          totalAmount: round24(rows.reduce((s2, r) => s2 + r.totalAmount, 0)),
-          pendingDue: round24(rows.reduce((s2, r) => s2 + r.pendingDue, 0))
+          totalAmount: round2(rows.reduce((s2, r) => s2 + r.totalAmount, 0)),
+          pendingDue: round2(rows.reduce((s2, r) => s2 + r.pendingDue, 0))
         }
       };
     }
@@ -74683,7 +75830,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           { key: "totalAmount", label: "Fee (\u20B9)", type: "currency", align: "right" }
         ],
         rows,
-        totals: { totalCases: rows.length, totalFee: round24(rows.reduce((s2, r) => s2 + r.totalAmount, 0)) }
+        totals: { totalCases: rows.length, totalFee: round2(rows.reduce((s2, r) => s2 + r.totalAmount, 0)) }
       };
     }
     case "CSC_RPT_20":
@@ -74729,7 +75876,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           { key: "remainingDue", label: "Due (\u20B9)", type: "currency", align: "right" }
         ],
         rows,
-        totals: { records: rows.length, totalValue: round24(rows.reduce((s2, r) => s2 + r.totalAmount, 0)) }
+        totals: { records: rows.length, totalValue: round2(rows.reduce((s2, r) => s2 + r.totalAmount, 0)) }
       };
     }
     case "CSC_RPT_25":
@@ -74814,8 +75961,8 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           serviceOrders: custOrderSet.size,
           pvcOrders: custPvcSet.size,
           grievanceRtiCases: custGrvSet.size,
-          totalValue: round24(valueSum),
-          totalDue: round24(dueSum),
+          totalValue: round2(valueSum),
+          totalDue: round2(dueSum),
           accountStatus: c.accountStatus
         };
       });
@@ -74834,7 +75981,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           { key: "accountStatus", label: "Status", type: "status" }
         ],
         rows,
-        totals: { customers: rows.length, combinedValue: round24(rows.reduce((s2, r) => s2 + r.totalValue, 0)) }
+        totals: { customers: rows.length, combinedValue: round2(rows.reduce((s2, r) => s2 + r.totalValue, 0)) }
       };
     }
   }
@@ -74937,7 +76084,7 @@ var REPORT_CATALOG = [
   { reportKey: "FIN_CUSTOMER_LEDGER", title: "Customer Ledger", titleBn: "\u0997\u09CD\u09B0\u09BE\u09B9\u0995 \u09B2\u09C7\u099C\u09BE\u09B0", category: "FINANCIAL", description: "Service charges billed, confirmed receipts, refunds, and closing receivable per customer.", financialRestricted: true },
   { reportKey: "FIN_SUPPLIER_LEDGER", title: "Supplier Ledger", titleBn: "\u09B8\u09B0\u09AC\u09B0\u09BE\u09B9\u0995\u09BE\u09B0\u09C0 \u09B2\u09C7\u099C\u09BE\u09B0", category: "FINANCIAL", description: "Supplier purchase bills, TDS deductions, payments, and net payable balances.", financialRestricted: true },
   { reportKey: "FIN_BANK_BOOK", title: "Bank Book & BRS Status", titleBn: "\u09AC\u09CD\u09AF\u09BE\u0982\u0995 \u09AC\u09C1\u0995", category: "FINANCIAL", description: "Main business bank accounts, statement lines, and reconciliation status.", financialRestricted: true },
-  { reportKey: "FIN_CASH_ACCOUNT", title: "Cash Account Report", titleBn: "\u09A8\u0997\u09A6 \u0985\u09CD\u09AF\u09BE\u0995\u09BE\u0989\u09A8\u09CD\u099F \u09B0\u09BF\u09AA\u09CB\u09B0\u09CD\u099F", category: "FINANCIAL", description: "Cash drawers (CTR-01, CTR-02, Petty Cash) and counter-to-bank transfers.", financialRestricted: true },
+  { reportKey: "FIN_CASH_ACCOUNT", title: "Cash Account Report", titleBn: "\u09A8\u0997\u09A6 \u0985\u09CD\u09AF\u09BE\u0995\u09BE\u0989\u09A8\u09CD\u099F \u09B0\u09BF\u09AA\u09CB\u09B0\u09CD\u099F", category: "FINANCIAL", description: "Cash drawers (COUNTER-2 Shop GL 1001, COUNTER-1 Kiosk) and counter-to-bank transfers.", financialRestricted: true },
   { reportKey: "FIN_UPI_TRANSACTIONS", title: "UPI Transaction Report", titleBn: "\u0987\u0989\u09AA\u09BF\u0986\u0987 \u09B2\u09C7\u09A8\u09A6\u09C7\u09A8 \u09B0\u09BF\u09AA\u09CB\u09B0\u09CD\u099F", category: "FINANCIAL", description: "UPI reference IDs, verification status, and settled collections.", financialRestricted: true },
   { reportKey: "FIN_PAYMENT_COLLECTION", title: "Payment Collection Report", titleBn: "\u09AA\u09C7\u09AE\u09C7\u09A8\u09CD\u099F \u0986\u09A6\u09BE\u09AF\u09BC \u09B0\u09BF\u09AA\u09CB\u09B0\u09CD\u099F", category: "FINANCIAL", description: "Confirmed collections across Cash, UPI, Card, and Bank Transfer.", financialRestricted: true },
   { reportKey: "FIN_OUTSTANDING_DUE", title: "Outstanding Due Report", titleBn: "\u09AC\u0995\u09C7\u09AF\u09BC\u09BE \u09AA\u09BE\u0993\u09A8\u09BE \u09B0\u09BF\u09AA\u09CB\u09B0\u09CD\u099F", category: "FINANCIAL", description: "Receivable dues by application and customer (Charge - Net Confirmed Paid).", financialRestricted: true },
@@ -75137,7 +76284,7 @@ function evaluateSafeFormula(expression, row, allowedFields) {
     return Number(src.slice(start, pos));
   };
   const result = parseExpr();
-  return Number.isFinite(result) ? round24(result) : 0;
+  return Number.isFinite(result) ? round2(result) : 0;
 }
 var ReportDataEngine = class _ReportDataEngine {
   constructor(securityStore, p3, erp, finance, reportStore, cscStore = new CscStore()) {
@@ -75344,7 +76491,7 @@ var ReportDataEngine = class _ReportDataEngine {
     ).length;
     const pendingApplications = apps.length - completedApplications - rejectedOrCancelledApplications;
     const resolvedCount = completedApplications + rejectedOrCancelledApplications;
-    const applicationSuccessRatePct = resolvedCount > 0 ? round24(completedApplications / resolvedCount * 100) : apps.length > 0 ? round24(completedApplications / apps.length * 100) : 0;
+    const applicationSuccessRatePct = resolvedCount > 0 ? round2(completedApplications / resolvedCount * 100) : apps.length > 0 ? round2(completedApplications / apps.length * 100) : 0;
     const canSeeFinance = this.securityStore.hasPermission(user, "finance_engine", "VIEW");
     const statements = computeFinancialStatements({
       accounts: this.finance.chartOfAccounts,
@@ -75355,23 +76502,23 @@ var ReportDataEngine = class _ReportDataEngine {
     const approvedAdjustmentsAndRefunds = this.erp.paymentCorrections.filter(
       (c) => c.status === "Approved" && inDateRange(c.approvedAt ?? c.createdAt, filters)
     );
-    const adjustmentDelta = round24(
+    const adjustmentDelta = round2(
       approvedAdjustmentsAndRefunds.filter((c) => c.correctionType === "ADJUSTMENT").reduce((s2, c) => s2 + (c.adjustmentDirection === "INCREASE" ? c.amount : -c.amount), 0)
     );
-    const correctionRefundAmt = round24(
+    const correctionRefundAmt = round2(
       approvedAdjustmentsAndRefunds.filter((c) => c.correctionType === "REFUND").reduce((s2, c) => s2 + c.amount, 0)
     );
-    const grossCollections = round24(Math.max(0, payments.reduce((s2, p) => s2 + p.amount, 0) + adjustmentDelta));
-    const refundedAmt = round24(refunds.reduce((s2, r) => s2 + r.refundAmount, 0) + correctionRefundAmt);
-    const totalCollections = round24(Math.max(0, grossCollections - refundedAmt));
-    const cashCol = round24(payments.filter((p) => p.paymentMethod === "Cash").reduce((s2, p) => s2 + p.amount, 0));
-    const upiCol = round24(payments.filter((p) => p.paymentMethod === "UPI").reduce((s2, p) => s2 + p.amount, 0));
-    const otherCol = round24(
+    const grossCollections = round2(Math.max(0, payments.reduce((s2, p) => s2 + p.amount, 0) + adjustmentDelta));
+    const refundedAmt = round2(refunds.reduce((s2, r) => s2 + r.refundAmount, 0) + correctionRefundAmt);
+    const totalCollections = round2(Math.max(0, grossCollections - refundedAmt));
+    const cashCol = round2(payments.filter((p) => p.paymentMethod === "Cash").reduce((s2, p) => s2 + p.amount, 0));
+    const upiCol = round2(payments.filter((p) => p.paymentMethod === "UPI").reduce((s2, p) => s2 + p.amount, 0));
+    const otherCol = round2(
       payments.filter((p) => p.paymentMethod !== "Cash" && p.paymentMethod !== "UPI").reduce((s2, p) => s2 + p.amount, 0)
     );
     let outstandingCustomerDues = 0;
     for (const app of apps) {
-      outstandingCustomerDues = round24(outstandingCustomerDues + this.getAppPaymentState(app).balanceDue);
+      outstandingCustomerDues = round2(outstandingCustomerDues + this.getAppPaymentState(app).balanceDue);
     }
     const staffBuckets = /* @__PURE__ */ new Map();
     const nowIso = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
@@ -75397,11 +76544,11 @@ var ReportDataEngine = class _ReportDataEngine {
     }
     for (const p of payments) {
       const b = staffBuckets.get(p.collectedBy);
-      if (b) b.collectionsHandled = round24(b.collectionsHandled + p.amount);
+      if (b) b.collectionsHandled = round2(b.collectionsHandled + p.amount);
     }
     const staffPerformance = Array.from(staffBuckets.values()).map((s2) => ({
       ...s2,
-      completionRatePct: s2.totalAssigned > 0 ? round24(s2.completed / s2.totalAssigned * 100) : 0
+      completionRatePct: s2.totalAssigned > 0 ? round2(s2.completed / s2.totalAssigned * 100) : 0
     }));
     const sixtyAgo = nowMs - 60 * 24 * 60 * 60 * 1e3;
     const recentCust = customers.filter((c) => new Date(c.createdAt).getTime() >= monthAgo).length;
@@ -75409,19 +76556,19 @@ var ReportDataEngine = class _ReportDataEngine {
       const t = new Date(c.createdAt).getTime();
       return t >= sixtyAgo && t < monthAgo;
     }).length;
-    const customerGrowthPct = priorCust > 0 ? round24((recentCust - priorCust) / priorCust * 100) : recentCust > 0 ? 100 : 0;
+    const customerGrowthPct = priorCust > 0 ? round2((recentCust - priorCust) / priorCust * 100) : recentCust > 0 ? 100 : 0;
     const recentApps = apps.filter((a) => new Date(a.createdAt).getTime() >= monthAgo).length;
     const priorApps = apps.filter((a) => {
       const t = new Date(a.createdAt).getTime();
       return t >= sixtyAgo && t < monthAgo;
     }).length;
-    const applicationGrowthPct = priorApps > 0 ? round24((recentApps - priorApps) / priorApps * 100) : recentApps > 0 ? 100 : 0;
+    const applicationGrowthPct = priorApps > 0 ? round2((recentApps - priorApps) / priorApps * 100) : recentApps > 0 ? 100 : 0;
     const recentCol = payments.filter((p) => new Date(p.recordedAt).getTime() >= monthAgo).reduce((s2, p) => s2 + p.amount, 0);
     const priorCol = payments.filter((p) => {
       const t = new Date(p.recordedAt).getTime();
       return t >= sixtyAgo && t < monthAgo;
     }).reduce((s2, p) => s2 + p.amount, 0);
-    const collectionGrowthPct = priorCol > 0 ? round24((recentCol - priorCol) / priorCol * 100) : recentCol > 0 ? 100 : 0;
+    const collectionGrowthPct = priorCol > 0 ? round2((recentCol - priorCol) / priorCol * 100) : recentCol > 0 ? 100 : 0;
     return {
       kpis: {
         totalReportsGenerated,
@@ -75436,7 +76583,7 @@ var ReportDataEngine = class _ReportDataEngine {
         rejectedOrCancelledApplications,
         applicationSuccessRatePct,
         totalIncome: canSeeFinance ? statements.profitAndLoss.totalIncome : 0,
-        totalExpenses: canSeeFinance ? round24(statements.profitAndLoss.totalCogs + statements.profitAndLoss.totalExpenses) : 0,
+        totalExpenses: canSeeFinance ? round2(statements.profitAndLoss.totalCogs + statements.profitAndLoss.totalExpenses) : 0,
         netProfit: canSeeFinance ? statements.profitAndLoss.netProfit : 0,
         totalCollections,
         outstandingCustomerDues,
@@ -75572,8 +76719,8 @@ var ReportDataEngine = class _ReportDataEngine {
         summaryCards: [
           { label: "Total Customers", value: String(rows2.length) },
           { label: "Total Applications", value: String(sumApps) },
-          { label: "Total Paid", value: formatINRServer(round24(sumPaid)) },
-          { label: "Total Due", value: formatINRServer(round24(sumDue)) }
+          { label: "Total Paid", value: formatINRServer(round2(sumPaid)) },
+          { label: "Total Due", value: formatINRServer(round2(sumDue)) }
         ],
         columns: [
           { key: "customerId", label: "Customer ID", labelBn: "\u0997\u09CD\u09B0\u09BE\u09B9\u0995 \u0986\u0987\u09A1\u09BF", type: "text" },
@@ -75591,7 +76738,7 @@ var ReportDataEngine = class _ReportDataEngine {
           { key: "createdAt", label: "Registered", type: "date" }
         ],
         rows: rows2,
-        totals: { customerCount: rows2.length, appCount: sumApps, netCollected: round24(sumPaid), due: round24(sumDue) }
+        totals: { customerCount: rows2.length, appCount: sumApps, netCollected: round2(sumPaid), due: round2(sumDue) }
       };
     }
     if (reportKey === "CUST_TRANSACTIONS" || reportKey === "CUST_DUE_REPORT") {
@@ -75627,9 +76774,9 @@ var ReportDataEngine = class _ReportDataEngine {
         ],
         rows: rows2,
         totals: {
-          totalBilled: round24(rows2.reduce((s2, r) => s2 + r.totalBilled, 0)),
-          totalPaid: round24(rows2.reduce((s2, r) => s2 + r.totalPaid, 0)),
-          due: round24(rows2.reduce((s2, r) => s2 + r.due, 0))
+          totalBilled: round2(rows2.reduce((s2, r) => s2 + r.totalBilled, 0)),
+          totalPaid: round2(rows2.reduce((s2, r) => s2 + r.totalPaid, 0)),
+          due: round2(rows2.reduce((s2, r) => s2 + r.due, 0))
         }
       };
     }
@@ -75661,7 +76808,7 @@ var ReportDataEngine = class _ReportDataEngine {
           recordedAt: formatDateISTServer(p.recordedAt)
         })),
         totals: {
-          confirmedAmount: round24(
+          confirmedAmount: round2(
             list.filter((p) => p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0)
           )
         }
@@ -75697,7 +76844,7 @@ var ReportDataEngine = class _ReportDataEngine {
         }),
         totals: {
           applicationCount: list.length,
-          totalCharges: round24(list.reduce((s2, a) => s2 + this.getAppPaymentState(a).netPayable, 0))
+          totalCharges: round2(list.reduce((s2, a) => s2 + this.getAppPaymentState(a).netPayable, 0))
         }
       };
     }
@@ -75772,8 +76919,8 @@ var ReportDataEngine = class _ReportDataEngine {
         const st = custStatsMap.get(c.customerId) ?? _ReportDataEngine.EMPTY_CUST_STATS;
         g.customers += 1;
         g.apps += st.appCount;
-        g.paid = round24(g.paid + st.netCollected);
-        g.due = round24(g.due + st.due);
+        g.paid = round2(g.paid + st.netCollected);
+        g.due = round2(g.due + st.due);
         groups.set(key, g);
       }
       const rows2 = Array.from(groups.values()).sort((a, b) => b.customers - a.customers);
@@ -75793,8 +76940,8 @@ var ReportDataEngine = class _ReportDataEngine {
         rows: rows2,
         totals: {
           customers: rows2.reduce((s2, r) => s2 + r.customers, 0),
-          paid: round24(rows2.reduce((s2, r) => s2 + r.paid, 0)),
-          due: round24(rows2.reduce((s2, r) => s2 + r.due, 0))
+          paid: round2(rows2.reduce((s2, r) => s2 + r.paid, 0)),
+          due: round2(rows2.reduce((s2, r) => s2 + r.due, 0))
         }
       };
     }
@@ -75875,7 +77022,7 @@ var ReportDataEngine = class _ReportDataEngine {
           { key: "createdDate", label: "Date (IST)", type: "date" }
         ],
         rows: rows2,
-        totals: { applications: rows2.length, serviceCharge: round24(sumFee), netCollected: round24(sumCol), balanceDue: round24(sumDue) }
+        totals: { applications: rows2.length, serviceCharge: round2(sumFee), netCollected: round2(sumCol), balanceDue: round2(sumDue) }
       };
     }
     if (reportKey === "SVC_REVENUE_REPORT") {
@@ -75892,9 +77039,9 @@ var ReportDataEngine = class _ReportDataEngine {
           profit: 0
         };
         cur.count += 1;
-        cur.revenue = round24(cur.revenue + st.netCollected);
-        cur.cost = round24(cur.cost + a.serviceSnapshot.serviceCostSnapshot);
-        cur.profit = round24(cur.revenue - cur.cost);
+        cur.revenue = round2(cur.revenue + st.netCollected);
+        cur.cost = round2(cur.cost + a.serviceSnapshot.serviceCostSnapshot);
+        cur.profit = round2(cur.revenue - cur.cost);
         map.set(a.serviceId, cur);
       }
       const rows2 = Array.from(map.values());
@@ -75911,8 +77058,8 @@ var ReportDataEngine = class _ReportDataEngine {
         rows: rows2,
         totals: {
           filings: rows2.reduce((s2, r) => s2 + r.count, 0),
-          revenue: round24(rows2.reduce((s2, r) => s2 + r.revenue, 0)),
-          profit: round24(rows2.reduce((s2, r) => s2 + r.profit, 0))
+          revenue: round2(rows2.reduce((s2, r) => s2 + r.revenue, 0)),
+          profit: round2(rows2.reduce((s2, r) => s2 + r.profit, 0))
         }
       };
     }
@@ -75967,7 +77114,7 @@ var ReportDataEngine = class _ReportDataEngine {
         rows: dash.staffPerformance,
         totals: {
           staffCount: dash.staffPerformance.length,
-          totalCollections: round24(dash.staffPerformance.reduce((s2, r) => s2 + r.collectionsHandled, 0))
+          totalCollections: round2(dash.staffPerformance.reduce((s2, r) => s2 + r.collectionsHandled, 0))
         }
       };
     }
@@ -75977,7 +77124,7 @@ var ReportDataEngine = class _ReportDataEngine {
       const rows2 = apps.filter((a) => inDateRange(a.createdAt, filters)).map((a) => {
         const start = new Date(a.submissionDate ?? a.createdAt).getTime();
         const end = a.actualCompletionDate ? new Date(a.actualCompletionDate).getTime() : nowMs;
-        const daysElapsed = Math.max(0, round24((end - start) / (24 * 60 * 60 * 1e3)));
+        const daysElapsed = Math.max(0, round2((end - start) / (24 * 60 * 60 * 1e3)));
         const svc = serviceById.get(a.serviceId);
         const targetDays = svc?.sla.expectedDays ?? 3;
         return {
@@ -75986,7 +77133,7 @@ var ReportDataEngine = class _ReportDataEngine {
           status: a.status,
           targetSlaDays: targetDays,
           actualDays: daysElapsed,
-          varianceDays: round24(daysElapsed - targetDays),
+          varianceDays: round2(daysElapsed - targetDays),
           slaState: daysElapsed > targetDays && a.status !== "Completed" ? "Overdue" : "Within SLA"
         };
       });
@@ -76003,7 +77150,7 @@ var ReportDataEngine = class _ReportDataEngine {
         ],
         rows: rows2,
         totals: {
-          avgProcessingDays: rows2.length > 0 ? round24(rows2.reduce((s2, r) => s2 + r.actualDays, 0) / rows2.length) : 0
+          avgProcessingDays: rows2.length > 0 ? round2(rows2.reduce((s2, r) => s2 + r.actualDays, 0) / rows2.length) : 0
         }
       };
     }
@@ -76055,9 +77202,9 @@ var ReportDataEngine = class _ReportDataEngine {
         if (a.status === "Completed") cur.completed += 1;
         else if (!["Cancelled", "Rejected"].includes(a.status)) cur.active += 1;
         if (!st.isCancelledOrRejected) {
-          cur.totalFee = round24(cur.totalFee + st.netPayable);
+          cur.totalFee = round2(cur.totalFee + st.netPayable);
         }
-        cur.totalPaid = round24(cur.totalPaid + st.netCollected);
+        cur.totalPaid = round2(cur.totalPaid + st.netCollected);
         map.set(a.customerId, cur);
       }
       const rows2 = Array.from(map.values());
@@ -76073,7 +77220,7 @@ var ReportDataEngine = class _ReportDataEngine {
           { key: "totalPaid", label: "Paid (\u20B9)", type: "currency", align: "right" }
         ],
         rows: rows2,
-        totals: { customers: rows2.length, totalFee: round24(rows2.reduce((s2, r) => s2 + r.totalFee, 0)) }
+        totals: { customers: rows2.length, totalFee: round2(rows2.reduce((s2, r) => s2 + r.totalFee, 0)) }
       };
     }
     if (reportKey === "FIN_DAILY_CASHBOOK") {
@@ -76104,7 +77251,7 @@ var ReportDataEngine = class _ReportDataEngine {
           { key: "approvalStatus", label: "Status", type: "status" }
         ],
         rows: rows2,
-        totals: { closingCount: rows2.length, totalActualCash: round24(rows2.reduce((s2, r) => s2 + r.actualCashCount, 0)) }
+        totals: { closingCount: rows2.length, totalActualCash: round2(rows2.reduce((s2, r) => s2 + r.actualCashCount, 0)) }
       };
     }
     if (reportKey === "FIN_DAYBOOK") {
@@ -76133,8 +77280,8 @@ var ReportDataEngine = class _ReportDataEngine {
         })),
         totals: {
           vouchersCount: posted.length,
-          totalDebit: round24(posted.reduce((s2, v) => s2 + v.totalDebit, 0)),
-          totalCredit: round24(posted.reduce((s2, v) => s2 + v.totalCredit, 0))
+          totalDebit: round2(posted.reduce((s2, v) => s2 + v.totalDebit, 0)),
+          totalCredit: round2(posted.reduce((s2, v) => s2 + v.totalCredit, 0))
         },
         notes: ["Strictly excludes Cancelled, Reversed, Draft, and segregated ENT-PNB-CSP client principal vouchers."]
       };
@@ -76187,7 +77334,7 @@ var ReportDataEngine = class _ReportDataEngine {
         },
         summaryCards: [
           { label: "Total Income", value: formatINRServer(pnl.totalIncome) },
-          { label: "COGS + OpEx", value: formatINRServer(round24(pnl.totalCogs + pnl.totalExpenses)) },
+          { label: "COGS + OpEx", value: formatINRServer(round2(pnl.totalCogs + pnl.totalExpenses)) },
           { label: "Net Profit", value: formatINRServer(pnl.netProfit) }
         ]
       };
@@ -76217,7 +77364,7 @@ var ReportDataEngine = class _ReportDataEngine {
         rows: rows2,
         totals: {
           totalAssets: bs.totalAssets,
-          totalLiabilitiesAndEquity: round24(bs.totalLiabilities + bs.totalEquityIncludingNetProfit),
+          totalLiabilitiesAndEquity: round2(bs.totalLiabilities + bs.totalEquityIncludingNetProfit),
           equationDifference: bs.equationDifference
         },
         notes: [
@@ -76281,8 +77428,8 @@ var ReportDataEngine = class _ReportDataEngine {
         ],
         rows: rows2,
         totals: {
-          totalDebit: round24(rows2.reduce((s2, r) => s2 + Number(r.debitAmount), 0)),
-          totalCredit: round24(rows2.reduce((s2, r) => s2 + Number(r.creditAmount), 0))
+          totalDebit: round2(rows2.reduce((s2, r) => s2 + Number(r.debitAmount), 0)),
+          totalCredit: round2(rows2.reduce((s2, r) => s2 + Number(r.creditAmount), 0))
         }
       };
     }
@@ -76314,17 +77461,17 @@ var ReportDataEngine = class _ReportDataEngine {
         ],
         rows: rows2,
         totals: {
-          billed: round24(rows2.reduce((s2, r) => s2 + r.billed, 0)),
-          collected: round24(rows2.reduce((s2, r) => s2 + r.collected, 0)),
-          closingReceivable: round24(rows2.reduce((s2, r) => s2 + r.closingReceivable, 0))
+          billed: round2(rows2.reduce((s2, r) => s2 + r.billed, 0)),
+          collected: round2(rows2.reduce((s2, r) => s2 + r.collected, 0)),
+          closingReceivable: round2(rows2.reduce((s2, r) => s2 + r.closingReceivable, 0))
         }
       };
     }
     if (reportKey === "FIN_SUPPLIER_LEDGER") {
       const rows2 = this.finance.suppliers.map((sup) => {
         const bills = this.finance.supplierBills.filter((b) => b.supplierId === sup.supplierId);
-        const totalBilled = round24(bills.reduce((s2, b) => s2 + b.netPayable, 0));
-        const totalPaid = round24(bills.reduce((s2, b) => s2 + b.paidAmount, 0));
+        const totalBilled = round2(bills.reduce((s2, b) => s2 + b.netPayable, 0));
+        const totalPaid = round2(bills.reduce((s2, b) => s2 + b.paidAmount, 0));
         return {
           supplierCode: sup.supplierId,
           supplierName: sup.name,
@@ -76332,7 +77479,7 @@ var ReportDataEngine = class _ReportDataEngine {
           billCount: bills.length,
           totalBilled,
           totalPaid,
-          balancePayable: round24(Math.max(0, totalBilled - totalPaid))
+          balancePayable: round2(Math.max(0, totalBilled - totalPaid))
         };
       });
       return {
@@ -76347,7 +77494,7 @@ var ReportDataEngine = class _ReportDataEngine {
           { key: "balancePayable", label: "Balance Due (\u20B9)", type: "currency", align: "right" }
         ],
         rows: rows2,
-        totals: { balancePayable: round24(rows2.reduce((s2, r) => s2 + r.balancePayable, 0)) }
+        totals: { balancePayable: round2(rows2.reduce((s2, r) => s2 + r.balancePayable, 0)) }
       };
     }
     if (reportKey === "FIN_BANK_BOOK") {
@@ -76376,7 +77523,7 @@ var ReportDataEngine = class _ReportDataEngine {
         rows: rows2,
         totals: {
           statementLines: rows2.length,
-          totalDeposits: round24(rows2.reduce((s2, r) => s2 + r.creditAmount, 0))
+          totalDeposits: round2(rows2.reduce((s2, r) => s2 + r.creditAmount, 0))
         }
       };
     }
@@ -76402,7 +77549,7 @@ var ReportDataEngine = class _ReportDataEngine {
           { key: "status", label: "Status", type: "status" }
         ],
         rows: rows2,
-        totals: { totalCashBalance: round24(rows2.reduce((s2, r) => s2 + r.currentBalance, 0)) }
+        totals: { totalCashBalance: round2(rows2.reduce((s2, r) => s2 + r.currentBalance, 0)) }
       };
     }
     if (reportKey === "FIN_UPI_TRANSACTIONS" || reportKey === "FIN_PAYMENT_COLLECTION") {
@@ -76434,7 +77581,7 @@ var ReportDataEngine = class _ReportDataEngine {
           recordedAt: formatDateISTServer(p.recordedAt)
         })),
         totals: {
-          confirmedTotal: round24(list.filter((p) => p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0))
+          confirmedTotal: round2(list.filter((p) => p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0))
         }
       };
     }
@@ -76465,7 +77612,7 @@ var ReportDataEngine = class _ReportDataEngine {
           { key: "status", label: "App Status", type: "status" }
         ],
         rows: rows2,
-        totals: { totalOutstanding: round24(rows2.reduce((s2, r) => s2 + r.dueAmount, 0)) }
+        totals: { totalOutstanding: round2(rows2.reduce((s2, r) => s2 + r.dueAmount, 0)) }
       };
     }
     if (reportKey === "FIN_OPENING_BALANCE" || reportKey === "FIN_CLOSING_BALANCE") {
@@ -76530,9 +77677,9 @@ var ReportDataEngine = class _ReportDataEngine {
           periodSpan: `${formatDateISTServer(fyRow.startDate)} \u2013 ${formatDateISTServer(fyRow.endDate)}`,
           status: fyRow.status,
           applications: fyApps.length,
-          collections: round24(fyCollections),
+          collections: round2(fyCollections),
           income: st.profitAndLoss.totalIncome,
-          expenses: round24(st.profitAndLoss.totalCogs + st.profitAndLoss.totalExpenses),
+          expenses: round2(st.profitAndLoss.totalCogs + st.profitAndLoss.totalExpenses),
           netProfit: st.profitAndLoss.netProfit
         };
       });
@@ -76560,7 +77707,7 @@ var ReportDataEngine = class _ReportDataEngine {
         gstinOrPan: t.gstinOrPan,
         hsnOrSection: t.hsnOrSection,
         taxableValue: t.taxableValue,
-        gstTotal: round24(t.cgst + t.sgst + t.igst),
+        gstTotal: round2(t.cgst + t.sgst + t.igst),
         tdsAmount: t.tdsOrTcs,
         filingStatus: t.filingStatus
       }));
@@ -76579,8 +77726,8 @@ var ReportDataEngine = class _ReportDataEngine {
         ],
         rows: rows2,
         totals: {
-          totalGst: round24(rows2.reduce((s2, r) => s2 + r.gstTotal, 0)),
-          totalTds: round24(rows2.reduce((s2, r) => s2 + r.tdsAmount, 0))
+          totalGst: round2(rows2.reduce((s2, r) => s2 + r.gstTotal, 0)),
+          totalTds: round2(rows2.reduce((s2, r) => s2 + r.tdsAmount, 0))
         }
       };
     }
@@ -76617,7 +77764,7 @@ var ReportDataEngine = class _ReportDataEngine {
           { key: "amount", label: "Amount (\u20B9)", type: "currency", align: "right" }
         ],
         rows: rows2,
-        totals: { totalSales: round24(rows2.reduce((s2, r) => s2 + r.amount, 0)) }
+        totals: { totalSales: round2(rows2.reduce((s2, r) => s2 + r.amount, 0)) }
       };
     }
     if (reportKey === "BIZ_PURCHASE_REPORT" || reportKey === "BIZ_SUPPLIER_PERFORMANCE") {
@@ -76647,20 +77794,20 @@ var ReportDataEngine = class _ReportDataEngine {
             { key: "status", label: "Status", type: "status" }
           ],
           rows: rows3,
-          totals: { netPayable: round24(rows3.reduce((s2, r) => s2 + r.netPayable, 0)) }
+          totals: { netPayable: round2(rows3.reduce((s2, r) => s2 + r.netPayable, 0)) }
         };
       }
       const rows2 = this.finance.suppliers.map((sup) => {
         const bills = this.finance.supplierBills.filter((b) => b.supplierId === sup.supplierId);
-        const spend = round24(bills.reduce((s2, b) => s2 + b.netPayable, 0));
-        const paid = round24(bills.reduce((s2, b) => s2 + b.paidAmount, 0));
+        const spend = round2(bills.reduce((s2, b) => s2 + b.netPayable, 0));
+        const paid = round2(bills.reduce((s2, b) => s2 + b.paidAmount, 0));
         return {
           supplierCode: sup.supplierId,
           name: sup.name,
           category: sup.category,
           billsCount: bills.length,
           totalSpend: spend,
-          settlementPct: spend > 0 ? round24(paid / spend * 100) : 100,
+          settlementPct: spend > 0 ? round2(paid / spend * 100) : 100,
           status: sup.status
         };
       });
@@ -76676,7 +77823,7 @@ var ReportDataEngine = class _ReportDataEngine {
           { key: "status", label: "Status", type: "status" }
         ],
         rows: rows2,
-        totals: { totalSpend: round24(rows2.reduce((s2, r) => s2 + r.totalSpend, 0)) }
+        totals: { totalSpend: round2(rows2.reduce((s2, r) => s2 + r.totalSpend, 0)) }
       };
     }
     if (reportKey === "BIZ_STOCK_REPORT" || reportKey === "BIZ_LOW_STOCK_REPORT" || reportKey === "BIZ_PRODUCT_PROFITABILITY" || reportKey === "BIZ_LPG_REPORT") {
@@ -76685,9 +77832,9 @@ var ReportDataEngine = class _ReportDataEngine {
       );
       const rows2 = products.map((p) => {
         const qtyOnHand = p.batches.reduce((s2, b) => s2 + b.qtyRemaining, 0);
-        const stockValue = round24(p.batches.reduce((s2, b) => s2 + b.qtyRemaining * b.unitCost, 0));
-        const avgCost = qtyOnHand > 0 ? round24(stockValue / qtyOnHand) : 0;
-        const unitMargin = round24(p.sellingPrice - avgCost);
+        const stockValue = round2(p.batches.reduce((s2, b) => s2 + b.qtyRemaining * b.unitCost, 0));
+        const avgCost = qtyOnHand > 0 ? round2(stockValue / qtyOnHand) : 0;
+        const unitMargin = round2(p.sellingPrice - avgCost);
         return {
           sku: p.sku,
           name: p.name,
@@ -76718,7 +77865,7 @@ var ReportDataEngine = class _ReportDataEngine {
           { key: "stockState", label: "Status", type: "status" }
         ],
         rows: rows2,
-        totals: { totalUnits: rows2.reduce((s2, r) => s2 + r.qtyOnHand, 0), totalStockValue: round24(rows2.reduce((s2, r) => s2 + r.stockValue, 0)) }
+        totals: { totalUnits: rows2.reduce((s2, r) => s2 + r.qtyOnHand, 0), totalStockValue: round2(rows2.reduce((s2, r) => s2 + r.stockValue, 0)) }
       };
     }
     if (reportKey === "BIZ_DELIVERY_REPORT") {
@@ -76750,7 +77897,7 @@ var ReportDataEngine = class _ReportDataEngine {
     }
     if (reportKey === "BIZ_EMPLOYEE_SALARY") {
       const rows2 = this.finance.employees.map((e) => {
-        const net2 = round24(e.basicSalary + e.allowances - e.pfDeduction - e.tdsDeduction);
+        const net2 = round2(e.basicSalary + e.allowances - e.pfDeduction - e.tdsDeduction);
         return {
           empCode: e.empId,
           userId: e.userId ?? "\u2014",
@@ -76779,7 +77926,7 @@ var ReportDataEngine = class _ReportDataEngine {
           { key: "status", label: "Status", type: "status" }
         ],
         rows: rows2,
-        totals: { totalMonthlyNetPayroll: round24(rows2.reduce((s2, r) => s2 + r.netSalary, 0)) }
+        totals: { totalMonthlyNetPayroll: round2(rows2.reduce((s2, r) => s2 + r.netSalary, 0)) }
       };
     }
     const analytics = this.getAnalyticsDashboard(user, { granularity: "monthly" });
@@ -76787,7 +77934,7 @@ var ReportDataEngine = class _ReportDataEngine {
       period: pt.label,
       income: pt.value,
       expense: pt.secondaryValue ?? 0,
-      netProfit: round24(pt.value - (pt.secondaryValue ?? 0)),
+      netProfit: round2(pt.value - (pt.secondaryValue ?? 0)),
       customerRegistrations: analytics.customerGrowth[i]?.value ?? 0
     }));
     return {
@@ -76801,8 +77948,8 @@ var ReportDataEngine = class _ReportDataEngine {
       ],
       rows,
       totals: {
-        totalIncome: round24(rows.reduce((s2, r) => s2 + r.income, 0)),
-        totalNetProfit: round24(rows.reduce((s2, r) => s2 + r.netProfit, 0))
+        totalIncome: round2(rows.reduce((s2, r) => s2 + r.income, 0)),
+        totalNetProfit: round2(rows.reduce((s2, r) => s2 + r.netProfit, 0))
       }
     };
   }
@@ -76840,15 +77987,15 @@ var ReportDataEngine = class _ReportDataEngine {
       const b = bucketOf(v.voucherDate);
       for (const l of v.lines) {
         if (l.accountCode.startsWith("4") && l.accountCode !== "4090") {
-          revMap.set(b, round24((revMap.get(b) ?? 0) + (l.creditAmount - l.debitAmount)));
+          revMap.set(b, round2((revMap.get(b) ?? 0) + (l.creditAmount - l.debitAmount)));
         } else if (l.accountCode.startsWith("5") || l.accountCode.startsWith("6")) {
-          expMap.set(b, round24((expMap.get(b) ?? 0) + (l.debitAmount - l.creditAmount)));
+          expMap.set(b, round2((expMap.get(b) ?? 0) + (l.debitAmount - l.creditAmount)));
         }
       }
     }
     for (const p of payments) {
       const b = bucketOf(p.recordedAt);
-      colMap.set(b, round24((colMap.get(b) ?? 0) + p.amount));
+      colMap.set(b, round2((colMap.get(b) ?? 0) + p.amount));
     }
     for (const c of customers) {
       const b = bucketOf(c.createdAt);
@@ -76865,7 +78012,7 @@ var ReportDataEngine = class _ReportDataEngine {
     }));
     const profitTrend = allBuckets.map((b) => ({
       label: b,
-      value: round24((revMap.get(b) ?? 0) - (expMap.get(b) ?? 0))
+      value: round2((revMap.get(b) ?? 0) - (expMap.get(b) ?? 0))
     }));
     const customerGrowth = allBuckets.map((b) => ({ label: b, value: custMap.get(b) ?? 0 }));
     const monthlyCollectionComparison = allBuckets.map((b) => ({ label: b, value: colMap.get(b) ?? 0 }));
@@ -76875,7 +78022,7 @@ var ReportDataEngine = class _ReportDataEngine {
     const applicationSuccessRate = Array.from(stCounts.entries()).map(([status, count]) => ({
       status,
       count,
-      pct: round24(count / totalAppsCount * 100)
+      pct: round2(count / totalAppsCount * 100)
     }));
     const svcAgg = /* @__PURE__ */ new Map();
     for (const a of apps) {
@@ -76889,8 +78036,8 @@ var ReportDataEngine = class _ReportDataEngine {
         count: 0
       };
       s2.count += 1;
-      s2.revenue = round24(s2.revenue + st.netCollected);
-      s2.profit = round24(s2.profit + Math.max(0, st.netCollected - st.serviceCost));
+      s2.revenue = round2(s2.revenue + st.netCollected);
+      s2.profit = round2(s2.profit + Math.max(0, st.netCollected - st.serviceCost));
       svcAgg.set(a.serviceId, s2);
     }
     const serviceWiseRevenue = Array.from(svcAgg.values()).sort((a, b) => b.revenue - a.revenue);
@@ -76922,13 +78069,13 @@ var ReportDataEngine = class _ReportDataEngine {
       if (c.due <= 0) dueBuckets[0].customerCount += 1;
       else if (c.due <= 1e3) {
         dueBuckets[1].customerCount += 1;
-        dueBuckets[1].amountDue = round24(dueBuckets[1].amountDue + c.due);
+        dueBuckets[1].amountDue = round2(dueBuckets[1].amountDue + c.due);
       } else if (c.due <= 5e3) {
         dueBuckets[2].customerCount += 1;
-        dueBuckets[2].amountDue = round24(dueBuckets[2].amountDue + c.due);
+        dueBuckets[2].amountDue = round2(dueBuckets[2].amountDue + c.due);
       } else {
         dueBuckets[3].customerCount += 1;
-        dueBuckets[3].amountDue = round24(dueBuckets[3].amountDue + c.due);
+        dueBuckets[3].amountDue = round2(dueBuckets[3].amountDue + c.due);
       }
     }
     const staffPerfBuckets = /* @__PURE__ */ new Map();
@@ -76946,7 +78093,7 @@ var ReportDataEngine = class _ReportDataEngine {
     }
     for (const p of payments) {
       const b = staffPerfBuckets.get(p.collectedBy);
-      if (b) b.collections = round24(b.collections + p.amount);
+      if (b) b.collections = round2(b.collections + p.amount);
     }
     const staffPerformanceComparison = Array.from(staffPerfBuckets.values());
     const fyLabel = deriveFyCode((/* @__PURE__ */ new Date()).toISOString().slice(0, 10)).replace(/^FY\s+/, "");
@@ -76961,17 +78108,17 @@ var ReportDataEngine = class _ReportDataEngine {
       return {
         fyCode: fyRow.fyCode,
         income: st.profitAndLoss.totalIncome,
-        expense: round24(st.profitAndLoss.totalCogs + st.profitAndLoss.totalExpenses),
+        expense: round2(st.profitAndLoss.totalCogs + st.profitAndLoss.totalExpenses),
         netProfit: st.profitAndLoss.netProfit
       };
     });
     const actualVals = revenueGrowth.map((r) => r.value);
-    const recentAvg = actualVals.length > 0 ? round24(actualVals.slice(-3).reduce((s2, v) => s2 + v, 0) / Math.min(3, actualVals.length)) : 0;
+    const recentAvg = actualVals.length > 0 ? round2(actualVals.slice(-3).reduce((s2, v) => s2 + v, 0) / Math.min(3, actualVals.length)) : 0;
     const forecastPoints = [
       ...revenueGrowth.map((p) => ({ label: p.label, value: p.value, isEstimate: false })),
-      { label: "Est. Next +1", value: round24(recentAvg * 1.05), isEstimate: true },
-      { label: "Est. Next +2", value: round24(recentAvg * 1.1), isEstimate: true },
-      { label: "Est. Next +3", value: round24(recentAvg * 1.15), isEstimate: true }
+      { label: "Est. Next +1", value: round2(recentAvg * 1.05), isEstimate: true },
+      { label: "Est. Next +2", value: round2(recentAvg * 1.1), isEstimate: true },
+      { label: "Est. Next +3", value: round2(recentAvg * 1.15), isEstimate: true }
     ];
     return {
       granularity,
@@ -77045,7 +78192,7 @@ var ReportDataEngine = class _ReportDataEngine {
           customerName: a.customerSnapshot.fullName,
           serviceName: a.serviceSnapshot.name,
           assignedStaffId: a.assignedStaffId ?? "Unassigned",
-          counterCode: a.assignedCounterCode ?? "CTR-01",
+          counterCode: a.assignedCounterCode ?? "COUNTER-2",
           status: a.status,
           serviceCharge: charge,
           serviceCost: isStaff ? 0 : st.serviceCost,
@@ -77103,7 +78250,7 @@ var ReportDataEngine = class _ReportDataEngine {
     } else if (reqBody.dataSource === "PRODUCTS_STOCK") {
       rawRows = this.finance.products.map((p) => {
         const qty = p.batches.reduce((s2, b) => s2 + b.qtyRemaining, 0);
-        const val = round24(p.batches.reduce((s2, b) => s2 + b.qtyRemaining * b.unitCost, 0));
+        const val = round2(p.batches.reduce((s2, b) => s2 + b.qtyRemaining * b.unitCost, 0));
         return {
           sku: p.sku,
           name: p.name,
@@ -77125,7 +78272,7 @@ var ReportDataEngine = class _ReportDataEngine {
         allowances: e.allowances,
         pfDeduction: e.pfDeduction,
         tdsDeduction: e.tdsDeduction,
-        netSalary: round24(e.basicSalary + e.allowances - e.pfDeduction - e.tdsDeduction),
+        netSalary: round2(e.basicSalary + e.allowances - e.pfDeduction - e.tdsDeduction),
         status: e.status
       }));
     }
@@ -77245,7 +78392,7 @@ var ReportDataEngine = class _ReportDataEngine {
         columns.forEach((col, idx) => {
           if (idx === 0) subRow[col.key] = `Subtotal (${gLabel} \xB7 ${gItems.length})`;
           else if (col.type === "currency" || col.type === "number") {
-            subRow[col.key] = round24(gItems.reduce((s2, it) => s2 + Number(it[col.key] ?? 0), 0));
+            subRow[col.key] = round2(gItems.reduce((s2, it) => s2 + Number(it[col.key] ?? 0), 0));
           } else {
             subRow[col.key] = "";
           }
@@ -77258,7 +78405,7 @@ var ReportDataEngine = class _ReportDataEngine {
     if (reqBody.includeGrandTotal !== false) {
       for (const col of columns) {
         if (col.type === "currency" || col.type === "number") {
-          totals[col.key] = round24(rawRows.reduce((s2, r) => s2 + Number(r[col.key] ?? 0), 0));
+          totals[col.key] = round2(rawRows.reduce((s2, r) => s2 + Number(r[col.key] ?? 0), 0));
         }
       }
     }
@@ -78450,25 +79597,27 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     }
   };
   app.get("/api/public/appointments/config", (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     const cp = p3.companyProfile;
     const settings = erp.appointmentSettings;
     const perSvc = settings.perServiceSettings || {};
     const unifiedStore = req.app?.locals?.unifiedServicesStore;
     const activeServices = erp.services.filter((s2) => s2.status === "Active" && s2.availability === "Available" && !s2.deletedAt).sort((a, b) => (a.displayOrder ?? 9999) - (b.displayOrder ?? 9999)).map((s2) => {
       const override = perSvc[s2.serviceId];
-      const unified = unifiedStore?.getServiceById?.(s2.serviceId);
+      const unified = unifiedStore?.getServiceById?.(s2.serviceId) ?? unifiedStore?.getServiceById?.(s2.serviceCode);
       const resolvedPrice = Number(
-        unified?.price ?? s2.totalCustomerCharge ?? s2.customerCharge ?? 0
+        unified?.price ?? (Number(s2.totalCustomerCharge ?? 0) > 0 ? s2.totalCustomerCharge : Number(s2.customerCharge ?? 0) > 0 ? s2.customerCharge : Number(s2.serviceCharge ?? 0) + Number(s2.govtFee ?? 0) + Number(s2.additionalCharges ?? 0))
       );
       return {
         serviceId: s2.serviceId,
         serviceCode: s2.serviceCode,
-        name: s2.name,
-        categoryName: s2.categoryName,
-        subcategoryName: s2.subcategoryName ?? null,
-        description: s2.description || "",
+        name: unified?.name || s2.name,
+        categoryName: unified?.categoryName || s2.categoryName,
+        subcategoryName: unified?.subcategoryName ?? s2.subcategoryName ?? null,
+        description: unified?.description || s2.description || "",
         price: resolvedPrice,
         customerCharge: resolvedPrice,
+        totalCustomerCharge: resolvedPrice,
         serviceCharge: Number(unified?.serviceCharge ?? s2.serviceCharge ?? 0),
         govtFee: Number(unified?.govtFee ?? s2.govtFee ?? 0),
         slaDays: Number(unified?.slaDays ?? s2.sla?.expectedDays ?? 3),
@@ -81047,7 +82196,9 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         serviceCode: service.serviceCode,
         serviceName: service.name,
         categoryName: service.categoryName,
-        estimatedCharge: Number(service.totalCustomerCharge ?? service.customerCharge ?? 0),
+        estimatedCharge: Number(
+          req.app?.locals?.unifiedServicesStore?.getServiceById?.(service.serviceId)?.price ?? service.totalCustomerCharge ?? service.customerCharge ?? 0
+        ),
         appointmentDate,
         slotStartTime: requestedSlot.slotStartTime,
         slotEndTime: requestedSlot.slotEndTime,
@@ -81577,11 +82728,11 @@ var FinanceStore = class {
   syncErpPaymentToGl(paymentId, actorUserId) {
     const payment = this.erpStore.payments.find((p) => p.transactionId === paymentId);
     if (!payment || payment.verificationStatus !== "Confirmed" || payment.isVoided) return null;
-    const targetAccount = payment.paymentMethod === "Cash" ? payment.counterCode === "CTR-02" ? "1002" : "1001" : "1010";
+    const targetAccount = payment.paymentMethod === "Cash" ? "1001" : "1010";
     const voucher = this.postSystemVoucher({
       idempotencyKey: `erp-payment:${payment.transactionId}`,
       entityCode: "ENT-MAIN",
-      costCenter: payment.counterCode === "CTR-02" ? "HARDWARE_DESK" : "FRONT_DESK",
+      costCenter: "FRONT_DESK",
       voucherDate: payment.recordedAt.slice(0, 10),
       voucherType: "Receipt",
       referenceType: "ERP_PAYMENT",
@@ -81611,6 +82762,87 @@ var FinanceStore = class {
     this.recomputeCounterBalances();
     return voucher;
   }
+  reverseErpExpenseGl(voucherNo, reason, actorUserId) {
+    const revKey = `erp-expense-reversal:${voucherNo}`;
+    const existingRev = this.vouchers.find((v) => v.idempotencyKey === revKey);
+    if (existingRev) return existingRev;
+    const orig = this.vouchers.find(
+      (v) => v.idempotencyKey === `erp-expense:${voucherNo}` && v.status === "Posted"
+    );
+    if (!orig) return null;
+    const reversalLines = orig.lines.map((l) => ({
+      accountCode: l.accountCode,
+      debitAmount: round2(Number(l.creditAmount || 0)),
+      creditAmount: round2(Number(l.debitAmount || 0)),
+      description: `Reversal (${sanitizeText(reason)}): ${l.description}`
+    }));
+    const reversal = this.postSystemVoucher({
+      idempotencyKey: revKey,
+      entityCode: orig.entityCode || "ENT-MAIN",
+      costCenter: orig.costCenter || "FRONT_DESK",
+      voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+      voucherType: "Reversal",
+      referenceType: "ERP_EXPENSE_REVERSAL",
+      referenceId: voucherNo,
+      narration: `Reversal of ${voucherNo} (${orig.voucherNo}): ${sanitizeText(reason)}`,
+      createdBy: actorUserId,
+      approvedBy: actorUserId,
+      lines: reversalLines
+    });
+    orig.status = "Reversed";
+    orig.reversedVoucherNo = reversal.voucherNo;
+    this.recomputeCounterBalances();
+    return reversal;
+  }
+  syncErpIncomeToGl(incomeNo, actorUserId, options) {
+    const inc = this.erpStore.incomeVouchers.find((v) => v.incomeNo === incomeNo);
+    if (!inc || inc.status !== "Approved" || inc.amount <= 0) return null;
+    const debitAcc = inc.paymentMethod === "Cash" ? "1001" : "1010";
+    const rawDate = String(inc.incomeDate || "").trim();
+    const voucherDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate.slice(0, 10)) ? rawDate.slice(0, 10) : /^\d{2}\/\d{2}\/\d{4}$/.test(rawDate) ? `${rawDate.slice(6, 10)}-${rawDate.slice(3, 5)}-${rawDate.slice(0, 2)}` : (inc.createdAt || (/* @__PURE__ */ new Date()).toISOString()).slice(0, 10);
+    const voucher = this.postSystemVoucher({
+      idempotencyKey: `erp-income:${inc.incomeNo}`,
+      entityCode: "ENT-MAIN",
+      costCenter: "FRONT_DESK",
+      voucherDate,
+      voucherType: "Receipt",
+      referenceType: "ERP_INCOME",
+      referenceId: inc.incomeNo,
+      narration: `${inc.incomeNo} \xB7 ${inc.category}: ${inc.description} (${inc.paymentMethod})`,
+      createdBy: inc.recordedBy || actorUserId,
+      approvedBy: actorUserId,
+      allowClosedPeriodOverride: options?.allowClosedPeriodOverride,
+      lines: [
+        {
+          accountCode: debitAcc,
+          debitAmount: round2(Number(inc.amount)),
+          creditAmount: 0,
+          description: inc.paymentMethod === "Cash" ? `Direct income cash received (${COUNTER_2_SHOP})` : `Direct income received via ${inc.paymentMethod}`
+        },
+        {
+          accountCode: "4001",
+          debitAmount: 0,
+          creditAmount: round2(Number(inc.amount)),
+          description: `${inc.category}: ${inc.description}`
+        }
+      ]
+    });
+    this.recomputeCounterBalances();
+    return voucher;
+  }
+  backfillIncomeVouchersToGl(actorUserId = "SYSTEM_BACKFILL") {
+    let postedCount = 0;
+    for (const inc of this.erpStore.incomeVouchers) {
+      if (inc.status !== "Approved" || inc.amount <= 0) continue;
+      const key = `erp-income:${inc.incomeNo}`;
+      if (this.vouchers.some((v2) => v2.idempotencyKey === key)) continue;
+      const v = this.syncErpIncomeToGl(inc.incomeNo, actorUserId, {
+        allowClosedPeriodOverride: true
+      });
+      if (v) postedCount += 1;
+    }
+    return postedCount;
+  }
   resyncErpPaymentToGl(paymentId, actorUserId) {
     const payment = this.erpStore.payments.find((p) => p.transactionId === paymentId);
     if (!payment) return null;
@@ -81633,13 +82865,13 @@ var FinanceStore = class {
       return this.syncErpPaymentToGl(paymentId, actorUserId);
     }
     const existing = this.vouchers[existingIdx];
-    const targetAccount = payment.paymentMethod === "Cash" ? payment.counterCode === "CTR-02" ? "1002" : "1001" : "1010";
+    const targetAccount = payment.paymentMethod === "Cash" ? "1001" : "1010";
     const validated = validateAndBuildVoucher({
       voucherNo: existing.voucherNo,
       idempotencyKey: key,
       entityCode: existing.entityCode || "ENT-MAIN",
       branchCode: existing.branchCode || "BR-01",
-      costCenter: payment.counterCode === "CTR-02" ? "HARDWARE_DESK" : "FRONT_DESK",
+      costCenter: "FRONT_DESK",
       voucherDate: payment.recordedAt.slice(0, 10),
       voucherType: "Receipt",
       referenceType: "ERP_PAYMENT",
@@ -81726,13 +82958,13 @@ var FinanceStore = class {
       (p) => p.transactionId === correction.linkedTransactionId
     );
     const baseMethod = correction.correctionType === "REFUND" && correction.refundMethod && correction.refundMethod !== "Original Mode" ? correction.refundMethod : payment?.paymentMethod || "Cash";
-    const counterAccount = baseMethod === "Cash" ? payment?.counterCode === "CTR-02" ? "1002" : "1001" : "1010";
+    const counterAccount = baseMethod === "Cash" ? "1001" : "1010";
     const voucherDate = (correction.approvedAt || correction.createdAt).slice(0, 10);
     const isIncrease = correction.correctionType === "ADJUSTMENT" && correction.adjustmentDirection === "INCREASE";
     const voucher = this.postSystemVoucher({
       idempotencyKey: `erp-correction:${correction.correctionId}`,
       entityCode: "ENT-MAIN",
-      costCenter: payment?.counterCode === "CTR-02" ? "HARDWARE_DESK" : "FRONT_DESK",
+      costCenter: "FRONT_DESK",
       voucherDate,
       voucherType: isIncrease ? "Receipt" : correction.correctionType === "REFUND" ? "Payment" : "Reversal",
       referenceType: "ERP_PAYMENT_CORRECTION",
@@ -81785,14 +83017,14 @@ var FinanceStore = class {
   syncErpExpenseToGl(voucherNo, actorUserId) {
     const exp = this.erpStore.expenses.find((e) => e.voucherNo === voucherNo);
     if (!exp || exp.status !== "Approved") return null;
-    const cashAcc = exp.counterCode === "CTR-02" ? "1002" : "1001";
+    const cashAcc = "1001";
     const expenseAcc = exp.category.toLowerCase().includes("salary") ? "6010" : exp.category.toLowerCase().includes("rent") || exp.category.toLowerCase().includes("util") ? "6020" : "6030";
     const rawExpDate = String(exp.expenseDate || "").trim();
     const voucherDate = /^\d{4}-\d{2}-\d{2}$/.test(rawExpDate.slice(0, 10)) ? rawExpDate.slice(0, 10) : /^\d{2}\/\d{2}\/\d{4}$/.test(rawExpDate) ? `${rawExpDate.slice(6, 10)}-${rawExpDate.slice(3, 5)}-${rawExpDate.slice(0, 2)}` : (exp.createdAt || (/* @__PURE__ */ new Date()).toISOString()).slice(0, 10);
     const voucher = this.postSystemVoucher({
       idempotencyKey: `erp-expense:${exp.voucherNo}`,
       entityCode: "ENT-MAIN",
-      costCenter: exp.counterCode === "CTR-02" ? "HARDWARE_DESK" : "FRONT_DESK",
+      costCenter: "FRONT_DESK",
       voucherDate,
       voucherType: "Expense",
       referenceType: "ERP_EXPENSE",
@@ -81821,11 +83053,13 @@ var FinanceStore = class {
   recomputeCounterBalances() {
     for (const c of this.cashCounters) {
       if (c.isCspCounter) {
-        const deposits = this.pnbCspLedger.filter((e) => e.txnType === "Customer Deposit" || e.txnType === "Bank Settlement Transfer").reduce((s2, e) => s2 + e.principalAmount, 0);
+        const deposits = this.pnbCspLedger.filter(
+          (e) => e.txnType === "Customer Deposit" || e.txnType === "Bank Settlement Transfer" || e.txnType === "Money Transfer (DMT)"
+        ).reduce((s2, e) => s2 + e.principalAmount, 0);
         const withdrawals = this.pnbCspLedger.filter((e) => e.txnType === "Customer Withdrawal" || e.txnType === "AEPS Cash Out").reduce((s2, e) => s2 + e.principalAmount, 0);
-        c.currentBalance = round24(c.openingBalance + deposits - withdrawals);
+        c.currentBalance = round2(c.openingBalance + deposits - withdrawals);
       } else {
-        c.currentBalance = round24(this.getAccountBalance(c.coaAccountCode, c.entityCode));
+        c.currentBalance = round2(this.getAccountBalance(c.coaAccountCode, c.entityCode));
       }
     }
   }
@@ -81868,23 +83102,23 @@ var FinanceStore = class {
       detail: !cspInMainGl ? `Customer banking volume (\u20B9${totalCspPrincipal.toFixed(2)}) is isolated in ENT-PNB-CSP; only verified CSP commission (\u20B9${totalCspCommission.toFixed(2)}) recognized in 4105.` : "CSP principal contaminated main GL.",
       metricValue: `Isolated \u20B9${totalCspPrincipal.toFixed(2)}`
     });
-    const ctr1 = this.cashCounters.find((c) => c.counterCode === "CTR-01");
-    const ctr1Gl = this.getAccountBalance("1001", "ENT-MAIN");
-    const ctrDiff = round24(Math.abs((ctr1?.currentBalance ?? 0) - ctr1Gl));
+    const shopCtr = this.cashCounters.find((c) => c.counterCode === COUNTER_2_SHOP);
+    const shopCtrGl = this.getAccountBalance("1001", "ENT-MAIN");
+    const ctrDiff = round2(Math.abs((shopCtr?.currentBalance ?? 0) - shopCtrGl));
     checks.push({
       checkId: "CHK-04",
       moduleRange: "Modules 04, 81",
       title: "Multi-Cash Counter Balance vs Cash GL Control",
       passed: ctrDiff < 0.01,
-      detail: `CTR-01 Drawer \u20B9${(ctr1?.currentBalance ?? 0).toFixed(2)} matches GL 1001 \u20B9${ctr1Gl.toFixed(2)}.`,
+      detail: `${COUNTER_2_SHOP} Drawer \u20B9${(shopCtr?.currentBalance ?? 0).toFixed(2)} matches GL 1001 \u20B9${shopCtrGl.toFixed(2)}.`,
       metricValue: `Diff \u20B9${ctrDiff.toFixed(2)}`
     });
-    const subAp = round24(this.suppliers.reduce((s2, sup) => {
+    const subAp = round2(this.suppliers.reduce((s2, sup) => {
       const bills = this.supplierBills.filter((b) => b.supplierId === sup.supplierId);
       return s2 + bills.reduce((bs, b) => bs + (b.netPayable - b.paidAmount), 0);
     }, 0));
     const glAp = this.getAccountBalance("2001", "ENT-MAIN");
-    const apDiff = round24(Math.abs(subAp - glAp));
+    const apDiff = round2(Math.abs(subAp - glAp));
     checks.push({
       checkId: "CHK-05",
       moduleRange: "Modules 07, 77",
@@ -81893,14 +83127,14 @@ var FinanceStore = class {
       detail: `Supplier unpaid bills total \u20B9${subAp.toFixed(2)} vs GL 2001 \u20B9${glAp.toFixed(2)}.`,
       metricValue: `Diff \u20B9${apDiff.toFixed(2)}`
     });
-    const subInv = round24(
+    const subInv = round2(
       this.products.reduce(
         (s2, p) => s2 + p.batches.reduce((bs, b) => bs + b.qtyRemaining * b.unitCost, 0),
         0
       )
     );
     const glInv = this.getAccountBalance("1200", "ENT-MAIN");
-    const invDiff = round24(Math.abs(subInv - glInv));
+    const invDiff = round2(Math.abs(subInv - glInv));
     checks.push({
       checkId: "CHK-06",
       moduleRange: "Modules 65, 78",
@@ -82082,9 +83316,9 @@ var FinanceStore = class {
     ];
     this.chartOfAccounts = [
       { accountCode: "1000", accountName: "Assets (Root Group)", accountType: "Asset", subType: "Group", parentCode: null, normalBalance: "Debit", isGroup: true, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "1001", accountName: "Cash Drawer \u2014 Counter 01 (CTR-01)", accountType: "Asset", subType: "Cash & Bank", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "1002", accountName: "Cash Drawer \u2014 Counter 02 (CTR-02)", accountType: "Asset", subType: "Cash & Bank", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "1003", accountName: "Petty Cash Imprest Box", accountType: "Asset", subType: "Cash & Bank", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "1001", accountName: "Cash Drawer \u2014 COUNTER-2 (Shop)", accountType: "Asset", subType: "Cash & Bank", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "1002", accountName: "Legacy Counter 02 Cash (Archived)", accountType: "Asset", subType: "Cash & Bank", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "archived" },
+      { accountCode: "1003", accountName: "Legacy Petty Cash Imprest Box (Archived)", accountType: "Asset", subType: "Cash & Bank", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "archived" },
       { accountCode: "1010", accountName: "Main Business Current Bank A/C", accountType: "Asset", subType: "Cash & Bank", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
       { accountCode: "1011", accountName: "Annex Branch Bank A/C", accountType: "Asset", subType: "Cash & Bank", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ENT-BR02", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
       { accountCode: "1100", accountName: "Accounts Receivable (Customer Dues)", accountType: "Asset", subType: "Receivables", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
@@ -82129,47 +83363,25 @@ var FinanceStore = class {
     ];
     this.cashCounters = [
       {
-        counterCode: "CTR-01",
-        counterName: "Front Desk Counter 01 (Apps & CSC)",
-        entityCode: "ENT-MAIN",
-        custodianUserId: "MC2627110002",
-        coaAccountCode: "1001",
-        openingBalance: 0,
-        currentBalance: 0,
-        isCspCounter: false,
-        status: "Open"
-      },
-      {
-        counterCode: "CTR-02",
-        counterName: "Hardware & Service Desk 02",
-        entityCode: "ENT-MAIN",
-        custodianUserId: "MC2627110002",
-        coaAccountCode: "1002",
-        openingBalance: 0,
-        currentBalance: 0,
-        isCspCounter: false,
-        status: "Open"
-      },
-      {
-        counterCode: "PETTY-01",
-        counterName: "Petty Cash Imprest Box",
-        entityCode: "ENT-MAIN",
-        custodianUserId: "MC2627110001",
-        coaAccountCode: "1003",
-        openingBalance: 0,
-        currentBalance: 0,
-        isCspCounter: false,
-        status: "Open"
-      },
-      {
-        counterCode: "PNB-CSP-01",
-        counterName: "PNB CSP Customer Banking Counter (Isolated)",
+        counterCode: COUNTER_1_KIOSK,
+        counterName: "COUNTER-1 \xB7 Kiosk Banking / PNB CSP (Isolated)",
         entityCode: "ENT-PNB-CSP",
         custodianUserId: "MC2627110001",
         coaAccountCode: "ISOLATED-CSP",
         openingBalance: 0,
         currentBalance: 0,
         isCspCounter: true,
+        status: "Open"
+      },
+      {
+        counterCode: COUNTER_2_SHOP,
+        counterName: "COUNTER-2 \xB7 Shop Cash Drawer (GL 1001)",
+        entityCode: "ENT-MAIN",
+        custodianUserId: "MC2627110002",
+        coaAccountCode: "1001",
+        openingBalance: 0,
+        currentBalance: 0,
+        isCspCounter: false,
         status: "Open"
       }
     ];
@@ -82345,11 +83557,16 @@ var FinanceStore = class {
     this.tasks = [];
     this.documentVault = [];
     this.auditObservations = [];
-    this.recomputeCounterBalances();
+    runCounterConsolidationMigration({
+      financeStore: this,
+      erpStore: this.erpStore,
+      phase03Store: this.phase03Store,
+      actorUserId: "SYSTEM_MIGRATION"
+    });
   }
   recordPnbCspEntry(params) {
-    const principal = round24(Math.max(0, Number(params.principalAmount || 0)));
-    const commission = round24(Math.max(0, Number(params.commissionIncome || 0)));
+    const principal = round2(Math.max(0, Number(params.principalAmount || 0)));
+    const commission = round2(Math.max(0, Number(params.commissionIncome || 0)));
     let commissionVoucherNo = null;
     if (commission > 0) {
       const v = this.postSystemVoucher({
@@ -82381,7 +83598,7 @@ var FinanceStore = class {
     }
     const entry = {
       cspTxnId: this.nextCode("CSP"),
-      cspCounterCode: "PNB-CSP-01",
+      cspCounterCode: COUNTER_1_KIOSK,
       txnDate: params.txnDate.slice(0, 10),
       txnType: params.txnType,
       customerRef: sanitizeText(params.customerRef),
@@ -82589,13 +83806,13 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     const cspDeposits = finance.pnbCspLedger.filter((e) => e.txnType === "Customer Deposit").reduce((s2, e) => s2 + e.principalAmount, 0);
     const cspWithdrawals = finance.pnbCspLedger.filter((e) => e.txnType === "Customer Withdrawal" || e.txnType === "AEPS Cash Out").reduce((s2, e) => s2 + e.principalAmount, 0);
     const cspTotalCommission = finance.pnbCspLedger.reduce((s2, e) => s2 + e.commissionIncome, 0);
-    const totalStockValue = round24(
+    const totalStockValue = round2(
       finance.products.reduce(
         (s2, p) => s2 + p.batches.reduce((bs, b) => bs + b.qtyRemaining * b.unitCost, 0),
         0
       )
     );
-    const totalPayable = round24(
+    const totalPayable = round2(
       finance.supplierBills.reduce((s2, b) => s2 + Math.max(0, b.netPayable - b.paidAmount), 0)
     );
     const paidByApp = /* @__PURE__ */ new Map();
@@ -82605,15 +83822,15 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
       erpConfirmedTotal += p.amount;
       paidByApp.set(p.applicationNo, (paidByApp.get(p.applicationNo) ?? 0) + p.amount);
     }
-    const erpConfirmedRevenue = round24(erpConfirmedTotal);
+    const erpConfirmedRevenue = round2(erpConfirmedTotal);
     let erpPendingTotal = 0;
     for (const a of finance.erpStore.applications) {
       if (a.status === "Cancelled" || a.status === "Rejected") continue;
       const paid = paidByApp.get(a.applicationNo) ?? 0;
       erpPendingTotal += Math.max(0, a.serviceSnapshot.customerChargeSnapshot - paid);
     }
-    const erpPendingDues = round24(erpPendingTotal);
-    const netMarginPct = statements.profitAndLoss.totalIncome > 0 ? round24(statements.profitAndLoss.netProfit / statements.profitAndLoss.totalIncome * 100) : 0;
+    const erpPendingDues = round2(erpPendingTotal);
+    const netMarginPct = statements.profitAndLoss.totalIncome > 0 ? round2(statements.profitAndLoss.netProfit / statements.profitAndLoss.totalIncome * 100) : 0;
     return ok4(res, {
       entities: finance.entities,
       selectedEntity: entityCode,
@@ -82636,9 +83853,9 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
         pendingApprovalVouchers: finance.vouchers.filter((v) => v.status === "Pending_Approval").length,
         openFraudAlerts: finance.fraudAlerts.filter((a) => a.status === "Open").length,
         pnbCspIsolated: {
-          deposits: round24(cspDeposits),
-          withdrawals: round24(cspWithdrawals),
-          commissionRecognizedToBusiness: round24(cspTotalCommission)
+          deposits: round2(cspDeposits),
+          withdrawals: round2(cspWithdrawals),
+          commissionRecognizedToBusiness: round2(cspTotalCommission)
         }
       },
       fiscalYears: finance.fiscalYears,
@@ -82757,8 +83974,8 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
       partyType: l.partyType || "NONE",
       partyId: l.partyId,
       costCenter: l.costCenter || costCenter || "GENERAL",
-      debitAmount: round24(Number(l.debitAmount || 0) * rate),
-      creditAmount: round24(Number(l.creditAmount || 0) * rate),
+      debitAmount: round2(Number(l.debitAmount || 0) * rate),
+      creditAmount: round2(Number(l.creditAmount || 0) * rate),
       fxAmount: currency !== "INR" ? Number(l.debitAmount || l.creditAmount || 0) : void 0,
       description: l.description ? sanitizeText(String(l.description)) : void 0
     }));
@@ -83026,7 +84243,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
     if (!actor) return;
     const { fromCounterCode, toTargetType, toTargetCode, amount, notes } = req.body ?? {};
-    const amt = round24(Number(amount || 0));
+    const amt = round2(Number(amount || 0));
     const fromCounter = finance.cashCounters.find((c) => c.counterCode === fromCounterCode);
     if (!fromCounter || fromCounter.isCspCounter) {
       return fail4(res, "Source must be an active non-CSP business cash counter.", 422);
@@ -83138,8 +84355,8 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
       txnDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
       txnType: resolvedTxnType,
       customerRef: sanitizeText(String(customerRef)),
-      principalAmount: round24(principal),
-      commissionIncome: round24(commission),
+      principalAmount: round2(principal),
+      commissionIncome: round2(commission),
       recordedBy: actor.userId,
       remarks: sanitizeText(String(remarks || "PNB CSP counter transaction"))
     });
@@ -83152,8 +84369,8 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     const { bankId, txnDate, utrOrRef, description, debitAmount, creditAmount } = req.body ?? {};
     const bank = finance.bankAccounts.find((b) => b.bankId === bankId);
     if (!bank) return fail4(res, "Bank account not found.", 404);
-    const dr = round24(Number(debitAmount || 0));
-    const cr = round24(Number(creditAmount || 0));
+    const dr = round2(Number(debitAmount || 0));
+    const cr = round2(Number(creditAmount || 0));
     if (dr === 0 && cr === 0) return fail4(res, "Debit or Credit amount must be > 0.", 422);
     const line = {
       lineId: finance.nextCode("STMT"),
@@ -83289,10 +84506,10 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     const { supplierId, billDate, dueDate, expenseAccountCode, subtotal, gstAmount, tdsRatePct } = req.body ?? {};
     const sup = finance.suppliers.find((s2) => s2.supplierId === supplierId);
     if (!sup) return fail4(res, "Supplier not found.", 404);
-    const sub = round24(Number(subtotal || 0));
-    const gst = round24(Number(gstAmount || 0));
-    const tds = round24(sub * (Number(tdsRatePct || 0) / 100));
-    const netPayable = round24(sub + gst - tds);
+    const sub = round2(Number(subtotal || 0));
+    const gst = round2(Number(gstAmount || 0));
+    const tds = round2(sub * (Number(tdsRatePct || 0) / 100));
+    const netPayable = round2(sub + gst - tds);
     if (netPayable <= 0) return fail4(res, "Bill net payable must be positive.", 422);
     const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
@@ -83352,8 +84569,8 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
               gstinOrPan: sup.gstin || sup.pan || "UNREGISTERED",
               hsnOrSection: "9987",
               taxableValue: sub,
-              cgst: round24(gst / 2),
-              sgst: round24(gst / 2),
+              cgst: round2(gst / 2),
+              sgst: round2(gst / 2),
               igst: 0,
               tdsOrTcs: tds,
               voucherNo: v.voucherNo,
@@ -83418,8 +84635,8 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
         actorUserId: actor.userId,
         lockKey: `finance:supplier-bills:pay:${bill.billNo}`,
         run: async () => {
-          const remaining = round24(bill.netPayable - bill.paidAmount);
-          const amt = round24(Number(req.body?.amount ?? remaining));
+          const remaining = round2(bill.netPayable - bill.paidAmount);
+          const amt = round2(Number(req.body?.amount ?? remaining));
           if (amt <= 0 || amt > remaining) {
             throw new Error(`Payment must be between \u20B90.01 and \u20B9${remaining}.`);
           }
@@ -83439,7 +84656,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
               { accountCode: sourceAcc, debitAmount: 0, creditAmount: amt }
             ]
           });
-          bill.paidAmount = round24(bill.paidAmount + amt);
+          bill.paidAmount = round2(bill.paidAmount + amt);
           bill.status = bill.paidAmount >= bill.netPayable - 0.01 ? "Paid" : "Partially Paid";
           finance.recomputeCounterBalances();
           await commitRecordRevisionsAtomic({
@@ -83537,11 +84754,11 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
             department: sanitizeText(String(department || "Operations")),
             mobile: cleanMob,
             joinedDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-            basicSalary: round24(Number(basicSalary)),
-            hra: round24(Number(hra || 0)),
-            allowances: round24(Number(allowances || 0)),
-            pfDeduction: round24(Number(pfDeduction || 0)),
-            tdsDeduction: round24(Number(tdsDeduction || 0)),
+            basicSalary: round2(Number(basicSalary)),
+            hra: round2(Number(hra || 0)),
+            allowances: round2(Number(allowances || 0)),
+            pfDeduction: round2(Number(pfDeduction || 0)),
+            tdsDeduction: round2(Number(tdsDeduction || 0)),
             advanceBalance: 0,
             photoUrl: cleanPhotoUrl,
             photoStoragePath: rawPhotoStoragePath ? sanitizeText(rawPhotoStoragePath).slice(0, 300) : void 0,
@@ -83733,12 +84950,12 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
           let totalDeductions = 0;
           let netPayableTotal = 0;
           const slips = activeEmps.map((e) => {
-            const gross = round24(e.basicSalary + e.hra + e.allowances);
-            const deductions = round24(e.pfDeduction + e.tdsDeduction);
-            const netPay = round24(Math.max(0, gross - deductions));
-            grossTotal = round24(grossTotal + gross);
-            totalDeductions = round24(totalDeductions + deductions);
-            netPayableTotal = round24(netPayableTotal + netPay);
+            const gross = round2(e.basicSalary + e.hra + e.allowances);
+            const deductions = round2(e.pfDeduction + e.tdsDeduction);
+            const netPay = round2(Math.max(0, gross - deductions));
+            grossTotal = round2(grossTotal + gross);
+            totalDeductions = round2(totalDeductions + deductions);
+            netPayableTotal = round2(netPayableTotal + netPay);
             return { empId: e.empId, fullName: e.fullName, gross, deductions, netPay };
           });
           const lines = [
@@ -83823,12 +85040,12 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     if (!actor) return;
     const items = finance.products.map((p) => {
       const qtyOnHand = p.batches.reduce((s2, b) => s2 + b.qtyRemaining, 0);
-      const stockValue = round24(p.batches.reduce((s2, b) => s2 + b.qtyRemaining * b.unitCost, 0));
+      const stockValue = round2(p.batches.reduce((s2, b) => s2 + b.qtyRemaining * b.unitCost, 0));
       return {
         ...p,
         qtyOnHand,
         stockValue,
-        avgUnitCost: qtyOnHand > 0 ? round24(stockValue / qtyOnHand) : 0,
+        avgUnitCost: qtyOnHand > 0 ? round2(stockValue / qtyOnHand) : 0,
         stockStatus: qtyOnHand === 0 ? "out_of_stock" : qtyOnHand <= p.reorderLevel ? "low_stock" : "in_stock"
       };
     });
@@ -83839,12 +85056,12 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     if (!actor) return;
     const items = finance.products.map((p) => {
       const qtyOnHand = p.batches.reduce((s2, b) => s2 + b.qtyRemaining, 0);
-      const stockValue = round24(p.batches.reduce((s2, b) => s2 + b.qtyRemaining * b.unitCost, 0));
+      const stockValue = round2(p.batches.reduce((s2, b) => s2 + b.qtyRemaining * b.unitCost, 0));
       return {
         ...p,
         qtyOnHand,
         stockValue,
-        avgUnitCost: qtyOnHand > 0 ? round24(stockValue / qtyOnHand) : 0,
+        avgUnitCost: qtyOnHand > 0 ? round2(stockValue / qtyOnHand) : 0,
         stockStatus: qtyOnHand === 0 ? "out_of_stock" : qtyOnHand <= p.reorderLevel ? "low_stock" : "in_stock"
       };
     });
@@ -83871,7 +85088,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
             throw new FirestorePersistenceError(`SKU ${cleanSku} already exists.`, 409, "DUPLICATE_PRODUCT_SKU");
           }
           const qty = Math.max(0, Math.floor(Number(initialQty || 0)));
-          const cost = round24(Math.max(0, Number(initialUnitCost || 0)));
+          const cost = round2(Math.max(0, Number(initialUnitCost || 0)));
           const prod = {
             sku: cleanSku,
             name: sanitizeText(String(name)),
@@ -83879,7 +85096,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
             hsnSac: sanitizeText(String(hsnSac || "8471")),
             gstRatePct: Number(gstRatePct ?? 18),
             valuationMethod: valuationMethod === "WAC" ? "WAC" : "FIFO",
-            sellingPrice: round24(Number(sellingPrice)),
+            sellingPrice: round2(Number(sellingPrice)),
             reorderLevel: 5,
             warehouseLocation: "Main Store",
             batches: qty > 0 ? [{ batchId: finance.nextCode("BAT"), receivedDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10), qtyRemaining: qty, unitCost: cost }] : [],
@@ -83889,7 +85106,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
           let initialVoucher = null;
           let initialVoucherNo = "";
           if (qty > 0 && cost > 0) {
-            const invTotal = round24(qty * cost);
+            const invTotal = round2(qty * cost);
             const v = finance.postSystemVoucher({
               entityCode: "ENT-MAIN",
               costCenter: "POS_INVENTORY",
@@ -83967,7 +85184,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     const prod = finance.products.find((p) => p.sku === sku);
     if (!prod) return fail4(res, "Product SKU not found.", 404);
     const qty = Math.floor(Number(quantity || 0));
-    const cost = round24(Number(unitCost || 0));
+    const cost = round2(Number(unitCost || 0));
     if (qty <= 0 || cost <= 0) return fail4(res, "Quantity and unit cost must be positive.", 422);
     const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
     try {
@@ -83978,7 +85195,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
         actorUserId: actor.userId,
         lockKey: `finance:inventory:${prod.sku}`,
         run: async () => {
-          const totalCost = round24(qty * cost);
+          const totalCost = round2(qty * cost);
           const creditAcc = paymentAccount === "2001" ? "2001" : paymentAccount === "1001" ? "1001" : "1010";
           const v = finance.postSystemVoucher({
             entityCode: "ENT-MAIN",
@@ -84071,9 +85288,9 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
         lockKey: `finance:inventory:${prod.sku}`,
         run: async () => {
           const { cogsTotal, unitCogsAvg } = calculateInventorySaleCogs(prod, qty, true);
-          const baseRevenue = round24(prod.sellingPrice * qty);
-          const gstAmount = round24(baseRevenue * (prod.gstRatePct / 100));
-          const grandTotal = round24(baseRevenue + gstAmount);
+          const baseRevenue = round2(prod.sellingPrice * qty);
+          const gstAmount = round2(baseRevenue * (prod.gstRatePct / 100));
+          const grandTotal = round2(baseRevenue + gstAmount);
           const cashOrBankAcc = paymentMethod === "Cash" ? "1001" : "1010";
           const lines = [
             { accountCode: cashOrBankAcc, debitAmount: grandTotal, creditAmount: 0, description: `POS Sale received (${paymentMethod || "Cash"})` },
@@ -84121,8 +85338,8 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
               gstinOrPan: "UNREGISTERED-B2C",
               hsnOrSection: prod.hsnSac,
               taxableValue: baseRevenue,
-              cgst: round24(gstAmount / 2),
-              sgst: round24(gstAmount / 2),
+              cgst: round2(gstAmount / 2),
+              sgst: round2(gstAmount / 2),
               igst: 0,
               tdsOrTcs: 0,
               voucherNo: v.voucherNo,
@@ -84174,9 +85391,9 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     for (const asset of finance.fixedAssets) {
       const dep = calculateAnnualOrMonthlyDepreciation(asset, months);
       if (dep > 0) {
-        asset.accumulatedDepreciation = round24(asset.accumulatedDepreciation + dep);
+        asset.accumulatedDepreciation = round2(asset.accumulatedDepreciation + dep);
         asset.lastDepreciatedDate = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-        totalDep = round24(totalDep + dep);
+        totalDep = round2(totalDep + dep);
         details.push(`${asset.assetCode}: \u20B9${dep}`);
       }
     }
@@ -84219,7 +85436,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
             loan.annualRatePct,
             loan.emiAmount
           );
-          const totalPaid = round24(principalPart + interestPart);
+          const totalPaid = round2(principalPart + interestPart);
           if (!Number.isFinite(totalPaid) || totalPaid <= 0) {
             throw Object.assign(new Error("Invalid loan EMI calculation."), { statusCode: 422 });
           }
@@ -84278,7 +85495,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     if (!actor) return;
     const { partnerId, actionType, amount, notes } = req.body ?? {};
     const partner = finance.partners.find((p) => p.partnerId === partnerId);
-    const amt = round24(Number(amount || 0));
+    const amt = round2(Number(amount || 0));
     if (!partner || amt <= 0) return fail4(res, "Valid partner and positive amount required.", 422);
     const isInfusion = actionType === "CAPITAL_INFUSION";
     const v = finance.postSystemVoucher({
@@ -84299,8 +85516,8 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
         { accountCode: "1010", debitAmount: 0, creditAmount: amt }
       ]
     });
-    if (isInfusion) partner.capitalBalance = round24(partner.capitalBalance + amt);
-    else partner.drawingsYtd = round24(partner.drawingsYtd + amt);
+    if (isInfusion) partner.capitalBalance = round2(partner.capitalBalance + amt);
+    else partner.drawingsYtd = round2(partner.drawingsYtd + amt);
     return ok4(res, { partner, voucher: v }, `Equity transaction posted (${v.voucherNo}).`, 201);
   });
   app.post("/api/finance/franchises/:franchiseCode/settle", requireAuth, async (req, res) => {
@@ -84319,11 +85536,11 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
         run: async () => {
           const fr = finance.franchises.find((f) => f.franchiseCode === frCode);
           if (!fr) throw Object.assign(new Error("Franchise not found."), { statusCode: 404 });
-          const amt = round24(Number(req.body?.amount ?? fr.royaltyPayableOrReceivable));
+          const amt = round2(Number(req.body?.amount ?? fr.royaltyPayableOrReceivable));
           if (!Number.isFinite(amt) || amt <= 0) {
             throw Object.assign(new Error("No royalty due to settle."), { statusCode: 400 });
           }
-          if (amt > round24(fr.royaltyPayableOrReceivable)) {
+          if (amt > round2(fr.royaltyPayableOrReceivable)) {
             throw Object.assign(
               new Error(`Settlement \u20B9${amt} exceeds outstanding royalty \u20B9${fr.royaltyPayableOrReceivable}.`),
               { statusCode: 409 }
@@ -84344,8 +85561,8 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
               { accountCode: "4140", partyType: "FRANCHISE", partyId: fr.franchiseCode, debitAmount: 0, creditAmount: amt }
             ]
           });
-          fr.settledYtd = round24(fr.settledYtd + amt);
-          fr.royaltyPayableOrReceivable = round24(Math.max(0, fr.royaltyPayableOrReceivable - amt));
+          fr.settledYtd = round2(fr.settledYtd + amt);
+          fr.royaltyPayableOrReceivable = round2(Math.max(0, fr.royaltyPayableOrReceivable - amt));
           await commitRecordRevisionsAtomic({
             req,
             actorUserId: actor.userId,
@@ -84488,7 +85705,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
       const r = rows[i];
       const drCode = String(r.debitAccountCode || "1001");
       const crCode = String(r.creditAccountCode || "4001");
-      const amt = round24(Number(r.amount || 0));
+      const amt = round2(Number(r.amount || 0));
       const hasDr = finance.chartOfAccounts.some((a) => a.accountCode === drCode && !a.isGroup);
       const hasCr = finance.chartOfAccounts.some((a) => a.accountCode === crCode && !a.isGroup);
       if (!hasDr || !hasCr || amt <= 0) {
@@ -84570,7 +85787,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
       docCategory: "OCR Scan",
       linkedVoucherNo: null,
       ocrExtractedVendor: sanitizeText(String(extractedVendor || "Manual Verification Required")),
-      ocrExtractedAmount: round24(Number(extractedAmount || 0)),
+      ocrExtractedAmount: round2(Number(extractedAmount || 0)),
       ocrConfidencePct: extractedVendor && Number(extractedAmount) > 0 ? 92 : 0,
       humanVerified: false,
       // Mandatory human review per truthfulness rules!
@@ -84608,7 +85825,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
               { statusCode: 409 }
             );
           }
-          const amt = round24(Number(req.body?.amount ?? doc.ocrExtractedAmount ?? 0));
+          const amt = round2(Number(req.body?.amount ?? doc.ocrExtractedAmount ?? 0));
           if (!Number.isFinite(amt) || amt <= 0) {
             throw Object.assign(new Error("Verified amount must be positive."), { statusCode: 422 });
           }
@@ -84795,7 +86012,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
       fullName: cust.fullName,
       maskedMobile: `******${cust.mobile.slice(-4)}`,
       applications: apps,
-      totalBalanceDue: round24(apps.reduce((s2, a) => s2 + a.balanceDue, 0)),
+      totalBalanceDue: round2(apps.reduce((s2, a) => s2 + a.balanceDue, 0)),
       gatewayReady: false,
       gatewayNote: "Online payment gateway keys are not configured; settlements are collected at counter cash/UPI QR."
     });
@@ -93476,7 +94693,7 @@ function buildIsolatedSandbox() {
     id: 1,
     closingCode: "DCC-2026-11-16-01",
     branchId: 1,
-    counterCode: "CTR-01",
+    counterCode: "COUNTER-2",
     closingDate: "2026-11-16",
     openingCash: 5e3,
     cashReceived: 2500,
@@ -93569,7 +94786,7 @@ function buildIsolatedSandbox() {
     formData: {},
     status: "Processing",
     assignedStaffId: staff.userId,
-    assignedCounterCode: "CTR-01",
+    assignedCounterCode: "COUNTER-2",
     submissionDate: now,
     expectedCompletionDate: new Date(Date.now() + 864e5 * 3).toISOString(),
     actualCompletionDate: null,
@@ -93684,7 +94901,7 @@ async function runAutomatedCaseByKey(automationKey, live) {
         };
       }
       case "UNIT_FINANCIAL_CALCULATIONS": {
-        const prof = round24(350.555 - 120.224);
+        const prof = round2(350.555 - 120.224);
         import_strict.default.equal(prof, 230.33);
         const formatted = formatINRServer(125430.5);
         import_strict.default.ok(formatted.includes("1,25,430.50"), `Expected Indian grouping, got ${formatted}`);
@@ -93717,7 +94934,7 @@ async function runAutomatedCaseByKey(automationKey, live) {
         const cashClosings = sandbox.p3.dailyCashClosings;
         import_strict.default.ok(cashClosings.length >= 1);
         const c = cashClosings[0];
-        const expected = round24(c.openingCash + c.cashReceived - c.cashExpenses);
+        const expected = round2(c.openingCash + c.cashReceived - c.cashExpenses);
         import_strict.default.equal(expected, c.expectedCash);
         const daybook = sandbox.engine.generateReport("FIN_DAYBOOK", sandbox.admin);
         import_strict.default.ok(daybook.rows.length >= 1);
@@ -94181,20 +95398,20 @@ function runFinancialReconciliationCheck(live, envKey, actorUserId) {
     entityCode: "ENT-PNB-CSP",
     eliminateIntercompany: false
   });
-  const tbDebit = round24(statements.trialBalance.totalClosingDebit);
-  const tbCredit = round24(statements.trialBalance.totalClosingCredit);
-  const bsDiff = round24(statements.balanceSheet.equationDifference);
-  const pnlNet = round24(statements.profitAndLoss.netProfit);
+  const tbDebit = round2(statements.trialBalance.totalClosingDebit);
+  const tbCredit = round2(statements.trialBalance.totalClosingCredit);
+  const bsDiff = round2(statements.balanceSheet.equationDifference);
+  const pnlNet = round2(statements.profitAndLoss.netProfit);
   const closing = live.phase03Store.dailyCashClosings[0];
-  const cashExpected = closing ? round24(closing.openingCash + closing.cashReceived - closing.cashExpenses) : 0;
-  const cashActual = closing ? round24(closing.expectedCash) : 0;
+  const cashExpected = closing ? round2(closing.openingCash + closing.cashReceived - closing.cashExpenses) : 0;
+  const cashActual = closing ? round2(closing.expectedCash) : 0;
   const seenVouchers = /* @__PURE__ */ new Set();
   let duplicateVouchersCount = 0;
   for (const v of live.financeStore.vouchers) {
     if (seenVouchers.has(v.voucherNo)) duplicateVouchersCount++;
     seenVouchers.add(v.voucherNo);
   }
-  const outstandingDuesTotal = round24(
+  const outstandingDuesTotal = round2(
     live.erpStore.applications.filter((a) => a.status !== "Cancelled" && a.status !== "Rejected" && !a.archivedAt).reduce((sum, app) => {
       const paid = live.erpStore.payments.filter((p) => p.applicationNo === app.applicationNo && p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0);
       const ref = live.erpStore.refunds.filter((r) => r.applicationNo === app.applicationNo && r.status === "Processed").reduce((s2, r) => s2 + r.refundAmount, 0);
@@ -94205,7 +95422,7 @@ function runFinancialReconciliationCheck(live, envKey, actorUserId) {
   const cspAccountsInMain = statements.balanceSheet.assetRows.filter((r) => r.accountCode.startsWith("18"));
   const cspSegregationValid = cspAccountsInMain.length === 0 && cspStatements.trialBalance.isBalanced;
   const inrSample = formatINRServer(1e5);
-  const inrRoundingValid = inrSample.includes("1,00,000.00") && round24(12.345) === 12.35;
+  const inrRoundingValid = inrSample.includes("1,00,000.00") && round2(12.345) === 12.35;
   const checks = [
     {
       checkName: "General Ledger Trial Balance (Total Debit = Total Credit)",
@@ -94240,7 +95457,7 @@ function runFinancialReconciliationCheck(live, envKey, actorUserId) {
     {
       checkName: "Indian Currency Grouping & Rounding Precision (April\u2013March FY)",
       expected: "1,00,000.00 / 2-decimal precision",
-      actual: `${inrSample} / ${round24(12.345)}`,
+      actual: `${inrSample} / ${round2(12.345)}`,
       passed: inrRoundingValid
     }
   ];
@@ -101439,6 +102656,60 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
   });
 }
 
+// shared/catalogStats.ts
+function isCatalogEntryActive(entry) {
+  if (entry.active === false) return false;
+  const st = String(entry.status || "").trim().toLowerCase();
+  if (st === "archived" || st === "inactive") return false;
+  return true;
+}
+function isCatalogServiceActive(svc) {
+  if (svc.deletedAt) return false;
+  if (typeof svc.active === "boolean") return svc.active;
+  return svc.status === "Active" && svc.availability === "Available";
+}
+function isCatalogServiceRateConfigured(svc) {
+  if (typeof svc.rateConfigured === "boolean") return svc.rateConfigured;
+  const total = Number(svc.price ?? svc.totalCustomerCharge ?? svc.customerCharge ?? 0);
+  const sc = Number(svc.serviceCharge ?? 0);
+  const gf = Number(svc.govtFee ?? 0);
+  return total > 0 || sc > 0 || gf > 0;
+}
+function formatCatalogCountSummary(counts) {
+  const cats = Number(counts.categories ?? counts.totalCategories ?? 0);
+  const subs = Number(counts.subcategories ?? counts.totalSubcategories ?? 0);
+  const svcs = Number(counts.totalServices ?? counts.total_services ?? 0);
+  return `${cats} Categories \xB7 ${subs} Subcategories \xB7 ${svcs} Services`;
+}
+function computeCanonicalCatalogCounts(params) {
+  const activeCats = params.categories.filter(isCatalogEntryActive);
+  const activeSubs = params.subcategories.filter(isCatalogEntryActive);
+  const validSvcs = params.services.filter((s2) => !s2.deletedAt);
+  const activeSvcs = validSvcs.filter(isCatalogServiceActive);
+  const inactiveSvcs = Math.max(0, validSvcs.length - activeSvcs.length);
+  const configuredRateServices = validSvcs.filter(isCatalogServiceRateConfigured).length;
+  const blankRateServices = Math.max(0, validSvcs.length - configuredRateServices);
+  return {
+    categories: activeCats.length,
+    totalCategories: activeCats.length,
+    subcategories: activeSubs.length,
+    totalSubcategories: activeSubs.length,
+    total_services: validSvcs.length,
+    totalServices: validSvcs.length,
+    active_services: activeSvcs.length,
+    activeServices: activeSvcs.length,
+    inactive_services: inactiveSvcs,
+    inactiveServices: inactiveSvcs,
+    configuredRateServices,
+    blankRateServices,
+    summaryText: formatCatalogCountSummary({
+      categories: activeCats.length,
+      subcategories: activeSubs.length,
+      totalServices: validSvcs.length
+    })
+  };
+}
+
 // server/servicesStore.ts
 var UnifiedServicesStore = class {
   constructor(erp, csc, p3) {
@@ -101526,18 +102797,23 @@ var UnifiedServicesStore = class {
     const withSerial = this.erp.withServiceSerial(svc);
     const linkedCsc = this.findLinkedCscService(svc, cscLookups);
     const cat = this.erp.serviceCategories.find((c) => c.id === svc.categoryId);
-    const erpTotal = round24(Number(svc.totalCustomerCharge ?? svc.customerCharge ?? 0));
+    const rawTotal = round2(Number(svc.totalCustomerCharge ?? 0));
+    const rawCustomerCharge = round2(Number(svc.customerCharge ?? 0));
+    const rawLineSum = round2(
+      Number(svc.serviceCharge ?? 0) + Number(svc.govtFee ?? 0) + Number(svc.additionalCharges ?? 0)
+    );
+    const erpTotal = rawTotal > 0 ? rawTotal : rawCustomerCharge > 0 ? rawCustomerCharge : rawLineSum;
     const useCscRates = Boolean(
       linkedCsc && linkedCsc.rateConfigured && linkedCsc.totalAmount !== null && (erpTotal === 0 || linkedCsc.updatedAt > svc.updatedAt)
     );
-    const serviceCharge = useCscRates ? round24(Number(linkedCsc?.serviceCharge ?? 0)) : round24(Number(svc.serviceCharge ?? 0));
-    const govtFee = useCscRates ? round24(Number(linkedCsc?.govtFee ?? 0)) : round24(Number(svc.govtFee ?? 0));
-    const additionalCharges = round24(Number(svc.additionalCharges ?? 0));
-    const price = useCscRates ? round24(Number(linkedCsc?.totalAmount ?? serviceCharge + govtFee)) : round24(
+    const serviceCharge = useCscRates ? round2(Number(linkedCsc?.serviceCharge ?? 0)) : round2(Number(svc.serviceCharge ?? 0));
+    const govtFee = useCscRates ? round2(Number(linkedCsc?.govtFee ?? 0)) : round2(Number(svc.govtFee ?? 0));
+    const additionalCharges = round2(Number(svc.additionalCharges ?? 0));
+    const price = useCscRates ? round2(Number(linkedCsc?.totalAmount ?? serviceCharge + govtFee)) : round2(
       erpTotal > 0 ? erpTotal : serviceCharge + govtFee + additionalCharges
     );
-    const serviceCost = round24(Number(svc.serviceCost ?? 0));
-    const profitAmount = round24(serviceCharge + additionalCharges - serviceCost);
+    const serviceCost = round2(Number(svc.serviceCost ?? 0));
+    const profitAmount = round2(serviceCharge + additionalCharges - serviceCost);
     const slaDays = this.resolveSlaDays(svc);
     const isActive = svc.status === "Active" && svc.availability === "Available" && !svc.deletedAt;
     const perSvc = this.erp.appointmentSettings?.perServiceSettings?.[svc.serviceId];
@@ -101676,30 +102952,25 @@ var UnifiedServicesStore = class {
    * Order KPIs aggregate live from CSC Orders + PVC Orders + Grievances + ERP Applications.
    */
   getStats(options) {
-    const activeCats = this.erp.serviceCategories.filter(
-      (c) => c.status !== "archived"
-    );
-    const activeSubs = this.erp.serviceSubcategories.filter(
-      (sc) => sc.status !== "archived"
-    );
     const allSvcs = this.listServices({ includeInternalCost: false });
-    const activeSvcs = allSvcs.filter((s2) => s2.active);
-    const inactiveSvcs = allSvcs.length - activeSvcs.length;
-    const configuredRateServices = allSvcs.filter((s2) => s2.rateConfigured).length;
-    const blankRateServices = allSvcs.length - configuredRateServices;
+    const canonical = computeCanonicalCatalogCounts({
+      categories: this.erp.serviceCategories,
+      subcategories: this.erp.serviceSubcategories,
+      services: allSvcs
+    });
     const base = {
-      categories: activeCats.length,
-      totalCategories: activeCats.length,
-      subcategories: activeSubs.length,
-      totalSubcategories: activeSubs.length,
-      total_services: allSvcs.length,
-      totalServices: allSvcs.length,
-      active_services: activeSvcs.length,
-      activeServices: activeSvcs.length,
-      inactive_services: inactiveSvcs,
-      inactiveServices: inactiveSvcs,
-      configuredRateServices,
-      blankRateServices
+      categories: canonical.categories,
+      totalCategories: canonical.totalCategories,
+      subcategories: canonical.subcategories,
+      totalSubcategories: canonical.totalSubcategories,
+      total_services: canonical.total_services,
+      totalServices: canonical.totalServices,
+      active_services: canonical.active_services,
+      activeServices: canonical.activeServices,
+      inactive_services: canonical.inactive_services,
+      inactiveServices: canonical.inactiveServices,
+      configuredRateServices: canonical.configuredRateServices,
+      blankRateServices: canonical.blankRateServices
     };
     if (options?.includeOrders === false) {
       return base;
@@ -101736,18 +103007,18 @@ var UnifiedServicesStore = class {
       const netBill = st.netPayable;
       const netPaid = st.netCollected;
       const appDate = String(appItem.submissionDate || appItem.createdAt || "").slice(0, 10);
-      erpSales = round24(erpSales + netBill);
-      erpCollection = round24(erpCollection + netPaid);
-      erpDue = round24(erpDue + st.balanceDue);
-      if (appDate === todayIso) erpTodaysSales = round24(erpTodaysSales + netBill);
-      if (appDate.startsWith(monthPrefix)) erpMonthlySales = round24(erpMonthlySales + netBill);
+      erpSales = round2(erpSales + netBill);
+      erpCollection = round2(erpCollection + netPaid);
+      erpDue = round2(erpDue + st.balanceDue);
+      if (appDate === todayIso) erpTodaysSales = round2(erpTodaysSales + netBill);
+      if (appDate.startsWith(monthPrefix)) erpMonthlySales = round2(erpMonthlySales + netBill);
     }
     const totalOrders = cscKpis.totalOrders + activeErpApps.length;
-    const totalSales = round24(cscKpis.totalSales + erpSales);
-    const totalCollection = round24(cscKpis.totalCollection + erpCollection);
-    const totalDue = round24(cscKpis.totalDue + erpDue);
-    const todaysSales = round24(cscKpis.todaysSales + erpTodaysSales);
-    const monthlySales = round24(cscKpis.monthlySales + erpMonthlySales);
+    const totalSales = round2(cscKpis.totalSales + erpSales);
+    const totalCollection = round2(cscKpis.totalCollection + erpCollection);
+    const totalDue = round2(cscKpis.totalDue + erpDue);
+    const todaysSales = round2(cscKpis.todaysSales + erpTodaysSales);
+    const monthlySales = round2(cscKpis.monthlySales + erpMonthlySales);
     const uniqueCustomerIds = /* @__PURE__ */ new Set();
     for (const c of this.erp.customers) {
       if (!c.deletedAt && !c.isArchived) uniqueCustomerIds.add(c.customerId);
@@ -101775,9 +103046,9 @@ var UnifiedServicesStore = class {
     let erpSvc = this.findLinkedErpService(cscSvc);
     const cscCat = this.csc.categories.find((c) => c.id === cscSvc.categoryId);
     const targetErpCat = cscCat ? this.resolveCategoryForCsc(cscCat) : this.erp.serviceCategories[0];
-    const nextServiceCharge = round24(Number(cscSvc.serviceCharge ?? 0));
-    const nextGovtFee = round24(Number(cscSvc.govtFee ?? 0));
-    const nextTotal = round24(
+    const nextServiceCharge = round2(Number(cscSvc.serviceCharge ?? 0));
+    const nextGovtFee = round2(Number(cscSvc.govtFee ?? 0));
+    const nextTotal = round2(
       cscSvc.totalAmount !== null && cscSvc.totalAmount !== void 0 ? Number(cscSvc.totalAmount) : nextServiceCharge + nextGovtFee
     );
     if (!erpSvc && targetErpCat) {
@@ -101859,11 +103130,11 @@ var UnifiedServicesStore = class {
       if (cscSvc.rateConfigured) {
         erpSvc.serviceCharge = nextServiceCharge;
         erpSvc.govtFee = nextGovtFee;
-        erpSvc.totalCustomerCharge = round24(
+        erpSvc.totalCustomerCharge = round2(
           nextTotal + Number(erpSvc.additionalCharges || 0)
         );
         erpSvc.customerCharge = erpSvc.totalCustomerCharge;
-        erpSvc.profitAmount = round24(
+        erpSvc.profitAmount = round2(
           nextServiceCharge + Number(erpSvc.additionalCharges || 0) - Number(erpSvc.serviceCost || 0)
         );
       }
@@ -101925,9 +103196,9 @@ var UnifiedServicesStore = class {
       };
       this.csc.categories.push(cscCat);
     }
-    const total = round24(Number(erpSvc.totalCustomerCharge ?? erpSvc.customerCharge ?? 0));
-    const sc = round24(Number(erpSvc.serviceCharge ?? 0));
-    const gf = round24(Number(erpSvc.govtFee ?? 0));
+    const total = round2(Number(erpSvc.totalCustomerCharge ?? erpSvc.customerCharge ?? 0));
+    const sc = round2(Number(erpSvc.serviceCharge ?? 0));
+    const gf = round2(Number(erpSvc.govtFee ?? 0));
     const hasConfiguredPrice = total > 0 || sc > 0 || gf > 0;
     if (isDeleted) {
       if (cscSvc) {
@@ -101990,10 +103261,44 @@ var UnifiedServicesStore = class {
     }
     return cscSvc ?? null;
   }
+  /**
+   * Synchronizes changes made in Master Settings -> Service Rate Management into ErpStore + CscStore.
+   */
+  syncFromPhase03Rate(rate, actorId = "SYSTEM_SYNC") {
+    const codeUpper = String(rate.serviceCode || "").trim().toUpperCase();
+    const normName = normalizeServiceName(rate.serviceName || "");
+    const erpSvc = this.erp.services.find(
+      (s2) => !s2.deletedAt && (s2.serviceCode.toUpperCase() === codeUpper || s2.serviceId.toUpperCase() === codeUpper || normName && normalizeServiceName(s2.name) === normName)
+    );
+    if (!erpSvc) return null;
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const total = round2(Math.max(0, Number(rate.customerCharge || 0)));
+    const cost = round2(Math.max(0, Number(rate.serviceCost || 0)));
+    const govtFee = round2(Math.max(0, Number(erpSvc.govtFee || 0)));
+    const additional = round2(Math.max(0, Number(erpSvc.additionalCharges || 0)));
+    const serviceCharge = round2(Math.max(0, total - govtFee - additional));
+    erpSvc.serviceCharge = serviceCharge;
+    erpSvc.serviceCost = cost;
+    erpSvc.totalCustomerCharge = total;
+    erpSvc.customerCharge = total;
+    erpSvc.profitAmount = round2(serviceCharge + additional - cost);
+    if (rate.status === "inactive") {
+      erpSvc.status = "Inactive";
+      erpSvc.availability = "Unavailable";
+    } else if (rate.status === "active") {
+      erpSvc.status = "Active";
+      erpSvc.availability = "Available";
+    }
+    erpSvc.updatedBy = actorId;
+    erpSvc.updatedAt = now;
+    this.syncFromErpService(erpSvc, actorId);
+    return erpSvc;
+  }
 };
 
 // server/servicesRoutes.ts
 function ok9(res, data, message2 = "OK", status = 200, extraMeta) {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   return res.status(status).json({
     success: true,
     message: message2,
@@ -102307,6 +103612,13 @@ function createApp(store = new SecurityStore(), options = {}) {
       qaStore: options.qaStore ? void 0 : qaStore
     }
   );
+  runCounterConsolidationMigration({
+    financeStore,
+    erpStore,
+    phase03Store,
+    actorUserId: "SYSTEM_MIGRATION"
+  });
+  financeStore.backfillIncomeVouchersToGl("SYSTEM_BACKFILL");
   let wasHydratedOnBoot = Boolean(hydratedDiskOk);
   let runtimeWarm = Boolean(hydratedDiskOk);
   let runtimeRevision = hydratedDiskOk ? Math.max(1, Number(diskSnapshot?.revision || 1)) : 0;
@@ -102399,6 +103711,13 @@ function createApp(store = new SecurityStore(), options = {}) {
               includeDeferredArchives: false
             });
             syncAllHydratedPasswordHistories();
+            runCounterConsolidationMigration({
+              financeStore,
+              erpStore,
+              phase03Store,
+              actorUserId: "SYSTEM_MIGRATION"
+            });
+            financeStore.backfillIncomeVouchersToGl("SYSTEM_BACKFILL");
             firebaseRuntimeHydrationAttempted = true;
             coldHydrationStatus = "ready";
             if (hydrated) {
@@ -103989,6 +105308,13 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     if (!applied) {
       return apiError(res, "Failed to apply runtime snapshot to server stores.", 400);
     }
+    runCounterConsolidationMigration({
+      financeStore,
+      erpStore,
+      phase03Store,
+      actorUserId: "SYSTEM_MIGRATION"
+    });
+    financeStore.backfillIncomeVouchersToGl("SYSTEM_BACKFILL");
     wasHydratedOnBoot = true;
     const requestedRev = Math.max(
       1,
@@ -106189,6 +107515,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
   registerPhase03Routes(app, store, phase03Store, requireAuth, persistSecurityState, erpStore, {
     cscStore,
     annapurnaStore,
+    financeStore,
     onPersistRuntime: () => persistRuntimeState()
   });
   registerErpRoutes(app, store, phase03Store, erpStore, requireAuth, financeStore, cscStore);
