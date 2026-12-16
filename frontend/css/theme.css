@@ -201,13 +201,16 @@
     flex: 0 0 auto !important;
     margin: 0 !important;
     padding: 0 !important;
-    border: 0.35mm solid #0284c7 !important;
+    border: 0.35mm solid #0B3A9E !important;
     border-radius: 0 !important;
     box-shadow: none !important;
     page-break-inside: avoid !important;
     break-inside: avoid !important;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
+  }
+  .mun-cr80-card-sheet .mun-cr80-inner-frame {
+    border-radius: 0 !important;
   }
   .mun-cr80-card-sheet * {
     -webkit-print-color-adjust: exact !important;

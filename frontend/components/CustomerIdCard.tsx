@@ -3,7 +3,6 @@ import { createPortal } from 'react-dom';
 import QRCode from 'qrcode';
 import { jsPDF } from 'jspdf';
 import {
-  AlertCircle,
   Calendar,
   CheckCircle2,
   Clock,
@@ -499,6 +498,92 @@ function splitWrappedLines(
   return lines.slice(0, maxLines);
 }
 
+function drawDigitalIndiaLogoVector(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number
+) {
+  // Crisp transparent Digital India tricolor "i" swirl mark directly on the blue band
+  const s = size / 48;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(s, s);
+
+  // Outer Saffron/Orange arc
+  ctx.fillStyle = '#F97316';
+  ctx.beginPath();
+  ctx.moveTo(15.5, 11.5);
+  ctx.bezierCurveTo(22.5, 2.5, 38.5, 2.5, 43.2, 14.5);
+  ctx.bezierCurveTo(47.2, 24.8, 41.0, 39.2, 27.5, 43.2);
+  ctx.bezierCurveTo(22.2, 44.8, 17.5, 44.6, 14.0, 43.4);
+  ctx.bezierCurveTo(24.5, 42.8, 35.5, 34.5, 35.8, 22.8);
+  ctx.bezierCurveTo(36.0, 12.6, 26.8, 8.2, 15.5, 11.5);
+  ctx.closePath();
+  ctx.fill();
+
+  // Inner Green arc
+  ctx.fillStyle = '#16A34A';
+  ctx.beginPath();
+  ctx.moveTo(10.5, 19.2);
+  ctx.bezierCurveTo(16.8, 11.2, 30.8, 11.6, 33.4, 21.8);
+  ctx.bezierCurveTo(35.8, 31.2, 27.6, 42.4, 14.8, 43.6);
+  ctx.bezierCurveTo(12.8, 43.8, 10.6, 43.4, 9.5, 42.6);
+  ctx.bezierCurveTo(19.5, 41.2, 27.0, 32.8, 26.2, 24.2);
+  ctx.bezierCurveTo(25.4, 16.5, 17.6, 15.0, 10.5, 19.2);
+  ctx.closePath();
+  ctx.fill();
+
+  // Bright Cyan/Sky "i" curved stem (high contrast on #0B3A9E blue band)
+  ctx.fillStyle = '#29C7FF';
+  ctx.beginPath();
+  ctx.moveTo(10.8, 23.0);
+  ctx.lineTo(17.2, 23.0);
+  ctx.bezierCurveTo(14.5, 30.2, 13.0, 36.2, 14.2, 42.8);
+  ctx.bezierCurveTo(10.4, 43.4, 7.2, 41.2, 6.8, 36.8);
+  ctx.bezierCurveTo(6.4, 32.0, 8.2, 27.0, 10.8, 23.0);
+  ctx.closePath();
+  ctx.fill();
+
+  // 3 Wi-Fi signal arcs above the "i" stem
+  ctx.strokeStyle = '#38BDF8';
+  ctx.lineCap = 'round';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.arc(13.8, 22.8, 4.4, Math.PI * 1.18, Math.PI * 1.82);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(13.8, 22.8, 7.6, Math.PI * 1.16, Math.PI * 1.84);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(13.8, 22.8, 10.8, Math.PI * 1.14, Math.PI * 1.86);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+function drawFittedSingleLineText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  maxWidth: number,
+  weight: string,
+  startSizePx: number,
+  minSizePx: number,
+  family: string,
+  align: CanvasTextAlign = 'left'
+) {
+  let size = startSizePx;
+  ctx.font = `${weight} ${size}px ${family}`;
+  while (size > minSizePx && ctx.measureText(text).width > maxWidth) {
+    size -= 0.8;
+    ctx.font = `${weight} ${size}px ${family}`;
+  }
+  ctx.textAlign = align;
+  drawTruncatedText(ctx, text, x, y, maxWidth);
+}
+
 function drawCircularFieldIcon(
   ctx: CanvasRenderingContext2D,
   cx: number,
@@ -507,7 +592,7 @@ function drawCircularFieldIcon(
   kind: 'user' | 'father' | 'phone' | 'pin' | 'calendar'
 ) {
   ctx.save();
-  ctx.fillStyle = '#0284c7';
+  ctx.fillStyle = '#1E88E5';
   ctx.beginPath();
   ctx.arc(cx, cy, r, 0, Math.PI * 2);
   ctx.fill();
@@ -539,11 +624,11 @@ function drawCircularFieldIcon(
     }
   } else if (kind === 'phone') {
     ctx.beginPath();
-    ctx.moveTo(cx - r * 0.36, cy - r * 0.36);
-    ctx.quadraticCurveTo(cx - r * 0.46, cy + r * 0.2, cx + r * 0.36, cy + r * 0.38);
+    ctx.moveTo(cx - r * 0.34, cy - r * 0.34);
+    ctx.quadraticCurveTo(cx - r * 0.44, cy + r * 0.22, cx + r * 0.36, cy + r * 0.36);
     ctx.stroke();
     ctx.beginPath();
-    ctx.arc(cx - r * 0.26, cy - r * 0.28, r * 0.12, 0, Math.PI * 2);
+    ctx.arc(cx - r * 0.24, cy - r * 0.26, r * 0.12, 0, Math.PI * 2);
     ctx.fill();
     ctx.beginPath();
     ctx.arc(cx + r * 0.28, cy + r * 0.28, r * 0.12, 0, Math.PI * 2);
@@ -588,27 +673,38 @@ export async function renderCustomerIdCardCanvas(
     throw new Error('Unable to initialize 2D canvas context for PVC card export.');
   }
 
-  const W = CR80_EXPORT_WIDTH_PX; // 1370
-  const H = CR80_EXPORT_HEIGHT_PX; // 864
+  const W = CR80_EXPORT_WIDTH_PX; // 1370 (85.60mm * 16)
+  const H = CR80_EXPORT_HEIGHT_PX; // 864 (53.98mm * 16)
+  const MM = 16;
 
-  // Crisp white card surface + subtle curved cyan accents
-  ctx.fillStyle = '#ffffff';
+  // Clip entire PVC card to 2.5mm rounded corners
+  ctx.save();
+  drawRoundedRect(ctx, 0, 0, W, H, 2.5 * MM);
+  ctx.clip();
+
+  // White fading smoothly into very pale blue (#E8F6FF)
+  const bgGrad = ctx.createLinearGradient(0, 0, W, H);
+  bgGrad.addColorStop(0, '#ffffff');
+  bgGrad.addColorStop(0.55, '#f4faff');
+  bgGrad.addColorStop(1, '#E8F6FF');
+  ctx.fillStyle = bgGrad;
   ctx.fillRect(0, 0, W, H);
 
-  // Subtle decorative curved waves behind center content
+  // Soft light-blue curved waves (top-right and bottom-left)
   ctx.save();
-  ctx.fillStyle = 'rgba(6, 182, 212, 0.07)';
+  ctx.fillStyle = 'rgba(186, 230, 253, 0.38)';
   ctx.beginPath();
-  ctx.moveTo(W * 0.56, 180);
-  ctx.bezierCurveTo(W * 0.78, 260, W * 0.88, 430, W, 390);
-  ctx.lineTo(W, 180);
+  ctx.moveTo(W * 0.42, 166);
+  ctx.bezierCurveTo(W * 0.62, 235, W * 0.80, 395, W, 370);
+  ctx.lineTo(W, 166);
   ctx.closePath();
   ctx.fill();
 
-  ctx.fillStyle = 'rgba(2, 132, 199, 0.06)';
+  ctx.fillStyle = 'rgba(186, 230, 253, 0.42)';
   ctx.beginPath();
-  ctx.moveTo(0, H - 102);
-  ctx.bezierCurveTo(180, H - 220, 420, H - 140, 560, H - 102);
+  ctx.moveTo(0, H - 110);
+  ctx.lineTo(0, H - 190);
+  ctx.bezierCurveTo(210, H - 225, 430, H - 155, 760, H - 110);
   ctx.closePath();
   ctx.fill();
   ctx.restore();
@@ -621,21 +717,20 @@ export async function renderCustomerIdCardCanvas(
     ]);
   }
 
-  // Load header logo, Digital India logo, CSC logo, QR center orbit logo, customer photo, and Level-H QR canvas
+  // Load header logo, CSC logo, QR center orbit logo, customer photo, and royal-blue Level-H QR canvas
   const qrCanvas = document.createElement('canvas');
-  const [headerLogoImg, digitalIndiaLogoImg, cscLogoImg, qrCenterLogoImg, photoImg] = await Promise.all([
+  const [headerLogoImg, cscLogoImg, qrCenterLogoImg, photoImg] = await Promise.all([
     loadImageCorsSafe(BRAND.logoPath),
-    loadImageCorsSafe(BRAND.digitalIndiaLogoPath),
     loadImageCorsSafe(BRAND.cscLogoPath),
     loadImageCorsSafe(QR_CENTER_LOGO_PATH),
     card.photoUrl || card.photoFallbackDataUrl
       ? loadImageCorsSafe(card.photoUrl || '', card.photoFallbackDataUrl)
       : Promise.resolve(null),
     QRCode.toCanvas(qrCanvas, buildCustomerQrPayload(card), {
-      width: 300,
+      width: 312,
       margin: 1,
       errorCorrectionLevel: 'H',
-      color: { dark: '#031542', light: '#ffffff' },
+      color: { dark: '#0B3A9E', light: '#ffffff' },
     }),
   ]);
 
@@ -658,364 +753,447 @@ export async function renderCustomerIdCardCanvas(
   };
 
   // ============================================================================
-  // 1. FIXED HEADER (Identical across all customers)
+  // 1. FIXED HEADER (height 10.4mm / 166px)
   // ============================================================================
-  const headerH = 176;
-  const headerGrad = ctx.createLinearGradient(0, 0, W, headerH);
-  headerGrad.addColorStop(0, '#031542');
-  headerGrad.addColorStop(0.52, '#072973');
-  headerGrad.addColorStop(1, '#0c3b9e');
+  const headerH = 166;
+  const headerAccentH = 10;
+  const headerBlueH = headerH - headerAccentH;
+  const headerGrad = ctx.createLinearGradient(0, 0, W, headerBlueH);
+  headerGrad.addColorStop(0, '#0B3A9E');
+  headerGrad.addColorStop(0.55, '#123FA8');
+  headerGrad.addColorStop(1, '#0B3A9E');
   ctx.fillStyle = headerGrad;
-  ctx.fillRect(0, 0, W, headerH);
+  ctx.fillRect(0, 0, W, headerBlueH);
 
-  // Cyan & bright blue header accent borders
-  ctx.fillStyle = '#06b6d4';
-  ctx.fillRect(0, headerH - 10, W, 10);
-  ctx.fillStyle = '#0284c7';
-  ctx.fillRect(0, headerH, W, 4);
+  // Cyan #19C3F0 accent line along bottom edge of header
+  ctx.fillStyle = '#19C3F0';
+  ctx.fillRect(0, headerBlueH, W, headerAccentH);
 
-  // Header Left: Approved MUN COMPUTER logo in white rounded container
-  const hLogoSize = 114;
-  const hLogoX = 36;
-  const hLogoY = 26;
+  // Header Left: Bigger white rounded logo box (11.5 x 8.6 mm = 184 x 138 px) with cyan border
+  const hLogoW = Math.round(11.5 * MM); // 184
+  const hLogoH = Math.round(8.6 * MM); // 138
+  const hLogoX = 32;
+  const hLogoY = Math.round((headerBlueH - hLogoH) / 2) + 2;
   ctx.save();
-  drawRoundedRect(ctx, hLogoX, hLogoY, hLogoSize, hLogoSize, 16);
+  drawRoundedRect(ctx, hLogoX, hLogoY, hLogoW, hLogoH, 20);
   ctx.fillStyle = '#ffffff';
   ctx.fill();
-  ctx.lineWidth = 3;
-  ctx.strokeStyle = '#22d3ee';
+  ctx.lineWidth = 4.5;
+  ctx.strokeStyle = '#19C3F0';
   ctx.stroke();
   ctx.clip();
   if (headerLogoImg) {
-    ctx.drawImage(headerLogoImg, hLogoX + 5, hLogoY + 5, hLogoSize - 10, hLogoSize - 10);
+    drawContainedLogo(headerLogoImg, hLogoX, hLogoY, hLogoW, hLogoH, 6);
   } else {
-    ctx.fillStyle = '#072973';
-    ctx.font = '800 44px "Plus Jakarta Sans", Arial, sans-serif';
+    ctx.fillStyle = '#0B3A9E';
+    ctx.font = '800 52px "Plus Jakarta Sans", Arial, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('MC', hLogoX + hLogoSize / 2, hLogoY + hLogoSize / 2);
+    ctx.fillText('MC', hLogoX + hLogoW / 2, hLogoY + hLogoH / 2);
   }
   ctx.restore();
 
-  // White vertical separator 1
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
-  ctx.fillRect(172, 28, 3, 112);
+  // Thin white vertical divider after left logo
+  const headerDivX = hLogoX + hLogoW + 24;
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+  ctx.fillRect(headerDivX, 24, 4, headerBlueH - 42);
 
-  // Header Center-Left Brand Title & Subtitle
+  // Header Right: Digital India vector logo directly on blue band (~4.8mm width) + white text (NO white box, NO second divider)
+  const diLogoW = Math.round(4.9 * MM); // 78
+  const diRightPad = 32;
+  const diBlockW = 304;
+  const diX = W - diRightPad - diBlockW;
+  drawDigitalIndiaLogoVector(ctx, diX, 36, diLogoW);
+
+  const diTextX = diX + diLogoW + 12;
+  ctx.save();
   ctx.textAlign = 'left';
   ctx.textBaseline = 'alphabetic';
   ctx.fillStyle = '#ffffff';
-  ctx.font = '800 56px "Plus Jakarta Sans", Arial, sans-serif';
-  ctx.fillText(BRAND.name, 198, 84);
+  ctx.font = 'italic 800 36px "Plus Jakarta Sans", Arial, sans-serif'; // ~2.25mm
+  const diLabel = 'Digital India';
+  ctx.fillText(diLabel, diTextX, 74);
+  const diTextW = ctx.measureText(diLabel).width;
+  ctx.fillRect(diTextX, 81, diTextW, 2.2);
 
-  ctx.fillStyle = '#7dd3fc';
-  ctx.font = '700 22px "Plus Jakarta Sans", Arial, sans-serif';
-  ctx.fillText('CUSTOMER IDENTITY CARD', 200, 126);
-
-  // White vertical separator 2
-  const digiSepX = W - 306;
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
-  ctx.fillRect(digiSepX, 28, 3, 112);
-
-  // Header Right: Official Digital India Logo inside clean white rounded container
-  const diX = digiSepX + 24;
-  ctx.save();
-  drawRoundedRect(ctx, diX, 34, 84, 68, 12);
-  ctx.fillStyle = '#ffffff';
-  ctx.fill();
-  ctx.strokeStyle = '#38bdf8';
-  ctx.lineWidth = 2.5;
-  ctx.stroke();
-
-  if (digitalIndiaLogoImg) {
-    ctx.save();
-    drawRoundedRect(ctx, diX, 34, 84, 68, 12);
-    ctx.clip();
-    drawContainedLogo(digitalIndiaLogoImg, diX, 34, 84, 68, 5);
-    ctx.restore();
-  } else {
-    // Fallback tricolor arcs if logo fails to load offline
-    ctx.lineWidth = 4;
-    ctx.lineCap = 'round';
-    ctx.strokeStyle = '#fb923c';
-    ctx.beginPath();
-    ctx.arc(diX + 42, 82, 24, Math.PI * 1.18, Math.PI * 1.82);
-    ctx.stroke();
-    ctx.strokeStyle = '#031542';
-    ctx.beginPath();
-    ctx.arc(diX + 42, 82, 16, Math.PI * 1.18, Math.PI * 1.82);
-    ctx.stroke();
-    ctx.strokeStyle = '#16a34a';
-    ctx.beginPath();
-    ctx.arc(diX + 42, 82, 8, Math.PI * 1.18, Math.PI * 1.82);
-    ctx.stroke();
-  }
-
-  ctx.fillStyle = '#ffffff';
-  ctx.font = '800 24px "Plus Jakarta Sans", Arial, sans-serif';
-  ctx.fillText('Digital', diX + 96, 65);
-  ctx.fillStyle = '#22d3ee';
-  ctx.fillText('India', diX + 182, 65);
-
-  ctx.fillStyle = '#bae6fd';
-  ctx.font = '600 15px "Plus Jakarta Sans", Arial, sans-serif';
-  ctx.fillText('Power To Empower', diX + 96, 92);
-  ctx.fillStyle = '#7dd3fc';
-  ctx.font = '700 13px "JetBrains Mono", monospace';
-  ctx.fillText('GOVT. SERVICE ACCESS', diX + 2, 128);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.96)';
+  ctx.font = 'italic 600 22px "Plus Jakarta Sans", Arial, sans-serif'; // ~1.38mm
+  ctx.fillText('Power To Empower', diTextX, 109);
   ctx.restore();
 
+  // Header Centre: MUN COMPUTER (~4.75mm) + CUSTOMER IDENTITY CARD (bold WHITE uppercase)
+  const centerLeft = headerDivX + 20;
+  const centerRight = diX - 20;
+  const centerMidX = Math.round((centerLeft + centerRight) / 2);
+  const centerMaxW = centerRight - centerLeft;
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = '#ffffff';
+  drawFittedSingleLineText(
+    ctx,
+    BRAND.name.toUpperCase(),
+    centerMidX,
+    74,
+    centerMaxW,
+    '800',
+    76,
+    54,
+    '"Plus Jakarta Sans", Arial, sans-serif',
+    'center'
+  );
+
+  ctx.fillStyle = '#ffffff';
+  drawFittedSingleLineText(
+    ctx,
+    'CUSTOMER IDENTITY CARD',
+    centerMidX,
+    132,
+    centerMaxW,
+    '800',
+    52,
+    40,
+    '"Plus Jakarta Sans", Arial, sans-serif',
+    'center'
+  );
+
   // ============================================================================
-  // 2. FIXED FOOTER (Identical across all customers)
+  // 2. FIXED FOOTER (height 6.9mm / 110px)
   // ============================================================================
-  const footerH = 102;
+  const footerH = 110;
   const bodyBottom = H - footerH;
+  const footerAccentH = 9;
+  const footerBlueY = bodyBottom + footerAccentH;
+  const footerBlueH = footerH - footerAccentH;
 
-  ctx.fillStyle = '#06b6d4';
-  ctx.fillRect(0, bodyBottom, W, 8);
-  ctx.fillStyle = '#0284c7';
-  ctx.fillRect(0, bodyBottom - 3, W, 3);
+  // Cyan #19C3F0 accent line on top of footer
+  ctx.fillStyle = '#19C3F0';
+  ctx.fillRect(0, bodyBottom, W, footerAccentH);
 
-  const footerGrad = ctx.createLinearGradient(0, bodyBottom + 8, W, H);
-  footerGrad.addColorStop(0, '#031542');
-  footerGrad.addColorStop(0.5, '#072973');
-  footerGrad.addColorStop(1, '#0c3b9e');
+  const footerGrad = ctx.createLinearGradient(0, footerBlueY, W, H);
+  footerGrad.addColorStop(0, '#0B3A9E');
+  footerGrad.addColorStop(0.55, '#123FA8');
+  footerGrad.addColorStop(1, '#0B3A9E');
   ctx.fillStyle = footerGrad;
-  ctx.fillRect(0, bodyBottom + 8, W, footerH - 8);
+  ctx.fillRect(0, footerBlueY, W, footerBlueH);
 
-  const footerMidY = bodyBottom + 56;
+  const footerMidY = footerBlueY + footerBlueH / 2;
 
-  // Footer Left: Official CSC Digital Seva Logo inside clean white rounded container
-  const cscBoxX = 36;
-  const cscBoxY = bodyBottom + 20;
-  const cscBoxW = 108;
-  const cscBoxH = 66;
-  drawRoundedRect(ctx, cscBoxX, cscBoxY, cscBoxW, cscBoxH, 10);
+  // Footer Left: CSC logo in white rounded box (7.3 x 5.1 mm = 117 x 82 px) + COMMON SERVICE CENTER
+  const cscBoxX = 32;
+  const cscBoxW = Math.round(7.3 * MM); // 117
+  const cscBoxH = Math.round(5.1 * MM); // 82
+  const cscBoxY = Math.round(footerMidY - cscBoxH / 2);
+  drawRoundedRect(ctx, cscBoxX, cscBoxY, cscBoxW, cscBoxH, 14);
   ctx.fillStyle = '#ffffff';
   ctx.fill();
-  ctx.strokeStyle = '#22d3ee';
-  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = '#19C3F0';
+  ctx.lineWidth = 3.5;
   ctx.stroke();
 
   if (cscLogoImg) {
     ctx.save();
-    drawRoundedRect(ctx, cscBoxX, cscBoxY, cscBoxW, cscBoxH, 10);
+    drawRoundedRect(ctx, cscBoxX, cscBoxY, cscBoxW, cscBoxH, 14);
     ctx.clip();
-    drawContainedLogo(cscLogoImg, cscBoxX, cscBoxY, cscBoxW, cscBoxH, 5);
+    drawContainedLogo(cscLogoImg, cscBoxX, cscBoxY, cscBoxW, cscBoxH, 4);
     ctx.restore();
   } else {
-    ctx.fillStyle = '#072973';
+    ctx.fillStyle = '#0B3A9E';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.font = '900 30px "Plus Jakarta Sans", Arial, sans-serif';
+    ctx.font = '900 32px "Plus Jakarta Sans", Arial, sans-serif';
     ctx.fillText('CSC', cscBoxX + cscBoxW / 2, cscBoxY + cscBoxH / 2);
   }
 
+  const cscTextX = cscBoxX + cscBoxW + 12;
+  const footerDiv1X = 492;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffffff';
+  if ('letterSpacing' in ctx) {
+    (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = '-0.4px';
+  }
+  drawFittedSingleLineText(
+    ctx,
+    'COMMON SERVICE CENTER',
+    cscTextX,
+    footerMidY + 1,
+    footerDiv1X - cscTextX - 16,
+    '800',
+    28,
+    18,
+    '"Plus Jakarta Sans", Arial, sans-serif',
+    'left'
+  );
+  if ('letterSpacing' in ctx) {
+    (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = '0px';
+  }
+
+  // White Vertical Divider 1
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+  ctx.fillRect(footerDiv1X, footerBlueY + 14, 4, footerBlueH - 28);
+
+  // Footer Center: Cyan circular phone icon (3.1mm = 50px) + HELPLINE / CONTACT + Plus Jakarta Sans bold phone
+  const webBoxW = Math.round(29.0 * MM); // 464
+  const webBoxH = Math.round(4.3 * MM); // 69
+  const webBoxX = W - 32 - webBoxW;
+  const webBoxY = Math.round(footerMidY - webBoxH / 2);
+  const footerDiv2X = webBoxX - 24;
+
+  const phoneR = Math.round((3.1 * MM) / 2); // 25px
+  const phoneIconX = footerDiv1X + 20 + phoneR;
+  ctx.fillStyle = '#19C3F0';
+  ctx.beginPath();
+  ctx.arc(phoneIconX, footerMidY, phoneR, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 3.6;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(phoneIconX - 9, footerMidY - 8);
+  ctx.quadraticCurveTo(phoneIconX - 11, footerMidY + 8, phoneIconX + 9, footerMidY + 11);
+  ctx.stroke();
+
+  const helplineX = phoneIconX + phoneR + 12;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'alphabetic';
   ctx.fillStyle = '#ffffff';
-  ctx.font = '800 22px "Plus Jakarta Sans", Arial, sans-serif';
-  ctx.fillText('CSC DIGITAL SEVA', 158, footerMidY - 2);
-  ctx.fillStyle = '#7dd3fc';
-  ctx.font = '600 15px "Plus Jakarta Sans", Arial, sans-serif';
-  ctx.fillText('COMMON SERVICE CENTRE', 158, footerMidY + 20);
+  ctx.font = '600 18px "Plus Jakarta Sans", Arial, sans-serif'; // ~1.15mm
+  ctx.fillText('HELPLINE / CONTACT', helplineX, footerMidY - 8);
+  drawFittedSingleLineText(
+    ctx,
+    FIXED_ID_CARD_PHONE,
+    helplineX,
+    footerMidY + 26,
+    footerDiv2X - helplineX - 16,
+    '800',
+    35, // ~2.2mm (NOT monospace)
+    24,
+    '"Plus Jakarta Sans", Arial, sans-serif',
+    'left'
+  );
 
-  // White Vertical Separator 1
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
-  ctx.fillRect(458, bodyBottom + 24, 3, 58);
+  // White Vertical Divider 2
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+  ctx.fillRect(footerDiv2X, footerBlueY + 14, 4, footerBlueH - 28);
 
-  // Footer Center: Fixed Contact Number
-  const phoneIconX = 500;
-  ctx.fillStyle = '#06b6d4';
-  ctx.beginPath();
-  ctx.arc(phoneIconX, footerMidY + 2, 20, 0, Math.PI * 2);
+  // Footer Right: Website pill (29 x 4.3 mm), dark-blue fill, 0.3mm cyan border, globe icon + monospace URL
+  drawRoundedRect(ctx, webBoxX, webBoxY, webBoxW, webBoxH, webBoxH / 2);
+  ctx.fillStyle = '#062D73';
   ctx.fill();
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.moveTo(phoneIconX - 7, footerMidY - 5);
-  ctx.quadraticCurveTo(phoneIconX - 9, footerMidY + 6, phoneIconX + 7, footerMidY + 10);
+  ctx.strokeStyle = '#19C3F0';
+  ctx.lineWidth = 4.8; // ~0.3mm
   ctx.stroke();
 
-  ctx.fillStyle = '#7dd3fc';
-  ctx.font = '700 14px "Plus Jakarta Sans", Arial, sans-serif';
-  ctx.fillText('HELPLINE / CONTACT', 534, footerMidY - 7);
-  ctx.fillStyle = '#ffffff';
-  ctx.font = '800 25px "JetBrains Mono", monospace';
-  ctx.fillText(FIXED_ID_CARD_PHONE, 534, footerMidY + 20);
-
-  // White Vertical Separator 2
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
-  ctx.fillRect(838, bodyBottom + 24, 3, 58);
-
-  // Footer Right: Rounded Website Display Area with Globe Icon
-  const webBoxX = 870;
-  const webBoxY = bodyBottom + 24;
-  const webBoxW = W - webBoxX - 36;
-  const webBoxH = 58;
-  drawRoundedRect(ctx, webBoxX, webBoxY, webBoxW, webBoxH, 29);
-  ctx.fillStyle = 'rgba(8, 47, 73, 0.78)';
-  ctx.fill();
-  ctx.strokeStyle = '#22d3ee';
-  ctx.lineWidth = 3;
-  ctx.stroke();
-
-  // Globe icon inside capsule
-  const gCx = webBoxX + 34;
+  const gCx = webBoxX + 36;
   const gCy = webBoxY + webBoxH / 2;
-  ctx.strokeStyle = '#22d3ee';
-  ctx.lineWidth = 2.6;
+  ctx.strokeStyle = '#19C3F0';
+  ctx.lineWidth = 2.8;
   ctx.beginPath();
-  ctx.arc(gCx, gCy, 15, 0, Math.PI * 2);
+  ctx.arc(gCx, gCy, 18, 0, Math.PI * 2);
   ctx.stroke();
   ctx.beginPath();
-  ctx.ellipse(gCx, gCy, 7, 15, 0, 0, Math.PI * 2);
+  ctx.ellipse(gCx, gCy, 8, 18, 0, 0, Math.PI * 2);
   ctx.stroke();
   ctx.beginPath();
-  ctx.moveTo(gCx - 15, gCy);
-  ctx.lineTo(gCx + 15, gCy);
+  ctx.moveTo(gCx - 18, gCy);
+  ctx.lineTo(gCx + 18, gCy);
   ctx.stroke();
 
   ctx.fillStyle = '#ffffff';
-  ctx.font = '700 23px "JetBrains Mono", monospace';
-  drawTruncatedText(ctx, FIXED_ID_CARD_WEBSITE_DISPLAY, webBoxX + 62, gCy + 8, webBoxW - 82);
+  ctx.textBaseline = 'middle';
+  drawFittedSingleLineText(
+    ctx,
+    FIXED_ID_CARD_WEBSITE_DISPLAY,
+    webBoxX + 70,
+    gCy + 1,
+    webBoxW - 92,
+    '700',
+    31,
+    22,
+    '"JetBrains Mono", monospace',
+    'left'
+  );
 
   // ============================================================================
   // 3. MIDDLE SECTION — 3-COLUMN DYNAMIC CUSTOMER DETAILS
   // ============================================================================
-  const bodyTop = headerH + 26; // 202
+  const bodyTop = headerH + 28; // ~194
   const badgeStatus = resolveCustomerVerificationStatus(
     card.verificationStatus,
     card.mobileOtpVerifiedAt
   );
 
-  // --- LEFT COLUMN: Customer Photograph + Customer ID ---
-  const photoX = 36;
-  const photoY = bodyTop + 10;
-  const photoW = 266;
-  const photoH = 352;
+  // --- LEFT COLUMN: Photo box (17.0 x 23.1 mm) + Customer ID box (17.0 x 4.7 mm) ---
+  const photoX = 34; // ~2.1mm
+  const photoY = bodyTop;
+  const photoW = Math.round(17.0 * MM); // 272
+  const photoH = Math.round(23.1 * MM); // 370
+
+  // Outer cyan line + gap + inner cyan line + #E8F6FF fill
+  ctx.save();
+  drawRoundedRect(ctx, photoX, photoY, photoW, photoH, 32); // 2mm radius
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = '#19C3F0';
+  ctx.stroke();
+  ctx.restore();
+
+  const innerPhotoPad = 8;
+  const ipX = photoX + innerPhotoPad;
+  const ipY = photoY + innerPhotoPad;
+  const ipW = photoW - innerPhotoPad * 2;
+  const ipH = photoH - innerPhotoPad * 2;
 
   ctx.save();
-  drawRoundedRect(ctx, photoX, photoY, photoW, photoH, 24);
-  ctx.fillStyle = '#cffafe'; // cyan background
+  drawRoundedRect(ctx, ipX, ipY, ipW, ipH, 24);
+  ctx.fillStyle = '#E8F6FF';
   ctx.fill();
-  ctx.lineWidth = 7;
-  ctx.strokeStyle = '#0284c7'; // blue border
-  ctx.stroke();
   ctx.clip();
 
   if (photoImg) {
-    const scale = Math.max(photoW / photoImg.width, photoH / photoImg.height);
+    const scale = Math.max(ipW / photoImg.width, ipH / photoImg.height);
     const drawW = photoImg.width * scale;
     const drawH = photoImg.height * scale;
-    const dx = photoX + (photoW - drawW) / 2;
-    const dy = photoY + (photoH - drawH) / 2;
+    const dx = ipX + (ipW - drawW) / 2;
+    const dy = ipY + (ipH - drawH) / 2;
     ctx.drawImage(photoImg, dx, dy, drawW, drawH);
   } else {
-    ctx.fillStyle = '#ecfeff';
-    ctx.fillRect(photoX, photoY, photoW, photoH);
-    ctx.fillStyle = '#0369a1';
-    ctx.font = '800 88px "Plus Jakarta Sans", Arial, sans-serif';
+    ctx.fillStyle = '#E8F6FF';
+    ctx.fillRect(ipX, ipY, ipW, ipH);
+    ctx.fillStyle = '#1E88E5';
+    ctx.font = `800 ${Math.round(9.8 * MM)}px "Plus Jakarta Sans", Arial, sans-serif`; // ~157px
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(getInitials(card.fullName), photoX + photoW / 2, photoY + photoH / 2);
+    ctx.fillText(getInitials(card.fullName), ipX + ipW / 2, ipY + ipH / 2 + 4);
   }
   ctx.restore();
 
-  // Inner subtle cyan highlight rim inside photo frame
   ctx.save();
-  drawRoundedRect(ctx, photoX + 4, photoY + 4, photoW - 8, photoH - 8, 20);
-  ctx.strokeStyle = 'rgba(34, 211, 238, 0.75)';
-  ctx.lineWidth = 2.5;
+  drawRoundedRect(ctx, ipX, ipY, ipW, ipH, 24);
+  ctx.strokeStyle = '#19C3F0';
+  ctx.lineWidth = 3.5;
   ctx.stroke();
   ctx.restore();
 
-  // Customer ID box below photo
-  const idTagY = photoY + photoH + 18;
-  drawRoundedRect(ctx, photoX, idTagY, photoW, 74, 12);
-  ctx.fillStyle = '#f0f9ff';
+  // Customer ID box below photo (17.0 x 4.7 mm = 272 x 75 px)
+  const idTagY = photoY + photoH + 26;
+  const idBoxH = Math.round(4.7 * MM); // 75
+  drawRoundedRect(ctx, photoX, idTagY, photoW, idBoxH, 16);
+  ctx.fillStyle = '#F0F9FF';
   ctx.fill();
-  ctx.strokeStyle = '#06b6d4';
-  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = '#19C3F0';
+  ctx.lineWidth = 4;
   ctx.stroke();
 
   ctx.textAlign = 'center';
   ctx.textBaseline = 'alphabetic';
-  ctx.fillStyle = '#0284c7';
-  ctx.font = '700 16px "Plus Jakarta Sans", Arial, sans-serif';
-  ctx.fillText('CUSTOMER ID NO.', photoX + photoW / 2, idTagY + 25);
-  ctx.fillStyle = '#031542';
-  ctx.font = '800 22px "JetBrains Mono", monospace';
-  drawTruncatedText(ctx, card.customerId || '—', photoX + photoW / 2, idTagY + 57, photoW - 18);
+  ctx.fillStyle = '#1E88E5';
+  ctx.font = `700 ${Math.round(1.45 * MM)}px "Plus Jakarta Sans", Arial, sans-serif`; // ~23px
+  ctx.fillText('CUSTOMER ID NO.', photoX + photoW / 2, idTagY + 28);
 
-  // --- RIGHT COLUMN: QR Code with centered Logo + Verification Badge ---
-  const qrColW = 308;
-  const qrBoxSize = 296;
-  const qrX = W - 36 - qrColW + (qrColW - qrBoxSize) / 2;
-  const qrY = bodyTop + 10;
+  ctx.fillStyle = '#0B3A9E';
+  drawFittedSingleLineText(
+    ctx,
+    card.customerId || '—',
+    photoX + photoW / 2,
+    idTagY + 61,
+    photoW - 18,
+    '700',
+    Math.round(1.9 * MM), // ~30px, auto-fits cleanly for long IDs
+    20,
+    '"JetBrains Mono", monospace',
+    'center'
+  );
+
+  // --- RIGHT COLUMN: QR box (19.5 x 19.5 mm) + Status badge (19.5 x 3.8 mm) + Caption ---
+  const qrBoxSize = Math.round(19.5 * MM); // 312
+  const qrX = W - 34 - qrBoxSize; // ~64.0mm
+  const qrY = bodyTop;
 
   ctx.save();
-  drawRoundedRect(ctx, qrX, qrY, qrBoxSize, qrBoxSize, 22);
+  drawRoundedRect(ctx, qrX, qrY, qrBoxSize, qrBoxSize, 48); // 3mm radius
   ctx.fillStyle = '#ffffff';
   ctx.fill();
-  ctx.lineWidth = 5;
-  ctx.strokeStyle = '#0284c7';
+  ctx.lineWidth = 6.5;
+  ctx.strokeStyle = '#19C3F0';
   ctx.stroke();
-  ctx.drawImage(qrCanvas, qrX + 12, qrY + 12, qrBoxSize - 24, qrBoxSize - 24);
+  ctx.drawImage(qrCanvas, qrX + 14, qrY + 14, qrBoxSize - 28, qrBoxSize - 28);
 
-  // Centered MUN COMPUTER logo overlay (~18% of QR width, keeps Level-H QR 100% scannable)
-  const centerBadgeSize = 54;
+  // Centered MUN COMPUTER orbit emblem box (4.6mm = 74px) with cyan border
+  const centerBadgeSize = Math.round(4.6 * MM); // 74
   const cbX = qrX + (qrBoxSize - centerBadgeSize) / 2;
   const cbY = qrY + (qrBoxSize - centerBadgeSize) / 2;
-  drawRoundedRect(ctx, cbX - 4, cbY - 4, centerBadgeSize + 8, centerBadgeSize + 8, 12);
+  drawRoundedRect(ctx, cbX - 3, cbY - 3, centerBadgeSize + 6, centerBadgeSize + 6, 14);
   ctx.fillStyle = '#ffffff';
   ctx.fill();
-  ctx.lineWidth = 2.5;
-  ctx.strokeStyle = '#06b6d4';
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = '#19C3F0';
   ctx.stroke();
   if (qrCenterLogoImg) {
     ctx.save();
-    drawRoundedRect(ctx, cbX, cbY, centerBadgeSize, centerBadgeSize, 8);
+    drawRoundedRect(ctx, cbX, cbY, centerBadgeSize, centerBadgeSize, 10);
     ctx.clip();
     ctx.drawImage(qrCenterLogoImg, cbX, cbY, centerBadgeSize, centerBadgeSize);
     ctx.restore();
   }
   ctx.restore();
 
-  // Verification Badge directly below QR Code
-  const badgeY = qrY + qrBoxSize + 18;
-  const badgeH = 54;
+  // Status badge directly below QR (19.5 x 3.8 mm, radius 1.2 mm)
+  const badgeY = qrY + qrBoxSize + 24;
+  const badgeH = Math.round(3.8 * MM); // 61
   const badgeColors =
     badgeStatus === 'Verified'
-      ? { bg: '#059669', border: '#047857', text: '#ffffff' }
+      ? { bg: '#1DB954', border: '#169C46', text: '#ffffff' }
       : badgeStatus === 'Pending Verification'
         ? { bg: '#d97706', border: '#b45309', text: '#ffffff' }
         : { bg: '#dc2626', border: '#b91c1c', text: '#ffffff' };
 
-  drawRoundedRect(ctx, qrX, badgeY, qrBoxSize, badgeH, 14);
+  drawRoundedRect(ctx, qrX, badgeY, qrBoxSize, badgeH, 19); // 1.2mm radius
   ctx.fillStyle = badgeColors.bg;
   ctx.fill();
-  ctx.lineWidth = 2.5;
+  ctx.lineWidth = 3.5;
   ctx.strokeStyle = badgeColors.border;
   ctx.stroke();
 
-  ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = badgeColors.text;
-  ctx.font = '800 22px "Plus Jakarta Sans", Arial, sans-serif';
-  drawTruncatedText(ctx, badgeStatus, qrX + qrBoxSize / 2, badgeY + badgeH / 2 + 1, qrBoxSize - 20);
+  drawFittedSingleLineText(
+    ctx,
+    badgeStatus,
+    qrX + qrBoxSize / 2,
+    badgeY + badgeH / 2 + 1,
+    qrBoxSize - 20,
+    '800',
+    Math.round(2.1 * MM), // 34px
+    22,
+    '"Plus Jakarta Sans", Arial, sans-serif',
+    'center'
+  );
 
+  // Caption "SCAN QR TO VERIFY" in blue monospace ~1.3mm, letter-spaced
+  ctx.textAlign = 'center';
   ctx.textBaseline = 'alphabetic';
-  ctx.fillStyle = '#0369a1';
-  ctx.font = '700 15px "JetBrains Mono", monospace';
-  ctx.fillText('SCAN QR TO VERIFY', qrX + qrBoxSize / 2, badgeY + badgeH + 26);
+  ctx.fillStyle = '#1E88E5';
+  ctx.font = `700 ${Math.round(1.3 * MM)}px "JetBrains Mono", monospace`; // ~21px
+  const captionText = 'SCAN QR TO VERIFY';
+  if ('letterSpacing' in ctx) {
+    (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = '1.2px';
+  }
+  ctx.fillText(captionText, qrX + qrBoxSize / 2, badgeY + badgeH + 34);
+  if ('letterSpacing' in ctx) {
+    (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = '0px';
+  }
 
-  // --- CENTER COLUMN: 5 Ordered Fields with Circular Blue Icons, Blue Labels, Black Values, Dividers ---
-  const infoX = photoX + photoW + 30;
-  const infoRight = qrX - 28;
-  const infoMaxW = infoRight - infoX;
-  const textX = infoX + 58;
-  const textMaxW = infoMaxW - 58;
+  // --- CENTER COLUMN: x = 20.9mm to 62.1mm (334px to 994px), 5 rows, pitch ~6.8mm (109px) ---
+  const infoX = Math.round(20.9 * MM); // 334
+  const infoRight = Math.round(62.1 * MM); // 994
+  const iconDiameter = Math.round(3.0 * MM); // 48
+  const iconR = iconDiameter / 2; // 24
+  const iconCx = infoX + iconR; // 358
+  const textX = Math.round(25.0 * MM); // 400
+  const textMaxW = infoRight - textX; // 594
 
   const formattedMobile = card.mobile ? formatIndianMobile(card.mobile) : '—';
   const addressText = buildCustomerAddressDisplay(card);
@@ -1028,10 +1206,9 @@ export async function renderCustomerIdCardCanvas(
     label: string;
     value: string;
     icon: 'user' | 'father' | 'phone' | 'pin' | 'calendar';
+    autoShrinkName?: boolean;
     maxLines: number;
-    valueFont: string;
-    valueColor: string;
-    lineH: number;
+    tabularNums?: boolean;
   }
 
   const rows: FieldRowSpec[] = [
@@ -1039,100 +1216,115 @@ export async function renderCustomerIdCardCanvas(
       label: 'CUSTOMER NAME',
       value: card.fullName || '—',
       icon: 'user',
+      autoShrinkName: true,
       maxLines: 2,
-      valueFont: '800 30px "Plus Jakarta Sans", Arial, sans-serif',
-      valueColor: '#09090b',
-      lineH: 34,
     },
     {
       label: 'FATHER NAME',
       value: card.fatherOrHusbandName || '—',
       icon: 'father',
       maxLines: 1,
-      valueFont: '700 26px "Plus Jakarta Sans", Arial, sans-serif',
-      valueColor: '#09090b',
-      lineH: 30,
     },
     {
       label: 'MOBILE NUMBER',
       value: formattedMobile,
       icon: 'phone',
       maxLines: 1,
-      valueFont: '700 26px "JetBrains Mono", monospace',
-      valueColor: '#09090b',
-      lineH: 30,
+      tabularNums: true,
     },
     {
       label: 'VILLAGE AND ADDRESS',
       value: addressText,
       icon: 'pin',
       maxLines: 2,
-      valueFont: '600 23px "Plus Jakarta Sans", Arial, sans-serif',
-      valueColor: '#09090b',
-      lineH: 28,
     },
     {
       label: 'ISSUED DATE',
       value: issuedDate,
       icon: 'calendar',
       maxLines: 1,
-      valueFont: '700 24px "JetBrains Mono", monospace',
-      valueColor: '#09090b',
-      lineH: 28,
+      tabularNums: true,
     },
   ];
 
-  // Calculate dynamic row positions cleanly inside available middle band (y = bodyTop + 4 to bodyBottom - 16)
-  const measuredRows = rows.map((row) => {
-    ctx.font = row.valueFont;
-    const lines = splitWrappedLines(ctx, row.value, textMaxW, row.maxLines);
-    const height = 26 + lines.length * row.lineH + 14;
-    return { ...row, lines, height };
-  });
+  const baseValuePx = Math.round(2.1 * MM); // 34px
+  const minValuePx = Math.round(1.7 * MM); // 27px
+  const labelFont = `700 ${Math.round(1.35 * MM)}px "Plus Jakarta Sans", Arial, sans-serif`; // ~22px
+  const sansFamily = '"Plus Jakarta Sans", Arial, sans-serif';
+  const rowPitch = Math.round(6.8 * MM); // 109px
 
-  const availableH = bodyBottom - 18 - (bodyTop + 6);
-  const totalContentH = measuredRows.reduce((sum, r) => sum + r.height, 0);
-  const extraGap = Math.max(0, Math.floor((availableH - totalContentH) / measuredRows.length));
-
-  let curY = bodyTop + 10;
-  measuredRows.forEach((row, index) => {
-    const iconCenterY = curY + Math.min(34, row.height / 2 - 4);
-    drawCircularFieldIcon(ctx, infoX + 21, iconCenterY, 21, row.icon);
+  let rowTopY = bodyTop + 4;
+  rows.forEach((row, index) => {
+    const iconCy = rowTopY + 34;
+    drawCircularFieldIcon(ctx, iconCx, iconCy, iconR, row.icon);
 
     // Blue label
-    ctx.fillStyle = '#0284c7';
-    ctx.font = '700 17px "Plus Jakarta Sans", Arial, sans-serif';
-    ctx.fillText(row.label, textX, curY + 18);
+    ctx.fillStyle = '#1E88E5';
+    ctx.font = labelFont;
+    ctx.fillText(row.label, textX, rowTopY + 19);
 
-    // Black value lines
-    ctx.fillStyle = row.valueColor;
-    ctx.font = row.valueFont;
-    row.lines.forEach((line, lineIdx) => {
-      const ly = curY + 50 + lineIdx * row.lineH;
-      drawTruncatedText(ctx, line, textX, ly, textMaxW);
+    // Value font sizing: same 2.1mm size, auto-shrink down to 1.7mm before wrapping to 2 lines
+    let chosenFontPx = baseValuePx;
+    ctx.font = `700 ${chosenFontPx}px ${sansFamily}`;
+    while (chosenFontPx > minValuePx && ctx.measureText(row.value).width > textMaxW) {
+      chosenFontPx -= 0.8;
+      ctx.font = `700 ${chosenFontPx}px ${sansFamily}`;
+    }
+
+    let lines: string[];
+    if (ctx.measureText(row.value).width <= textMaxW || row.maxLines === 1) {
+      lines = [row.value];
+    } else {
+      lines = splitWrappedLines(ctx, row.value, textMaxW, row.maxLines);
+    }
+
+    ctx.fillStyle = '#111827';
+    ctx.font = `700 ${chosenFontPx}px ${sansFamily}`;
+    const lineStep = Math.round(chosenFontPx * 1.15);
+    const firstLineY = lines.length > 1 ? rowTopY + 50 : rowTopY + 57;
+    lines.forEach((line, lineIdx) => {
+      drawTruncatedText(ctx, line, textX, firstLineY + lineIdx * lineStep, textMaxW);
     });
 
-    curY += row.height + extraGap;
-
-    // Horizontal divider between fields
-    if (index < measuredRows.length - 1) {
-      ctx.strokeStyle = '#bae6fd';
+    if (index < rows.length - 1) {
+      const divY = rowTopY + rowPitch - 14;
+      ctx.strokeStyle = '#BFE6F8';
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.moveTo(infoX, curY - Math.max(6, extraGap / 2) - 4);
-      ctx.lineTo(infoRight, curY - Math.max(6, extraGap / 2) - 4);
+      ctx.moveTo(infoX, divY);
+      ctx.lineTo(infoRight, divY);
       ctx.stroke();
     }
+
+    rowTopY += rowPitch;
   });
 
-  // Outer bright blue & cyan card frame
-  ctx.strokeStyle = '#0284c7';
-  ctx.lineWidth = 5;
-  ctx.strokeRect(2.5, 2.5, W - 5, H - 5);
-  ctx.strokeStyle = '#22d3ee';
-  ctx.lineWidth = 2;
-  ctx.strokeRect(7, 7, W - 14, H - 14);
+  // Outer dark-blue edge (0.35mm = 5.6px) + inner bright cyan line #19C3F0 (0.35mm = 5.6px)
+  const frameStroke = 0.35 * MM; // 5.6px
+  ctx.lineWidth = frameStroke;
+  ctx.strokeStyle = '#0B3A9E';
+  drawRoundedRect(
+    ctx,
+    frameStroke / 2,
+    frameStroke / 2,
+    W - frameStroke,
+    H - frameStroke,
+    2.5 * MM - frameStroke / 2
+  );
+  ctx.stroke();
 
+  ctx.strokeStyle = '#19C3F0';
+  drawRoundedRect(
+    ctx,
+    frameStroke * 1.5,
+    frameStroke * 1.5,
+    W - frameStroke * 3,
+    H - frameStroke * 3,
+    2.5 * MM - frameStroke * 1.5
+  );
+  ctx.stroke();
+
+  ctx.restore(); // End card rounded clip
   return canvas;
 }
 
@@ -1204,29 +1396,128 @@ export async function downloadCustomerPvcCardPdf(card: CustomerCardData): Promis
 // MODULAR ID CARD COMPONENTS
 // ============================================================================
 
+function measureFittedFontSizeMm(
+  text: string,
+  maxWidthMm: number,
+  startMm: number,
+  minMm: number,
+  weight: string,
+  family: string
+): { fontSizeMm: number; fitsSingleLine: boolean } {
+  const MM = 16;
+  const maxWidthPx = maxWidthMm * MM;
+  if (typeof document === 'undefined') {
+    const approxRatio = family.includes('Mono') ? 0.6 : 0.56;
+    let mm = startMm;
+    while (mm > minMm && text.length * mm * MM * approxRatio > maxWidthPx) {
+      mm = Math.max(minMm, Number((mm - 0.05).toFixed(2)));
+    }
+    return {
+      fontSizeMm: mm,
+      fitsSingleLine: text.length * mm * MM * approxRatio <= maxWidthPx,
+    };
+  }
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    return { fontSizeMm: startMm, fitsSingleLine: true };
+  }
+  let mm = startMm;
+  ctx.font = `${weight} ${mm * MM}px ${family}`;
+  while (mm > minMm && ctx.measureText(text).width > maxWidthPx) {
+    mm = Math.max(minMm, Number((mm - 0.05).toFixed(2)));
+    ctx.font = `${weight} ${mm * MM}px ${family}`;
+  }
+  return {
+    fontSizeMm: mm,
+    fitsSingleLine: ctx.measureText(text).width <= maxWidthPx,
+  };
+}
+
+const DigitalIndiaLogoSvg: React.FC<{ className?: string }> = ({ className }) => (
+  <svg viewBox="0 0 48 48" className={className} aria-label="Digital India">
+    <path
+      d="M15.5 11.5 C22.5 2.5 38.5 2.5 43.2 14.5 C47.2 24.8 41.0 39.2 27.5 43.2 C22.2 44.8 17.5 44.6 14.0 43.4 C24.5 42.8 35.5 34.5 35.8 22.8 C36.0 12.6 26.8 8.2 15.5 11.5 Z"
+      fill="#F97316"
+    />
+    <path
+      d="M10.5 19.2 C16.8 11.2 30.8 11.6 33.4 21.8 C35.8 31.2 27.6 42.4 14.8 43.6 C12.8 43.8 10.6 43.4 9.5 42.6 C19.5 41.2 27.0 32.8 26.2 24.2 C25.4 16.5 17.6 15.0 10.5 19.2 Z"
+      fill="#16A34A"
+    />
+    <path
+      d="M10.8 23.0 L17.2 23.0 C14.5 30.2 13.0 36.2 14.2 42.8 C10.4 43.4 7.2 41.2 6.8 36.8 C6.4 32.0 8.2 27.0 10.8 23.0 Z"
+      fill="#29C7FF"
+    />
+    <path
+      d="M10.1 20.4 A4.4 4.4 0 0 1 17.5 20.4"
+      fill="none"
+      stroke="#38BDF8"
+      strokeWidth="2.2"
+      strokeLinecap="round"
+    />
+    <path
+      d="M7.1 19.1 A7.6 7.6 0 0 1 20.5 19.1"
+      fill="none"
+      stroke="#38BDF8"
+      strokeWidth="2.2"
+      strokeLinecap="round"
+    />
+    <path
+      d="M4.1 17.8 A10.8 10.8 0 0 1 23.5 17.8"
+      fill="none"
+      stroke="#38BDF8"
+      strokeWidth="2.2"
+      strokeLinecap="round"
+    />
+  </svg>
+);
+
 export const IdCardHeader: React.FC = () => {
-  const [diLogoFailed, setDiLogoFailed] = useState(false);
+  const brandFit = useMemo(
+    () =>
+      measureFittedFontSizeMm(
+        BRAND.name.toUpperCase(),
+        47.0,
+        4.75,
+        3.5,
+        '800',
+        '"Plus Jakarta Sans", Arial, sans-serif'
+      ),
+    []
+  );
+  const subtitleFit = useMemo(
+    () =>
+      measureFittedFontSizeMm(
+        'CUSTOMER IDENTITY CARD',
+        47.0,
+        3.25,
+        2.5,
+        '800',
+        '"Plus Jakarta Sans", Arial, sans-serif'
+      ),
+    []
+  );
 
   return (
     <div
-      className="w-full shrink-0 flex items-center justify-between px-[2.3mm] relative"
+      className="w-full shrink-0 flex items-center justify-between px-[2.0mm] relative"
       style={{
-        height: '11.2mm',
-        background: 'linear-gradient(100deg, #031542 0%, #072973 52%, #0c3b9e 100%)',
-        borderBottom: '0.65mm solid #06b6d4',
-        boxShadow: 'inset 0 -0.25mm 0 #0284c7',
+        height: '10.4mm',
+        background: 'linear-gradient(95deg, #0B3A9E 0%, #123FA8 55%, #0B3A9E 100%)',
+        borderBottom: '0.62mm solid #19C3F0',
         boxSizing: 'border-box',
       }}
     >
-      {/* Left: Approved MUN COMPUTER Logo */}
-      <div className="flex items-center gap-[1.5mm] min-w-0 flex-1">
+      {/* Left: Approved MUN COMPUTER Logo in white rounded box + thin white vertical divider */}
+      <div className="flex items-center gap-[1.5mm] shrink-0">
         <div
-          className="bg-white rounded-[1mm] overflow-hidden flex items-center justify-center shrink-0"
+          className="bg-white rounded-[1.2mm] overflow-hidden flex items-center justify-center shrink-0"
           style={{
-            width: '7.4mm',
-            height: '7.4mm',
+            width: '11.5mm',
+            height: '8.6mm',
             padding: '0.35mm',
-            border: '0.28mm solid #22d3ee',
+            border: '0.28mm solid #19C3F0',
+            boxSizing: 'border-box',
           }}
         >
           <img
@@ -1236,100 +1527,56 @@ export const IdCardHeader: React.FC = () => {
           />
         </div>
 
-        {/* White Vertical Separator */}
         <div
           className="shrink-0"
           style={{
             width: '0.25mm',
             height: '7.2mm',
-            backgroundColor: 'rgba(255,255,255,0.55)',
+            backgroundColor: 'rgba(255,255,255,0.9)',
           }}
         />
+      </div>
 
-        {/* Brand Name & Card Subtitle */}
-        <div className="min-w-0 leading-none">
-          <div
-            className="font-extrabold tracking-tight text-white truncate"
-            style={{ fontSize: '3.55mm', lineHeight: 1.05 }}
-          >
-            {BRAND.name}
-          </div>
-          <div
-            className="font-bold uppercase tracking-wider truncate"
-            style={{
-              fontSize: '1.42mm',
-              marginTop: '0.45mm',
-              lineHeight: 1,
-              color: '#7dd3fc',
-            }}
-          >
-            CUSTOMER IDENTITY CARD
-          </div>
+      {/* Centre: Brand Name & Bold White Subtitle */}
+      <div className="flex-1 min-w-0 flex flex-col items-center justify-center text-center leading-none px-[1.0mm]">
+        <div
+          className="font-extrabold uppercase tracking-tight text-white whitespace-nowrap"
+          style={{ fontSize: `${brandFit.fontSizeMm}mm`, lineHeight: 1.0, wordSpacing: '0.45mm' }}
+        >
+          {BRAND.name}
+        </div>
+        <div
+          className="font-extrabold uppercase text-white whitespace-nowrap"
+          style={{
+            fontSize: `${subtitleFit.fontSizeMm}mm`,
+            marginTop: '0.45mm',
+            lineHeight: 1.0,
+            letterSpacing: '-0.01em',
+            wordSpacing: '0.35mm',
+          }}
+        >
+          CUSTOMER IDENTITY CARD
         </div>
       </div>
 
-      {/* White Vertical Separator */}
-      <div
-        className="shrink-0 mx-[1.4mm]"
-        style={{
-          width: '0.25mm',
-          height: '7.2mm',
-          backgroundColor: 'rgba(255,255,255,0.55)',
-        }}
-      />
-
-      {/* Right: Official Digital India Logo inside clean white rounded container */}
-      <div className="flex items-center gap-[1.1mm] shrink-0" style={{ width: '18.2mm' }}>
-        <div
-          className="bg-white rounded-[0.9mm] flex items-center justify-center shrink-0 overflow-hidden"
-          style={{
-            width: '5.8mm',
-            height: '4.6mm',
-            padding: '0.28mm',
-            border: '0.22mm solid #38bdf8',
-          }}
-        >
-          {!diLogoFailed ? (
-            <img
-              src={BRAND.digitalIndiaLogoPath}
-              alt="Digital India"
-              onError={() => setDiLogoFailed(true)}
-              className="w-full h-full object-contain"
-            />
-          ) : (
-            <svg viewBox="0 0 24 24" className="w-[3.4mm] h-[3.4mm]" aria-hidden="true">
-              <path
-                d="M4 15.5a10 10 0 0 1 16 0"
-                fill="none"
-                stroke="#fb923c"
-                strokeWidth="2.3"
-                strokeLinecap="round"
-              />
-              <path
-                d="M6.8 17.5a6.8 6.8 0 0 1 10.4 0"
-                fill="none"
-                stroke="#031542"
-                strokeWidth="2.3"
-                strokeLinecap="round"
-              />
-              <path
-                d="M9.6 19.5a3.5 3.5 0 0 1 4.8 0"
-                fill="none"
-                stroke="#16a34a"
-                strokeWidth="2.3"
-                strokeLinecap="round"
-              />
-            </svg>
-          )}
-        </div>
+      {/* Right: Digital India mark directly on the blue band + white italic text */}
+      <div className="flex items-center gap-[0.8mm] shrink-0" style={{ width: '19.0mm' }}>
+        <DigitalIndiaLogoSvg className="w-[4.9mm] h-[4.9mm] shrink-0" />
         <div className="leading-none min-w-0">
-          <div className="font-extrabold whitespace-nowrap" style={{ fontSize: '1.6mm', lineHeight: 1.05 }}>
-            <span className="text-white">Digital </span>
-            <span style={{ color: '#22d3ee' }}>India</span>
+          <div
+            className="font-extrabold italic text-white whitespace-nowrap inline-block"
+            style={{
+              fontSize: '2.25mm',
+              lineHeight: 1.05,
+              borderBottom: '0.14mm solid #ffffff',
+              paddingBottom: '0.18mm',
+            }}
+          >
+            Digital India
           </div>
           <div
-            className="font-semibold whitespace-nowrap"
-            style={{ fontSize: '1.0mm', color: '#bae6fd', marginTop: '0.28mm', lineHeight: 1 }}
+            className="font-semibold italic text-white whitespace-nowrap"
+            style={{ fontSize: '1.35mm', marginTop: '0.32mm', lineHeight: 1.05 }}
           >
             Power To Empower
           </div>
@@ -1349,72 +1596,107 @@ export const IdCardPhotoColumn: React.FC<{
     setPhotoFailed(false);
   }, [activePhotoSrc, card.photoUrl, card.photoFallbackDataUrl]);
 
+  const idFit = useMemo(
+    () =>
+      measureFittedFontSizeMm(
+        card.customerId || '—',
+        15.6,
+        1.9,
+        1.25,
+        '700',
+        '"JetBrains Mono", monospace'
+      ),
+    [card.customerId]
+  );
+
   return (
-    <div className="flex flex-col items-center justify-between shrink-0" style={{ width: '16.8mm' }}>
+    <div
+      className="flex flex-col items-center justify-start gap-[1.6mm] shrink-0"
+      style={{ width: '17.0mm' }}
+    >
+      {/* Photo Box: 17.0 x 23.1 mm, radius 2mm, double-line cyan border, #E8F6FF fill */}
       <div
-        className="w-full rounded-[1.5mm] overflow-hidden flex items-center justify-center shrink-0"
+        className="w-full rounded-[2mm] flex items-center justify-center shrink-0"
         style={{
-          width: '16.6mm',
-          height: '22.0mm',
-          backgroundColor: '#cffafe',
-          border: '0.48mm solid #0284c7',
-          boxShadow: 'inset 0 0 0 0.2mm rgba(34, 211, 238, 0.7)',
+          width: '17.0mm',
+          height: '23.1mm',
+          backgroundColor: '#ffffff',
+          border: '0.32mm solid #19C3F0',
+          padding: '0.45mm',
           boxSizing: 'border-box',
         }}
       >
-        {activePhotoSrc && !photoFailed ? (
-          activePhotoSrc.startsWith('data:') ||
-          activePhotoSrc.startsWith('blob:') ||
-          activePhotoSrc.startsWith('/') ? (
-            <img
-              src={activePhotoSrc}
-              alt={card.fullName}
-              crossOrigin="anonymous"
-              referrerPolicy="no-referrer"
-              decoding="async"
-              onError={() => setPhotoFailed(true)}
-              className="w-full h-full object-cover object-center block"
-            />
+        <div
+          className="w-full h-full rounded-[1.5mm] overflow-hidden flex items-center justify-center"
+          style={{
+            backgroundColor: '#E8F6FF',
+            border: '0.24mm solid #19C3F0',
+            boxSizing: 'border-box',
+          }}
+        >
+          {activePhotoSrc && !photoFailed ? (
+            activePhotoSrc.startsWith('data:') ||
+            activePhotoSrc.startsWith('blob:') ||
+            activePhotoSrc.startsWith('/') ? (
+              <img
+                src={activePhotoSrc}
+                alt={card.fullName}
+                crossOrigin="anonymous"
+                referrerPolicy="no-referrer"
+                decoding="async"
+                onError={() => setPhotoFailed(true)}
+                className="w-full h-full object-cover object-center block"
+              />
+            ) : (
+              <img
+                src={activePhotoSrc}
+                alt={card.fullName}
+                referrerPolicy="no-referrer"
+                decoding="async"
+                onError={() => setPhotoFailed(true)}
+                className="w-full h-full object-cover object-center block"
+              />
+            )
           ) : (
-            <img
-              src={activePhotoSrc}
-              alt={card.fullName}
-              referrerPolicy="no-referrer"
-              decoding="async"
-              onError={() => setPhotoFailed(true)}
-              className="w-full h-full object-cover object-center block"
-            />
-          )
-        ) : (
-          <div
-            className="w-full h-full flex flex-col items-center justify-center p-[0.6mm] overflow-hidden"
-            style={{ backgroundColor: '#ecfeff', color: '#0369a1' }}
-          >
-            <User className="h-4 w-4 opacity-80 shrink-0" />
-            <span className="font-bold mt-0.5 leading-none truncate max-w-full" style={{ fontSize: '2.1mm' }}>
-              {getInitials(card.fullName)}
-            </span>
-          </div>
-        )}
+            <div
+              className="w-full h-full flex items-center justify-center overflow-hidden select-none"
+              style={{ backgroundColor: '#E8F6FF', color: '#1E88E5' }}
+            >
+              <span
+                className="font-extrabold leading-none tracking-tight"
+                style={{ fontSize: '9.8mm', color: '#1E88E5' }}
+              >
+                {getInitials(card.fullName)}
+              </span>
+            </div>
+          )}
+        </div>
       </div>
 
+      {/* Customer ID Box: 17.0 x 4.7 mm */}
       <div
-        className="w-full rounded-[0.8mm] px-[0.7mm] py-[0.55mm] text-center shrink-0"
+        className="w-full rounded-[1mm] px-[0.6mm] flex flex-col items-center justify-center text-center shrink-0"
         style={{
-          backgroundColor: '#f0f9ff',
-          border: '0.22mm solid #06b6d4',
+          width: '17.0mm',
+          height: '4.7mm',
+          backgroundColor: '#F0F9FF',
+          border: '0.26mm solid #19C3F0',
           boxSizing: 'border-box',
         }}
       >
         <div
-          className="font-bold uppercase leading-none"
-          style={{ fontSize: '1.05mm', color: '#0284c7' }}
+          className="font-bold uppercase leading-none whitespace-nowrap"
+          style={{ fontSize: '1.42mm', color: '#1E88E5' }}
         >
-          Customer ID No.
+          CUSTOMER ID NO.
         </div>
         <div
-          className="font-mono font-extrabold truncate tabular-nums leading-tight"
-          style={{ fontSize: '1.36mm', color: '#031542', marginTop: '0.28mm' }}
+          className="font-mono font-bold tabular-nums leading-none whitespace-nowrap"
+          style={{
+            fontSize: `${idFit.fontSizeMm}mm`,
+            color: '#0B3A9E',
+            marginTop: '0.32mm',
+          }}
         >
           {card.customerId || '—'}
         </div>
@@ -1428,83 +1710,118 @@ export const IdCardDetailsColumn: React.FC<{ card: CustomerCardData }> = ({ card
   const addressText = buildCustomerAddressDisplay(card);
   const issuedDate = formatIssuedDateLabel(card.createdAt);
 
+  const nameFit = useMemo(
+    () =>
+      measureFittedFontSizeMm(
+        card.fullName || '—',
+        35.6,
+        2.1,
+        1.7,
+        '700',
+        '"Plus Jakarta Sans", Arial, sans-serif'
+      ),
+    [card.fullName]
+  );
+
+  const addressFit = useMemo(
+    () =>
+      measureFittedFontSizeMm(
+        addressText || '—',
+        35.6,
+        2.1,
+        1.7,
+        '700',
+        '"Plus Jakarta Sans", Arial, sans-serif'
+      ),
+    [addressText]
+  );
+
   const fieldRows: Array<{
     label: string;
     value: string;
     icon: React.ReactNode;
+    fontSizeMm: number;
     multiline?: boolean;
-    mono?: boolean;
-    bold?: boolean;
+    tabular?: boolean;
   }> = [
     {
-      label: 'Customer Name',
+      label: 'CUSTOMER NAME',
       value: card.fullName || '—',
-      icon: <User className="w-[1.6mm] h-[1.6mm] text-white" strokeWidth={2.5} />,
-      multiline: true,
-      bold: true,
+      icon: <User className="w-[1.65mm] h-[1.65mm] text-white" strokeWidth={2.4} />,
+      fontSizeMm: nameFit.fontSizeMm,
+      multiline: !nameFit.fitsSingleLine,
     },
     {
-      label: 'Father Name',
+      label: 'FATHER NAME',
       value: card.fatherOrHusbandName || '—',
-      icon: <Users className="w-[1.6mm] h-[1.6mm] text-white" strokeWidth={2.4} />,
+      icon: <Users className="w-[1.65mm] h-[1.65mm] text-white" strokeWidth={2.4} />,
+      fontSizeMm: 2.1,
     },
     {
-      label: 'Mobile Number',
+      label: 'MOBILE NUMBER',
       value: formattedMobile,
-      icon: <Phone className="w-[1.5mm] h-[1.5mm] text-white" strokeWidth={2.5} />,
-      mono: true,
+      icon: <Phone className="w-[1.55mm] h-[1.55mm] text-white" strokeWidth={2.4} />,
+      fontSizeMm: 2.1,
+      tabular: true,
     },
     {
-      label: 'Village and Address',
+      label: 'VILLAGE AND ADDRESS',
       value: addressText,
-      icon: <MapPin className="w-[1.6mm] h-[1.6mm] text-white" strokeWidth={2.5} />,
-      multiline: true,
+      icon: <MapPin className="w-[1.65mm] h-[1.65mm] text-white" strokeWidth={2.4} />,
+      fontSizeMm: addressFit.fontSizeMm,
+      multiline: !addressFit.fitsSingleLine,
     },
     {
-      label: 'Issued Date',
+      label: 'ISSUED DATE',
       value: issuedDate,
-      icon: <Calendar className="w-[1.5mm] h-[1.5mm] text-white" strokeWidth={2.4} />,
-      mono: true,
+      icon: <Calendar className="w-[1.55mm] h-[1.55mm] text-white" strokeWidth={2.4} />,
+      fontSizeMm: 2.1,
+      tabular: true,
     },
   ];
 
   return (
-    <div className="flex-1 min-w-0 flex flex-col justify-between overflow-hidden py-[0.15mm]">
+    <div
+      className="shrink-0 flex flex-col justify-between overflow-hidden"
+      style={{ width: '41.2mm' }}
+    >
       {fieldRows.map((row, idx) => (
         <div
           key={row.label}
-          className="flex items-start gap-[1.25mm] min-w-0"
+          className="flex items-center gap-[1.1mm] min-w-0"
           style={{
-            paddingBottom: idx < fieldRows.length - 1 ? '0.62mm' : '0',
-            borderBottom: idx < fieldRows.length - 1 ? '0.18mm solid #bae6fd' : 'none',
+            height: idx < fieldRows.length - 1 ? '6.7mm' : '6.1mm',
+            paddingBottom: idx < fieldRows.length - 1 ? '0.45mm' : '0',
+            borderBottom: idx < fieldRows.length - 1 ? '0.18mm solid #BFE6F8' : 'none',
+            boxSizing: 'border-box',
           }}
         >
           <div
-            className="rounded-full flex items-center justify-center shrink-0 mt-[0.2mm]"
+            className="rounded-full flex items-center justify-center shrink-0"
             style={{
-              width: '2.7mm',
-              height: '2.7mm',
-              backgroundColor: '#0284c7',
+              width: '3.0mm',
+              height: '3.0mm',
+              backgroundColor: '#1E88E5',
             }}
           >
             {row.icon}
           </div>
           <div className="flex-1 min-w-0 leading-none">
             <div
-              className="font-bold uppercase tracking-wider truncate"
-              style={{ fontSize: '1.15mm', color: '#0284c7', lineHeight: 1.05 }}
+              className="font-bold uppercase tracking-wide truncate"
+              style={{ fontSize: '1.35mm', color: '#1E88E5', lineHeight: 1.05, wordSpacing: '0.28mm' }}
             >
               {row.label}
             </div>
             <div
-              className={`${row.mono ? 'font-mono tabular-nums' : ''} ${
-                row.bold ? 'font-extrabold' : 'font-bold'
-              } ${row.multiline ? 'line-clamp-2 break-words' : 'truncate'}`}
+              className={`font-bold ${row.tabular ? 'tabular-nums' : ''} ${
+                row.multiline ? 'line-clamp-2 break-words' : 'truncate'
+              }`}
               style={{
-                fontSize: row.bold ? '1.98mm' : row.multiline ? '1.52mm' : '1.68mm',
-                color: '#09090b',
-                lineHeight: 1.15,
-                marginTop: '0.24mm',
+                fontSize: `${row.fontSizeMm}mm`,
+                color: '#111827',
+                lineHeight: row.multiline ? 1.1 : 1.15,
+                marginTop: '0.28mm',
               }}
             >
               {row.value}
@@ -1521,24 +1838,25 @@ export const IdCardVerificationBadge: React.FC<{
 }> = ({ status }) => {
   const palette =
     status === 'Verified'
-      ? { bg: '#059669', border: '#047857', icon: <CheckCircle2 className="w-[1.8mm] h-[1.8mm] text-white shrink-0" /> }
+      ? { bg: '#1DB954', border: '#169C46' }
       : status === 'Pending Verification'
-        ? { bg: '#d97706', border: '#b45309', icon: <Clock className="w-[1.8mm] h-[1.8mm] text-white shrink-0" /> }
-        : { bg: '#dc2626', border: '#b91c1c', icon: <AlertCircle className="w-[1.8mm] h-[1.8mm] text-white shrink-0" /> };
+        ? { bg: '#d97706', border: '#b45309' }
+        : { bg: '#dc2626', border: '#b91c1c' };
 
   return (
     <div
-      className="w-full rounded-[0.9mm] px-[0.8mm] py-[0.65mm] flex items-center justify-center gap-[0.7mm]"
+      className="w-full rounded-[1.2mm] px-[0.8mm] flex items-center justify-center shrink-0"
       style={{
+        width: '19.5mm',
+        height: '3.8mm',
         backgroundColor: palette.bg,
-        border: `0.22mm solid ${palette.border}`,
+        border: `0.24mm solid ${palette.border}`,
         boxSizing: 'border-box',
       }}
     >
-      {palette.icon}
       <span
         className="font-extrabold text-white truncate leading-none"
-        style={{ fontSize: status === 'Pending Verification' ? '1.28mm' : '1.48mm' }}
+        style={{ fontSize: status === 'Pending Verification' ? '1.52mm' : '2.1mm' }}
       >
         {status}
       </span>
@@ -1556,13 +1874,17 @@ export const IdCardQrAndVerificationColumn: React.FC<{
   );
 
   return (
-    <div className="flex flex-col items-center justify-between shrink-0" style={{ width: '18.6mm' }}>
+    <div
+      className="flex flex-col items-center justify-start gap-[1.5mm] shrink-0"
+      style={{ width: '19.5mm' }}
+    >
+      {/* QR Box: 19.5 x 19.5 mm, radius 3mm, #19C3F0 border */}
       <div
-        className="relative bg-white rounded-[1.4mm] p-[0.65mm] flex items-center justify-center shrink-0"
+        className="relative bg-white rounded-[3.0mm] p-[0.8mm] flex items-center justify-center shrink-0"
         style={{
-          width: '18.4mm',
-          height: '18.4mm',
-          border: '0.4mm solid #0284c7',
+          width: '19.5mm',
+          height: '19.5mm',
+          border: '0.42mm solid #19C3F0',
           boxSizing: 'border-box',
         }}
       >
@@ -1577,13 +1899,14 @@ export const IdCardQrAndVerificationColumn: React.FC<{
           <div className="text-[1.4mm] font-mono text-neutral-400">QR</div>
         )}
 
-        {/* Centered MUN COMPUTER Orbit Emblem inside QR (safe <= 18% overlay with Level-H ECC) */}
+        {/* Centered MUN COMPUTER Orbit Emblem inside QR (~4.6mm box with cyan border) */}
         <div
-          className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-white rounded-[0.65mm] p-[0.25mm] flex items-center justify-center overflow-hidden"
+          className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-white rounded-[0.85mm] p-[0.25mm] flex items-center justify-center overflow-hidden"
           style={{
-            width: '3.5mm',
-            height: '3.5mm',
-            border: '0.22mm solid #06b6d4',
+            width: '4.6mm',
+            height: '4.6mm',
+            border: '0.26mm solid #19C3F0',
+            boxSizing: 'border-box',
           }}
         >
           <img
@@ -1598,9 +1921,9 @@ export const IdCardQrAndVerificationColumn: React.FC<{
 
       <div
         className="font-mono font-bold uppercase text-center leading-none whitespace-nowrap"
-        style={{ fontSize: '1.1mm', color: '#0369a1' }}
+        style={{ fontSize: '1.3mm', color: '#1E88E5', letterSpacing: '0.06em' }}
       >
-        Scan QR to Verify
+        SCAN QR TO VERIFY
       </div>
     </div>
   );
@@ -1609,111 +1932,154 @@ export const IdCardQrAndVerificationColumn: React.FC<{
 export const IdCardFooter: React.FC = () => {
   const [cscLogoFailed, setCscLogoFailed] = useState(false);
 
+  const cscLabelFit = useMemo(
+    () =>
+      measureFittedFontSizeMm(
+        'COMMON SERVICE CENTER',
+        18.6,
+        1.68,
+        1.25,
+        '800',
+        '"Plus Jakarta Sans", Arial, sans-serif'
+      ),
+    []
+  );
+
+  const helplineFit = useMemo(
+    () =>
+      measureFittedFontSizeMm(
+        FIXED_ID_CARD_PHONE,
+        16.4,
+        2.08,
+        1.6,
+        '700',
+        '"Plus Jakarta Sans", Arial, sans-serif'
+      ),
+    []
+  );
+
   return (
     <div
-      className="w-full shrink-0 flex items-center justify-between px-[2.3mm]"
+      className="w-full shrink-0 flex items-center justify-between px-[1.5mm]"
       style={{
-        height: '6.3mm',
-        background: 'linear-gradient(100deg, #031542 0%, #072973 50%, #0c3b9e 100%)',
-        borderTop: '0.6mm solid #06b6d4',
-        boxShadow: 'inset 0 0.2mm 0 #0284c7',
+        height: '6.9mm',
+        background: 'linear-gradient(95deg, #0B3A9E 0%, #123FA8 55%, #0B3A9E 100%)',
+        borderTop: '0.55mm solid #19C3F0',
         boxSizing: 'border-box',
       }}
     >
-      {/* Left: Official CSC Digital Seva Logo inside clean white rounded container */}
-      <div className="flex items-center gap-[1.1mm] shrink-0">
+      {/* Left: CSC logo in white rounded box (7.3 x 5.1 mm) + COMMON SERVICE CENTER (CSC DIGITAL SEVA label removed) */}
+      <div className="flex items-center gap-[0.7mm] shrink-0 overflow-hidden" style={{ width: '27.8mm' }}>
         <div
-          className="bg-white rounded-[0.65mm] overflow-hidden flex items-center justify-center shrink-0"
+          className="bg-white rounded-[0.9mm] overflow-hidden flex items-center justify-center shrink-0"
           style={{
-            width: '7.0mm',
-            height: '4.1mm',
+            width: '7.3mm',
+            height: '5.1mm',
             padding: '0.25mm',
-            border: '0.2mm solid #22d3ee',
+            border: '0.24mm solid #19C3F0',
+            boxSizing: 'border-box',
           }}
         >
           {!cscLogoFailed ? (
             <img
               src={BRAND.cscLogoPath}
-              alt="CSC Digital Seva"
+              alt="CSC Common Service Centre"
               onError={() => setCscLogoFailed(true)}
               className="w-full h-full object-contain"
             />
           ) : (
             <span
               className="font-black leading-none"
-              style={{ color: '#072973', fontSize: '1.85mm' }}
+              style={{ color: '#0B3A9E', fontSize: '1.9mm' }}
             >
               CSC
             </span>
           )}
         </div>
-        <div className="leading-none">
-          <div className="font-extrabold text-white whitespace-nowrap" style={{ fontSize: '1.4mm', lineHeight: 1.05 }}>
-            CSC DIGITAL SEVA
+        <div
+          className="font-extrabold uppercase text-white whitespace-nowrap min-w-0"
+          style={{
+            fontSize: `${cscLabelFit.fontSizeMm}mm`,
+            lineHeight: 1.0,
+            letterSpacing: '-0.02em',
+          }}
+        >
+          COMMON SERVICE CENTER
+        </div>
+      </div>
+
+      {/* White Vertical Divider 1 */}
+      <div
+        className="shrink-0"
+        style={{
+          width: '0.25mm',
+          height: '4.3mm',
+          backgroundColor: 'rgba(255,255,255,0.9)',
+        }}
+      />
+
+      {/* Center: Cyan circular phone icon (3.1mm) + HELPLINE / CONTACT + Plus Jakarta Sans bold phone */}
+      <div className="flex items-center gap-[0.75mm] shrink-0 overflow-hidden" style={{ width: '21.6mm' }}>
+        <div
+          className="rounded-full flex items-center justify-center shrink-0"
+          style={{
+            width: '3.1mm',
+            height: '3.1mm',
+            backgroundColor: '#19C3F0',
+          }}
+        >
+          <Phone className="w-[1.8mm] h-[1.8mm] text-white" strokeWidth={2.4} />
+        </div>
+        <div className="leading-none min-w-0">
+          <div
+            className="font-semibold uppercase text-white whitespace-nowrap"
+            style={{ fontSize: '1.12mm', lineHeight: 1.05 }}
+          >
+            HELPLINE / CONTACT
           </div>
-          <div className="font-semibold whitespace-nowrap" style={{ fontSize: '0.98mm', color: '#7dd3fc', lineHeight: 1 }}>
-            COMMON SERVICE CENTRE
+          <div
+            className="font-bold text-white whitespace-nowrap tabular-nums"
+            style={{
+              fontSize: `${helplineFit.fontSizeMm}mm`,
+              lineHeight: 1.05,
+              marginTop: '0.22mm',
+            }}
+          >
+            {FIXED_ID_CARD_PHONE}
           </div>
         </div>
       </div>
 
-    {/* White Vertical Separator */}
-    <div
-      className="shrink-0"
-      style={{
-        width: '0.22mm',
-        height: '3.6mm',
-        backgroundColor: 'rgba(255,255,255,0.5)',
-      }}
-    />
-
-    {/* Center: Fixed MUN COMPUTER Contact Number */}
-    <div className="flex items-center gap-[0.9mm] shrink-0">
+      {/* White Vertical Divider 2 */}
       <div
-        className="rounded-full flex items-center justify-center shrink-0"
+        className="shrink-0"
         style={{
-          width: '2.6mm',
-          height: '2.6mm',
-          backgroundColor: '#06b6d4',
+          width: '0.25mm',
+          height: '4.3mm',
+          backgroundColor: 'rgba(255,255,255,0.9)',
+        }}
+      />
+
+      {/* Right: Website pill (29 x 4.3 mm), dark-blue fill, 0.3mm cyan border */}
+      <div
+        className="flex items-center justify-center gap-[0.85mm] rounded-full px-[1.2mm] shrink-0"
+        style={{
+          width: '29.0mm',
+          height: '4.3mm',
+          backgroundColor: '#062D73',
+          border: '0.3mm solid #19C3F0',
+          boxSizing: 'border-box',
         }}
       >
-        <Phone className="w-[1.45mm] h-[1.45mm] text-white" strokeWidth={2.5} />
+        <Globe className="w-[2.2mm] h-[2.2mm] shrink-0" style={{ color: '#19C3F0' }} strokeWidth={2.1} />
+        <span
+          className="font-mono font-bold text-white whitespace-nowrap leading-none"
+          style={{ fontSize: '1.78mm', lineHeight: 1 }}
+        >
+          {FIXED_ID_CARD_WEBSITE_DISPLAY}
+        </span>
       </div>
-      <span
-        className="font-mono font-extrabold text-white whitespace-nowrap tabular-nums"
-        style={{ fontSize: '1.6mm', lineHeight: 1 }}
-      >
-        {FIXED_ID_CARD_PHONE}
-      </span>
     </div>
-
-    {/* White Vertical Separator */}
-    <div
-      className="shrink-0"
-      style={{
-        width: '0.22mm',
-        height: '3.6mm',
-        backgroundColor: 'rgba(255,255,255,0.5)',
-      }}
-    />
-
-    {/* Right: Rounded Website Display Area with Globe Icon */}
-    <div
-      className="flex items-center gap-[0.8mm] rounded-full px-[1.5mm] py-[0.48mm] shrink-0"
-      style={{
-        backgroundColor: 'rgba(8, 47, 73, 0.78)',
-        border: '0.24mm solid #22d3ee',
-      }}
-    >
-      <Globe className="w-[1.75mm] h-[1.75mm] shrink-0" style={{ color: '#22d3ee' }} strokeWidth={2.3} />
-      <span
-        className="font-mono font-bold text-white whitespace-nowrap"
-        style={{ fontSize: '1.45mm', lineHeight: 1 }}
-      >
-        {FIXED_ID_CARD_WEBSITE_DISPLAY}
-      </span>
-    </div>
-  </div>
   );
 };
 
@@ -1727,30 +2093,42 @@ export const Cr80CardSurface: React.FC<{
 
   return (
     <div
-      className={`bg-white text-neutral-950 flex flex-col justify-between select-none relative ${
-        forPrint ? 'mun-cr80-card-sheet' : 'rounded-lg shadow-md'
+      className={`text-neutral-950 flex flex-col justify-between select-none relative ${
+        forPrint ? 'mun-cr80-card-sheet' : 'shadow-md'
       }`}
       style={{
         width: '85.60mm',
         height: '53.98mm',
         boxSizing: 'border-box',
         overflow: 'hidden',
-        border: '0.35mm solid #0284c7',
+        border: '0.35mm solid #0B3A9E',
+        borderRadius: forPrint ? 0 : '2.5mm',
+        background: 'linear-gradient(155deg, #ffffff 22%, #f4faff 60%, #E8F6FF 100%)',
       }}
     >
-      {/* Subtle decorative cyan/blue curved background accent */}
+      {/* Inner cyan border overlay (#19C3F0, 0.35mm) */}
+      <div
+        className="mun-cr80-inner-frame pointer-events-none absolute inset-0 z-20"
+        style={{
+          border: '0.35mm solid #19C3F0',
+          borderRadius: forPrint ? 0 : '2.15mm',
+          boxSizing: 'border-box',
+        }}
+      />
+
+      {/* Soft light-blue decorative waves (top-right and bottom-left) */}
       <svg
         viewBox="0 0 856 540"
         className="absolute inset-0 w-full h-full pointer-events-none"
         aria-hidden="true"
       >
         <path
-          d="M480,112 C660,165 760,275 856,245 L856,112 Z"
-          fill="rgba(6, 182, 212, 0.07)"
+          d="M360,104 C530,148 685,248 856,232 L856,104 Z"
+          fill="rgba(186, 230, 253, 0.38)"
         />
         <path
-          d="M0,478 C120,400 280,452 365,478 Z"
-          fill="rgba(2, 132, 199, 0.06)"
+          d="M0,471 L0,421 C132,398 269,442 475,471 Z"
+          fill="rgba(186, 230, 253, 0.42)"
         />
       </svg>
 
@@ -1761,8 +2139,15 @@ export const Cr80CardSurface: React.FC<{
 
       {/* 2. Middle 3-Column Customer Data Section */}
       <div
-        className="relative z-10 flex-1 flex items-stretch gap-[2.0mm] px-[2.3mm] py-[1.8mm] min-h-0"
-        style={{ boxSizing: 'border-box' }}
+        className="relative z-10 flex-1 flex items-start min-h-0"
+        style={{
+          paddingLeft: '2.1mm',
+          paddingRight: '2.1mm',
+          paddingTop: '1.7mm',
+          paddingBottom: '1.4mm',
+          gap: '1.8mm',
+          boxSizing: 'border-box',
+        }}
       >
         <IdCardPhotoColumn
           card={card}
@@ -1808,10 +2193,10 @@ export const CustomerIdCardPreview: React.FC<CustomerIdCardPreviewProps> = ({
   useEffect(() => {
     let active = true;
     QRCode.toDataURL(qrPayload, {
-      width: 280,
+      width: 312,
       margin: 1,
       errorCorrectionLevel: 'H',
-      color: { dark: '#031542', light: '#ffffff' },
+      color: { dark: '#0B3A9E', light: '#ffffff' },
     })
       .then((url) => {
         if (active) setQrDataUrl(url);

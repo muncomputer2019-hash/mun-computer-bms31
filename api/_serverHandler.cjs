@@ -37720,6 +37720,42 @@ var RAW_21_CATEGORIES = [
   }
 ];
 var AGRICULTURE_CATEGORY_CODE = "CAT-22";
+var MAX_SEEDED_SERVICE_NUM = 653;
+var RETIRED_SEED_SERVICE_CODES = /* @__PURE__ */ new Set([
+  // Duplicates (10)
+  "MC2627SRV-365",
+  "MC2627SRV-503",
+  "MC2627SRV-590",
+  "MC2627SRV-460",
+  "MC2627SRV-112",
+  "MC2627SRV-324",
+  "MC2627SRV-294",
+  "MC2627SRV-450",
+  "MC2627SRV-181",
+  "MC2627SRV-438",
+  // Others (11)
+  "MC2627SRV-002",
+  "MC2627SRV-009",
+  "MC2627SRV-010",
+  "MC2627SRV-011",
+  "MC2627SRV-013",
+  "MC2627SRV-014",
+  "MC2627SRV-015",
+  "MC2627SRV-016",
+  "MC2627SRV-017",
+  "MC2627SRV-018",
+  "MC2627SRV-035"
+]);
+var RETIRED_SEED_SERVICE_IDS = new Set(
+  Array.from(RETIRED_SEED_SERVICE_CODES).map((code) => {
+    const num = code.replace("MC2627SRV-", "");
+    return `MCS-2026-27-${num.padStart(6, "0")}`;
+  })
+);
+var RETIRED_SEED_SUBCATEGORY_CODES = /* @__PURE__ */ new Set([
+  "SUB-02-02",
+  "SUB-16-01"
+]);
 var CATALOG_CATEGORIES_21 = [];
 var CATALOG_SUBCATEGORIES = [];
 var CATALOG_SERVICES_675 = [];
@@ -38076,6 +38112,175 @@ var CATALOG_SERVICES_675 = [];
       });
     }
   }
+  const retainedServices = CATALOG_SERVICES_675.filter(
+    (svc) => !RETIRED_SEED_SERVICE_CODES.has(svc.serviceCode)
+  );
+  CATALOG_SERVICES_675.length = 0;
+  CATALOG_SERVICES_675.push(...retainedServices);
+  const renamesByCode = /* @__PURE__ */ new Map([
+    ["MC2627SRV-001", "Annapurna Yojana"],
+    ["MC2627SRV-054", "Aadhaar PVC Card Order"],
+    ["MC2627SRV-272", "Lamination \u2013 A4 Size"],
+    ["MC2627SRV-273", "Passport Size Photo 3 Copy"],
+    ["MC2627SRV-274", "Stamp Size Photo 3 Copy"]
+  ]);
+  for (const svc of CATALOG_SERVICES_675) {
+    const newName = renamesByCode.get(svc.serviceCode);
+    if (!newName) continue;
+    svc.name = newName;
+    svc.description = `${svc.categoryName} \xB7 ${svc.subcategoryName} \u2014 ${newName}`;
+  }
+  const cat07 = CATALOG_CATEGORIES_21.find((c) => c.code === "CAT-07");
+  const sub0701 = CATALOG_SUBCATEGORIES.find((sc) => sc.code === "SUB-07-01");
+  const sub0702 = CATALOG_SUBCATEGORIES.find((sc) => sc.code === "SUB-07-02");
+  const cat07Instructions = "MUN COMPUTER provides private filing & digital assistance; statutory outcomes are governed by respective authorities.";
+  if (cat07 && sub0701 && sub0702) {
+    const newCat07Specs = [
+      {
+        num: 650,
+        name: "Lamination \u2013 Aadhaar Card Size",
+        sub: sub0701,
+        anchorCode: "MC2627SRV-272",
+        anchorOffset: 1
+      },
+      {
+        num: 651,
+        name: "Lamination \u2013 PVC Card Size",
+        sub: sub0701,
+        anchorCode: "MC2627SRV-272",
+        anchorOffset: 2
+      },
+      {
+        num: 652,
+        name: "Passport Size Photo 6 Copy",
+        sub: sub0702,
+        anchorCode: "MC2627SRV-274",
+        anchorOffset: 1
+      },
+      {
+        num: 653,
+        name: "Stamp Size Photo 6 Copy",
+        sub: sub0702,
+        anchorCode: "MC2627SRV-274",
+        anchorOffset: 2
+      }
+    ];
+    for (const spec of newCat07Specs) {
+      const serviceId = `MCS-2026-27-${String(spec.num).padStart(6, "0")}`;
+      const serviceCode = `MC2627SRV-${String(spec.num).padStart(3, "0")}`;
+      const newSvc = {
+        id: spec.num,
+        serviceId,
+        serviceCode,
+        name: spec.name,
+        categoryId: cat07.id,
+        categoryCode: cat07.code,
+        categoryName: cat07.name,
+        subcategoryId: spec.sub.id,
+        subcategoryCode: spec.sub.code,
+        subcategoryName: spec.sub.name,
+        description: `${cat07.name} \xB7 ${spec.sub.name} \u2014 ${spec.name}`,
+        displayOrder: spec.num,
+        expectedDays: 1,
+        requiredDocuments: [
+          {
+            docKey: "applicant_id_proof",
+            label: "Applicant ID Proof (Masked Aadhaar / Voter ID / PAN)",
+            category: "Identity Proof",
+            required: true
+          }
+        ],
+        serviceInstructions: cat07Instructions
+      };
+      CATALOG_SERVICES_675.push(newSvc);
+    }
+    srvSeq = Math.max(srvSeq, MAX_SEEDED_SERVICE_NUM + 1);
+  }
+  if (businessTaxCat) {
+    const panSubId = subSeq++;
+    const panSub = {
+      id: panSubId,
+      code: "SUB-11-04",
+      categoryId: businessTaxCat.id,
+      categoryCode: businessTaxCat.code,
+      categoryName: businessTaxCat.name,
+      name: "PAN Card Services",
+      description: "New PAN, corrections, reprint, PAN find, e-PAN download & Aadhaar linking status.",
+      displayOrder: 4
+    };
+    const sub1103Idx = CATALOG_SUBCATEGORIES.findIndex((sc) => sc.code === "SUB-11-03");
+    if (sub1103Idx >= 0) {
+      CATALOG_SUBCATEGORIES.splice(sub1103Idx + 1, 0, panSub);
+    } else {
+      CATALOG_SUBCATEGORIES.push(panSub);
+    }
+    const panMoveOrder = [
+      "MC2627SRV-648",
+      "MC2627SRV-649",
+      "MC2627SRV-063",
+      "MC2627SRV-064",
+      "MC2627SRV-065",
+      "MC2627SRV-066",
+      "MC2627SRV-067"
+    ];
+    for (const code of panMoveOrder) {
+      const svc = CATALOG_SERVICES_675.find((s2) => s2.serviceCode === code);
+      if (!svc) continue;
+      svc.categoryId = businessTaxCat.id;
+      svc.categoryCode = businessTaxCat.code;
+      svc.categoryName = businessTaxCat.name;
+      svc.subcategoryId = panSub.id;
+      svc.subcategoryCode = panSub.code;
+      svc.subcategoryName = panSub.name;
+      svc.description = `${businessTaxCat.name} \xB7 ${panSub.name} \u2014 ${svc.name}`;
+    }
+  }
+  const retainedSubs = CATALOG_SUBCATEGORIES.filter(
+    (sc) => !RETIRED_SEED_SUBCATEGORY_CODES.has(sc.code)
+  );
+  CATALOG_SUBCATEGORIES.length = 0;
+  CATALOG_SUBCATEGORIES.push(...retainedSubs);
+  const subOrderMap = /* @__PURE__ */ new Map();
+  CATALOG_SUBCATEGORIES.forEach((sc, idx) => {
+    subOrderMap.set(sc.code, idx);
+  });
+  const panExplicitRank = /* @__PURE__ */ new Map([
+    ["MC2627SRV-648", 1],
+    ["MC2627SRV-649", 2],
+    ["MC2627SRV-063", 3],
+    ["MC2627SRV-064", 4],
+    ["MC2627SRV-065", 5],
+    ["MC2627SRV-066", 6],
+    ["MC2627SRV-067", 7]
+  ]);
+  const cat07ExplicitSortKey = /* @__PURE__ */ new Map([
+    ["MC2627SRV-272", 272],
+    ["MC2627SRV-650", 272.1],
+    ["MC2627SRV-651", 272.2],
+    ["MC2627SRV-274", 274],
+    ["MC2627SRV-652", 274.1],
+    ["MC2627SRV-653", 274.2]
+  ]);
+  const originalIndex = /* @__PURE__ */ new Map();
+  CATALOG_SERVICES_675.forEach((svc, idx) => {
+    originalIndex.set(svc.serviceCode, idx);
+  });
+  CATALOG_SERVICES_675.sort((a, b) => {
+    if (a.categoryId !== b.categoryId) return a.categoryId - b.categoryId;
+    const subIdxA = subOrderMap.get(a.subcategoryCode) ?? Number.MAX_SAFE_INTEGER;
+    const subIdxB = subOrderMap.get(b.subcategoryCode) ?? Number.MAX_SAFE_INTEGER;
+    if (subIdxA !== subIdxB) return subIdxA - subIdxB;
+    if (a.subcategoryCode === "SUB-11-04" && b.subcategoryCode === "SUB-11-04") {
+      return (panExplicitRank.get(a.serviceCode) ?? Number.MAX_SAFE_INTEGER) - (panExplicitRank.get(b.serviceCode) ?? Number.MAX_SAFE_INTEGER);
+    }
+    const keyA = cat07ExplicitSortKey.get(a.serviceCode) ?? a.id;
+    const keyB = cat07ExplicitSortKey.get(b.serviceCode) ?? b.id;
+    if (keyA !== keyB) return keyA - keyB;
+    return (originalIndex.get(a.serviceCode) ?? Number.MAX_SAFE_INTEGER) - (originalIndex.get(b.serviceCode) ?? Number.MAX_SAFE_INTEGER);
+  });
+  CATALOG_SERVICES_675.forEach((svc, idx) => {
+    svc.displayOrder = idx + 1;
+  });
 })();
 
 // shared/appointmentHelpers.ts
@@ -39056,6 +39261,14 @@ var ErpStore = class {
     for (const c of this.customers) {
       this.seedCustomerSequenceFromId(c.customerId);
     }
+    for (const retiredCode of RETIRED_SEED_SERVICE_CODES) {
+      this.issuedServiceCodes.add(retiredCode);
+    }
+    this.serviceCodeSequences["2627"] = Math.max(
+      this.serviceCodeSequences["2627"] ?? 0,
+      MAX_SEEDED_SERVICE_NUM
+    );
+    this.phase03Store.docSequence.seed("SERVICE", "MCS", "2026-27", MAX_SEEDED_SERVICE_NUM);
     for (const svc of this.services) {
       const mCode = /^MC(\d{4})SRV-(\d+)$/.exec(String(svc.serviceCode ?? "").trim());
       if (mCode) {
@@ -39432,10 +39645,13 @@ var ErpStore = class {
         updatedAt: now
       };
     });
+    let maxSubId = 0;
+    const subIdByCode = /* @__PURE__ */ new Map();
     this.serviceSubcategories = CATALOG_SUBCATEGORIES.map((sub) => {
-      const id = this.nextNumericId("subcategory");
+      maxSubId = Math.max(maxSubId, sub.id);
+      subIdByCode.set(sub.code, sub.id);
       return {
-        id,
+        id: sub.id,
         code: sub.code,
         categoryId: sub.categoryId,
         categoryName: sub.categoryName,
@@ -39449,6 +39665,7 @@ var ErpStore = class {
         updatedAt: now
       };
     });
+    this.nextIds.subcategory = Math.max(this.nextIds.subcategory, maxSubId + 1);
     this.services = CATALOG_SERVICES_675.map((def) => {
       const numId = this.nextNumericId("service");
       this.issuedServiceCodes.add(def.serviceCode);
@@ -39459,7 +39676,7 @@ var ErpStore = class {
         name: def.name,
         categoryId: def.categoryId,
         categoryName: def.categoryName,
-        subcategoryId: def.subcategoryId,
+        subcategoryId: subIdByCode.get(def.subcategoryCode) ?? def.subcategoryId,
         subcategoryName: def.subcategoryName,
         description: def.description,
         serviceCharge: 0,
@@ -39536,8 +39753,11 @@ var ErpStore = class {
         updatedAt: now
       };
     });
-    this.serviceCodeSequences["2627"] = CATALOG_SERVICES_675.length;
-    this.phase03Store.docSequence.seed("SERVICE", "MCS", "2026-27", CATALOG_SERVICES_675.length);
+    for (const retiredCode of RETIRED_SEED_SERVICE_CODES) {
+      this.issuedServiceCodes.add(retiredCode);
+    }
+    this.serviceCodeSequences["2627"] = MAX_SEEDED_SERVICE_NUM;
+    this.phase03Store.docSequence.seed("SERVICE", "MCS", "2026-27", MAX_SEEDED_SERVICE_NUM);
     const refDefs = [
       ["application_number", "Application Number", "text", "PER_SERVICE"],
       ["acknowledgement_number", "Acknowledgement Number", "text", "GLOBAL"],
@@ -39757,11 +39977,14 @@ var ErpStore = class {
         updatedAt: now
       });
     }
+    for (const retiredCode of RETIRED_SEED_SERVICE_CODES) {
+      this.issuedServiceCodes.add(retiredCode);
+    }
     this.serviceCodeSequences["2627"] = Math.max(
       this.serviceCodeSequences["2627"] ?? 0,
-      CATALOG_SERVICES_675.length
+      MAX_SEEDED_SERVICE_NUM
     );
-    this.phase03Store.docSequence.seed("SERVICE", "MCS", "2026-27", CATALOG_SERVICES_675.length);
+    this.phase03Store.docSequence.seed("SERVICE", "MCS", "2026-27", MAX_SEEDED_SERVICE_NUM);
     this.reindexServiceDisplayOrder();
     this.syncSequencesFromCollections();
   }
