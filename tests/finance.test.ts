@@ -297,7 +297,7 @@ test('Phase 05 Financial Engine: Double-Entry, Period Lock, Maker-Checker, PNB C
       {
         category: 'Stationery & Toner',
         description: 'Laser printer toner cartridge',
-        counterCode: 'CTR-01',
+        counterCode: 'COUNTER-2',
         amount: 350,
       },
       adminCookies
@@ -315,7 +315,7 @@ test('Phase 05 Financial Engine: Double-Entry, Period Lock, Maker-Checker, PNB C
           applicationNo: 'MCA-20261116-0003',
           paymentMethod: 'Cash',
           amount: 100,
-          counterCode: 'CTR-01',
+          counterCode: 'COUNTER-2',
         },
         adminCookies
       );
@@ -453,7 +453,7 @@ test('Phase 05 Financial Engine: Double-Entry, Period Lock, Maker-Checker, PNB C
       baseUrl,
       'POST',
       '/api/erp/expenses',
-      { category: 'Misc', description: 'Blocked write', counterCode: 'CTR-01', amount: 50 },
+      { category: 'Misc', description: 'Blocked write', counterCode: 'COUNTER-2', amount: 50 },
       auditorCookies
     );
     assert.equal(audWriteErpExp.status, 403);

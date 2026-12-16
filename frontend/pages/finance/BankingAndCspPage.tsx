@@ -39,7 +39,7 @@ export const BankingAndCspPage: React.FC<BankingAndCspPageProps> = ({
 
   const [xferModal, setXferModal] = useState(false);
   const [xferForm, setXferForm] = useState({
-    fromCounterCode: 'CTR-01',
+    fromCounterCode: 'COUNTER-2',
     toTargetType: 'BANK',
     toTargetCode: 'BNK-MAIN-01',
     amount: 5000,
@@ -457,9 +457,7 @@ export const BankingAndCspPage: React.FC<BankingAndCspPageProps> = ({
                 onChange={(e) => setXferForm({ ...xferForm, fromCounterCode: e.target.value })}
                 className="w-full h-9 px-3 border border-neutral-200 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950"
               >
-                <option value="CTR-01">CTR-01 (Front Desk)</option>
-                <option value="CTR-02">CTR-02 (Hardware Desk)</option>
-                <option value="PETTY-01">PETTY-01 (Imprest Box)</option>
+                <option value="COUNTER-2">COUNTER-2 · Shop Cash Drawer (GL 1001)</option>
               </select>
             </div>
             <div>

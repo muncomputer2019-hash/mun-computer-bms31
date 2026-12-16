@@ -1053,7 +1053,9 @@ export function registerPaymentRecoveryRoutes(
           nextFollowUpDate,
           createdAt: now,
         };
-        erp.paymentCorrections.unshift(correctionRecord);
+        erp.paymentCorrections.unshift(
+          correctionRecord as unknown as (typeof erp.paymentCorrections)[number]
+        );
 
         appendAudit({
           applicationNo: appNo,

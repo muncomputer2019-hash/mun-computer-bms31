@@ -182,7 +182,7 @@ test('D1.2: Partial payments, VOID correction (preserved receipt, GL contra, rew
         applicationNo: app0.applicationNo,
         amount: 150,
         paymentMethod: 'Cash',
-        counterCode: 'CTR-01',
+        counterCode: 'COUNTER-2',
       },
       adminCookies,
       { 'Idempotency-Key': 'd1-pay1-001' }

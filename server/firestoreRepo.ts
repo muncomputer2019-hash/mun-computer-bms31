@@ -6703,7 +6703,9 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
     clean === '/api/erp/refunds' ||
     clean.startsWith('/api/erp/refunds/') ||
     clean === '/api/erp/expenses' ||
-    clean.startsWith('/api/erp/expenses/')
+    clean.startsWith('/api/erp/expenses/') ||
+    clean === '/api/erp/income' ||
+    clean.startsWith('/api/erp/income/')
   ) {
     return ['finance', 'erp', 'phase08'];
   }

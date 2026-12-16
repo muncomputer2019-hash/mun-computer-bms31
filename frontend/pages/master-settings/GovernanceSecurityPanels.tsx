@@ -33,6 +33,7 @@ import {
   purgeDemoDataFromClientFirestore,
 } from '../../services/firebase';
 import { removeDemoCustomersFromCache } from '../../services/customerLocalCache';
+import { API_SYNC_TOPICS, emitApiSyncTopic } from '../../services/realtimeApiSync';
 import { saveRuntimeSnapshotNow } from '../../services/runtimeSync';
 import { saveMasterSettingsToFirestore } from '../../services/erpFirestore';
 import {
@@ -363,6 +364,13 @@ export const SettingsProposalsPanel: React.FC<{
         body: '{}',
       });
       await saveSettingsProposalToFirestore(res.data);
+      emitApiSyncTopic([
+        API_SYNC_TOPICS.services,
+        API_SYNC_TOPICS.serviceRates,
+        API_SYNC_TOPICS.csc,
+        API_SYNC_TOPICS.appointments,
+        API_SYNC_TOPICS.reports,
+      ]);
       onShowToast('success', 'Proposal Approved & Synced', `${proposalId} applied to live settings.`);
       onRefresh();
     } catch (err) {

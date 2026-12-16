@@ -71,6 +71,12 @@ import type {
   RewardLedgerEntry,
   ScratchCardRecord,
 } from '../shared/rewardsTypes.js';
+import type {
+  CustomerPromiseRecord,
+  PaymentAuditLogRecord,
+  PaymentFollowUpRecord,
+  ReminderEventRecord,
+} from '../shared/paymentRecovery.js';
 
 export const DEFAULT_CONSENT_DEFINITIONS: Array<{
   category: ConsentCategoryKey;
@@ -255,6 +261,10 @@ export interface ErpSnapshot {
   rewardLedger?: RewardLedgerEntry[];
   referralEarnings?: ReferralEarningRecord[];
   campaignAuditLogs?: CampaignRateAuditRecord[];
+  customerPromises?: CustomerPromiseRecord[];
+  recoveryFollowUps?: PaymentFollowUpRecord[];
+  reminderEvents?: ReminderEventRecord[];
+  paymentAuditLogs?: PaymentAuditLogRecord[];
 }
 
 export function createDefaultRewardCampaignSettings(actor = 'MC2627110001'): RewardCampaignSettings {
@@ -342,6 +352,10 @@ export class ErpStore {
   public rewardLedger: RewardLedgerEntry[] = [];
   public referralEarnings: ReferralEarningRecord[] = [];
   public campaignAuditLogs: CampaignRateAuditRecord[] = [];
+  public customerPromises: CustomerPromiseRecord[] = [];
+  public recoveryFollowUps: PaymentFollowUpRecord[] = [];
+  public reminderEvents: ReminderEventRecord[] = [];
+  public paymentAuditLogs: PaymentAuditLogRecord[] = [];
   private rewardMutex: Promise<void> = Promise.resolve();
 
   private serviceCodeSequences: Record<string, number> = {};
@@ -834,6 +848,10 @@ export class ErpStore {
       rewardLedger: this.rewardLedger,
       referralEarnings: this.referralEarnings,
       campaignAuditLogs: this.campaignAuditLogs,
+      customerPromises: this.customerPromises,
+      recoveryFollowUps: this.recoveryFollowUps,
+      reminderEvents: this.reminderEvents,
+      paymentAuditLogs: this.paymentAuditLogs,
     };
   }
 
@@ -992,6 +1010,10 @@ export class ErpStore {
     if (Array.isArray(snapshot.notifications)) this.notifications = snapshot.notifications;
     if (Array.isArray(snapshot.activities)) this.activities = snapshot.activities;
     if (Array.isArray(snapshot.exportLogs)) this.exportLogs = snapshot.exportLogs;
+    if (Array.isArray(snapshot.customerPromises)) this.customerPromises = snapshot.customerPromises;
+    if (Array.isArray(snapshot.recoveryFollowUps)) this.recoveryFollowUps = snapshot.recoveryFollowUps;
+    if (Array.isArray(snapshot.reminderEvents)) this.reminderEvents = snapshot.reminderEvents;
+    if (Array.isArray(snapshot.paymentAuditLogs)) this.paymentAuditLogs = snapshot.paymentAuditLogs;
 
     if (snapshot.nextIds && typeof snapshot.nextIds === 'object') {
       for (const [k, v] of Object.entries(snapshot.nextIds)) {
@@ -1524,7 +1546,7 @@ export class ErpStore {
             updatedAt: new Date().toISOString(),
           });
         } else if (rule.actionType === 'ASSIGN_COUNTER' && !params.app.assignedCounterCode) {
-          params.app.assignedCounterCode = rule.actionParam || 'CTR-01';
+          params.app.assignedCounterCode = rule.actionParam || 'COUNTER-2';
         } else if (rule.actionType === 'GENERATE_NOTIFICATION') {
           const customer = this.customers.find((c) => c.customerId === params.app.customerId);
           if (customer) {

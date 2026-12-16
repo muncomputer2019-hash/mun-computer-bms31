@@ -713,7 +713,7 @@ test('Q13-Q35: Dynamic Form Versioning, Private Docs, 12-Status State Machine, S
       baseUrl,
       'POST',
       `/api/erp/applications/${app1No}/reassignment-requests`,
-      { proposedStaffId: 'MC2627110002', proposedCounterCode: 'CTR-02', reason: 'Shift handover' },
+      { proposedStaffId: 'MC2627110002', proposedCounterCode: 'COUNTER-2', reason: 'Shift handover' },
       staffCookies
     );
     assert.equal(reassReq.status, 201);
@@ -1721,7 +1721,7 @@ test('Offline-Firebase Save Flows: Income Vouchers, Attendance, Employee Photos,
       {
         category: 'Printing & Lamination',
         description: 'Urgent Aadhaar PVC print',
-        counterCode: 'CTR-01',
+        counterCode: 'COUNTER-2',
         paymentMethod: 'Cash',
         amount: 150,
         incomeDate: '2026-11-22',

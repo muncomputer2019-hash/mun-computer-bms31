@@ -188,7 +188,7 @@ test('Full-App Cold-Start Auto-Recovery: all ERP, CSC, Finance & Master Settings
     const expRes = await apiJson(url1, 'POST', '/api/erp/expenses', headers1, {
       category: 'Office Supplies',
       description: 'PVC Ribbon Purchase',
-      counterCode: 'CTR-01',
+      counterCode: 'COUNTER-2',
       amount: 180,
     });
     assert.equal(expRes.status, 201);

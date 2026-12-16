@@ -19,6 +19,7 @@ import {
 import { normalizeServiceName } from '../shared/serviceDedupe.js';
 import { computeApplicationPaymentState } from '../shared/paymentLedger.js';
 import { round2 } from './finance/accountingEngine.js';
+import { computeCanonicalCatalogCounts } from '../shared/catalogStats.js';
 
 export interface UnifiedCategoryDto {
   id: number;
@@ -831,26 +832,26 @@ export function getUnifiedCatalogSnapshot(bundle: CatalogStoreBundle): {
       };
     });
 
-  const activeCategories = categories.filter((c) => c.active).length;
-  const activeSubcategories = subcategories.filter((sc) => sc.active).length;
-  const totalServices = services.length;
-  const activeServices = services.filter((s) => s.active).length;
-  const inactiveServices = totalServices - activeServices;
+  const canonical = computeCanonicalCatalogCounts({
+    categories,
+    subcategories,
+    services,
+  });
 
   const stats: UnifiedCatalogStats = {
-    categories: activeCategories,
-    totalCategories: categories.length,
-    activeCategories,
-    subcategories: activeSubcategories,
-    totalSubcategories: subcategories.length,
-    activeSubcategories,
-    total_services: totalServices,
-    totalServices,
-    active_services: activeServices,
-    activeServices,
-    inactive_services: inactiveServices,
-    inactiveServices,
-    summaryLabel: `${activeCategories} Categories · ${activeSubcategories} Subcategories · ${totalServices} Services`,
+    categories: canonical.categories,
+    totalCategories: canonical.totalCategories,
+    activeCategories: canonical.categories,
+    subcategories: canonical.subcategories,
+    totalSubcategories: canonical.totalSubcategories,
+    activeSubcategories: canonical.subcategories,
+    total_services: canonical.total_services,
+    totalServices: canonical.totalServices,
+    active_services: canonical.active_services,
+    activeServices: canonical.activeServices,
+    inactive_services: canonical.inactive_services,
+    inactiveServices: canonical.inactiveServices,
+    summaryLabel: canonical.summaryText,
   };
 
   return { categories, subcategories, services, stats };

@@ -10,6 +10,11 @@ import {
   validateAndBuildVoucher,
 } from './accountingEngine.js';
 import {
+  COUNTER_1_KIOSK,
+  COUNTER_2_SHOP,
+  runCounterConsolidationMigration,
+} from './counterMigration.js';
+import {
   ApprovalMatrixRule,
   AttendanceRecord,
   AuditObservationItem,
@@ -283,17 +288,12 @@ export class FinanceStore {
     const payment = this.erpStore.payments.find((p) => p.transactionId === paymentId);
     if (!payment || payment.verificationStatus !== 'Confirmed' || payment.isVoided) return null;
 
-    const targetAccount =
-      payment.paymentMethod === 'Cash'
-        ? payment.counterCode === 'CTR-02'
-          ? '1002'
-          : '1001'
-        : '1010';
+    const targetAccount = payment.paymentMethod === 'Cash' ? '1001' : '1010';
 
     const voucher = this.postSystemVoucher({
       idempotencyKey: `erp-payment:${payment.transactionId}`,
       entityCode: 'ENT-MAIN',
-      costCenter: payment.counterCode === 'CTR-02' ? 'HARDWARE_DESK' : 'FRONT_DESK',
+      costCenter: 'FRONT_DESK',
       voucherDate: payment.recordedAt.slice(0, 10),
       voucherType: 'Receipt',
       referenceType: 'ERP_PAYMENT',
@@ -322,6 +322,110 @@ export class FinanceStore {
     });
     this.recomputeCounterBalances();
     return voucher;
+  }
+
+  public reverseErpExpenseGl(
+    voucherNo: string,
+    reason: string,
+    actorUserId: string
+  ): JournalVoucherRecord | null {
+    const revKey = `erp-expense-reversal:${voucherNo}`;
+    const existingRev = this.vouchers.find((v) => v.idempotencyKey === revKey);
+    if (existingRev) return existingRev;
+
+    const orig = this.vouchers.find(
+      (v) => v.idempotencyKey === `erp-expense:${voucherNo}` && v.status === 'Posted'
+    );
+    if (!orig) return null;
+
+    const reversalLines = orig.lines.map((l) => ({
+      accountCode: l.accountCode,
+      debitAmount: round2(Number(l.creditAmount || 0)),
+      creditAmount: round2(Number(l.debitAmount || 0)),
+      description: `Reversal (${sanitizeText(reason)}): ${l.description}`,
+    }));
+
+    const reversal = this.postSystemVoucher({
+      idempotencyKey: revKey,
+      entityCode: orig.entityCode || 'ENT-MAIN',
+      costCenter: orig.costCenter || 'FRONT_DESK',
+      voucherDate: new Date().toISOString().slice(0, 10),
+      voucherType: 'Reversal',
+      referenceType: 'ERP_EXPENSE_REVERSAL',
+      referenceId: voucherNo,
+      narration: `Reversal of ${voucherNo} (${orig.voucherNo}): ${sanitizeText(reason)}`,
+      createdBy: actorUserId,
+      approvedBy: actorUserId,
+      lines: reversalLines,
+    });
+    orig.status = 'Reversed';
+    orig.reversedVoucherNo = reversal.voucherNo;
+    this.recomputeCounterBalances();
+    return reversal;
+  }
+
+  public syncErpIncomeToGl(
+    incomeNo: string,
+    actorUserId: string,
+    options?: { allowClosedPeriodOverride?: boolean }
+  ): JournalVoucherRecord | null {
+    const inc = this.erpStore.incomeVouchers.find((v) => v.incomeNo === incomeNo);
+    if (!inc || inc.status !== 'Approved' || inc.amount <= 0) return null;
+
+    const debitAcc = inc.paymentMethod === 'Cash' ? '1001' : '1010';
+    const rawDate = String(inc.incomeDate || '').trim();
+    const voucherDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate.slice(0, 10))
+      ? rawDate.slice(0, 10)
+      : /^\d{2}\/\d{2}\/\d{4}$/.test(rawDate)
+        ? `${rawDate.slice(6, 10)}-${rawDate.slice(3, 5)}-${rawDate.slice(0, 2)}`
+        : (inc.createdAt || new Date().toISOString()).slice(0, 10);
+
+    const voucher = this.postSystemVoucher({
+      idempotencyKey: `erp-income:${inc.incomeNo}`,
+      entityCode: 'ENT-MAIN',
+      costCenter: 'FRONT_DESK',
+      voucherDate,
+      voucherType: 'Receipt',
+      referenceType: 'ERP_INCOME',
+      referenceId: inc.incomeNo,
+      narration: `${inc.incomeNo} · ${inc.category}: ${inc.description} (${inc.paymentMethod})`,
+      createdBy: inc.recordedBy || actorUserId,
+      approvedBy: actorUserId,
+      allowClosedPeriodOverride: options?.allowClosedPeriodOverride,
+      lines: [
+        {
+          accountCode: debitAcc,
+          debitAmount: round2(Number(inc.amount)),
+          creditAmount: 0,
+          description:
+            inc.paymentMethod === 'Cash'
+              ? `Direct income cash received (${COUNTER_2_SHOP})`
+              : `Direct income received via ${inc.paymentMethod}`,
+        },
+        {
+          accountCode: '4001',
+          debitAmount: 0,
+          creditAmount: round2(Number(inc.amount)),
+          description: `${inc.category}: ${inc.description}`,
+        },
+      ],
+    });
+    this.recomputeCounterBalances();
+    return voucher;
+  }
+
+  public backfillIncomeVouchersToGl(actorUserId = 'SYSTEM_BACKFILL'): number {
+    let postedCount = 0;
+    for (const inc of this.erpStore.incomeVouchers) {
+      if (inc.status !== 'Approved' || inc.amount <= 0) continue;
+      const key = `erp-income:${inc.incomeNo}`;
+      if (this.vouchers.some((v) => v.idempotencyKey === key)) continue;
+      const v = this.syncErpIncomeToGl(inc.incomeNo, actorUserId, {
+        allowClosedPeriodOverride: true,
+      });
+      if (v) postedCount += 1;
+    }
+    return postedCount;
   }
 
   public resyncErpPaymentToGl(
@@ -354,19 +458,14 @@ export class FinanceStore {
     }
 
     const existing = this.vouchers[existingIdx];
-    const targetAccount =
-      payment.paymentMethod === 'Cash'
-        ? payment.counterCode === 'CTR-02'
-          ? '1002'
-          : '1001'
-        : '1010';
+    const targetAccount = payment.paymentMethod === 'Cash' ? '1001' : '1010';
 
     const validated = validateAndBuildVoucher({
       voucherNo: existing.voucherNo,
       idempotencyKey: key,
       entityCode: existing.entityCode || 'ENT-MAIN',
       branchCode: existing.branchCode || 'BR-01',
-      costCenter: payment.counterCode === 'CTR-02' ? 'HARDWARE_DESK' : 'FRONT_DESK',
+      costCenter: 'FRONT_DESK',
       voucherDate: payment.recordedAt.slice(0, 10),
       voucherType: 'Receipt',
       referenceType: 'ERP_PAYMENT',
@@ -468,12 +567,7 @@ export class FinanceStore {
       correction.refundMethod !== 'Original Mode'
         ? correction.refundMethod
         : payment?.paymentMethod || 'Cash';
-    const counterAccount =
-      baseMethod === 'Cash'
-        ? payment?.counterCode === 'CTR-02'
-          ? '1002'
-          : '1001'
-        : '1010';
+    const counterAccount = baseMethod === 'Cash' ? '1001' : '1010';
     const voucherDate = (correction.approvedAt || correction.createdAt).slice(0, 10);
     const isIncrease =
       correction.correctionType === 'ADJUSTMENT' &&
@@ -482,7 +576,7 @@ export class FinanceStore {
     const voucher = this.postSystemVoucher({
       idempotencyKey: `erp-correction:${correction.correctionId}`,
       entityCode: 'ENT-MAIN',
-      costCenter: payment?.counterCode === 'CTR-02' ? 'HARDWARE_DESK' : 'FRONT_DESK',
+      costCenter: 'FRONT_DESK',
       voucherDate,
       voucherType: isIncrease
         ? 'Receipt'
@@ -546,7 +640,7 @@ export class FinanceStore {
     const exp = this.erpStore.expenses.find((e) => e.voucherNo === voucherNo);
     if (!exp || exp.status !== 'Approved') return null;
 
-    const cashAcc = exp.counterCode === 'CTR-02' ? '1002' : '1001';
+    const cashAcc = '1001';
     const expenseAcc = exp.category.toLowerCase().includes('salary')
       ? '6010'
       : exp.category.toLowerCase().includes('rent') || exp.category.toLowerCase().includes('util')
@@ -563,7 +657,7 @@ export class FinanceStore {
     const voucher = this.postSystemVoucher({
       idempotencyKey: `erp-expense:${exp.voucherNo}`,
       entityCode: 'ENT-MAIN',
-      costCenter: exp.counterCode === 'CTR-02' ? 'HARDWARE_DESK' : 'FRONT_DESK',
+      costCenter: 'FRONT_DESK',
       voucherDate,
       voucherType: 'Expense',
       referenceType: 'ERP_EXPENSE',
@@ -594,7 +688,12 @@ export class FinanceStore {
     for (const c of this.cashCounters) {
       if (c.isCspCounter) {
         const deposits = this.pnbCspLedger
-          .filter((e) => e.txnType === 'Customer Deposit' || e.txnType === 'Bank Settlement Transfer')
+          .filter(
+            (e) =>
+              e.txnType === 'Customer Deposit' ||
+              e.txnType === 'Bank Settlement Transfer' ||
+              e.txnType === 'Money Transfer (DMT)'
+          )
           .reduce((s, e) => s + e.principalAmount, 0);
         const withdrawals = this.pnbCspLedger
           .filter((e) => e.txnType === 'Customer Withdrawal' || e.txnType === 'AEPS Cash Out')
@@ -660,15 +759,15 @@ export class FinanceStore {
     });
 
     // Check 4: Counter Cashbook vs Cash GL Reconciliation
-    const ctr1 = this.cashCounters.find((c) => c.counterCode === 'CTR-01');
-    const ctr1Gl = this.getAccountBalance('1001', 'ENT-MAIN');
-    const ctrDiff = round2(Math.abs((ctr1?.currentBalance ?? 0) - ctr1Gl));
+    const shopCtr = this.cashCounters.find((c) => c.counterCode === COUNTER_2_SHOP);
+    const shopCtrGl = this.getAccountBalance('1001', 'ENT-MAIN');
+    const ctrDiff = round2(Math.abs((shopCtr?.currentBalance ?? 0) - shopCtrGl));
     checks.push({
       checkId: 'CHK-04',
       moduleRange: 'Modules 04, 81',
       title: 'Multi-Cash Counter Balance vs Cash GL Control',
       passed: ctrDiff < 0.01,
-      detail: `CTR-01 Drawer ₹${(ctr1?.currentBalance ?? 0).toFixed(2)} matches GL 1001 ₹${ctr1Gl.toFixed(2)}.`,
+      detail: `${COUNTER_2_SHOP} Drawer ₹${(shopCtr?.currentBalance ?? 0).toFixed(2)} matches GL 1001 ₹${shopCtrGl.toFixed(2)}.`,
       metricValue: `Diff ₹${ctrDiff.toFixed(2)}`,
     });
 
@@ -909,9 +1008,9 @@ export class FinanceStore {
     // 3. Chart of Accounts (Module 02) — Clean ₹0.00 Opening Balances
     this.chartOfAccounts = [
       { accountCode: '1000', accountName: 'Assets (Root Group)', accountType: 'Asset', subType: 'Group', parentCode: null, normalBalance: 'Debit', isGroup: true, isSystemLocked: true, entityScope: 'ALL', gstApplicable: false, openingBalance: 0, openingSide: 'Debit', status: 'active' },
-      { accountCode: '1001', accountName: 'Cash Drawer — Counter 01 (CTR-01)', accountType: 'Asset', subType: 'Cash & Bank', parentCode: '1000', normalBalance: 'Debit', isGroup: false, isSystemLocked: true, entityScope: 'ENT-MAIN', gstApplicable: false, openingBalance: 0, openingSide: 'Debit', status: 'active' },
-      { accountCode: '1002', accountName: 'Cash Drawer — Counter 02 (CTR-02)', accountType: 'Asset', subType: 'Cash & Bank', parentCode: '1000', normalBalance: 'Debit', isGroup: false, isSystemLocked: true, entityScope: 'ENT-MAIN', gstApplicable: false, openingBalance: 0, openingSide: 'Debit', status: 'active' },
-      { accountCode: '1003', accountName: 'Petty Cash Imprest Box', accountType: 'Asset', subType: 'Cash & Bank', parentCode: '1000', normalBalance: 'Debit', isGroup: false, isSystemLocked: true, entityScope: 'ENT-MAIN', gstApplicable: false, openingBalance: 0, openingSide: 'Debit', status: 'active' },
+      { accountCode: '1001', accountName: 'Cash Drawer — COUNTER-2 (Shop)', accountType: 'Asset', subType: 'Cash & Bank', parentCode: '1000', normalBalance: 'Debit', isGroup: false, isSystemLocked: true, entityScope: 'ENT-MAIN', gstApplicable: false, openingBalance: 0, openingSide: 'Debit', status: 'active' },
+      { accountCode: '1002', accountName: 'Legacy Counter 02 Cash (Archived)', accountType: 'Asset', subType: 'Cash & Bank', parentCode: '1000', normalBalance: 'Debit', isGroup: false, isSystemLocked: true, entityScope: 'ENT-MAIN', gstApplicable: false, openingBalance: 0, openingSide: 'Debit', status: 'archived' },
+      { accountCode: '1003', accountName: 'Legacy Petty Cash Imprest Box (Archived)', accountType: 'Asset', subType: 'Cash & Bank', parentCode: '1000', normalBalance: 'Debit', isGroup: false, isSystemLocked: true, entityScope: 'ENT-MAIN', gstApplicable: false, openingBalance: 0, openingSide: 'Debit', status: 'archived' },
       { accountCode: '1010', accountName: 'Main Business Current Bank A/C', accountType: 'Asset', subType: 'Cash & Bank', parentCode: '1000', normalBalance: 'Debit', isGroup: false, isSystemLocked: true, entityScope: 'ENT-MAIN', gstApplicable: false, openingBalance: 0, openingSide: 'Debit', status: 'active' },
       { accountCode: '1011', accountName: 'Annex Branch Bank A/C', accountType: 'Asset', subType: 'Cash & Bank', parentCode: '1000', normalBalance: 'Debit', isGroup: false, isSystemLocked: false, entityScope: 'ENT-BR02', gstApplicable: false, openingBalance: 0, openingSide: 'Debit', status: 'active' },
       { accountCode: '1100', accountName: 'Accounts Receivable (Customer Dues)', accountType: 'Asset', subType: 'Receivables', parentCode: '1000', normalBalance: 'Debit', isGroup: false, isSystemLocked: true, entityScope: 'ALL', gstApplicable: false, openingBalance: 0, openingSide: 'Debit', status: 'active' },
@@ -963,47 +1062,25 @@ export class FinanceStore {
     // 4. Cash Counters & Payment Modes (Modules 04, 05) — Clean ₹0.00 Balances
     this.cashCounters = [
       {
-        counterCode: 'CTR-01',
-        counterName: 'Front Desk Counter 01 (Apps & CSC)',
-        entityCode: 'ENT-MAIN',
-        custodianUserId: 'MC2627110002',
-        coaAccountCode: '1001',
-        openingBalance: 0,
-        currentBalance: 0,
-        isCspCounter: false,
-        status: 'Open',
-      },
-      {
-        counterCode: 'CTR-02',
-        counterName: 'Hardware & Service Desk 02',
-        entityCode: 'ENT-MAIN',
-        custodianUserId: 'MC2627110002',
-        coaAccountCode: '1002',
-        openingBalance: 0,
-        currentBalance: 0,
-        isCspCounter: false,
-        status: 'Open',
-      },
-      {
-        counterCode: 'PETTY-01',
-        counterName: 'Petty Cash Imprest Box',
-        entityCode: 'ENT-MAIN',
-        custodianUserId: 'MC2627110001',
-        coaAccountCode: '1003',
-        openingBalance: 0,
-        currentBalance: 0,
-        isCspCounter: false,
-        status: 'Open',
-      },
-      {
-        counterCode: 'PNB-CSP-01',
-        counterName: 'PNB CSP Customer Banking Counter (Isolated)',
+        counterCode: COUNTER_1_KIOSK,
+        counterName: 'COUNTER-1 · Kiosk Banking / PNB CSP (Isolated)',
         entityCode: 'ENT-PNB-CSP',
         custodianUserId: 'MC2627110001',
         coaAccountCode: 'ISOLATED-CSP',
         openingBalance: 0,
         currentBalance: 0,
         isCspCounter: true,
+        status: 'Open',
+      },
+      {
+        counterCode: COUNTER_2_SHOP,
+        counterName: 'COUNTER-2 · Shop Cash Drawer (GL 1001)',
+        entityCode: 'ENT-MAIN',
+        custodianUserId: 'MC2627110002',
+        coaAccountCode: '1001',
+        openingBalance: 0,
+        currentBalance: 0,
+        isCspCounter: false,
         status: 'Open',
       },
     ];
@@ -1197,7 +1274,12 @@ export class FinanceStore {
     this.documentVault = [];
     this.auditObservations = [];
 
-    this.recomputeCounterBalances();
+    runCounterConsolidationMigration({
+      financeStore: this,
+      erpStore: this.erpStore,
+      phase03Store: this.phase03Store,
+      actorUserId: 'SYSTEM_MIGRATION',
+    });
   }
 
   public recordPnbCspEntry(params: {
@@ -1245,7 +1327,7 @@ export class FinanceStore {
 
     const entry: PnbCspLedgerEntry = {
       cspTxnId: this.nextCode('CSP'),
-      cspCounterCode: 'PNB-CSP-01',
+      cspCounterCode: COUNTER_1_KIOSK,
       txnDate: params.txnDate.slice(0, 10),
       txnType: params.txnType,
       customerRef: sanitizeText(params.customerRef),

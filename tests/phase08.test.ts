@@ -758,7 +758,7 @@ test('Phase 08 Scenarios 20-30: Schedules, Cloud/Secondary Storage, Key Rotation
       formData: {},
       status: 'Processing',
       assignedStaffId: 'MC2627110002',
-      assignedCounterCode: 'CTR-01',
+      assignedCounterCode: 'COUNTER-2',
       submissionDate: nowIso,
       expectedCompletionDate: nowIso,
       actualCompletionDate: null,

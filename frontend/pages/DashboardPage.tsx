@@ -41,6 +41,8 @@ import { formatDateIST, formatINR, getCurrentFyLabelIST, getTodayIsoIST } from '
 import { QuickCreateMode } from '../components/QuickCreateModal';
 import { useLanguage } from '../i18n/translations';
 import { useServicesStore } from '../services/servicesStore';
+import { formatCatalogCountSummary } from '../../shared/catalogStats';
+import { API_SYNC_TOPICS } from '../services/realtimeApiSync';
 
 interface DashboardPageProps {
   currentUser?: UserProfile;
@@ -105,7 +107,11 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const [cscKpiLoading, setCscKpiLoading] = useState(false);
 
   const role = currentUser?.role ?? 'ADMIN';
-  const { stats: unifiedStats, refreshStats: refreshUnifiedStats } = useServicesStore();
+  const {
+    stats: unifiedStats,
+    refreshServices: refreshUnifiedServices,
+    refreshStats: refreshUnifiedStats,
+  } = useServicesStore();
 
   const loadCscKpis = useCallback(async (opts?: { notifyOnError?: boolean }): Promise<{ ok: boolean; error?: string }> => {
     if (role === 'CUSTOMER') return { ok: true };
@@ -120,6 +126,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           fromDate: kpiFromDate || undefined,
           toDate: kpiToDate || undefined,
         }).catch(() => null),
+        refreshUnifiedServices().catch(() => null),
       ]);
       setCscKpis(res.data);
       return { ok: true };
@@ -135,11 +142,34 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     } finally {
       setCscKpiLoading(false);
     }
-  }, [role, kpiFromDate, kpiToDate, onShowToast, refreshUnifiedStats]);
+  }, [role, kpiFromDate, kpiToDate, onShowToast, refreshUnifiedServices, refreshUnifiedStats]);
 
   useEffect(() => {
     void loadCscKpis({ notifyOnError: true });
   }, [loadCscKpis]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || role === 'CUSTOMER') return;
+    const topics = [
+      API_SYNC_TOPICS.services,
+      API_SYNC_TOPICS.csc,
+      API_SYNC_TOPICS.serviceRates,
+      API_SYNC_TOPICS.appointments,
+      API_SYNC_TOPICS.reports,
+    ];
+    let syncTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleSync = () => {
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        void loadCscKpis({ notifyOnError: false });
+      }, 100);
+    };
+    for (const evt of topics) window.addEventListener(evt, handleSync);
+    return () => {
+      if (syncTimer) clearTimeout(syncTimer);
+      for (const evt of topics) window.removeEventListener(evt, handleSync);
+    };
+  }, [role, loadCscKpis]);
 
   const defaultRoleWidgets = useMemo(() => {
     if (dashboardPreferences && dashboardPreferences.enabledWidgets.length > 0) {
@@ -968,12 +998,17 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
       {/* Part 13: CSC Digital Service Center — 24 Operational KPIs */}
       {role !== 'CUSTOMER' && cscKpis && (() => {
-        const useUnifiedCatalog = unifiedStats.totalServices > 0 || unifiedStats.totalCategories > 0;
-        const liveCategoriesCount = useUnifiedCatalog ? unifiedStats.totalCategories : cscKpis.totalCategories;
-        const liveSubcategoriesCount = unifiedStats.totalSubcategories;
-        const liveTotalServicesCount = useUnifiedCatalog ? unifiedStats.totalServices : cscKpis.totalServices;
-        const liveActiveServicesCount = useUnifiedCatalog ? unifiedStats.activeServices : cscKpis.activeServices;
-        const liveInactiveServicesCount = useUnifiedCatalog ? unifiedStats.inactiveServices : cscKpis.inactiveServices;
+        const useUnifiedCatalog = unifiedStats.totalServices > 0 || unifiedStats.categories > 0;
+        const liveCategoriesCount = unifiedStats.categories || unifiedStats.totalCategories;
+        const liveSubcategoriesCount = unifiedStats.subcategories || unifiedStats.totalSubcategories;
+        const liveTotalServicesCount = unifiedStats.totalServices;
+        const liveActiveServicesCount = unifiedStats.activeServices;
+        const liveInactiveServicesCount = unifiedStats.inactiveServices;
+        const liveCatalogSummary = formatCatalogCountSummary({
+          categories: liveCategoriesCount,
+          subcategories: liveSubcategoriesCount,
+          totalServices: liveTotalServicesCount,
+        });
         const liveOrdersCount = useUnifiedCatalog && unifiedStats.orders !== undefined ? unifiedStats.orders : cscKpis.totalOrders;
         const liveSalesAmount = useUnifiedCatalog && unifiedStats.sales !== undefined ? unifiedStats.sales : cscKpis.totalSales;
         const liveCollectionAmount = useUnifiedCatalog && unifiedStats.collection !== undefined ? unifiedStats.collection : cscKpis.totalCollection;
@@ -992,7 +1027,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 CSC Digital Service Center · 24 Live Operational KPIs
               </h3>
               <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 tabular-nums">
-                Real-time telemetry across {liveCategoriesCount} Categories · {liveSubcategoriesCount} Subcategories · {liveTotalServicesCount} Services ({liveActiveServicesCount} Active · {liveInactiveServicesCount} Inactive), PVC Printing, Grievances, PM-JAY, MMSBY &amp; e-KYC
+                Real-time telemetry across {liveCatalogSummary} ({liveActiveServicesCount} Active · {liveInactiveServicesCount} Inactive), PVC Printing, Grievances, PM-JAY, MMSBY &amp; e-KYC
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">

@@ -395,7 +395,7 @@ export function mapFirestorePaymentDoc(
     customerName: String(data.customerName || ''),
     serviceId: String(data.serviceId || ''),
     serviceName: String(data.serviceName || ''),
-    counterCode: String(data.counterCode || 'CTR-01'),
+    counterCode: String(data.counterCode || 'COUNTER-2'),
     collectedBy: String(data.collectedBy || ''),
     paymentType: (data.paymentType as ErpPaymentItem['paymentType']) || 'Full',
     paymentMethod: (data.paymentMethod as ErpPaymentItem['paymentMethod']) || 'Cash',
@@ -481,17 +481,34 @@ export function mapFirestoreExpenseDoc(
   data: Record<string, unknown>
 ): ErpExpenseItem {
   const voucherNo = String(data.voucherNo || docId);
+  const rawStatus = String(data.status || '');
+  const status: ErpExpenseItem['status'] =
+    rawStatus === 'Pending' || rawStatus === 'Rejected' || rawStatus === 'Reversed'
+      ? rawStatus
+      : 'Approved';
   return {
     id: typeof data.id === 'number' ? data.id : hashId(voucherNo),
     voucherNo,
     category: String(data.category || 'General'),
     description: String(data.description || ''),
-    counterCode: String(data.counterCode || 'CTR-01'),
+    counterCode: String(data.counterCode || 'COUNTER-2'),
     amount: Number(data.amount ?? 0),
     expenseDate: String(data.expenseDate || timestampToIso(data.createdAt).slice(0, 10)),
     recordedBy: String(data.recordedBy || ''),
-    status: data.status === 'Pending' ? 'Pending' : 'Approved',
+    status,
+    approvedBy: typeof data.approvedBy === 'string' ? data.approvedBy : null,
+    approvedAt: data.approvedAt ? timestampToIso(data.approvedAt) : null,
+    rejectedBy: typeof data.rejectedBy === 'string' ? data.rejectedBy : null,
+    rejectedAt: data.rejectedAt ? timestampToIso(data.rejectedAt) : null,
+    rejectionReason: typeof data.rejectionReason === 'string' ? data.rejectionReason : undefined,
+    reversedBy: typeof data.reversedBy === 'string' ? data.reversedBy : null,
+    reversedAt: data.reversedAt ? timestampToIso(data.reversedAt) : null,
+    reversalReason: typeof data.reversalReason === 'string' ? data.reversalReason : undefined,
+    reversalVoucherNo: typeof data.reversalVoucherNo === 'string' ? data.reversalVoucherNo : undefined,
+    editedBy: typeof data.editedBy === 'string' ? data.editedBy : null,
+    editedAt: data.editedAt ? timestampToIso(data.editedAt) : null,
     createdAt: timestampToIso(data.createdAt),
+    updatedAt: data.updatedAt ? timestampToIso(data.updatedAt) : undefined,
   };
 }
 
@@ -623,8 +640,17 @@ export function mapFirestoreDailyCashDoc(
     id: typeof data.id === 'number' ? data.id : hashId(closingCode),
     closingCode,
     branchId: Number(data.branchId ?? 1),
-    counterCode: String(data.counterCode || 'CTR-01'),
+    counterCode: String(data.counterCode || 'COUNTER-2'),
     closingDate: String(data.closingDate || ''),
+    ...(data.entryType === 'OPENING' || data.entryType === 'CLOSING'
+      ? { entryType: data.entryType }
+      : {}),
+    ...(data.denominationBreakdown && typeof data.denominationBreakdown === 'object'
+      ? {
+          denominationBreakdown:
+            data.denominationBreakdown as DailyCashClosingRecord['denominationBreakdown'],
+        }
+      : {}),
     openingCash: Number(data.openingCash ?? 0),
     cashReceived: Number(data.cashReceived ?? 0),
     cashExpenses: Number(data.cashExpenses ?? 0),
@@ -636,6 +662,10 @@ export function mapFirestoreDailyCashDoc(
     approvedBy: typeof data.approvedBy === 'string' ? data.approvedBy : null,
     approvalStatus:
       (data.approvalStatus as DailyCashClosingRecord['approvalStatus']) || 'Pending Admin Approval',
+    ...(typeof data.isLocked === 'boolean' ? { isLocked: data.isLocked } : {}),
+    ...(typeof data.editedBy === 'string' || data.editedBy === null ? { editedBy: data.editedBy } : {}),
+    ...(typeof data.editedAt === 'string' || data.editedAt === null ? { editedAt: data.editedAt } : {}),
+    ...(typeof data.editReason === 'string' ? { editReason: data.editReason } : {}),
     createdAt: timestampToIso(data.createdAt),
     correctionAudit: Array.isArray(data.correctionAudit)
       ? (data.correctionAudit as DailyCashClosingRecord['correctionAudit'])

@@ -1398,7 +1398,9 @@ export function MunComputerApp() {
     }
     let totalExpenses = 0;
     for (const e of fsRawExpenses) {
-      totalExpenses += Number(e.amount || 0);
+      if (e.status === 'Approved') {
+        totalExpenses += Number(e.amount || 0);
+      }
     }
     const breakdown: Record<string, number> = {};
     let activeApplications = 0;

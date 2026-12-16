@@ -32,6 +32,7 @@ import {
   getTodayIsoIST,
 } from '../services/formatters';
 import { useServicesStore } from '../services/servicesStore';
+import { API_SYNC_TOPICS } from '../services/realtimeApiSync';
 
 interface PublicAppointmentBookingPageProps {
   initialMode?: 'book' | 'track';
@@ -119,8 +120,10 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
     refreshServices: refreshUnifiedServices,
   } = useServicesStore();
 
-  const loadConfig = useCallback(async () => {
-    setLoadingConfig(true);
+  const loadConfig = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!opts?.silent) {
+      setLoadingConfig(true);
+    }
     setConfigError(null);
     try {
       const cfg = await appointmentApi.getPublicConfig();
@@ -128,15 +131,55 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
       setSelectedDate((prev) => prev || cfg.todayIst);
       void refreshUnifiedServices();
     } catch (err) {
-      setConfigError(err instanceof Error ? err.message : 'Unable to load booking portal.');
+      if (!opts?.silent) {
+        setConfigError(err instanceof Error ? err.message : 'Unable to load booking portal.');
+      }
     } finally {
-      setLoadingConfig(false);
+      if (!opts?.silent) {
+        setLoadingConfig(false);
+      }
     }
   }, [refreshUnifiedServices]);
 
   useEffect(() => {
     void loadConfig();
   }, [loadConfig]);
+
+  // Live catalog / service fee sync across tabs, focus, and periodic background refresh
+  useEffect(() => {
+    if (typeof window === 'undefined' || confirmedSlip) return;
+    const syncEvents = [
+      API_SYNC_TOPICS.services,
+      API_SYNC_TOPICS.csc,
+      API_SYNC_TOPICS.serviceRates,
+      API_SYNC_TOPICS.appointments,
+    ];
+    let syncTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleSilentRefresh = () => {
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        void loadConfig({ silent: true });
+      }, 80);
+    };
+    const handleVisibility = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        scheduleSilentRefresh();
+      }
+    };
+    for (const evt of syncEvents) window.addEventListener(evt, scheduleSilentRefresh);
+    window.addEventListener('focus', handleVisibility);
+    document.addEventListener('visibilitychange', handleVisibility);
+    const poll = setInterval(() => {
+      void loadConfig({ silent: true });
+    }, 15_000);
+    return () => {
+      if (syncTimer) clearTimeout(syncTimer);
+      clearInterval(poll);
+      for (const evt of syncEvents) window.removeEventListener(evt, scheduleSilentRefresh);
+      window.removeEventListener('focus', handleVisibility);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [loadConfig, confirmedSlip]);
 
   // Countdown timer for OTP resend
   useEffect(() => {
@@ -222,12 +265,28 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
     const mapped = base.map((svc) => {
       const live =
         getUnifiedServiceById(svc.serviceId) ?? getUnifiedServiceById(svc.serviceCode);
-      if (!live) return svc;
+      const livePrice = Number(
+        live?.price ??
+          live?.totalCustomerCharge ??
+          svc.price ??
+          svc.totalCustomerCharge ??
+          svc.customerCharge ??
+          0
+      );
+      if (!live) {
+        return {
+          ...svc,
+          price: livePrice,
+          customerCharge: livePrice,
+        };
+      }
       return {
         ...svc,
         name: live.name || svc.name,
         categoryName: live.categoryName || svc.categoryName,
-        customerCharge: live.price ?? svc.customerCharge,
+        price: livePrice,
+        totalCustomerCharge: livePrice,
+        customerCharge: livePrice,
       };
     });
     return mapped.filter((svc) => {
@@ -246,12 +305,28 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
     const live =
       getUnifiedServiceById(selectedService.serviceId) ??
       getUnifiedServiceById(selectedService.serviceCode);
-    if (!live) return selectedService;
+    const livePrice = Number(
+      live?.price ??
+        live?.totalCustomerCharge ??
+        selectedService.price ??
+        selectedService.totalCustomerCharge ??
+        selectedService.customerCharge ??
+        0
+    );
+    if (!live) {
+      return {
+        ...selectedService,
+        price: livePrice,
+        customerCharge: livePrice,
+      };
+    }
     return {
       ...selectedService,
       name: live.name || selectedService.name,
       categoryName: live.categoryName || selectedService.categoryName,
-      customerCharge: live.price ?? selectedService.customerCharge,
+      price: livePrice,
+      totalCustomerCharge: livePrice,
+      customerCharge: livePrice,
     };
   }, [selectedService, mergedConfigServices, getUnifiedServiceById]);
 
@@ -540,7 +615,7 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
           <div className="bg-white border border-red-200 rounded-xl p-6 text-center space-y-3">
             <AlertCircle className="h-8 w-8 text-red-600 mx-auto" />
             <div className="text-sm font-semibold text-neutral-900">{configError}</div>
-            <Button variant="outline" size="sm" onClick={loadConfig} icon={<RefreshCw className="h-3.5 w-3.5" />}>
+            <Button variant="outline" size="sm" onClick={() => void loadConfig()} icon={<RefreshCw className="h-3.5 w-3.5" />}>
               Retry
             </Button>
           </div>
@@ -829,7 +904,7 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
                     <div className="text-xs font-bold text-blue-950">{resolvedSelectedService.name}</div>
                     <div className="text-[11px] text-blue-800 font-mono mt-0.5">
                       {resolvedSelectedService.serviceCode} · {resolvedSelectedService.categoryName} · Est. Fee:{' '}
-                      {formatINR(resolvedSelectedService.customerCharge)}
+                      {formatINR(resolvedSelectedService.price ?? resolvedSelectedService.customerCharge)}
                     </div>
                   </div>
                   <button
@@ -855,7 +930,7 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
                       <div className="mt-1.5 flex items-center justify-between text-[11px] text-neutral-600">
                         <span className="truncate font-mono">{svc.serviceCode} · {svc.categoryName}</span>
                         <span className="font-mono font-bold text-neutral-900 shrink-0 ml-2 tabular-nums">
-                          {formatINR(svc.customerCharge)}
+                          {formatINR(svc.price ?? svc.customerCharge)}
                         </span>
                       </div>
                     </button>

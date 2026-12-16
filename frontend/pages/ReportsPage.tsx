@@ -30,6 +30,8 @@ import {
   subscribePaymentsFromFirestore,
 } from '../services/erpFirestore';
 import { useServicesStore } from '../services/servicesStore';
+import { formatCatalogCountSummary } from '../../shared/catalogStats';
+import { API_SYNC_TOPICS } from '../services/realtimeApiSync';
 
 export const REPORT_TYPES = [
   'Daily Collection Report',
@@ -138,7 +140,11 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
   const [liveSummary, setLiveSummary] = useState<Awaited<ReturnType<typeof erpApi.getReportsSummary>>['data'] | null>(null);
   const [financeMain, setFinanceMain] = useState<FinanceOverviewPayload | null>(null);
   const [financeConsolidated, setFinanceConsolidated] = useState<FinanceOverviewPayload | null>(null);
-  const { services: unifiedServices, stats: unifiedStats } = useServicesStore();
+  const {
+    services: unifiedServices,
+    stats: unifiedStats,
+    refreshServices: refreshUnifiedServices,
+  } = useServicesStore();
 
   const activeSessionUid =
     cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
@@ -165,6 +171,31 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
       }
     });
   }, [onShowToast]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const topics = [
+      API_SYNC_TOPICS.services,
+      API_SYNC_TOPICS.csc,
+      API_SYNC_TOPICS.serviceRates,
+      API_SYNC_TOPICS.reports,
+      API_SYNC_TOPICS.applications,
+      API_SYNC_TOPICS.payments,
+    ];
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const handleSync = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        void refreshUnifiedServices();
+        void erpApi.getReportsSummary().then((sRes) => setLiveSummary(sRes.data)).catch(() => {});
+      }, 100);
+    };
+    for (const evt of topics) window.addEventListener(evt, handleSync);
+    return () => {
+      if (timer) clearTimeout(timer);
+      for (const evt of topics) window.removeEventListener(evt, handleSync);
+    };
+  }, [refreshUnifiedServices]);
 
   useEffect(() => {
     if (!canViewFinancials) return;
@@ -546,9 +577,10 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
       }
 
       case 'Expense Report': {
-        const expTotal = liveExpenses.reduce((s, e) => s + e.amount, 0);
+        const approvedExps = liveExpenses.filter((e) => e.status === 'Approved');
+        const expTotal = approvedExps.reduce((s, e) => s + e.amount, 0);
         return {
-          headers: ['Voucher No', 'Category & Description', 'Counter / Recorded By', 'Date', 'Amount (INR)'],
+          headers: ['Voucher No', 'Category & Description', 'Counter / Recorded By', 'Date (Status)', 'Amount (INR)'],
           rows:
             liveExpenses.length > 0
               ? liveExpenses.map((e) => ({
@@ -556,7 +588,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
                   col1: e.voucherNo,
                   col2: `${e.category} — ${e.description}`,
                   col3: `${e.counterCode} · ${e.recordedBy}`,
-                  col4: formatDateIST(e.expenseDate.slice(0, 10)),
+                  col4: `${formatDateIST(e.expenseDate.slice(0, 10))} (${e.status})`,
                   amount: formatCurrency(e.amount),
                 }))
               : dailyCashClosings.map((d) => ({
@@ -611,7 +643,9 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
           .filter((p) => p.verificationStatus === 'Confirmed' && !p.isVoided)
           .reduce((s, p) => s + p.amount, 0);
         const totalRef = (liveSummary?.refunds ?? []).filter((r) => r.status === 'Processed').reduce((s, r) => s + r.refundAmount, 0);
-        const totalExp = liveExpenses.reduce((s, e) => s + e.amount, 0);
+        const totalExp = liveExpenses
+          .filter((e) => e.status === 'Approved')
+          .reduce((s, e) => s + e.amount, 0);
         const net = totalRev - totalRef - totalExp;
         return {
           headers: ['Ledger Head', 'Category', 'FY Period', 'Status', 'Amount (INR)'],
@@ -972,7 +1006,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
             {t.reportsTitle}
           </h2>
           <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1 tabular-nums">
-            {availableReportTypes.length} live Enterprise MIS reports · {unifiedStats.categories} Categories · {unifiedStats.subcategories} Subcategories · {unifiedStats.totalServices} Services ({unifiedStats.activeServices} Active) · {getCurrentFyLabelIST()} (INR ₹ &amp; DD/MM/YYYY IST) · Every export is audit-logged
+            {availableReportTypes.length} live Enterprise MIS reports · {formatCatalogCountSummary(unifiedStats)} ({unifiedStats.activeServices} Active) · {getCurrentFyLabelIST()} (INR ₹ &amp; DD/MM/YYYY IST) · Every export is audit-logged
           </p>
         </div>
 

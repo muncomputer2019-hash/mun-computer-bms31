@@ -110,6 +110,9 @@ const STATUS_MAP: Record<
   VOID: { colorClass: 'text-red-600 dark:text-red-400', Icon: XCircle },
   VOIDED: { colorClass: 'text-red-600 dark:text-red-400', Icon: XCircle },
   Voided: { colorClass: 'text-red-600 dark:text-red-400', Icon: XCircle },
+  Reversed: { colorClass: 'text-red-600 dark:text-red-400', Icon: XCircle },
+  Saved: { colorClass: 'text-blue-800 dark:text-blue-400', Icon: CheckCircle2 },
+  Locked: { colorClass: 'text-emerald-700 dark:text-emerald-400', Icon: CheckCircle2 },
 };
 
 export const StatusText: React.FC<StatusTextProps> = ({ status }) => {

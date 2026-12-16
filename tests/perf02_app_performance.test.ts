@@ -197,7 +197,7 @@ test('PERF-02 (1): Customer pagination, compact photo offloading, lazy endpoints
     formData: {},
     status: 'Submitted',
     assignedStaffId: 'MC2627110001',
-    assignedCounterCode: 'CTR-01',
+    assignedCounterCode: 'COUNTER-2',
     submissionDate: new Date().toISOString(),
     expectedCompletionDate: '2026-12-31',
     actualCompletionDate: null,

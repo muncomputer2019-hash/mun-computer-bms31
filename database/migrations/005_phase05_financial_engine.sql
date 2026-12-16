@@ -105,7 +105,7 @@ CREATE TABLE IF NOT EXISTS fin_journal_lines (
 
 CREATE TABLE IF NOT EXISTS fin_pnb_csp_ledger (
   csp_txn_id VARCHAR(40) PRIMARY KEY,
-  csp_counter_code VARCHAR(24) NOT NULL DEFAULT 'PNB-CSP-01',
+  csp_counter_code VARCHAR(24) NOT NULL DEFAULT 'COUNTER-1',
   txn_date DATE NOT NULL,
   txn_type ENUM('Customer Deposit','Customer Withdrawal','AEPS Cash Out','Money Transfer (DMT)','Bank Settlement Transfer','CSP Commission Earned') NOT NULL,
   customer_ref VARCHAR(120) NOT NULL,

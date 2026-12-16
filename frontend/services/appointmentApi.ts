@@ -17,6 +17,10 @@ export interface PublicAppointmentServiceItem {
   categoryName: string;
   subcategoryName: string | null;
   description: string;
+  price?: number;
+  serviceCharge?: number;
+  govtFee?: number;
+  totalCustomerCharge?: number;
   customerCharge: number;
   estimatedTimeHours: number;
   appointmentBookingEnabled?: boolean;
@@ -188,6 +192,7 @@ export interface AppointmentReportsResponse {
 
 async function parsePublicJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    cache: 'no-store',
     ...init,
     headers: {
       'Content-Type': 'application/json',

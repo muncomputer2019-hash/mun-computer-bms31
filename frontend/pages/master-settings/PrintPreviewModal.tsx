@@ -134,7 +134,7 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
               </div>
               <div className="text-right">
                 <div className="text-neutral-500 font-medium">Counter &amp; Mode</div>
-                <div className="font-semibold text-neutral-950 mt-0.5">CTR-01 · Main Service Desk</div>
+                <div className="font-semibold text-neutral-950 mt-0.5">COUNTER-2 · Shop Cash Drawer</div>
                 <div className="text-neutral-700">
                   Payment: {paymentQr.upiEnabled ? 'UPI / Cash' : 'Cash'}
                 </div>

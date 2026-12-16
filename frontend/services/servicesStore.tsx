@@ -19,6 +19,7 @@ import {
   UnifiedService,
   UnifiedSubcategory,
 } from '../../shared/unifiedServicesTypes';
+import { computeCanonicalCatalogCounts } from '../../shared/catalogStats';
 import { auth, db, isFirebaseConfigured } from './firebase';
 import {
   API_SYNC_TOPICS,
@@ -82,25 +83,25 @@ function computeCatalogStatsFromLists(
   services: UnifiedService[],
   prevStats: UnifiedCatalogStats
 ): UnifiedCatalogStats {
-  const activeCats = categories.filter((c) => c.active !== false && c.status !== 'inactive');
-  const activeSubs = subcategories.filter((sc) => sc.active !== false && sc.status !== 'inactive');
-  const activeSvcs = services.filter((s) => s.active);
-  const inactiveSvcs = services.length - activeSvcs.length;
-  const configured = services.filter((s) => s.rateConfigured).length;
+  const counts = computeCanonicalCatalogCounts({
+    categories,
+    subcategories,
+    services,
+  });
   return {
     ...prevStats,
-    categories: activeCats.length,
-    totalCategories: activeCats.length,
-    subcategories: activeSubs.length,
-    totalSubcategories: activeSubs.length,
-    total_services: services.length,
-    totalServices: services.length,
-    active_services: activeSvcs.length,
-    activeServices: activeSvcs.length,
-    inactive_services: inactiveSvcs,
-    inactiveServices: inactiveSvcs,
-    configuredRateServices: configured,
-    blankRateServices: services.length - configured,
+    categories: counts.categories,
+    totalCategories: counts.totalCategories,
+    subcategories: counts.subcategories,
+    totalSubcategories: counts.totalSubcategories,
+    total_services: counts.total_services,
+    totalServices: counts.totalServices,
+    active_services: counts.active_services,
+    activeServices: counts.activeServices,
+    inactive_services: counts.inactive_services,
+    inactiveServices: counts.inactiveServices,
+    configuredRateServices: counts.configuredRateServices,
+    blankRateServices: counts.blankRateServices,
   };
 }
 
@@ -132,6 +133,7 @@ async function fetchJsonWithCredentials<T>(url: string): Promise<T | null> {
   try {
     const res = await fetch(url, {
       method: 'GET',
+      cache: 'no-store',
       credentials: 'include',
       headers: { Accept: 'application/json' },
     });
@@ -245,6 +247,13 @@ export const ServicesProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     for (const evtName of syncEvents) {
       window.addEventListener(evtName, scheduleRefresh);
     }
+    const handleVisibilityOrFocus = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        scheduleRefresh();
+      }
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
     window.addEventListener('mun:api-session-changed', handleSessionChanged);
 
     return () => {
@@ -253,6 +262,8 @@ export const ServicesProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       for (const evtName of syncEvents) {
         window.removeEventListener(evtName, scheduleRefresh);
       }
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       window.removeEventListener('mun:api-session-changed', handleSessionChanged);
     };
   }, [refreshServices]);
@@ -261,9 +272,16 @@ export const ServicesProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   useEffect(() => {
     if (!hasActiveApiSession()) return;
     const unsubCatalog = subscribeApiResource<UnifiedCatalogPayload>(
-      [API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc, API_SYNC_TOPICS.serviceRates],
+      [
+        API_SYNC_TOPICS.services,
+        API_SYNC_TOPICS.csc,
+        API_SYNC_TOPICS.serviceRates,
+        API_SYNC_TOPICS.appointments,
+        API_SYNC_TOPICS.reports,
+      ],
       async () => {
         const res = await fetch('/api/services/catalog', {
+          cache: 'no-store',
           credentials: 'include',
           headers: { Accept: 'application/json' },
         });
@@ -277,13 +295,21 @@ export const ServicesProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       () => {
         // Non-blocking: transient API errors do not crash provider
       },
-      { pollIntervalMs: 30_000, immediate: true }
+      { pollIntervalMs: 15_000, immediate: true }
     );
 
     const unsubStats = subscribeApiResource<UnifiedCatalogStats>(
-      [API_SYNC_TOPICS.csc, API_SYNC_TOPICS.applications, API_SYNC_TOPICS.payments, API_SYNC_TOPICS.reports],
+      [
+        API_SYNC_TOPICS.services,
+        API_SYNC_TOPICS.csc,
+        API_SYNC_TOPICS.serviceRates,
+        API_SYNC_TOPICS.applications,
+        API_SYNC_TOPICS.payments,
+        API_SYNC_TOPICS.reports,
+      ],
       async () => {
         const res = await fetch('/api/stats', {
+          cache: 'no-store',
           credentials: 'include',
           headers: { Accept: 'application/json' },
         });
@@ -297,7 +323,7 @@ export const ServicesProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
       },
       () => {},
-      { pollIntervalMs: 30_000, immediate: true }
+      { pollIntervalMs: 15_000, immediate: true }
     );
 
     return () => {

@@ -105,7 +105,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
   const [nextStatus, setNextStatus] = useState<string>('');
   const [statusReason, setStatusReason] = useState('');
   const [assignStaffId, setAssignStaffId] = useState('');
-  const [assignCounterCode, setAssignCounterCode] = useState('CTR-01');
+  const [assignCounterCode, setAssignCounterCode] = useState('COUNTER-2');
   const [reassignReason, setReassignReason] = useState('');
 
   // Reference entry
@@ -726,7 +726,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                     await syncMutatedApp((prev) => ({
                       ...prev,
                       assignedStaffId: currentUser.userId,
-                      assignedCounterCode: 'CTR-01',
+                      assignedCounterCode: 'COUNTER-2',
                       updatedAt: new Date().toISOString(),
                     }));
                     onShowToast('success', 'Application Claimed & Saved');
@@ -900,7 +900,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                   <input
                     value={assignCounterCode}
                     onChange={(e) => setAssignCounterCode(e.target.value)}
-                    placeholder="Counter (e.g. CTR-01)"
+                    placeholder="Counter (e.g. COUNTER-2)"
                     className="h-8 px-2 border rounded font-mono bg-white dark:bg-neutral-950"
                   />
                 </div>
@@ -1799,7 +1799,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                           customerName: app.customerSnapshot.fullName,
                           serviceId: app.serviceId,
                           serviceName: app.serviceSnapshot.name,
-                          counterCode: app.assignedCounterCode || 'CTR-01',
+                          counterCode: app.assignedCounterCode || 'COUNTER-2',
                           collectedBy: currentUser.userId,
                           paymentType: payAmount >= acknowledgementFinancials.balanceDue ? 'Full' : 'Partial',
                           paymentMethod: payMethod,
@@ -2302,7 +2302,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                   <div>
                     <span className="text-neutral-500">Counter / Staff: </span>
                     <span className="font-mono">
-                      {app.assignedCounterCode || 'CTR-01'} · {app.assignedStaffId || 'Desk'}
+                      {app.assignedCounterCode || 'COUNTER-2'} · {app.assignedStaffId || 'Desk'}
                     </span>
                   </div>
                 </div>

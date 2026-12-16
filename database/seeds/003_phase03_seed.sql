@@ -9,8 +9,8 @@ ON DUPLICATE KEY UPDATE `name` = VALUES(`name`);
 
 INSERT INTO `counters` (`branch_id`, `counter_code`, `name`, `status`)
 VALUES
-  (1, 'CTR-01', 'Counter 01 – Front Desk & Applications', 'active'),
-  (1, 'CTR-02', 'Counter 02 – Hardware & Technical Desk', 'active')
+  (1, 'COUNTER-1', 'Counter 1 – Kiosk Banking / PNB CSP', 'active'),
+  (1, 'COUNTER-2', 'Counter 2 – Shop Cash Drawer', 'active')
 ON DUPLICATE KEY UPDATE `name` = VALUES(`name`);
 
 INSERT INTO `company_settings` (

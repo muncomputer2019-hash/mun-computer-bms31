@@ -56,6 +56,7 @@ import { Pagination } from '../../components/Pagination';
 import { StatusText } from '../../components/StatusText';
 import { formatCurrency, paginateArray } from '../../services/apiClient';
 import { formatAmountInWordsINR, formatDateIST, getTodayIsoIST } from '../../services/formatters';
+import { CashbookDailyCounting } from './CashbookDailyCounting';
 
 interface FinancialLedgerPageProps {
   currentUser: UserProfile;
@@ -96,17 +97,37 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
   const [expForm, setExpForm] = useState({
     category: 'Office Utilities',
     description: '',
-    counterCode: 'CTR-01',
+    counterCode: 'COUNTER-2',
     amount: 0,
+    requireApproval: false,
   });
+
+  const [editingExpense, setEditingExpense] = useState<ErpExpenseItem | null>(null);
+  const [editExpForm, setEditExpForm] = useState({
+    category: '',
+    description: '',
+    counterCode: 'COUNTER-2',
+    amount: 0,
+    expenseDate: getTodayIsoIST(),
+    reason: '',
+  });
+  const [savingExpEdit, setSavingExpEdit] = useState(false);
+
+  const [expActionModal, setExpActionModal] = useState<{
+    mode: 'reject' | 'reverse';
+    expense: ErpExpenseItem;
+  } | null>(null);
+  const [expActionReason, setExpActionReason] = useState('');
+  const [expActionBusy, setExpActionBusy] = useState<string | null>(null);
 
   const [incModalOpen, setIncModalOpen] = useState(false);
   const [incForm, setIncForm] = useState({
     category: 'Printing & Lamination',
     description: '',
-    counterCode: 'CTR-01',
+    counterCode: 'COUNTER-2',
     paymentMethod: 'Cash',
     amount: 0,
+    serviceCost: '',
   });
 
   const [editingPayment, setEditingPayment] = useState<ErpPaymentItem | null>(null);
@@ -123,7 +144,7 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
     upiReference: '',
     serviceName: '',
     notes: '',
-    counterCode: 'CTR-01',
+    counterCode: 'COUNTER-2',
     recordedAt: getTodayIsoIST(),
     editReason: '',
   });
@@ -155,6 +176,7 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
   const [printCopyMode, setPrintCopyMode] = useState<'dual' | 'single'>('dual');
   const [paymentsPage, setPaymentsPage] = useState(1);
   const [invoicesPage, setInvoicesPage] = useState(1);
+  const [expensesPage, setExpensesPage] = useState(1);
   const { companyProfile, printSettings, paymentQrSettings } = useCompanyBranding();
   const cloudSync = useCloudSync();
 
@@ -290,7 +312,18 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
   const totalRefunded =
     refunds.filter((r) => r.status === 'Processed').reduce((s, r) => s + r.refundAmount, 0) +
     approvedCorrectionRefunds;
-  const totalExpenses = expenses.reduce((s, e) => s + e.amount, 0);
+  const approvedExpensesCount = useMemo(
+    () => expenses.filter((e) => e.status === 'Approved').length,
+    [expenses]
+  );
+  const pendingExpensesCount = useMemo(
+    () => expenses.filter((e) => e.status === 'Pending').length,
+    [expenses]
+  );
+  const totalExpenses = useMemo(
+    () => expenses.filter((e) => e.status === 'Approved').reduce((s, e) => s + Number(e.amount || 0), 0),
+    [expenses]
+  );
   const netCashbook = totalCollected - totalRefunded - totalExpenses;
   const totalInvoiceDiscounts = useMemo(
     () => cloudInvoices.reduce((s, inv) => s + Math.max(0, Number(inv.discountAmount || 0)), 0),
@@ -319,10 +352,21 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
     () => paginateArray(cloudInvoices, invoicesPage, 25),
     [cloudInvoices, invoicesPage]
   );
+  const paginatedExpenses = useMemo(
+    () => paginateArray(expenses, expensesPage, 25),
+    [expenses, expensesPage]
+  );
 
   const isAdmin = currentUser.role === 'ADMIN';
   const isAuditor = currentUser.role === 'AUDITOR';
   const canManage = (currentUser.role === 'ADMIN' || currentUser.role === 'MANAGER') && !isAuditor;
+  const canApproveExpenses =
+    !isAuditor &&
+    Boolean(
+      currentUser.permissions?.['expenses.APPROVE'] ||
+        currentUser.role === 'ADMIN' ||
+        currentUser.isMasterAdmin
+    );
   const canEditTransactions = canManage;
 
   const openEditPaymentModal = useCallback((p: ErpPaymentItem) => {
@@ -333,7 +377,7 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
       upiReference: p.upiReference || '',
       serviceName: p.serviceName || '',
       notes: p.notes || '',
-      counterCode: p.counterCode || 'CTR-01',
+      counterCode: p.counterCode || 'COUNTER-2',
       recordedAt: String(p.recordedAt || getTodayIsoIST()).slice(0, 10),
       editReason: 'Receipt metadata correction',
     });
@@ -424,10 +468,13 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
         </div>
         <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
           <div className="text-neutral-500 flex items-center justify-between">
-            <span>Operating Expenses</span>
+            <span>Operating Expenses (Approved)</span>
             <Wallet className="h-4 w-4 text-neutral-500" />
           </div>
           <div className="mt-2 text-lg font-bold font-mono">{formatCurrency(totalExpenses)}</div>
+          <div className="mt-1 text-[11px] text-neutral-500">
+            {approvedExpensesCount} approved{pendingExpensesCount > 0 ? ` · ${pendingExpensesCount} pending` : ''}
+          </div>
         </div>
         <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
           <div className="text-neutral-500">Net Ledger Balance</div>
@@ -448,24 +495,49 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
                 <span className="font-mono text-emerald-700 dark:text-emerald-400">{formatCurrency(directIncomeTotal)}</span>
               </div>
               <div className="divide-y divide-neutral-100 dark:divide-neutral-800 text-xs">
-                {incomeVouchers.map((inc) => (
-                  <div key={inc.incomeNo} className="p-3 sm:p-4 flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <div className="font-mono font-bold">
-                        {inc.incomeNo} · {inc.category}
+                {incomeVouchers.map((inc) => {
+                  const hasCost = typeof inc.serviceCost === 'number' && Number.isFinite(inc.serviceCost);
+                  const netProfit = hasCost
+                    ? Number(inc.profitAmount ?? Math.round((Number(inc.amount || 0) - Number(inc.serviceCost || 0)) * 100) / 100)
+                    : null;
+                  return (
+                    <div key={inc.incomeNo} className="p-3 sm:p-4 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="font-mono font-bold flex flex-wrap items-center gap-2">
+                          <span>{inc.incomeNo} · {inc.category}</span>
+                          <StatusText status={inc.status} />
+                          {inc.glVoucherNo && (
+                            <span className="text-[11px] font-normal text-neutral-500">GL {inc.glVoucherNo}</span>
+                          )}
+                        </div>
+                        <div className="text-neutral-600 dark:text-neutral-300">
+                          {inc.description} ({inc.paymentMethod}) · Counter {inc.counterCode}
+                        </div>
+                        <div className="text-[11px] text-neutral-500">
+                          Date {formatDateIST(inc.incomeDate)} · By {inc.recordedBy}
+                          {hasCost && netProfit !== null ? (
+                            <span className="ml-2 font-mono text-neutral-700 dark:text-neutral-200">
+                              · Service Cost: {formatCurrency(inc.serviceCost!)} · Net Profit (Service Income − Service Cost):{' '}
+                              <strong className={netProfit >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600'}>
+                                {formatCurrency(netProfit)}
+                              </strong>
+                            </span>
+                          ) : null}
+                        </div>
                       </div>
-                      <div className="text-neutral-600 dark:text-neutral-300">
-                        {inc.description} ({inc.paymentMethod}) · Counter {inc.counterCode}
-                      </div>
-                      <div className="text-[11px] text-neutral-500">
-                        Status: {inc.status} · Date {formatDateIST(inc.incomeDate)} · By {inc.recordedBy}
+                      <div className="text-right font-mono">
+                        <div className="font-bold text-sm text-emerald-700 dark:text-emerald-400">
+                          {formatCurrency(inc.amount)}
+                        </div>
+                        {hasCost && netProfit !== null && (
+                          <div className="text-[11px] text-neutral-600 dark:text-neutral-400">
+                            Net Profit: {formatCurrency(netProfit)}
+                          </div>
+                        )}
                       </div>
                     </div>
-                    <div className="font-mono font-bold text-sm text-emerald-700 dark:text-emerald-400">
-                      {formatCurrency(inc.amount)}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -870,35 +942,157 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
           )}
         </div>
       ) : mode === 'expenses' ? (
-        <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg divide-y divide-neutral-100 dark:divide-neutral-800 text-xs">
-          {expenses.map((e) => (
-            <div key={e.voucherNo} className="p-4 flex items-center justify-between">
-              <div>
-                <div className="font-mono font-bold">{e.voucherNo} · {e.category}</div>
-                <div className="text-neutral-500">{e.description} · Counter {e.counterCode} · By {e.recordedBy}</div>
-              </div>
-              <div className="font-mono font-bold text-sm">{formatCurrency(e.amount)}</div>
-            </div>
-          ))}
+        <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg overflow-hidden text-xs">
+          <div className="px-4 py-3 border-b border-neutral-200 dark:border-neutral-800 font-semibold flex flex-wrap items-center justify-between gap-2">
+            <span>Expense Vouchers ({expenses.length})</span>
+            <span className="font-mono text-neutral-600 dark:text-neutral-300">
+              Approved Total: {formatCurrency(totalExpenses)}
+              {pendingExpensesCount > 0 ? ` · ${pendingExpensesCount} Pending Approval` : ''}
+            </span>
+          </div>
+          <div className="divide-y divide-neutral-100 dark:divide-neutral-800">
+            {paginatedExpenses.items.map((e) => {
+              const canEditPending =
+                !isAuditor &&
+                e.status === 'Pending' &&
+                (e.recordedBy === currentUser.userId || canManage);
+              const canReverseApproved =
+                !isAuditor && e.status === 'Approved' && (canApproveExpenses || canManage);
+              return (
+                <div key={e.voucherNo} className="p-4 flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="font-mono font-bold flex flex-wrap items-center gap-2">
+                      <span className={e.status === 'Reversed' || e.status === 'Rejected' ? 'line-through text-neutral-400' : ''}>
+                        {e.voucherNo} · {e.category}
+                      </span>
+                      <StatusText status={e.status} />
+                    </div>
+                    <div className="text-neutral-600 dark:text-neutral-300">
+                      {e.description} · Counter {e.counterCode} · Date {formatDateIST(e.expenseDate)} · By {e.recordedBy}
+                    </div>
+                    <div className="text-[11px] text-neutral-500 flex flex-wrap items-center gap-2">
+                      {e.approvedBy && <span>Approved by {e.approvedBy}</span>}
+                      {e.rejectedBy && (
+                        <span className="text-red-600 dark:text-red-400">
+                          Rejected by {e.rejectedBy}{e.rejectionReason ? `: ${e.rejectionReason}` : ''}
+                        </span>
+                      )}
+                      {e.reversedBy && (
+                        <span className="text-amber-700 dark:text-amber-400">
+                          Reversed by {e.reversedBy}
+                          {e.reversalVoucherNo ? ` (${e.reversalVoucherNo})` : ''}
+                          {e.reversalReason ? `: ${e.reversalReason}` : ''}
+                        </span>
+                      )}
+                      {e.editedBy && <span>Edited by {e.editedBy}</span>}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`font-mono font-bold text-sm ${
+                        e.status === 'Reversed' || e.status === 'Rejected'
+                          ? 'line-through text-neutral-400'
+                          : ''
+                      }`}
+                    >
+                      {formatCurrency(e.amount)}
+                    </span>
+                    {e.status === 'Pending' && canApproveExpenses && (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          loading={expActionBusy === e.voucherNo}
+                          disabled={Boolean(expActionBusy)}
+                          onClick={async () => {
+                            setExpActionBusy(e.voucherNo);
+                            try {
+                              const res = await erpApi.approveExpense(e.voucherNo);
+                              const saved = await saveExpenseToFirestore(res.data);
+                              setBaseExpenses((prev) =>
+                                prev.map((item) => (item.voucherNo === saved.voucherNo ? saved : item))
+                              );
+                              setCloudExpenses((prev) => [
+                                saved,
+                                ...prev.filter((item) => item.voucherNo !== saved.voucherNo),
+                              ]);
+                              onShowToast('success', 'Expense Approved & Posted to GL', saved.voucherNo);
+                            } catch (err) {
+                              onShowToast('error', 'Approval Failed', extractFriendlyErrorMessage(err));
+                            } finally {
+                              setExpActionBusy(null);
+                            }
+                          }}
+                        >
+                          Approve
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={Boolean(expActionBusy)}
+                          onClick={() => {
+                            setExpActionReason('');
+                            setExpActionModal({ mode: 'reject', expense: e });
+                          }}
+                        >
+                          Reject
+                        </Button>
+                      </>
+                    )}
+                    {canEditPending && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        icon={<Pencil className="h-3 w-3" />}
+                        onClick={() => {
+                          setEditingExpense(e);
+                          setEditExpForm({
+                            category: e.category,
+                            description: e.description,
+                            counterCode: e.counterCode || 'COUNTER-2',
+                            amount: Number(e.amount),
+                            expenseDate: String(e.expenseDate || getTodayIsoIST()).slice(0, 10),
+                            reason: '',
+                          });
+                        }}
+                      >
+                        Edit
+                      </Button>
+                    )}
+                    {canReverseApproved && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        icon={<RotateCcw className="h-3 w-3" />}
+                        onClick={() => {
+                          setExpActionReason('');
+                          setExpActionModal({ mode: 'reverse', expense: e });
+                        }}
+                      >
+                        Reverse
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+            {expenses.length === 0 && (
+              <div className="p-6 text-center text-neutral-500">No expense vouchers recorded yet.</div>
+            )}
+          </div>
+          {paginatedExpenses.pagination.totalPages > 1 && (
+            <Pagination pagination={paginatedExpenses.pagination} onPageChange={setExpensesPage} />
+          )}
         </div>
       ) : (
-        <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg divide-y divide-neutral-100 dark:divide-neutral-800 text-xs">
-          <div className="p-4 font-semibold">Daily Cash Closing &amp; Counter Reconciliation</div>
-          {dailyCashClosings.map((c) => (
-            <div key={c.closingCode} className="p-4 flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="font-mono font-bold">{c.closingCode} · {c.counterCode} ({c.closingDate})</div>
-                <div className="text-neutral-500">
-                  Opening {formatCurrency(c.openingCash)} + Received {formatCurrency(c.cashReceived)} − Expenses {formatCurrency(c.cashExpenses)} = Expected {formatCurrency(c.expectedCash)}
-                </div>
-              </div>
-              <div className="text-right font-mono">
-                <div className="font-bold">Actual: {formatCurrency(c.actualCashCount)}</div>
-                <div className="text-neutral-500">{c.approvalStatus}</div>
-              </div>
-            </div>
-          ))}
-        </div>
+        <CashbookDailyCounting
+          currentUser={currentUser}
+          dailyCashClosings={dailyCashClosings}
+          onRefreshFinance={() => {
+            void loadFinance();
+          }}
+          onShowToast={onShowToast}
+        />
       )}
 
       {/* Direct Income Voucher Modal */}
@@ -908,12 +1102,15 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
             e.preventDefault();
             setSavingInc(true);
             try {
+              const trimmedCost = incForm.serviceCost.trim();
+              const parsedCost = trimmedCost !== '' ? Number(trimmedCost) : undefined;
               const apiRes = await erpApi.createIncome({
                 category: incForm.category.trim() || 'Service Income',
                 description: incForm.description.trim() || 'Counter Income',
-                counterCode: incForm.counterCode.trim() || 'CTR-01',
+                counterCode: incForm.counterCode.trim() || 'COUNTER-2',
                 paymentMethod: incForm.paymentMethod,
                 amount: Number(incForm.amount),
+                ...(parsedCost !== undefined && Number.isFinite(parsedCost) ? { serviceCost: parsedCost } : {}),
                 incomeDate: getTodayIsoIST(),
               });
               const saved = await saveIncomeToFirestore(apiRes.data);
@@ -923,11 +1120,12 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
               setIncForm({
                 category: 'Printing & Lamination',
                 description: '',
-                counterCode: 'CTR-01',
+                counterCode: 'COUNTER-2',
                 paymentMethod: 'Cash',
                 amount: 0,
+                serviceCost: '',
               });
-              onShowToast('success', 'Income Voucher Saved', saved.incomeNo);
+              onShowToast('success', 'Income Voucher Saved & Posted to GL', saved.incomeNo);
             } catch (err) {
               onShowToast('error', 'Income Recording Failed', extractFriendlyErrorMessage(err));
             } finally {
@@ -950,32 +1148,62 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
             placeholder="Description"
             className="w-full h-9 px-3 border rounded bg-white dark:bg-neutral-950"
           />
-          <div className="grid grid-cols-3 gap-2">
-            <input
-              type="number"
-              required
-              min={1}
-              value={incForm.amount}
-              onChange={(e) => setIncForm({ ...incForm, amount: Number(e.target.value) })}
-              placeholder="Amount (₹)"
-              className="h-9 px-3 border rounded font-mono bg-white dark:bg-neutral-950"
-            />
-            <select
-              value={incForm.paymentMethod}
-              onChange={(e) => setIncForm({ ...incForm, paymentMethod: e.target.value })}
-              className="h-9 px-2 border rounded bg-white dark:bg-neutral-950"
-            >
-              <option value="Cash">Cash</option>
-              <option value="UPI">UPI</option>
-              <option value="Card">Card</option>
-              <option value="Bank Transfer">Bank Transfer</option>
-            </select>
-            <input
-              value={incForm.counterCode}
-              onChange={(e) => setIncForm({ ...incForm, counterCode: e.target.value })}
-              className="h-9 px-3 border rounded font-mono bg-white dark:bg-neutral-950"
-            />
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div>
+              <label className="block text-[11px] text-neutral-500 mb-1">Service Income (₹)</label>
+              <input
+                type="number"
+                required
+                min={1}
+                step="0.01"
+                value={incForm.amount}
+                onChange={(e) => setIncForm({ ...incForm, amount: Number(e.target.value) })}
+                placeholder="Amount (₹)"
+                className="w-full h-9 px-3 border rounded font-mono bg-white dark:bg-neutral-950"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-neutral-500 mb-1">Service Cost (Optional, ₹)</label>
+              <input
+                type="number"
+                min={0}
+                step="0.01"
+                value={incForm.serviceCost}
+                onChange={(e) => setIncForm({ ...incForm, serviceCost: e.target.value })}
+                placeholder="Optional cost"
+                className="w-full h-9 px-3 border rounded font-mono bg-white dark:bg-neutral-950"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-neutral-500 mb-1">Payment Mode</label>
+              <select
+                value={incForm.paymentMethod}
+                onChange={(e) => setIncForm({ ...incForm, paymentMethod: e.target.value })}
+                className="w-full h-9 px-2 border rounded bg-white dark:bg-neutral-950"
+              >
+                <option value="Cash">Cash</option>
+                <option value="UPI">UPI</option>
+                <option value="Card">Card</option>
+                <option value="Bank Transfer">Bank Transfer</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] text-neutral-500 mb-1">Counter</label>
+              <input
+                value={incForm.counterCode}
+                onChange={(e) => setIncForm({ ...incForm, counterCode: e.target.value })}
+                className="w-full h-9 px-3 border rounded font-mono bg-white dark:bg-neutral-950"
+              />
+            </div>
           </div>
+          {incForm.serviceCost.trim() !== '' && Number.isFinite(Number(incForm.serviceCost)) && (
+            <div className="p-2.5 rounded border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 font-mono">
+              Net Profit = Service Income − Service Cost:{' '}
+              <strong>
+                {formatCurrency(Math.round((Number(incForm.amount || 0) - Number(incForm.serviceCost || 0)) * 100) / 100)}
+              </strong>
+            </div>
+          )}
           <div className="flex justify-end gap-2">
             <Button type="button" size="sm" variant="outline" onClick={() => setIncModalOpen(false)}>Cancel</Button>
             <Button type="submit" size="sm" variant="primary" loading={savingInc}>Save Income Voucher</Button>
@@ -990,15 +1218,32 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
             e.preventDefault();
             setSavingExp(true);
             try {
-              const res = await erpApi.createExpense(expForm);
+              const res = await erpApi.createExpense({
+                category: expForm.category,
+                description: expForm.description,
+                counterCode: expForm.counterCode,
+                amount: Number(expForm.amount),
+                ...(expForm.requireApproval ? { requireApproval: true, status: 'Pending' } : {}),
+              });
               const saved = await saveExpenseToFirestore(res.data);
+              setBaseExpenses((prev) => [saved, ...prev.filter((item) => item.voucherNo !== saved.voucherNo)]);
               setCloudExpenses((prev) => [
                 saved,
                 ...prev.filter((item) => item.voucherNo !== saved.voucherNo),
               ]);
               setExpModalOpen(false);
-              setExpForm({ category: 'Office Utilities', description: '', counterCode: 'CTR-01', amount: 0 });
-              onShowToast('success', 'Expense Voucher Saved to Cloud', saved.voucherNo);
+              setExpForm({
+                category: 'Office Utilities',
+                description: '',
+                counterCode: 'COUNTER-2',
+                amount: 0,
+                requireApproval: false,
+              });
+              onShowToast(
+                'success',
+                saved.status === 'Pending' ? 'Expense Submitted for Approval' : 'Expense Approved & Saved',
+                saved.voucherNo
+              );
             } catch (err) {
               onShowToast('error', 'Expense Recording Failed', extractFriendlyErrorMessage(err));
             } finally {
@@ -1026,6 +1271,7 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
               type="number"
               required
               min={1}
+              step="0.01"
               value={expForm.amount}
               onChange={(e) => setExpForm({ ...expForm, amount: Number(e.target.value) })}
               placeholder="Amount (₹)"
@@ -1037,11 +1283,194 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
               className="h-9 px-3 border rounded font-mono bg-white dark:bg-neutral-950"
             />
           </div>
+          {canApproveExpenses ? (
+            <label className="flex items-center gap-2 text-neutral-600 dark:text-neutral-300">
+              <input
+                type="checkbox"
+                checked={expForm.requireApproval}
+                onChange={(e) => setExpForm({ ...expForm, requireApproval: e.target.checked })}
+              />
+              <span>Submit as Pending for two-person review (otherwise auto-approved)</span>
+            </label>
+          ) : (
+            <div className="text-[11px] text-amber-700 dark:text-amber-400">
+              Submitted as Pending until approved by an authorized approver (`expenses.APPROVE`).
+            </div>
+          )}
           <div className="flex justify-end gap-2">
             <Button type="button" size="sm" variant="outline" onClick={() => setExpModalOpen(false)}>Cancel</Button>
             <Button type="submit" size="sm" variant="primary" loading={savingExp}>Save Voucher</Button>
           </div>
         </form>
+      </Modal>
+
+      {/* Edit Pending Expense Modal */}
+      <Modal
+        isOpen={Boolean(editingExpense)}
+        onClose={() => setEditingExpense(null)}
+        title={editingExpense ? `Edit Pending Expense · ${editingExpense.voucherNo}` : 'Edit Pending Expense'}
+      >
+        {editingExpense && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setSavingExpEdit(true);
+              try {
+                const res = await erpApi.updateExpense(editingExpense.voucherNo, {
+                  category: editExpForm.category.trim(),
+                  description: editExpForm.description.trim(),
+                  counterCode: editExpForm.counterCode.trim() || 'COUNTER-2',
+                  amount: Number(editExpForm.amount),
+                  expenseDate: editExpForm.expenseDate,
+                  reason: editExpForm.reason.trim(),
+                });
+                const saved = await saveExpenseToFirestore(res.data);
+                setBaseExpenses((prev) =>
+                  prev.map((item) => (item.voucherNo === saved.voucherNo ? saved : item))
+                );
+                setCloudExpenses((prev) => [
+                  saved,
+                  ...prev.filter((item) => item.voucherNo !== saved.voucherNo),
+                ]);
+                setEditingExpense(null);
+                onShowToast('success', 'Pending Expense Updated', saved.voucherNo);
+              } catch (err) {
+                onShowToast('error', 'Update Failed', extractFriendlyErrorMessage(err));
+              } finally {
+                setSavingExpEdit(false);
+              }
+            }}
+            className="space-y-3 text-xs"
+          >
+            <input
+              required
+              value={editExpForm.category}
+              onChange={(e) => setEditExpForm({ ...editExpForm, category: e.target.value })}
+              placeholder="Expense Category"
+              className="w-full h-9 px-3 border rounded bg-white dark:bg-neutral-950"
+            />
+            <input
+              required
+              value={editExpForm.description}
+              onChange={(e) => setEditExpForm({ ...editExpForm, description: e.target.value })}
+              placeholder="Description"
+              className="w-full h-9 px-3 border rounded bg-white dark:bg-neutral-950"
+            />
+            <div className="grid grid-cols-3 gap-2">
+              <input
+                type="number"
+                required
+                min={0.01}
+                step="0.01"
+                value={editExpForm.amount}
+                onChange={(e) => setEditExpForm({ ...editExpForm, amount: Number(e.target.value) })}
+                className="h-9 px-3 border rounded font-mono bg-white dark:bg-neutral-950"
+              />
+              <input
+                value={editExpForm.counterCode}
+                onChange={(e) => setEditExpForm({ ...editExpForm, counterCode: e.target.value })}
+                className="h-9 px-3 border rounded font-mono bg-white dark:bg-neutral-950"
+              />
+              <input
+                type="date"
+                value={editExpForm.expenseDate}
+                onChange={(e) => setEditExpForm({ ...editExpForm, expenseDate: e.target.value })}
+                className="h-9 px-3 border rounded font-mono bg-white dark:bg-neutral-950"
+              />
+            </div>
+            <input
+              value={editExpForm.reason}
+              onChange={(e) => setEditExpForm({ ...editExpForm, reason: e.target.value })}
+              placeholder="Edit reason (optional)"
+              className="w-full h-9 px-3 border rounded bg-white dark:bg-neutral-950"
+            />
+            <div className="flex justify-end gap-2">
+              <Button type="button" size="sm" variant="outline" onClick={() => setEditingExpense(null)}>Cancel</Button>
+              <Button type="submit" size="sm" variant="primary" loading={savingExpEdit}>Save Changes</Button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {/* Reject / Reverse Expense Mandatory Reason Modal */}
+      <Modal
+        isOpen={Boolean(expActionModal)}
+        onClose={() => setExpActionModal(null)}
+        title={
+          expActionModal
+            ? `${expActionModal.mode === 'reject' ? 'Reject Expense' : 'Reverse Approved Expense'} · ${expActionModal.expense.voucherNo}`
+            : 'Expense Action'
+        }
+      >
+        {expActionModal && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const reason = expActionReason.trim();
+              if (reason.length < 3) {
+                onShowToast('error', 'Reason Required', 'Please provide a reason of at least 3 characters.');
+                return;
+              }
+              const target = expActionModal.expense;
+              setExpActionBusy(target.voucherNo);
+              try {
+                const res =
+                  expActionModal.mode === 'reject'
+                    ? await erpApi.rejectExpense(target.voucherNo, reason)
+                    : await erpApi.reverseExpense(target.voucherNo, reason);
+                const saved = await saveExpenseToFirestore(res.data);
+                setBaseExpenses((prev) =>
+                  prev.map((item) => (item.voucherNo === saved.voucherNo ? saved : item))
+                );
+                setCloudExpenses((prev) => [
+                  saved,
+                  ...prev.filter((item) => item.voucherNo !== saved.voucherNo),
+                ]);
+                setExpActionModal(null);
+                setExpActionReason('');
+                onShowToast(
+                  'info',
+                  expActionModal.mode === 'reject' ? 'Expense Rejected' : 'Expense Reversed & GL Contra Posted',
+                  saved.voucherNo
+                );
+              } catch (err) {
+                onShowToast('error', 'Action Failed', extractFriendlyErrorMessage(err));
+              } finally {
+                setExpActionBusy(null);
+              }
+            }}
+            className="space-y-3 text-xs"
+          >
+            <div className="p-2.5 rounded border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-950 font-mono">
+              {expActionModal.expense.voucherNo} · {expActionModal.expense.category} ·{' '}
+              {formatCurrency(expActionModal.expense.amount)}
+            </div>
+            <div>
+              <label className="block font-medium mb-1">
+                {expActionModal.mode === 'reject' ? 'Mandatory Rejection Reason *' : 'Mandatory Reversal Reason *'}
+              </label>
+              <input
+                required
+                minLength={3}
+                value={expActionReason}
+                onChange={(e) => setExpActionReason(e.target.value)}
+                placeholder="Enter reason (minimum 3 characters)"
+                className="w-full h-9 px-3 border rounded bg-white dark:bg-neutral-950"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button type="button" size="sm" variant="outline" onClick={() => setExpActionModal(null)}>Cancel</Button>
+              <Button
+                type="submit"
+                size="sm"
+                variant="primary"
+                loading={expActionBusy === expActionModal.expense.voucherNo}
+              >
+                {expActionModal.mode === 'reject' ? 'Confirm Reject' : 'Confirm Reverse'}
+              </Button>
+            </div>
+          </form>
+        )}
       </Modal>
 
       {/* Metadata-Only Edit Receipt Modal */}

@@ -391,7 +391,7 @@ describe('SL-05.4 Idempotency Hardening — 13 Adversarial Scenarios', () => {
           applicationNo: targetApp.applicationNo,
           paymentMethod: 'Cash',
           amount: 100,
-          counterCode: 'CTR-01',
+          counterCode: 'COUNTER-2',
           notes: 'SL-05.4 test',
         }),
       });

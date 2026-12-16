@@ -42,6 +42,7 @@ export interface PaymentCorrectionRecord {
   rejectionReason?: string;
   glVoucherNo?: string;
   clientTxnRef?: string;
+  idempotencyKey?: string;
   createdAt: string;
   updatedAt: string;
 }

@@ -36,6 +36,7 @@ import {
   dedupeServicesByNormalizedName,
   normalizeServiceName,
 } from '../../../shared/serviceDedupe';
+import { computeCanonicalCatalogCounts } from '../../../shared/catalogStats';
 import { erpApi, ErpTombstonesPayload } from '../../services/erpApi';
 import { PvcPrintingPage } from '../csc/PvcPrintingPage';
 import { Button } from '../../components/Button';
@@ -935,7 +936,13 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       console.warn('[Firestore] Non-blocking service audit log write warning:', auditErr);
     });
     applyPersistedServiceState(finalUpdated);
-    emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc, API_SYNC_TOPICS.serviceRates]);
+    emitApiSyncTopic([
+      API_SYNC_TOPICS.services,
+      API_SYNC_TOPICS.csc,
+      API_SYNC_TOPICS.serviceRates,
+      API_SYNC_TOPICS.appointments,
+      API_SYNC_TOPICS.reports,
+    ]);
     void refreshUnifiedServices();
     return finalUpdated;
   };
@@ -987,7 +994,13 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
         restoreDeleted ? 'Catalog Restored & Synced' : 'Services Catalog Synced',
         `${d.categoriesCount} Categories · ${d.subcategoriesCount} Subcategories · ${d.servicesCount} Services (${d.codeRange})${cloudNote}`
       );
-      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc, API_SYNC_TOPICS.serviceRates]);
+      emitApiSyncTopic([
+        API_SYNC_TOPICS.services,
+        API_SYNC_TOPICS.csc,
+        API_SYNC_TOPICS.serviceRates,
+        API_SYNC_TOPICS.appointments,
+        API_SYNC_TOPICS.reports,
+      ]);
       void refreshUnifiedServices();
     } catch (err) {
       const msg = extractFriendlyErrorMessage(err);
@@ -1052,7 +1065,13 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       setDeleteServiceModalOpen(false);
       setServiceToDelete(null);
       await loadAll();
-      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc, API_SYNC_TOPICS.serviceRates]);
+      emitApiSyncTopic([
+        API_SYNC_TOPICS.services,
+        API_SYNC_TOPICS.csc,
+        API_SYNC_TOPICS.serviceRates,
+        API_SYNC_TOPICS.appointments,
+        API_SYNC_TOPICS.reports,
+      ]);
       void refreshUnifiedServices();
     } catch (err) {
       onShowToast('error', 'Delete Failed', extractFriendlyErrorMessage(err, 'Unable to delete service.'));
@@ -1648,7 +1667,13 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       setNewCatOpen(false);
       setEditingCat(null);
       setCatForm({ name: '', description: '' });
-      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc]);
+      emitApiSyncTopic([
+        API_SYNC_TOPICS.services,
+        API_SYNC_TOPICS.csc,
+        API_SYNC_TOPICS.serviceRates,
+        API_SYNC_TOPICS.appointments,
+        API_SYNC_TOPICS.reports,
+      ]);
       void refreshUnifiedServices();
     } catch (err) {
       console.error('[ServicesCatalog] Failed saving category:', err);
@@ -1707,7 +1732,13 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       setNewSubOpen(false);
       setEditingSub(null);
       setSubForm({ categoryId: categories[0]?.id ?? 1, name: '', description: '' });
-      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc]);
+      emitApiSyncTopic([
+        API_SYNC_TOPICS.services,
+        API_SYNC_TOPICS.csc,
+        API_SYNC_TOPICS.serviceRates,
+        API_SYNC_TOPICS.appointments,
+        API_SYNC_TOPICS.reports,
+      ]);
       void refreshUnifiedServices();
     } catch (err) {
       console.error('[ServicesCatalog] Failed saving subcategory:', err);
@@ -1761,7 +1792,13 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       }
       setDeleteTaxonTarget(null);
       await loadAll();
-      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc]);
+      emitApiSyncTopic([
+        API_SYNC_TOPICS.services,
+        API_SYNC_TOPICS.csc,
+        API_SYNC_TOPICS.serviceRates,
+        API_SYNC_TOPICS.appointments,
+        API_SYNC_TOPICS.reports,
+      ]);
       void refreshUnifiedServices();
     } catch (err) {
       onShowToast('error', 'Delete Blocked', extractFriendlyErrorMessage(err));
@@ -1936,7 +1973,13 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       const totalRemoved = Math.max(apiRes.data.removedCount, fsRes.removedCount);
       await saveRuntimeSnapshotNow().catch(() => false);
       await loadAll();
-      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc]);
+      emitApiSyncTopic([
+        API_SYNC_TOPICS.services,
+        API_SYNC_TOPICS.csc,
+        API_SYNC_TOPICS.serviceRates,
+        API_SYNC_TOPICS.appointments,
+        API_SYNC_TOPICS.reports,
+      ]);
       void refreshUnifiedServices();
       onShowToast(
         totalRemoved > 0 ? 'success' : 'info',
@@ -1971,16 +2014,21 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
             Services, Dynamic Forms &amp; SLA Management
           </h2>
           {(() => {
-            const activeLocal = services.filter(
-              (s) => s.status === 'Active' && s.availability === 'Available' && !s.deletedAt
-            ).length;
-            const totalLocal = services.length;
-            const inactiveLocal = Math.max(0, totalLocal - activeLocal);
-            const displayCats = categories.length || unifiedStats.totalCategories;
-            const displaySubs = subcategories.length || unifiedStats.totalSubcategories;
-            const displayTotal = totalLocal || unifiedStats.totalServices;
-            const displayActive = totalLocal > 0 ? activeLocal : unifiedStats.activeServices;
-            const displayInactive = totalLocal > 0 ? inactiveLocal : unifiedStats.inactiveServices;
+            const localCounts = computeCanonicalCatalogCounts({
+              categories,
+              subcategories,
+              services,
+            });
+            const displayCats =
+              unifiedStats.categories > 0 ? unifiedStats.categories : localCounts.categories;
+            const displaySubs =
+              unifiedStats.subcategories > 0 ? unifiedStats.subcategories : localCounts.subcategories;
+            const displayTotal =
+              unifiedStats.totalServices > 0 ? unifiedStats.totalServices : localCounts.totalServices;
+            const displayActive =
+              unifiedStats.totalServices > 0 ? unifiedStats.activeServices : localCounts.activeServices;
+            const displayInactive =
+              unifiedStats.totalServices > 0 ? unifiedStats.inactiveServices : localCounts.inactiveServices;
             return (
               <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1 tabular-nums">
                 {displayCats} Categories · {displaySubs} Subcategories · {displayTotal}{' '}
@@ -3433,7 +3481,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
                           onChange={(e) =>
                             setNewRuleForm({ ...newRuleForm, actionParam: e.target.value })
                           }
-                          placeholder="Action Parameter (e.g. CTR-01 or days: 2)"
+                          placeholder="Action Parameter (e.g. COUNTER-2 or days: 2)"
                           className="h-8 px-2 border rounded font-mono bg-white dark:bg-neutral-900 text-xs"
                         />
                         <select
@@ -4417,7 +4465,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
                   onChange={(e) =>
                     setCreateRuleInput({ ...createRuleInput, actionParam: e.target.value })
                   }
-                  placeholder="Action Param (e.g. CTR-01)"
+                  placeholder="Action Param (e.g. COUNTER-2)"
                   className="h-8 px-2 border rounded font-mono bg-white dark:bg-neutral-900 text-xs"
                 />
                 <select

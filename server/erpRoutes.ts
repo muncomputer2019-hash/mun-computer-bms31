@@ -35,6 +35,7 @@ import {
   ErpApplication,
   ErpApplicationStatus,
   ErpCustomer,
+  ErpPaymentRecord,
   ErpService,
   ServiceRequiredDocumentDef,
   ServiceSubcategory,
@@ -419,7 +420,7 @@ export function registerErpRoutes(
     receiptNo: string;
     amount: number;
     paymentMethod: string;
-    verificationStatus: 'Pending Verification' | 'Confirmed' | 'Rejected';
+    verificationStatus: ErpPaymentRecord['verificationStatus'];
     actorUserId: string;
     includeDashboard?: boolean;
   }) => {
@@ -5730,7 +5731,9 @@ export function registerErpRoutes(
     totalRevenue = round2(Math.max(0, totalRevenue));
     todayRevenue = round2(Math.max(0, todayRevenue));
 
-    const totalExpenses = erp.expenses.reduce((s, e) => s + e.amount, 0);
+    const totalExpenses = round2(
+      erp.expenses.filter((e) => e.status === 'Approved').reduce((s, e) => s + e.amount, 0)
+    );
     const paymentsByApp = groupArrayByAppNo(erp.payments);
     const refundsByApp = groupArrayByAppNo(erp.refunds);
     const correctionsByApp = groupArrayByAppNo(erp.paymentCorrections);
@@ -6224,7 +6227,7 @@ export function registerErpRoutes(
           const assignedStaffId = b.assignedStaffId ? sanitizeText(String(b.assignedStaffId)) : actor.userId;
           const assignedCounterCode = b.assignedCounterCode
             ? sanitizeText(String(b.assignedCounterCode))
-            : 'CTR-01';
+            : 'COUNTER-2';
 
           const newApp: ErpApplication = {
             id: erp.nextNumericId('app'),
@@ -6982,7 +6985,7 @@ export function registerErpRoutes(
         const prevStaff = application.assignedStaffId;
         application.assignedStaffId = actor.userId;
         application.assignedCounterCode =
-          assignedCounterCode || application.assignedCounterCode || 'CTR-01';
+          assignedCounterCode || application.assignedCounterCode || 'COUNTER-2';
         application.updatedAt = now;
         application.assignmentHistory.unshift({
           id: erp.nextNumericId('assign'),
@@ -8250,7 +8253,7 @@ export function registerErpRoutes(
             customerName: application.customerSnapshot.fullName,
             serviceId: application.serviceId,
             serviceName: application.serviceSnapshot.name,
-            counterCode: sanitizeText(String(counterCode || application.assignedCounterCode || 'CTR-01')),
+            counterCode: sanitizeText(String(counterCode || application.assignedCounterCode || 'COUNTER-2')),
             collectedBy: actor.userId,
             paymentType: (['Advance', 'Partial', 'Full'].includes(String(paymentType))
               ? paymentType
@@ -9651,7 +9654,7 @@ export function registerErpRoutes(
     const actor = checkPerm(req, res, 'expenses', 'ADD');
     if (!actor) return;
 
-    const { category, description, counterCode, amount, expenseDate, clientTxnRef, externalRef } = req.body ?? {};
+    const { category, description, counterCode, amount, expenseDate, clientTxnRef, externalRef, requireApproval, status: requestedStatus } = req.body ?? {};
     const amt = round2(Number(amount));
     if (!category || !description || !Number.isFinite(amt) || amt <= 0) {
       return fail(res, 'Category, description, and positive amount are required.', 422);
@@ -9685,18 +9688,25 @@ export function registerErpRoutes(
           }
           const now = new Date().toISOString();
           const expId = erp.nextNumericId('expense');
+          const canApprove = securityStore.hasPermission(actor, 'expenses', 'APPROVE');
+          const wantsPending = requireApproval === true || requestedStatus === 'Pending';
+          const resolvedStatus: 'Approved' | 'Pending' =
+            canApprove && !wantsPending ? 'Approved' : 'Pending';
           const exp = {
             id: expId,
             voucherNo: `EXP-${now.slice(0, 10).replace(/-/g, '')}-${String(expId).padStart(3, '0')}`,
             category: sanitizeText(String(category)),
             description: sanitizeText(String(description)),
-            counterCode: sanitizeText(String(counterCode || 'CTR-01')),
+            counterCode: sanitizeText(String(counterCode || 'COUNTER-2')),
             amount: amt,
-            expenseDate: sanitizeText(String(expenseDate || now.slice(0, 10))),
+            expenseDate: sanitizeText(String(expenseDate || now.slice(0, 10))).slice(0, 10),
             recordedBy: actor.userId,
             ...(cleanExpExtRef ? { clientTxnRef: cleanExpExtRef } : {}),
-            status: (securityStore.hasPermission(actor, 'expenses', 'APPROVE') ? 'Approved' : 'Pending') as 'Approved' | 'Pending',
+            status: resolvedStatus,
+            approvedBy: resolvedStatus === 'Approved' ? actor.userId : null,
+            approvedAt: resolvedStatus === 'Approved' ? now : null,
             createdAt: now,
+            updatedAt: now,
           };
           createdVoucherNo = exp.voucherNo;
           erp.expenses.unshift(exp);
@@ -9733,18 +9743,362 @@ export function registerErpRoutes(
               },
             ],
           });
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: 'CREATE_EXPENSE',
+            newValue: `${exp.voucherNo} · ₹${amt} (${exp.status})`,
+            ipAddress: getIp(req),
+          });
+          securityStore.addSecurityLog({
+            actorUserId: actor.userId,
+            eventType: 'EXPENSE_CREATED',
+            result: 'SUCCESS',
+            ipAddress: getIp(req),
+            deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+            summary: `Created Expense ${exp.voucherNo} (₹${amt}, ${exp.category}) with status ${exp.status}.`,
+          });
           return exp;
         },
       });
       if (duplicate) {
         return ok(res, result, `Expense voucher ${result.voucherNo} already logged (idempotent replay).`, 200);
       }
-      return ok(res, result, `Expense voucher ${result.voucherNo} logged.`, 201);
+      return ok(res, result, `Expense voucher ${result.voucherNo} logged (${result.status}).`, 201);
     } catch (err) {
       if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
         if (erp.expenses.length > prevExpensesLen && createdVoucherNo) {
           erp.expenses = erp.expenses.filter((e) => e.voucherNo !== createdVoucherNo);
         }
+        if (financeStore && prevFinSnap) {
+          financeStore.hydrateSnapshot(prevFinSnap);
+        }
+      }
+      throw err;
+    }
+  }));
+
+  app.post('/api/erp/expenses/:voucherNo/approve', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'expenses', 'APPROVE');
+    if (!actor) return;
+    const voucherNo = sanitizeText(String(req.params.voucherNo || '')).trim();
+    const exp = erp.expenses.find((e) => e.voucherNo === voucherNo);
+    if (!exp) return fail(res, 'Expense voucher not found.', 404);
+    if (exp.status !== 'Pending') {
+      return fail(res, `Only Pending expenses can be approved (current status: ${exp.status}).`, 409);
+    }
+
+    const prevExpSnap = fastCloneSnapshotValue(exp);
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
+    try {
+      const now = new Date().toISOString();
+      exp.status = 'Approved';
+      exp.approvedBy = actor.userId;
+      exp.approvedAt = now;
+      exp.updatedAt = now;
+
+      if (financeStore) {
+        try {
+          financeStore.syncErpExpenseToGl(exp.voucherNo, actor.userId);
+        } catch (err) {
+          throw new HttpValidationError(
+            err instanceof Error ? err.message : 'GL Period Lock blocked expense posting.',
+            422
+          );
+        }
+      }
+
+      await commitRecordRevisionsAtomic({
+        req,
+        actorUserId: actor.userId,
+        entries: [
+          {
+            collection: 'expenses',
+            docId: exp.voucherNo,
+            record: exp as unknown as Record<string, unknown>,
+            requireExpectedIfExisting: false,
+          },
+        ],
+      });
+
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'APPROVE_EXPENSE',
+        previousValue: 'Pending',
+        newValue: `${exp.voucherNo} Approved (₹${exp.amount})`,
+        ipAddress: getIp(req),
+      });
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: 'EXPENSE_APPROVED',
+        result: 'SUCCESS',
+        ipAddress: getIp(req),
+        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+        summary: `Approved Expense ${exp.voucherNo} (₹${exp.amount}) and posted to General Ledger.`,
+      });
+      return ok(res, exp, `Expense voucher ${exp.voucherNo} approved and posted to GL.`);
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        Object.assign(exp, prevExpSnap);
+        if (financeStore && prevFinSnap) {
+          financeStore.hydrateSnapshot(prevFinSnap);
+        }
+      }
+      throw err;
+    }
+  }));
+
+  app.post('/api/erp/expenses/:voucherNo/reject', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (!securityStore.hasPermission(actor, 'expenses', 'APPROVE') && !securityStore.hasPermission(actor, 'expenses', 'REJECT')) {
+      return fail(res, 'Forbidden: Missing expenses.APPROVE or expenses.REJECT permission.', 403);
+    }
+    const voucherNo = sanitizeText(String(req.params.voucherNo || '')).trim();
+    const exp = erp.expenses.find((e) => e.voucherNo === voucherNo);
+    if (!exp) return fail(res, 'Expense voucher not found.', 404);
+    if (exp.status !== 'Pending') {
+      return fail(res, `Only Pending expenses can be rejected (current status: ${exp.status}).`, 409);
+    }
+    const reason = sanitizeText(String(req.body?.reason || '')).trim();
+    if (reason.length < 3) {
+      return fail(res, 'Mandatory rejection reason (at least 3 characters) is required.', 422);
+    }
+
+    const prevExpSnap = fastCloneSnapshotValue(exp);
+    try {
+      const now = new Date().toISOString();
+      exp.status = 'Rejected';
+      exp.rejectedBy = actor.userId;
+      exp.rejectedAt = now;
+      exp.rejectionReason = reason;
+      exp.updatedAt = now;
+
+      await commitRecordRevisionsAtomic({
+        req,
+        actorUserId: actor.userId,
+        entries: [
+          {
+            collection: 'expenses',
+            docId: exp.voucherNo,
+            record: exp as unknown as Record<string, unknown>,
+            requireExpectedIfExisting: false,
+          },
+        ],
+      });
+
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'REJECT_EXPENSE',
+        previousValue: 'Pending',
+        newValue: `${exp.voucherNo} Rejected (₹${exp.amount})`,
+        reason,
+        ipAddress: getIp(req),
+      });
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: 'EXPENSE_REJECTED',
+        result: 'SUCCESS',
+        ipAddress: getIp(req),
+        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+        summary: `Rejected Expense ${exp.voucherNo} (₹${exp.amount}). Reason: ${reason}`,
+      });
+      return ok(res, exp, `Expense voucher ${exp.voucherNo} rejected.`);
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        Object.assign(exp, prevExpSnap);
+      }
+      throw err;
+    }
+  }));
+
+  app.put('/api/erp/expenses/:voucherNo', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const voucherNo = sanitizeText(String(req.params.voucherNo || '')).trim();
+    const exp = erp.expenses.find((e) => e.voucherNo === voucherNo);
+    if (!exp) return fail(res, 'Expense voucher not found.', 404);
+    if (exp.status !== 'Pending') {
+      return fail(res, `Cannot edit ${exp.status} expense voucher ${exp.voucherNo}. Approved expenses must be reversed instead.`, 409);
+    }
+    const isAdminOrManager = actor.role === 'ADMIN' || actor.role === 'MANAGER';
+    const isCreator = exp.recordedBy === actor.userId;
+    if (!isCreator && !isAdminOrManager) {
+      return fail(res, 'Forbidden: Only the creator or Admin/Manager can edit a Pending expense.', 403);
+    }
+
+    const { category, description, counterCode, amount, expenseDate } = req.body ?? {};
+    const prevExpSnap = fastCloneSnapshotValue(exp);
+    try {
+      const nextAmt = amount !== undefined ? round2(Number(amount)) : exp.amount;
+      if (!Number.isFinite(nextAmt) || nextAmt <= 0) {
+        return fail(res, 'Expense amount must be greater than zero.', 422);
+      }
+      const nextCat = category !== undefined ? sanitizeText(String(category)).trim() : exp.category;
+      const nextDesc = description !== undefined ? sanitizeText(String(description)).trim() : exp.description;
+      if (!nextCat || !nextDesc) {
+        return fail(res, 'Category and description cannot be empty.', 422);
+      }
+      const now = new Date().toISOString();
+      exp.category = nextCat;
+      exp.description = nextDesc;
+      if (counterCode !== undefined) exp.counterCode = sanitizeText(String(counterCode || 'COUNTER-2'));
+      exp.amount = nextAmt;
+      if (expenseDate !== undefined) exp.expenseDate = sanitizeText(String(expenseDate)).slice(0, 10);
+      exp.editedBy = actor.userId;
+      exp.editedAt = now;
+      exp.updatedAt = now;
+
+      await commitRecordRevisionsAtomic({
+        req,
+        actorUserId: actor.userId,
+        entries: [
+          {
+            collection: 'expenses',
+            docId: exp.voucherNo,
+            record: exp as unknown as Record<string, unknown>,
+            requireExpectedIfExisting: false,
+          },
+        ],
+      });
+
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'EDIT_EXPENSE',
+        previousValue: `${prevExpSnap.category} · ₹${prevExpSnap.amount}`,
+        newValue: `${exp.voucherNo} · ${exp.category} · ₹${exp.amount}`,
+        ipAddress: getIp(req),
+      });
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: 'EXPENSE_EDITED',
+        result: 'SUCCESS',
+        ipAddress: getIp(req),
+        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+        summary: `Edited Pending Expense ${exp.voucherNo} (₹${prevExpSnap.amount} -> ₹${exp.amount}).`,
+      });
+      return ok(res, exp, `Expense voucher ${exp.voucherNo} updated.`);
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        Object.assign(exp, prevExpSnap);
+      }
+      throw err;
+    }
+  }));
+
+  app.delete('/api/erp/expenses/:voucherNo', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const voucherNo = sanitizeText(String(req.params.voucherNo || '')).trim();
+    const exp = erp.expenses.find((e) => e.voucherNo === voucherNo);
+    if (!exp) return fail(res, 'Expense voucher not found.', 404);
+    if (exp.status === 'Approved' || exp.status === 'Reversed') {
+      return fail(res, `Approved/Reversed expense voucher ${exp.voucherNo} cannot be deleted. Use reverse with a mandatory reason instead.`, 409);
+    }
+    const isAdminOrManager = actor.role === 'ADMIN' || actor.role === 'MANAGER';
+    const isCreator = exp.recordedBy === actor.userId;
+    if (!isCreator && !isAdminOrManager) {
+      return fail(res, 'Forbidden: Only the creator or Admin/Manager can delete a Pending expense.', 403);
+    }
+    const idx = erp.expenses.findIndex((e) => e.voucherNo === voucherNo);
+    if (idx !== -1) {
+      erp.expenses.splice(idx, 1);
+    }
+    erp.addActivity({
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'DELETE_PENDING_EXPENSE',
+      previousValue: `${exp.voucherNo} · ₹${exp.amount} (${exp.status})`,
+      ipAddress: getIp(req),
+    });
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      eventType: 'EXPENSE_DELETED',
+      result: 'SUCCESS',
+      ipAddress: getIp(req),
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary: `Deleted ${exp.status} Expense ${exp.voucherNo} (₹${exp.amount}).`,
+    });
+    return ok(res, { voucherNo, deleted: true }, `Expense voucher ${voucherNo} deleted.`);
+  }));
+
+  app.post('/api/erp/expenses/:voucherNo/reverse', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (
+      !securityStore.hasPermission(actor, 'expenses', 'APPROVE') &&
+      actor.role !== 'ADMIN' &&
+      actor.role !== 'MANAGER'
+    ) {
+      return fail(res, 'Forbidden: Missing permission to reverse an Approved expense.', 403);
+    }
+    const voucherNo = sanitizeText(String(req.params.voucherNo || '')).trim();
+    const exp = erp.expenses.find((e) => e.voucherNo === voucherNo);
+    if (!exp) return fail(res, 'Expense voucher not found.', 404);
+    if (exp.status !== 'Approved') {
+      return fail(res, `Only Approved expenses can be reversed (current status: ${exp.status}).`, 409);
+    }
+    const reason = sanitizeText(String(req.body?.reason || '')).trim();
+    if (reason.length < 3) {
+      return fail(res, 'Mandatory reversal reason (at least 3 characters) is required.', 422);
+    }
+
+    const prevExpSnap = fastCloneSnapshotValue(exp);
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
+    try {
+      const now = new Date().toISOString();
+      let reversalVoucherNo = '';
+      if (financeStore) {
+        try {
+          const rev = financeStore.reverseErpExpenseGl(exp.voucherNo, reason, actor.userId);
+          reversalVoucherNo = rev?.voucherNo || '';
+        } catch (err) {
+          throw new HttpValidationError(
+            err instanceof Error ? err.message : 'GL Period Lock blocked expense reversal.',
+            422
+          );
+        }
+      }
+      exp.status = 'Reversed';
+      exp.reversedBy = actor.userId;
+      exp.reversedAt = now;
+      exp.reversalReason = reason;
+      if (reversalVoucherNo) exp.reversalVoucherNo = reversalVoucherNo;
+      exp.updatedAt = now;
+
+      await commitRecordRevisionsAtomic({
+        req,
+        actorUserId: actor.userId,
+        entries: [
+          {
+            collection: 'expenses',
+            docId: exp.voucherNo,
+            record: exp as unknown as Record<string, unknown>,
+            requireExpectedIfExisting: false,
+          },
+        ],
+      });
+
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'REVERSE_EXPENSE',
+        previousValue: `Approved (₹${exp.amount})`,
+        newValue: `${exp.voucherNo} Reversed${reversalVoucherNo ? ` · GL ${reversalVoucherNo}` : ''}`,
+        reason,
+        ipAddress: getIp(req),
+      });
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: 'EXPENSE_REVERSED',
+        result: 'SUCCESS',
+        ipAddress: getIp(req),
+        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+        summary: `Reversed Approved Expense ${exp.voucherNo} (₹${exp.amount}). Reason: ${reason}`,
+      });
+      return ok(res, exp, `Expense voucher ${exp.voucherNo} reversed in GL.`);
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        Object.assign(exp, prevExpSnap);
         if (financeStore && prevFinSnap) {
           financeStore.hydrateSnapshot(prevFinSnap);
         }
@@ -9769,14 +10123,18 @@ export function registerErpRoutes(
     const actor = checkPerm(req, res, 'receipts', 'ADD');
     if (!actor) return;
 
-    const { category, description, counterCode, paymentMethod, amount, incomeDate, customerId, applicationNo } =
+    const { category, description, counterCode, paymentMethod, amount, serviceCost, incomeDate, customerId, applicationNo } =
       req.body ?? {};
     const amt = round2(Number(amount));
     if (!category || !description || !Number.isFinite(amt) || amt <= 0) {
       return fail(res, 'Category, description, and positive amount are required.', 422);
     }
+    const hasServiceCost =
+      serviceCost !== undefined && serviceCost !== null && serviceCost !== '' && Number.isFinite(Number(serviceCost));
+    const parsedServiceCost = hasServiceCost ? round2(Math.max(0, Number(serviceCost))) : undefined;
 
     const prevIncomeLen = erp.incomeVouchers.length;
+    const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
     let createdIncomeNo = '';
 
     try {
@@ -9793,16 +10151,40 @@ export function registerErpRoutes(
           createdIncomeNo = incomeNo;
           const validMethods = ['Cash', 'UPI', 'Card', 'Bank Transfer', 'Other'];
           const method = validMethods.includes(String(paymentMethod)) ? String(paymentMethod) : 'Cash';
-          const record = {
+          const record: {
+            id: number;
+            incomeNo: string;
+            category: string;
+            description: string;
+            customerId?: string;
+            applicationNo?: string;
+            counterCode: string;
+            paymentMethod: string;
+            amount: number;
+            serviceCost?: number;
+            profitAmount?: number;
+            glVoucherNo?: string;
+            incomeDate: string;
+            recordedBy: string;
+            status: 'Approved';
+            createdAt: string;
+            updatedAt: string;
+          } = {
             id: incId,
             incomeNo,
             category: sanitizeText(String(category)),
             description: sanitizeText(String(description)),
             ...(customerId ? { customerId: sanitizeText(String(customerId)) } : {}),
             ...(applicationNo ? { applicationNo: sanitizeText(String(applicationNo)) } : {}),
-            counterCode: sanitizeText(String(counterCode || 'CTR-01')),
+            counterCode: sanitizeText(String(counterCode || 'COUNTER-2')),
             paymentMethod: method,
             amount: amt,
+            ...(parsedServiceCost !== undefined
+              ? {
+                  serviceCost: parsedServiceCost,
+                  profitAmount: round2(amt - parsedServiceCost),
+                }
+              : {}),
             incomeDate: sanitizeText(String(incomeDate || now.slice(0, 10))).slice(0, 10),
             recordedBy: actor.userId,
             status: 'Approved' as const,
@@ -9810,19 +10192,36 @@ export function registerErpRoutes(
             updatedAt: now,
           };
           erp.incomeVouchers.unshift(record);
-          await commitRecordRevision({
+          if (financeStore) {
+            try {
+              const glVoucher = financeStore.syncErpIncomeToGl(record.incomeNo, actor.userId);
+              if (glVoucher) {
+                record.glVoucherNo = glVoucher.voucherNo;
+              }
+            } catch (err) {
+              throw new HttpValidationError(
+                err instanceof Error ? err.message : 'GL Period Lock blocked direct income posting.',
+                422
+              );
+            }
+          }
+          await commitRecordRevisionsAtomic({
             req,
-            collection: 'income',
-            docId: incomeNo,
-            record: record as unknown as Record<string, unknown>,
             actorUserId: actor.userId,
-            requireExpectedIfExisting: false,
+            entries: [
+              {
+                collection: 'income',
+                docId: incomeNo,
+                record: record as unknown as Record<string, unknown>,
+                requireExpectedIfExisting: false,
+              },
+            ],
           });
           erp.addActivity({
             actorUserId: actor.userId,
             actorRole: actor.role,
             action: 'RECORD_DIRECT_INCOME',
-            newValue: `${incomeNo} · ₹${amt} (${method})`,
+            newValue: `${incomeNo} · ₹${amt} (${method})${record.glVoucherNo ? ` · GL ${record.glVoucherNo}` : ''}`,
             ipAddress: getIp(req),
           });
           return record;
@@ -9831,11 +10230,14 @@ export function registerErpRoutes(
       if (duplicate) {
         return ok(res, result, `Direct income voucher ${result.incomeNo} already saved (idempotent replay).`, 200);
       }
-      return ok(res, result, `Direct income voucher ${result.incomeNo} saved.`, 201);
+      return ok(res, result, `Direct income voucher ${result.incomeNo} saved and posted to GL.`, 201);
     } catch (err) {
       if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
         if (erp.incomeVouchers.length > prevIncomeLen && createdIncomeNo) {
           erp.incomeVouchers = erp.incomeVouchers.filter((v) => v.incomeNo !== createdIncomeNo);
+        }
+        if (financeStore && prevFinSnap) {
+          financeStore.hydrateSnapshot(prevFinSnap);
         }
       }
       throw err;

@@ -89,6 +89,9 @@ export interface IncomeVoucherDoc {
   counterCode: string;
   paymentMethod: string;
   amount: number;
+  serviceCost?: number;
+  profitAmount?: number;
+  glVoucherNo?: string;
   incomeDate: string;
   recordedBy: string;
   status: 'Approved' | 'Pending';
@@ -435,9 +438,12 @@ export function mapFirestoreIncomeDoc(
     customerId: typeof data.customerId === 'string' && data.customerId ? data.customerId : undefined,
     applicationNo:
       typeof data.applicationNo === 'string' && data.applicationNo ? data.applicationNo : undefined,
-    counterCode: String(data.counterCode || 'CTR-01'),
+    counterCode: String(data.counterCode || 'COUNTER-2'),
     paymentMethod: String(data.paymentMethod || 'Cash'),
     amount: Number(data.amount ?? 0),
+    ...(typeof data.serviceCost === 'number' ? { serviceCost: Number(data.serviceCost) } : {}),
+    ...(typeof data.profitAmount === 'number' ? { profitAmount: Number(data.profitAmount) } : {}),
+    ...(typeof data.glVoucherNo === 'string' && data.glVoucherNo ? { glVoucherNo: data.glVoucherNo } : {}),
     incomeDate: String(data.incomeDate || timestampToIso(data.createdAt).slice(0, 10)),
     recordedBy: String(data.recordedBy || ''),
     status: data.status === 'Pending' ? 'Pending' : 'Approved',

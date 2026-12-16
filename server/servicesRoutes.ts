@@ -6,6 +6,7 @@ import { UnifiedServicesStore } from './servicesStore.js';
 import { ServerUser } from './types.js';
 
 function ok(res: Response, data: unknown, message = 'OK', status = 200, extraMeta?: Record<string, unknown>) {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   return res.status(status).json({
     success: true,
     message,

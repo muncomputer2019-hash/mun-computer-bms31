@@ -1,4 +1,5 @@
 import {
+  DailyCashClosingRecord,
   DynamicFormFieldDef,
   ErpApplicationItem,
   ErpCustomerItem,
@@ -736,6 +737,35 @@ export const erpApi = {
       body: JSON.stringify(payload),
     }),
 
+  approveExpense: (voucherNo: string) =>
+    securityRequest<ErpExpenseItem>(`/api/erp/expenses/${encodeURIComponent(voucherNo)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  rejectExpense: (voucherNo: string, reason: string) =>
+    securityRequest<ErpExpenseItem>(`/api/erp/expenses/${encodeURIComponent(voucherNo)}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+
+  updateExpense: (voucherNo: string, payload: Record<string, unknown>) =>
+    securityRequest<ErpExpenseItem>(`/api/erp/expenses/${encodeURIComponent(voucherNo)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteExpense: (voucherNo: string) =>
+    securityRequest<{ voucherNo: string; deleted: boolean }>(`/api/erp/expenses/${encodeURIComponent(voucherNo)}`, {
+      method: 'DELETE',
+    }),
+
+  reverseExpense: (voucherNo: string, reason: string) =>
+    securityRequest<ErpExpenseItem>(`/api/erp/expenses/${encodeURIComponent(voucherNo)}/reverse`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+
   listIncome: () => securityRequest<IncomeVoucherDoc[]>('/api/erp/income'),
 
   createIncome: (payload: Record<string, unknown>) =>
@@ -743,6 +773,112 @@ export const erpApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  getDailyCashStatus: (date?: string) =>
+    securityRequest<{
+      date: string;
+      counters: {
+        'COUNTER-2': {
+          counterCode: 'COUNTER-2';
+          date: string;
+          previousApprovedClosing: number | null;
+          openingRecord: DailyCashClosingRecord | null;
+          closingRecord: DailyCashClosingRecord | null;
+          openingSaved: boolean;
+          closingSaved: boolean;
+          openingCash: number;
+          expectedClosing: number;
+          breakdown: {
+            cashPayments: number;
+            cashIncome: number;
+            cashExpenses: number;
+            cashRefunds: number;
+            cashTransfersNet: number;
+            cashIn: number;
+            cashOut: number;
+          };
+        };
+        'COUNTER-1': {
+          counterCode: 'COUNTER-1';
+          date: string;
+          previousApprovedClosing: number | null;
+          openingRecord: DailyCashClosingRecord | null;
+          closingRecord: DailyCashClosingRecord | null;
+          openingSaved: boolean;
+          closingSaved: boolean;
+          openingCash: number;
+          expectedClosing: number;
+          breakdown: {
+            deposits: number;
+            settlements: number;
+            dmt: number;
+            withdrawals: number;
+            aeps: number;
+            cashIn: number;
+            cashOut: number;
+          };
+        };
+      };
+      grandSummary: {
+        shopOpening: number;
+        shopClosing: number;
+        kioskOpening: number;
+        kioskClosing: number;
+        grandOpeningTotal: number;
+        grandClosingTotal: number;
+        grandTotal: number;
+      };
+    }>(`/api/daily-cash/status${date ? `?date=${encodeURIComponent(date)}` : ''}`),
+
+  saveDailyCashCount: (payload: {
+    entryType: 'OPENING' | 'CLOSING';
+    counterCode: 'COUNTER-1' | 'COUNTER-2';
+    closingDate: string;
+    denominationBreakdown: {
+      n500: number;
+      n200: number;
+      n100: number;
+      n50: number;
+      n20: number;
+      n10: number;
+      coins: number;
+    };
+    differenceReason?: string;
+  }) =>
+    securityRequest<DailyCashClosingRecord>('/api/daily-cash', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  editDailyCashCount: (
+    closingCode: string,
+    payload: {
+      denominationBreakdown: {
+        n500: number;
+        n200: number;
+        n100: number;
+        n50: number;
+        n20: number;
+        n10: number;
+        coins: number;
+      };
+      editReason: string;
+      differenceReason?: string;
+    }
+  ) =>
+    securityRequest<DailyCashClosingRecord>(`/api/daily-cash/${encodeURIComponent(closingCode)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  approveDailyCashCount: (closingCode: string, note?: string) =>
+    securityRequest<DailyCashClosingRecord>(
+      `/api/daily-cash/${encodeURIComponent(closingCode)}/approve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ note: note || 'Approved by Admin' }),
+      }
+    ),
 
   listFeedback: (params?: {
     dateFrom?: string;

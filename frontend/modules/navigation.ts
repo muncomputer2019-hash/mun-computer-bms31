@@ -151,7 +151,7 @@ export const SIDEBAR_NAV_ITEMS: NavItemConfig[] = [
     id: 'income',
     label: 'Income',
     group: 'Finance',
-    description: 'Service revenue streams, net profit analytics (Charge - Cost), and settled invoices.',
+    description: 'Service revenue streams, direct income vouchers, and settled invoices.',
     phaseStatus: 'Phase 03 Active',
     mysqlTables: ['transactions', 'erp_applications'],
     apiEndpoints: ['GET /api/erp/payments'],

@@ -231,12 +231,24 @@ export interface CounterItem {
   status: 'active' | 'inactive';
 }
 
+export interface CashDenominationBreakdown {
+  n500: number;
+  n200: number;
+  n100: number;
+  n50: number;
+  n20: number;
+  n10: number;
+  coins: number;
+}
+
 export interface DailyCashClosingRecord {
   id: number;
   closingCode: string;
   branchId: number;
   counterCode: string;
   closingDate: string;
+  entryType?: 'OPENING' | 'CLOSING';
+  denominationBreakdown?: CashDenominationBreakdown;
   openingCash: number;
   cashReceived: number;
   cashExpenses: number;
@@ -246,7 +258,11 @@ export interface DailyCashClosingRecord {
   differenceReason: string;
   submittedBy: string;
   approvedBy: string | null;
-  approvalStatus: 'Approved' | 'Pending Admin Approval' | 'Rejected';
+  approvalStatus: 'Approved' | 'Pending Admin Approval' | 'Rejected' | 'Saved' | 'Locked';
+  isLocked?: boolean;
+  editedBy?: string | null;
+  editedAt?: string | null;
+  editReason?: string;
   createdAt: string;
   correctionAudit: Array<{
     action: string;

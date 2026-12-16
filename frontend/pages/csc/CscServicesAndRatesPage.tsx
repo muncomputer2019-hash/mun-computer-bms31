@@ -30,6 +30,7 @@ import {
   dedupeServicesByNormalizedName,
   normalizeServiceName,
 } from '../../../shared/serviceDedupe';
+import { formatCatalogCountSummary } from '../../../shared/catalogStats';
 import { Button } from '../../components/Button';
 import { Modal } from '../../components/Modal';
 import { Pagination } from '../../components/Pagination';
@@ -429,7 +430,13 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
       );
       setRateModalService(null);
       await loadData();
-      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc, API_SYNC_TOPICS.serviceRates]);
+      emitApiSyncTopic([
+        API_SYNC_TOPICS.services,
+        API_SYNC_TOPICS.csc,
+        API_SYNC_TOPICS.serviceRates,
+        API_SYNC_TOPICS.appointments,
+        API_SYNC_TOPICS.reports,
+      ]);
       void refreshUnifiedServices();
     } catch (err) {
       console.error('[CSC] Failed saving service rate:', err);
@@ -488,7 +495,13 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
       onShowToast('success', editingCat ? 'Category Updated & Saved' : 'Category Created & Saved');
       setCatModalOpen(false);
       await loadData();
-      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc]);
+      emitApiSyncTopic([
+        API_SYNC_TOPICS.services,
+        API_SYNC_TOPICS.csc,
+        API_SYNC_TOPICS.serviceRates,
+        API_SYNC_TOPICS.appointments,
+        API_SYNC_TOPICS.reports,
+      ]);
       void refreshUnifiedServices();
     } catch (err) {
       console.error('[CSC] Failed saving CSC category:', err);
@@ -606,7 +619,13 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
       );
       setSvcModalOpen(false);
       await loadData();
-      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc, API_SYNC_TOPICS.serviceRates]);
+      emitApiSyncTopic([
+        API_SYNC_TOPICS.services,
+        API_SYNC_TOPICS.csc,
+        API_SYNC_TOPICS.serviceRates,
+        API_SYNC_TOPICS.appointments,
+        API_SYNC_TOPICS.reports,
+      ]);
       void refreshUnifiedServices();
     } catch (err) {
       console.error('[CSC] Failed saving CSC service:', err);
@@ -657,7 +676,13 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
       setCloudServiceOverrides((prev) => [...prev.filter((s) => s.id !== cloudSaved.id), cloudSaved]);
       onShowToast('success', 'Service Duplicated', `${cloudSaved.name} created with blank rate.`);
       await loadData();
-      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc]);
+      emitApiSyncTopic([
+        API_SYNC_TOPICS.services,
+        API_SYNC_TOPICS.csc,
+        API_SYNC_TOPICS.serviceRates,
+        API_SYNC_TOPICS.appointments,
+        API_SYNC_TOPICS.reports,
+      ]);
       void refreshUnifiedServices();
     } catch (err) {
       console.error('[CSC] Failed duplicating CSC service:', err);
@@ -680,7 +705,13 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
       const totalRemoved = Math.max(apiRes.data.removedCount, fsRes.removedCount);
       await saveRuntimeSnapshotNow().catch(() => false);
       await loadData();
-      emitApiSyncTopic([API_SYNC_TOPICS.services, API_SYNC_TOPICS.csc]);
+      emitApiSyncTopic([
+        API_SYNC_TOPICS.services,
+        API_SYNC_TOPICS.csc,
+        API_SYNC_TOPICS.serviceRates,
+        API_SYNC_TOPICS.appointments,
+        API_SYNC_TOPICS.reports,
+      ]);
       void refreshUnifiedServices();
       onShowToast(
         totalRemoved > 0 ? 'success' : 'info',
@@ -709,7 +740,12 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
               : t.navLabels['csc-services'] ?? `Sub-Services (${displayServicesCount})`}
           </h2>
           <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1 tabular-nums">
-            {displayCategoriesCount} Categories · {displaySubcategoriesCount} Subcategories · {displayServicesCount} Services ({activeCount} Active · {inactiveCount} Inactive · {configuredCount} Rate Set ·{' '}
+            {formatCatalogCountSummary({
+              categories: displayCategoriesCount,
+              subcategories: displaySubcategoriesCount,
+              totalServices: displayServicesCount,
+            })}{' '}
+            ({activeCount} Active · {inactiveCount} Inactive · {configuredCount} Rate Set ·{' '}
             {blankCount} Blank/Unconfigured)
           </p>
         </div>

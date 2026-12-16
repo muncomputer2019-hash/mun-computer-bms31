@@ -1133,6 +1133,7 @@ export function registerAppointmentRoutes(
   // =========================================================================
 
   app.get('/api/public/appointments/config', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     const cp = p3.companyProfile;
     const settings = erp.appointmentSettings;
     const perSvc = settings.perServiceSettings || {};
@@ -1142,19 +1143,25 @@ export function registerAppointmentRoutes(
       .sort((a, b) => (a.displayOrder ?? 9999) - (b.displayOrder ?? 9999))
       .map((s) => {
         const override = perSvc[s.serviceId];
-        const unified = unifiedStore?.getServiceById?.(s.serviceId);
+        const unified = unifiedStore?.getServiceById?.(s.serviceId) ?? unifiedStore?.getServiceById?.(s.serviceCode);
         const resolvedPrice = Number(
-          unified?.price ?? s.totalCustomerCharge ?? s.customerCharge ?? 0
+          unified?.price ??
+            (Number(s.totalCustomerCharge ?? 0) > 0
+              ? s.totalCustomerCharge
+              : Number(s.customerCharge ?? 0) > 0
+                ? s.customerCharge
+                : Number(s.serviceCharge ?? 0) + Number(s.govtFee ?? 0) + Number(s.additionalCharges ?? 0))
         );
         return {
           serviceId: s.serviceId,
           serviceCode: s.serviceCode,
-          name: s.name,
-          categoryName: s.categoryName,
-          subcategoryName: s.subcategoryName ?? null,
-          description: s.description || '',
+          name: unified?.name || s.name,
+          categoryName: unified?.categoryName || s.categoryName,
+          subcategoryName: unified?.subcategoryName ?? s.subcategoryName ?? null,
+          description: unified?.description || s.description || '',
           price: resolvedPrice,
           customerCharge: resolvedPrice,
+          totalCustomerCharge: resolvedPrice,
           serviceCharge: Number(unified?.serviceCharge ?? s.serviceCharge ?? 0),
           govtFee: Number(unified?.govtFee ?? s.govtFee ?? 0),
           slaDays: Number(unified?.slaDays ?? s.sla?.expectedDays ?? 3),
@@ -4330,7 +4337,12 @@ export function registerAppointmentRoutes(
         serviceCode: service.serviceCode,
         serviceName: service.name,
         categoryName: service.categoryName,
-        estimatedCharge: Number(service.totalCustomerCharge ?? service.customerCharge ?? 0),
+        estimatedCharge: Number(
+          req.app?.locals?.unifiedServicesStore?.getServiceById?.(service.serviceId)?.price ??
+            service.totalCustomerCharge ??
+            service.customerCharge ??
+            0
+        ),
         appointmentDate,
         slotStartTime: requestedSlot.slotStartTime,
         slotEndTime: requestedSlot.slotEndTime,

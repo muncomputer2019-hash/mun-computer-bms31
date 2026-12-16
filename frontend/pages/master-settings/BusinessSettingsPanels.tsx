@@ -12,6 +12,7 @@ import {
   GlobalConfiguration,
   HistoricalTransactionSnapshot,
   LanguageCode,
+  PageKey,
   ServiceRateItem,
   SettingsProposalItem,
   UserProfile,
@@ -32,6 +33,7 @@ import {
 } from '../../services/masterSettingsFirestore';
 import { uploadImageAssetToFirebaseStorage } from '../../services/storageService';
 import { extractFriendlyErrorMessage } from '../../services/firebase';
+import { API_SYNC_TOPICS, emitApiSyncTopic } from '../../services/realtimeApiSync';
 
 const inputCls =
   'w-full h-9 px-3 text-xs bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md text-neutral-950 dark:text-neutral-100 focus:outline-none focus:border-blue-800';
@@ -362,6 +364,13 @@ export const ServiceRatesPanel: React.FC<{
         await saveServiceRateToFirestore(res.data);
         const { saveRuntimeSnapshotNow } = await import('../../services/runtimeSync');
         await saveRuntimeSnapshotNow().catch(() => false);
+        emitApiSyncTopic([
+          API_SYNC_TOPICS.services,
+          API_SYNC_TOPICS.serviceRates,
+          API_SYNC_TOPICS.csc,
+          API_SYNC_TOPICS.appointments,
+          API_SYNC_TOPICS.reports,
+        ]);
         await onRefresh();
         onShowToast('success', 'Service Rate Saved', `${serviceCode} saved and synced with version snapshot.`);
       } else {
@@ -384,6 +393,10 @@ export const ServiceRatesPanel: React.FC<{
         await saveSettingsProposalToFirestore(res.data);
         const { saveRuntimeSnapshotNow } = await import('../../services/runtimeSync');
         await saveRuntimeSnapshotNow().catch(() => false);
+        emitApiSyncTopic([
+          API_SYNC_TOPICS.settingsProposals,
+          API_SYNC_TOPICS.serviceRates,
+        ]);
         await onRefresh();
         onShowToast(
           'info',
@@ -1352,83 +1365,23 @@ export const BranchCountersPanel: React.FC<{
   );
 };
 
-/* ---------------- 5. Daily Cash Management Panel ---------------- */
+/* ---------------- 5. Daily Cash Management Panel (Moved to Cashbook) ---------------- */
 export const DailyCashPanel: React.FC<{
   closings: DailyCashClosingRecord[];
   counters: CounterItem[];
   currentUser: UserProfile;
   onRefresh: () => void;
+  onNavigate?: (page: PageKey) => void;
   onShowToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
-}> = ({ closings, counters, currentUser, onRefresh, onShowToast }) => {
-  const [counterCode, setCounterCode] = useState(counters[0]?.counterCode ?? 'CTR-01');
-  const [closingDate, setClosingDate] = useState(() => formatDateIST(new Date()));
-  const [openingCash, setOpeningCash] = useState('2000');
-  const [cashReceived, setCashReceived] = useState('3500');
-  const [cashExpenses, setCashExpenses] = useState('300');
-  const [actualCashCount, setActualCashCount] = useState('5200');
-  const [differenceReason, setDifferenceReason] = useState('');
-
-  const expectedCash = (Number(openingCash) || 0) + (Number(cashReceived) || 0) - (Number(cashExpenses) || 0);
-  const variance = (Number(actualCashCount) || 0) - expectedCash;
-
-  const handleSubmitClosing = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      const res = await securityRequest<DailyCashClosingRecord>('/api/daily-cash', {
-        method: 'POST',
-        body: JSON.stringify({
-          counterCode,
-          closingDate,
-          openingCash: Number(openingCash),
-          cashReceived: Number(cashReceived),
-          cashExpenses: Number(cashExpenses),
-          actualCashCount: Number(actualCashCount),
-          differenceReason,
-        }),
-      });
-      const saved = await saveDailyCashToFirestore(res.data);
-      onShowToast('success', 'Daily Cash Submitted & Synced', `${saved.closingCode} · ${saved.approvalStatus}`);
-      setDifferenceReason('');
-      onRefresh();
-    } catch (err) {
-      onShowToast('error', 'Closing Validation Error', extractFriendlyErrorMessage(err));
-    }
-  };
-
+}> = ({ closings, currentUser, onRefresh, onNavigate, onShowToast }) => {
   const handleApproveVariance = async (code: string) => {
     try {
-      const target = closings.find((c) => c.closingCode === code);
-      let updated: DailyCashClosingRecord | null = null;
-      try {
-        const res = await securityRequest<DailyCashClosingRecord>(`/api/daily-cash/${code}/approve`, {
-          method: 'POST',
-          body: JSON.stringify({ note: 'Verified physical register count by Admin' }),
-        });
-        updated = res.data;
-      } catch (apiErr) {
-        const apiMsg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
-        if (!target || (!apiMsg.includes('not found') && !apiMsg.includes('404'))) {
-          throw apiErr;
-        }
-        updated = {
-          ...target,
-          approvalStatus: 'Approved',
-          approvedBy: currentUser.userId,
-          correctionAudit: [
-            ...(target.correctionAudit || []),
-            {
-              action: 'Approved',
-              actor: currentUser.userId,
-              at: new Date().toISOString(),
-              note: 'Verified physical register count by Admin',
-            },
-          ],
-        };
-      }
-      if (updated) {
-        await saveDailyCashToFirestore(updated);
-      }
-      onShowToast('success', 'Variance Approved & Synced', `${code} marked Approved in cloud & audit trail.`);
+      const res = await securityRequest<DailyCashClosingRecord>(`/api/daily-cash/${code}/approve`, {
+        method: 'POST',
+        body: JSON.stringify({ note: 'Verified physical register count by Admin' }),
+      });
+      await saveDailyCashToFirestore(res.data);
+      onShowToast('success', 'Variance Approved & Synced', `${code} marked Approved.`);
       onRefresh();
     } catch (err) {
       onShowToast('error', 'Approval Failed', extractFriendlyErrorMessage(err));
@@ -1437,86 +1390,29 @@ export const DailyCashPanel: React.FC<{
 
   return (
     <div className="space-y-5">
-      <form onSubmit={handleSubmitClosing} className={cardCls}>
-        <div className="border-b border-neutral-100 dark:border-neutral-800 pb-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+      <div className={cardCls}>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold text-neutral-950 dark:text-white">
-              Daily Cash Register &amp; Closing Verification
+              Daily Cash Counting Moved to Finance &rarr; Cashbook
             </h3>
-            <p className="text-xs text-neutral-500 dark:text-neutral-400">
-              Formula: <span className="font-mono font-semibold">Expected = Opening + Cash Received − Cash Expenses</span>. Variance requires mandatory reason and Admin approval.
+            <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
+              Denomination-wise Opening &amp; Closing Cash Counting for{' '}
+              <span className="font-mono font-semibold">COUNTER-2 (Shop)</span> and{' '}
+              <span className="font-mono font-semibold">COUNTER-1 (Kiosk Banking)</span> is now managed directly in Finance &rarr; Cashbook.
             </p>
           </div>
-          <Button type="submit" variant="primary" size="sm">
-            Record Closing
-          </Button>
+          {onNavigate && (
+            <Button type="button" variant="primary" size="sm" onClick={() => onNavigate('cashbook')}>
+              Open Cashbook Daily Cash Counting
+            </Button>
+          )}
         </div>
-
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <div>
-            <label className={labelCls}>Counter</label>
-            <select value={counterCode} onChange={(e) => setCounterCode(e.target.value)} className={inputCls}>
-              {(counters.length ? counters : [{ counterCode: 'CTR-01', name: 'Counter 1' }]).map((c) => (
-                <option key={c.counterCode} value={c.counterCode}>
-                  {c.counterCode}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className={labelCls}>Date (DD/MM/YYYY)</label>
-            <input value={closingDate} onChange={(e) => setClosingDate(e.target.value)} className={`${inputCls} font-mono`} />
-          </div>
-          <div>
-            <label className={labelCls}>Opening Cash (₹)</label>
-            <input type="number" min="0" value={openingCash} onChange={(e) => setOpeningCash(e.target.value)} className={`${inputCls} font-mono`} />
-          </div>
-          <div>
-            <label className={labelCls}>Cash Received (₹)</label>
-            <input type="number" min="0" value={cashReceived} onChange={(e) => setCashReceived(e.target.value)} className={`${inputCls} font-mono`} />
-          </div>
-          <div>
-            <label className={labelCls}>Cash Expenses (₹)</label>
-            <input type="number" min="0" value={cashExpenses} onChange={(e) => setCashExpenses(e.target.value)} className={`${inputCls} font-mono`} />
-          </div>
-          <div>
-            <label className={labelCls}>Expected Cash (Auto)</label>
-            <div className="h-9 px-3 flex items-center bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 rounded-md font-mono text-xs font-bold tabular-nums">
-              {formatINR(expectedCash)}
-            </div>
-          </div>
-          <div>
-            <label className={labelCls}>Actual Cash Count (₹)</label>
-            <input type="number" min="0" value={actualCashCount} onChange={(e) => setActualCashCount(e.target.value)} className={`${inputCls} font-mono`} />
-          </div>
-          <div>
-            <label className={labelCls}>Difference</label>
-            <div className={`h-9 px-3 flex items-center rounded-md border font-mono text-xs font-bold tabular-nums ${
-              variance === 0
-                ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-400'
-                : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900 text-amber-700 dark:text-amber-400'
-            }`}>
-              {formatINR(variance)}
-            </div>
-          </div>
-        </div>
-
-        {variance !== 0 && (
-          <div>
-            <label className={labelCls}>Mandatory Difference Reason *</label>
-            <input
-              value={differenceReason}
-              onChange={(e) => setDifferenceReason(e.target.value)}
-              placeholder="Explain shortage or excess cash..."
-              className={inputCls}
-            />
-          </div>
-        )}
-      </form>
+      </div>
 
       <div className={cardCls}>
         <h4 className="text-xs font-semibold text-neutral-950 dark:text-white">
-          Cash Closing Ledger &amp; Correction Audit History ({closings.length})
+          Cash Counting &amp; Reconciliation Audit History ({closings.length})
         </h4>
         <div className="divide-y divide-neutral-100 dark:divide-neutral-800 text-xs">
           {closings.map((c) => (
@@ -1524,7 +1420,8 @@ export const DailyCashPanel: React.FC<{
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <span className="font-mono font-bold text-neutral-950 dark:text-white">{c.closingCode}</span> ·{' '}
-                  <span className="font-mono">{c.counterCode}</span> · {c.closingDate} · Submitted by{' '}
+                  <span className="font-mono">{c.counterCode}</span>
+                  {c.entryType ? ` · ${c.entryType}` : ''} · {c.closingDate} · Submitted by{' '}
                   <span className="font-mono">{c.submittedBy}</span>
                 </div>
                 <div className="flex items-center gap-2">
@@ -1544,6 +1441,9 @@ export const DailyCashPanel: React.FC<{
               </div>
             </div>
           ))}
+          {closings.length === 0 && (
+            <div className="py-4 text-neutral-500">No cash counting entries recorded yet.</div>
+          )}
         </div>
       </div>
     </div>

@@ -515,6 +515,29 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
   }, [loadWorkspace]);
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const topics = [
+      API_SYNC_TOPICS.services,
+      API_SYNC_TOPICS.csc,
+      API_SYNC_TOPICS.serviceRates,
+      API_SYNC_TOPICS.appointments,
+    ];
+    let syncTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleSync = () => {
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        void refreshUnifiedServices();
+        void loadWorkspace();
+      }, 80);
+    };
+    for (const evt of topics) window.addEventListener(evt, handleSync);
+    return () => {
+      if (syncTimer) clearTimeout(syncTimer);
+      for (const evt of topics) window.removeEventListener(evt, handleSync);
+    };
+  }, [loadWorkspace, refreshUnifiedServices]);
+
+  useEffect(() => {
     if (servicesProp && servicesProp.length > 0 && customersProp && customersProp.length > 0) return;
     let active = true;
     setLoadingCustomers(true);
@@ -705,12 +728,13 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
         ? services.map((s) => {
             const live = getUnifiedServiceById(s.serviceId) ?? getUnifiedServiceById(s.serviceCode);
             if (!live) return s;
+            const livePrice = Number(live.price ?? live.totalCustomerCharge ?? s.totalCustomerCharge ?? s.customerCharge ?? 0);
             return {
               ...s,
               name: live.name || s.name,
               categoryName: live.categoryName || s.categoryName,
-              customerCharge: live.price ?? s.customerCharge,
-              totalCustomerCharge: live.price ?? s.totalCustomerCharge,
+              customerCharge: livePrice,
+              totalCustomerCharge: livePrice,
               serviceCharge: live.serviceCharge ?? s.serviceCharge,
               govtFee: live.govtFee ?? s.govtFee,
               status: live.status,

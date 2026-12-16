@@ -161,6 +161,7 @@ import {
   saveRuntimeStoresToDisk,
   saveSecurityStoreToDisk,
 } from './persistence.js';
+import { runCounterConsolidationMigration } from './finance/counterMigration.js';
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -327,6 +328,13 @@ export function createApp(
       qaStore: options.qaStore ? undefined : qaStore,
     }
   );
+  runCounterConsolidationMigration({
+    financeStore,
+    erpStore,
+    phase03Store,
+    actorUserId: 'SYSTEM_MIGRATION',
+  });
+  financeStore.backfillIncomeVouchersToGl('SYSTEM_BACKFILL');
   let wasHydratedOnBoot = Boolean(hydratedDiskOk);
   let runtimeWarm = Boolean(hydratedDiskOk);
   let runtimeRevision = hydratedDiskOk
@@ -423,6 +431,13 @@ export function createApp(
               includeDeferredArchives: false,
             });
             syncAllHydratedPasswordHistories();
+            runCounterConsolidationMigration({
+              financeStore,
+              erpStore,
+              phase03Store,
+              actorUserId: 'SYSTEM_MIGRATION',
+            });
+            financeStore.backfillIncomeVouchersToGl('SYSTEM_BACKFILL');
             firebaseRuntimeHydrationAttempted = true;
             coldHydrationStatus = 'ready';
             if (hydrated) {
@@ -2425,6 +2440,14 @@ export function createApp(
     if (!applied) {
       return apiError(res, 'Failed to apply runtime snapshot to server stores.', 400);
     }
+
+    runCounterConsolidationMigration({
+      financeStore,
+      erpStore,
+      phase03Store,
+      actorUserId: 'SYSTEM_MIGRATION',
+    });
+    financeStore.backfillIncomeVouchersToGl('SYSTEM_BACKFILL');
 
     wasHydratedOnBoot = true;
     const requestedRev = Math.max(
@@ -4886,6 +4909,7 @@ export function createApp(
   registerPhase03Routes(app, store, phase03Store, requireAuth, persistSecurityState, erpStore, {
     cscStore,
     annapurnaStore,
+    financeStore,
     onPersistRuntime: () => persistRuntimeState(),
   });
 

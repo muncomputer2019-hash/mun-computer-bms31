@@ -232,7 +232,7 @@ test('Workflow 1 & 2: Repeat-visit Customer 360 profile + Receipt Edit + GL Sync
         paymentMethod: 'UPI',
         upiReference: 'UPI-REF-884422',
         notes: 'Customer settled via UPI at counter',
-        counterCode: 'CTR-02',
+        counterCode: 'COUNTER-2',
         editReason: 'Corrected payment mode & counter metadata after review',
       },
       adminCookies
@@ -244,7 +244,7 @@ test('Workflow 1 & 2: Repeat-visit Customer 360 profile + Receipt Edit + GL Sync
     assert.equal(updatedPayment.paymentMethod, 'UPI');
     assert.equal(updatedPayment.upiReference, 'UPI-REF-884422');
     assert.equal(updatedPayment.amount, originalAmt);
-    assert.equal(updatedPayment.counterCode, 'CTR-02');
+    assert.equal(updatedPayment.counterCode, 'COUNTER-2');
     assert.ok(Array.isArray(updatedPayment.editHistory) && updatedPayment.editHistory.length === 1);
     assert.equal(updatedPayment.editHistory[0].editedBy, 'MC2627110001');
     assert.equal(updatedPayment.editHistory[0].reason, 'Corrected payment mode & counter metadata after review');
@@ -257,7 +257,7 @@ test('Workflow 1 & 2: Repeat-visit Customer 360 profile + Receipt Edit + GL Sync
     assert.ok(linkedVoucher, 'Expected linked GL voucher in FinanceStore');
     assert.equal(linkedVoucher.lines[0].debitAmount, originalAmt);
     assert.equal(linkedVoucher.lines[1].creditAmount, originalAmt);
-    assert.equal(linkedVoucher.costCenter, 'HARDWARE_DESK');
+    assert.equal(linkedVoucher.costCenter, 'FRONT_DESK');
 
     // 7. Linked VOID correction check: creates MCPC-* contra entry, marks receipt isVoided, posts balanced GL contra voucher & app totalPaid becomes 0
     const voidRes = await requestApi(

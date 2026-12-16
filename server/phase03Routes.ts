@@ -5,8 +5,15 @@ import { Phase03Store } from './phase03Store.js';
 import type { ErpStore } from './erpStore.js';
 import type { CscStore } from './cscStore.js';
 import type { AnnapurnaStore } from './annapurnaStore.js';
+import type { FinanceStore } from './finance/financeStore.js';
+import { normalizeCounterCode } from './finance/counterMigration.js';
 import { ServerUser } from './types.js';
-import { DocumentType, LanguageCode, NotificationTemplateItem } from './phase03Types.js';
+import {
+  CashDenominationBreakdown,
+  DocumentType,
+  LanguageCode,
+  NotificationTemplateItem,
+} from './phase03Types.js';
 import { decryptSensitiveField, generateNumericOtp, sanitizeText, sha256 } from './crypto.js';
 import { sanitizePaymentQrImageUrl } from '../shared/paymentQr.js';
 import { normalizeTimeTo24h } from '../shared/appointmentHelpers.js';
@@ -83,6 +90,7 @@ export function registerPhase03Routes(
   extraDeps?: {
     cscStore?: CscStore;
     annapurnaStore?: AnnapurnaStore;
+    financeStore?: FinanceStore;
     onPersistRuntime?: () => void;
   }
 ) {
@@ -546,6 +554,7 @@ export function registerPhase03Routes(
           changedBy: actor.userId,
           approvedBy: actor.userId,
         });
+        req.app?.locals?.unifiedServicesStore?.syncFromPhase03Rate?.(existing, actor.userId);
         return apiOk(res, existing, `Updated ${existing.serviceCode} to v${nextVer}.`);
       }
 
@@ -576,6 +585,7 @@ export function registerPhase03Routes(
         ],
       };
       p3.serviceRates.unshift(newRate);
+      req.app?.locals?.unifiedServicesStore?.syncFromPhase03Rate?.(newRate, actor.userId);
       return apiOk(res, newRate, `Created service rate ${newRate.serviceCode}.`, 201);
     }
   );
@@ -989,6 +999,7 @@ export function registerPhase03Routes(
           approvedBy: actor.userId,
           createdAt: now,
         });
+        req.app?.locals?.unifiedServicesStore?.syncFromPhase03Rate?.(rate, actor.userId);
       } else if (proposal.settingModule === 'Notification Settings') {
         if (!pvObj) {
           return apiFail(res, 'Proposed value object is required for Notification Settings.', 422);
@@ -1436,6 +1447,275 @@ export function registerPhase03Routes(
     return apiOk(res, target, `Counter ${target.counterCode} updated.`);
   });
 
+  const round2Cash = (n: number): number => Math.round((Number(n) || 0) * 100) / 100;
+
+  const getTodayIstYmd = (): string => {
+    try {
+      return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Kolkata',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(new Date());
+    } catch {
+      return new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10);
+    }
+  };
+
+  const normalizeDateYmd = (raw: unknown): string => {
+    const s = String(raw ?? '').trim();
+    if (!s) return getTodayIstYmd();
+    if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+    const dmy = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(s);
+    if (dmy) return `${dmy[3]}-${dmy[2]}-${dmy[1]}`;
+    return getTodayIstYmd();
+  };
+
+  const normalizeCashCounter = (raw: unknown): 'COUNTER-1' | 'COUNTER-2' => {
+    const norm = normalizeCounterCode(String(raw ?? '').trim() || 'COUNTER-2');
+    return norm === 'COUNTER-1' ? 'COUNTER-1' : 'COUNTER-2';
+  };
+
+  const normalizeDenominations = (raw: unknown): CashDenominationBreakdown => {
+    const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+    const nonNegInt = (v: unknown) => {
+      const n = Math.floor(Number(v) || 0);
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    };
+    const coins = round2Cash(Math.max(0, Number(obj.coins) || 0));
+    return {
+      n500: nonNegInt(obj.n500),
+      n200: nonNegInt(obj.n200),
+      n100: nonNegInt(obj.n100),
+      n50: nonNegInt(obj.n50),
+      n20: nonNegInt(obj.n20),
+      n10: nonNegInt(obj.n10),
+      coins,
+    };
+  };
+
+  const computeDenominationTotal = (b: CashDenominationBreakdown): number =>
+    round2Cash(
+      b.n500 * 500 +
+        b.n200 * 200 +
+        b.n100 * 100 +
+        b.n50 * 50 +
+        b.n20 * 20 +
+        b.n10 * 10 +
+        b.coins
+    );
+
+  const computeCounterCashStatus = (
+    counterCode: 'COUNTER-1' | 'COUNTER-2',
+    dateYmd: string
+  ) => {
+    const openingRecord =
+      p3.dailyCashClosings.find(
+        (r) =>
+          normalizeCashCounter(r.counterCode) === counterCode &&
+          normalizeDateYmd(r.closingDate) === dateYmd &&
+          r.entryType === 'OPENING'
+      ) || null;
+
+    const closingRecord =
+      p3.dailyCashClosings.find(
+        (r) =>
+          normalizeCashCounter(r.counterCode) === counterCode &&
+          normalizeDateYmd(r.closingDate) === dateYmd &&
+          (r.entryType === 'CLOSING' || !r.entryType)
+      ) || null;
+
+    const priorApprovedClosings = p3.dailyCashClosings
+      .filter(
+        (r) =>
+          normalizeCashCounter(r.counterCode) === counterCode &&
+          (r.entryType === 'CLOSING' || !r.entryType) &&
+          normalizeDateYmd(r.closingDate) < dateYmd &&
+          (r.approvalStatus === 'Approved' ||
+            r.approvalStatus === 'Locked' ||
+            r.approvalStatus === 'Saved')
+      )
+      .sort((a, b) =>
+        normalizeDateYmd(b.closingDate).localeCompare(normalizeDateYmd(a.closingDate))
+      );
+
+    const previousApprovedClosing =
+      priorApprovedClosings.length > 0
+        ? round2Cash(priorApprovedClosings[0].actualCashCount)
+        : null;
+
+    const openingCash = openingRecord
+      ? round2Cash(openingRecord.actualCashCount)
+      : previousApprovedClosing ?? 0;
+
+    if (counterCode === 'COUNTER-2') {
+      const paymentById = new Map((erpStore?.payments ?? []).map((p) => [p.transactionId, p]));
+      const cashPaymentsBase = (erpStore?.payments ?? [])
+        .filter(
+          (p) =>
+            !p.isVoided &&
+            p.verificationStatus === 'Confirmed' &&
+            p.paymentMethod === 'Cash' &&
+            normalizeCashCounter(p.counterCode) === 'COUNTER-2' &&
+            normalizeDateYmd(p.recordedAt) === dateYmd
+        )
+        .reduce((s, p) => s + Number(p.amount || 0), 0);
+
+      const corrIncrease = (erpStore?.paymentCorrections ?? [])
+        .filter((c) => {
+          if (c.status !== 'Approved' || c.correctionType !== 'ADJUSTMENT' || c.adjustmentDirection !== 'INCREASE') {
+            return false;
+          }
+          const linked = paymentById.get(c.linkedTransactionId);
+          return (
+            linked &&
+            linked.paymentMethod === 'Cash' &&
+            normalizeCashCounter(linked.counterCode) === 'COUNTER-2' &&
+            normalizeDateYmd(c.approvedAt || c.createdAt) === dateYmd
+          );
+        })
+        .reduce((s, c) => s + Number(c.amount || 0), 0);
+
+      const cashPayments = round2Cash(cashPaymentsBase + corrIncrease);
+
+      const cashIncome = round2Cash(
+        (erpStore?.incomeVouchers ?? [])
+          .filter(
+            (i) =>
+              i.status !== 'Pending' &&
+              i.paymentMethod === 'Cash' &&
+              normalizeCashCounter(i.counterCode) === 'COUNTER-2' &&
+              normalizeDateYmd(i.incomeDate) === dateYmd
+          )
+          .reduce((s, i) => s + Number(i.amount || 0), 0)
+      );
+
+      const cashExpenses = round2Cash(
+        (erpStore?.expenses ?? [])
+          .filter(
+            (e) =>
+              e.status === 'Approved' &&
+              normalizeCashCounter(e.counterCode) === 'COUNTER-2' &&
+              normalizeDateYmd(e.expenseDate) === dateYmd
+          )
+          .reduce((s, e) => s + Number(e.amount || 0), 0)
+      );
+
+      const directCashRefunds = (erpStore?.refunds ?? [])
+        .filter(
+          (r) =>
+            r.status === 'Processed' &&
+            r.refundMethod === 'Cash' &&
+            normalizeDateYmd(r.processedAt || r.createdAt) === dateYmd
+        )
+        .reduce((s, r) => s + Number(r.refundAmount || 0), 0);
+
+      const corrOutflow = (erpStore?.paymentCorrections ?? [])
+        .filter((c) => {
+          if (c.status !== 'Approved') return false;
+          if (c.correctionType === 'ADJUSTMENT' && c.adjustmentDirection === 'INCREASE') return false;
+          const linked = paymentById.get(c.linkedTransactionId);
+          if (!linked || normalizeCashCounter(linked.counterCode) !== 'COUNTER-2') return false;
+          const outMethod =
+            c.correctionType === 'REFUND' && c.refundMethod && c.refundMethod !== 'Original Mode'
+              ? c.refundMethod
+              : linked.paymentMethod;
+          return outMethod === 'Cash' && normalizeDateYmd(c.approvedAt || c.createdAt) === dateYmd;
+        })
+        .reduce((s, c) => s + Number(c.amount || 0), 0);
+
+      const cashRefunds = round2Cash(directCashRefunds + corrOutflow);
+
+      let cashTransfersNet = 0;
+      for (const tr of extraDeps?.financeStore?.cashTransfers ?? []) {
+        if (normalizeDateYmd(tr.transferDate) !== dateYmd) continue;
+        if (
+          tr.toTargetType === 'COUNTER' &&
+          normalizeCashCounter(tr.toTargetCode) === 'COUNTER-2'
+        ) {
+          cashTransfersNet += Number(tr.amount || 0);
+        }
+        if (normalizeCashCounter(tr.fromCounterCode) === 'COUNTER-2') {
+          cashTransfersNet -= Number(tr.amount || 0);
+        }
+      }
+      cashTransfersNet = round2Cash(cashTransfersNet);
+
+      const cashIn = round2Cash(
+        cashPayments + cashIncome + Math.max(0, cashTransfersNet)
+      );
+      const cashOut = round2Cash(
+        cashExpenses + cashRefunds + Math.max(0, -cashTransfersNet)
+      );
+      const expectedClosing = round2Cash(
+        openingCash + cashPayments + cashIncome - cashExpenses - cashRefunds + cashTransfersNet
+      );
+
+      return {
+        counterCode,
+        date: dateYmd,
+        previousApprovedClosing,
+        openingRecord,
+        closingRecord,
+        openingSaved: Boolean(openingRecord),
+        closingSaved: Boolean(closingRecord),
+        openingCash,
+        expectedClosing,
+        breakdown: {
+          cashPayments,
+          cashIncome,
+          cashExpenses,
+          cashRefunds,
+          cashTransfersNet,
+          cashIn,
+          cashOut,
+        },
+      };
+    }
+
+    // COUNTER-1 (Kiosk Banking / PNB CSP)
+    const cspRows = (extraDeps?.financeStore?.pnbCspLedger ?? []).filter(
+      (entry) => normalizeDateYmd(entry.txnDate) === dateYmd
+    );
+    let deposits = 0;
+    let settlements = 0;
+    let dmt = 0;
+    let withdrawals = 0;
+    let aeps = 0;
+    for (const entry of cspRows) {
+      const amt = Number(entry.principalAmount || 0);
+      if (entry.txnType === 'Customer Deposit') deposits += amt;
+      else if (entry.txnType === 'Bank Settlement Transfer') settlements += amt;
+      else if (entry.txnType === 'Money Transfer (DMT)') dmt += amt;
+      else if (entry.txnType === 'Customer Withdrawal') withdrawals += amt;
+      else if (entry.txnType === 'AEPS Cash Out') aeps += amt;
+    }
+    const cashIn = round2Cash(deposits + settlements + dmt);
+    const cashOut = round2Cash(withdrawals + aeps);
+    const expectedClosing = round2Cash(openingCash + cashIn - cashOut);
+
+    return {
+      counterCode,
+      date: dateYmd,
+      previousApprovedClosing,
+      openingRecord,
+      closingRecord,
+      openingSaved: Boolean(openingRecord),
+      closingSaved: Boolean(closingRecord),
+      openingCash,
+      expectedClosing,
+      breakdown: {
+        deposits: round2Cash(deposits),
+        settlements: round2Cash(settlements),
+        dmt: round2Cash(dmt),
+        withdrawals: round2Cash(withdrawals),
+        aeps: round2Cash(aeps),
+        cashIn,
+        cashOut,
+      },
+    };
+  };
+
   app.get('/api/daily-cash', requireAuth, (req: AuthedRequest, res) => {
     const user = req.authUser!;
     if (!securityStore.hasPermission(user, 'daily_cash', 'VIEW')) {
@@ -1455,25 +1735,262 @@ export function registerPhase03Routes(
     return apiOk(res, filtered);
   });
 
+  app.get('/api/daily-cash/status', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    if (!securityStore.hasPermission(user, 'daily_cash', 'VIEW')) {
+      return apiFail(res, 'Forbidden: Missing daily_cash.VIEW permission.', 403);
+    }
+    const dateYmd = normalizeDateYmd(req.query.date);
+    const shop = computeCounterCashStatus('COUNTER-2', dateYmd);
+    const kiosk = computeCounterCashStatus('COUNTER-1', dateYmd);
+
+    const shopOpening = shop.openingRecord ? round2Cash(shop.openingRecord.actualCashCount) : 0;
+    const shopClosing = shop.closingRecord ? round2Cash(shop.closingRecord.actualCashCount) : 0;
+    const kioskOpening = kiosk.openingRecord ? round2Cash(kiosk.openingRecord.actualCashCount) : 0;
+    const kioskClosing = kiosk.closingRecord ? round2Cash(kiosk.closingRecord.actualCashCount) : 0;
+    const grandOpeningTotal = round2Cash(shopOpening + kioskOpening);
+    const grandClosingTotal = round2Cash(shopClosing + kioskClosing);
+    const grandTotal = round2Cash(
+      (shop.closingRecord ? shopClosing : shopOpening) +
+        (kiosk.closingRecord ? kioskClosing : kioskOpening)
+    );
+
+    return apiOk(res, {
+      date: dateYmd,
+      counters: {
+        'COUNTER-2': shop,
+        'COUNTER-1': kiosk,
+      },
+      grandSummary: {
+        shopOpening,
+        shopClosing,
+        kioskOpening,
+        kioskClosing,
+        grandOpeningTotal,
+        grandClosingTotal,
+        grandTotal,
+      },
+    });
+  });
+
   app.post('/api/daily-cash', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (!securityStore.hasPermission(actor, 'daily_cash', 'ADD')) {
       return apiFail(res, 'Forbidden: Missing daily_cash.ADD permission.', 403);
     }
-    const { counterCode, closingDate, openingCash, cashReceived, cashExpenses, actualCashCount, differenceReason } =
-      req.body ?? {};
+    const {
+      entryType,
+      counterCode,
+      closingDate,
+      denominationBreakdown,
+      openingCash,
+      cashReceived,
+      cashExpenses,
+      actualCashCount,
+      differenceReason,
+    } = req.body ?? {};
 
-    const open = Number(openingCash);
-    const received = Number(cashReceived);
-    const expenses = Number(cashExpenses);
-    const actual = Number(actualCashCount);
+    const isStructuredEntry = entryType === 'OPENING' || entryType === 'CLOSING';
+    const normCounter = isStructuredEntry
+      ? normalizeCashCounter(counterCode)
+      : sanitizeText(String(counterCode || 'COUNTER-2'));
+    const normDate = isStructuredEntry
+      ? normalizeDateYmd(closingDate)
+      : sanitizeText(String(closingDate || getTodayIstYmd()));
+
+    const normalizedDenom =
+      denominationBreakdown && typeof denominationBreakdown === 'object'
+        ? normalizeDenominations(denominationBreakdown)
+        : undefined;
+
+    if (isStructuredEntry) {
+      const targetCounter = normCounter as 'COUNTER-1' | 'COUNTER-2';
+      const existingDup = p3.dailyCashClosings.find(
+        (r) =>
+          normalizeCashCounter(r.counterCode) === targetCounter &&
+          normalizeDateYmd(r.closingDate) === normDate &&
+          (entryType === 'OPENING' ? r.entryType === 'OPENING' : r.entryType === 'CLOSING' || !r.entryType)
+      );
+      if (existingDup) {
+        return apiFail(
+          res,
+          `${entryType === 'OPENING' ? 'Opening' : 'Closing'} cash is already recorded for ${targetCounter} on ${normDate}. Duplicate entries are blocked; Admin/Manager can edit with a mandatory reason.`,
+          409
+        );
+      }
+
+      const statusInfo = computeCounterCashStatus(targetCounter, normDate);
+      if (entryType === 'CLOSING' && !statusInfo.openingSaved) {
+        return apiFail(
+          res,
+          `Opening cash must be saved for ${targetCounter} on ${normDate} before saving Closing cash.`,
+          422
+        );
+      }
+
+      const actual = normalizedDenom
+        ? computeDenominationTotal(normalizedDenom)
+        : round2Cash(Number(actualCashCount));
+      if (Number.isNaN(actual) || actual < 0) {
+        return apiFail(res, 'Counted cash amount must be a valid non-negative number.', 422);
+      }
+
+      const expected =
+        entryType === 'OPENING'
+          ? statusInfo.previousApprovedClosing !== null
+            ? round2Cash(statusInfo.previousApprovedClosing)
+            : actual
+          : statusInfo.expectedClosing;
+      const diff = round2Cash(actual - expected);
+
+      const cleanReason = sanitizeText(String(differenceReason || ''));
+      if (
+        ((entryType === 'OPENING' && statusInfo.previousApprovedClosing !== null && diff !== 0) ||
+          (entryType === 'CLOSING' && diff !== 0)) &&
+        !cleanReason
+      ) {
+        return apiFail(
+          res,
+          'Reason is mandatory whenever Counted Cash differs from Expected Cash.',
+          422,
+          { differenceReason: ['Provide an explanation for the cash difference.'] }
+        );
+      }
+
+      const openVal = entryType === 'OPENING' ? actual : statusInfo.openingCash;
+      const inVal = entryType === 'OPENING' ? 0 : statusInfo.breakdown.cashIn;
+      const outVal = entryType === 'OPENING' ? 0 : statusInfo.breakdown.cashOut;
+      const approvalStatus: 'Approved' | 'Pending Admin Approval' | 'Locked' =
+        entryType === 'OPENING'
+          ? 'Locked'
+          : diff !== 0
+            ? 'Pending Admin Approval'
+            : 'Approved';
+      const isLocked = entryType === 'OPENING' || diff === 0;
+
+      const prevClosingsSnap = structuredClone(p3.dailyCashClosings);
+      try {
+        const { duplicate, result } = await executeIdempotentMutation({
+          req,
+          res,
+          scope: `phase03:daily-cash:create:${entryType}`,
+          actorUserId: actor.userId,
+          run: async () => {
+            const now = new Date().toISOString();
+            const record = {
+              id: p3.dailyCashClosings.length + 1,
+              closingCode: p3.nextClosingCode(),
+              branchId: 1,
+              counterCode: targetCounter,
+              closingDate: normDate,
+              entryType: entryType as 'OPENING' | 'CLOSING',
+              ...(normalizedDenom ? { denominationBreakdown: normalizedDenom } : {}),
+              openingCash: openVal,
+              cashReceived: inVal,
+              cashExpenses: outVal,
+              expectedCash: expected,
+              actualCashCount: actual,
+              cashDifference: diff,
+              differenceReason: cleanReason || (diff === 0 ? 'Balanced' : 'No prior closing'),
+              submittedBy: actor.userId,
+              approvedBy: approvalStatus === 'Pending Admin Approval' ? null : actor.userId,
+              approvalStatus,
+              isLocked,
+              createdAt: now,
+              correctionAudit: [
+                {
+                  action:
+                    entryType === 'OPENING'
+                      ? diff === 0
+                        ? 'OPENING_LOCKED'
+                        : 'OPENING_LOCKED_WITH_DIFFERENCE'
+                      : diff === 0
+                        ? 'CLOSING_APPROVED_BALANCED'
+                        : 'CLOSING_PENDING_VARIANCE',
+                  actor: actor.userId,
+                  note:
+                    diff === 0
+                      ? `${entryType} Counted ₹${actual} (Expected ₹${expected})`
+                      : `${entryType} Difference ₹${diff}: ${cleanReason}`,
+                  at: now,
+                },
+              ],
+            };
+
+            const structuredType: 'OPENING' | 'CLOSING' =
+              entryType === 'OPENING' ? 'OPENING' : 'CLOSING';
+            const cashAuditAction:
+              | 'CASHBOOK_OPENING_SAVED'
+              | 'CASHBOOK_CLOSING_SAVED' =
+              structuredType === 'OPENING'
+                ? 'CASHBOOK_OPENING_SAVED'
+                : 'CASHBOOK_CLOSING_SAVED';
+            p3.dailyCashClosings.unshift(record);
+            erpStore?.addActivity({
+              actorUserId: actor.userId,
+              actorRole: actor.role,
+              action: cashAuditAction,
+              newValue: `${targetCounter} ${normDate} ₹${actual} (${approvalStatus})`,
+              reason: cleanReason || 'Balanced',
+              ipAddress: req.socket?.remoteAddress || '127.0.0.1',
+            });
+            securityStore.addSecurityLog({
+              actorUserId: actor.userId,
+              eventType: cashAuditAction,
+              result: 'SUCCESS',
+              ipAddress: req.socket?.remoteAddress || '127.0.0.1',
+              deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+              summary: `${entryType} Cash ${record.closingCode} (${targetCounter} · ${normDate}) = ₹${actual}, Diff ₹${diff}, Status=${approvalStatus}`,
+            });
+            await commitRecordRevision({
+              req,
+              collection: 'dailyCashClosings',
+              docId: record.closingCode,
+              record: record as unknown as Record<string, unknown>,
+              actorUserId: actor.userId,
+              requireExpectedIfExisting: false,
+            });
+            return record;
+          },
+        });
+        if (duplicate) {
+          return apiOk(res, result, `Cash record ${result.closingCode} already recorded (idempotent replay).`, 200);
+        }
+        return apiOk(
+          res,
+          result,
+          entryType === 'OPENING'
+            ? 'Opening cash counted and locked.'
+            : diff !== 0
+              ? 'Closing cash recorded; variance requires Admin approval.'
+              : 'Closing cash balanced and approved.',
+          201
+        );
+      } catch (err) {
+        if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+          p3.dailyCashClosings = prevClosingsSnap;
+        }
+        if (err instanceof FirestorePersistenceError) {
+          return apiFail(res, err.message, err.statusCode);
+        }
+        return apiFail(res, err instanceof Error ? err.message : 'Failed to save daily cash count.', 503);
+      }
+    }
+
+    // Legacy closing payload support (preserves backward compatibility)
+    const open = round2Cash(Number(openingCash));
+    const received = round2Cash(Number(cashReceived));
+    const expenses = round2Cash(Number(cashExpenses));
+    const actual = normalizedDenom
+      ? computeDenominationTotal(normalizedDenom)
+      : round2Cash(Number(actualCashCount));
 
     if ([open, received, expenses, actual].some((n) => Number.isNaN(n) || n < 0)) {
       return apiFail(res, 'All cash fields must be valid non-negative numbers.', 422);
     }
 
-    const expected = open + received - expenses;
-    const diff = actual - expected;
+    const expected = round2Cash(open + received - expenses);
+    const diff = round2Cash(actual - expected);
 
     if (diff !== 0 && !String(differenceReason || '').trim()) {
       return apiFail(
@@ -1499,8 +2016,10 @@ export function registerPhase03Routes(
             id: p3.dailyCashClosings.length + 1,
             closingCode: p3.nextClosingCode(),
             branchId: 1,
-            counterCode: sanitizeText(String(counterCode || 'CTR-01')),
-            closingDate: sanitizeText(String(closingDate || '16/11/2026')),
+            counterCode: normCounter,
+            closingDate: normDate,
+            entryType: 'CLOSING' as const,
+            ...(normalizedDenom ? { denominationBreakdown: normalizedDenom } : {}),
             openingCash: open,
             cashReceived: received,
             cashExpenses: expenses,
@@ -1513,6 +2032,7 @@ export function registerPhase03Routes(
             approvalStatus: (requiresAdminApproval ? 'Pending Admin Approval' : 'Approved') as
               | 'Approved'
               | 'Pending Admin Approval',
+            isLocked: !requiresAdminApproval,
             createdAt: now,
             correctionAudit: [
               {
@@ -1561,6 +2081,172 @@ export function registerPhase03Routes(
     }
   });
 
+  app.put('/api/daily-cash/:code', requireAuth, async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const canEditLocked =
+      actor.role === 'ADMIN' ||
+      actor.role === 'MANAGER' ||
+      securityStore.hasPermission(actor, 'daily_cash', 'APPROVE');
+    if (!canEditLocked) {
+      logUnauthorized(actor, req);
+      return apiFail(
+        res,
+        'Forbidden: Only Admin or Manager can edit locked Daily Cash Counting records.',
+        403
+      );
+    }
+
+    const record = p3.dailyCashClosings.find((c) => c.closingCode === req.params.code);
+    if (!record) return apiFail(res, 'Cash counting record not found.', 404);
+
+    const { denominationBreakdown, actualCashCount, editReason, differenceReason } = req.body ?? {};
+    const cleanEditReason = sanitizeText(String(editReason || ''));
+    if (cleanEditReason.length < 3) {
+      return apiFail(
+        res,
+        'Edit reason (minimum 3 characters) is mandatory to modify a locked cash record.',
+        422,
+        { editReason: ['Provide an audit reason for modifying this locked cash record.'] }
+      );
+    }
+
+    const normalizedDenom =
+      denominationBreakdown && typeof denominationBreakdown === 'object'
+        ? normalizeDenominations(denominationBreakdown)
+        : undefined;
+    const nextActual = normalizedDenom
+      ? computeDenominationTotal(normalizedDenom)
+      : round2Cash(Number(actualCashCount ?? record.actualCashCount));
+    if (Number.isNaN(nextActual) || nextActual < 0) {
+      return apiFail(res, 'Counted cash amount must be a valid non-negative number.', 422);
+    }
+
+    const targetCounter = normalizeCashCounter(record.counterCode);
+    const normDate = normalizeDateYmd(record.closingDate);
+    const statusInfo = computeCounterCashStatus(targetCounter, normDate);
+
+    const prevSnap = structuredClone(p3.dailyCashClosings);
+    try {
+      const now = new Date().toISOString();
+      const prevActual = record.actualCashCount;
+      if (normalizedDenom) record.denominationBreakdown = normalizedDenom;
+      record.actualCashCount = nextActual;
+
+      if (record.entryType === 'OPENING') {
+        record.openingCash = nextActual;
+        record.expectedCash =
+          statusInfo.previousApprovedClosing !== null
+            ? round2Cash(statusInfo.previousApprovedClosing)
+            : nextActual;
+        record.cashDifference = round2Cash(nextActual - record.expectedCash);
+        record.approvalStatus = 'Locked';
+        record.isLocked = true;
+      } else {
+        const refreshedStatus = computeCounterCashStatus(targetCounter, normDate);
+        record.openingCash = refreshedStatus.openingCash;
+        record.cashReceived = refreshedStatus.breakdown.cashIn;
+        record.cashExpenses = refreshedStatus.breakdown.cashOut;
+        record.expectedCash = refreshedStatus.expectedClosing;
+        record.cashDifference = round2Cash(nextActual - record.expectedCash);
+        record.approvalStatus =
+          record.cashDifference !== 0 ? 'Pending Admin Approval' : 'Approved';
+        record.isLocked = record.cashDifference === 0;
+        record.approvedBy = record.cashDifference !== 0 ? null : actor.userId;
+      }
+
+      if (typeof differenceReason === 'string' && differenceReason.trim()) {
+        record.differenceReason = sanitizeText(differenceReason);
+      } else if (record.cashDifference === 0) {
+        record.differenceReason = 'Balanced';
+      } else {
+        record.differenceReason = cleanEditReason;
+      }
+
+      record.editedBy = actor.userId;
+      record.editedAt = now;
+      record.editReason = cleanEditReason;
+      record.correctionAudit.push({
+        action: `ADMIN_EDITED_${record.entryType || 'CLOSING'}`,
+        actor: actor.userId,
+        note: `₹${prevActual} -> ₹${nextActual} | Reason: ${cleanEditReason}`,
+        at: now,
+      });
+
+      // Keep same-day Closing aligned if Admin edited Opening
+      let linkedClosingToCommit: typeof record | null = null;
+      if (record.entryType === 'OPENING') {
+        const siblingClosing = p3.dailyCashClosings.find(
+          (c) =>
+            c.closingCode !== record.closingCode &&
+            normalizeCashCounter(c.counterCode) === targetCounter &&
+            normalizeDateYmd(c.closingDate) === normDate &&
+            (c.entryType === 'CLOSING' || !c.entryType)
+        );
+        if (siblingClosing) {
+          const updatedStatus = computeCounterCashStatus(targetCounter, normDate);
+          siblingClosing.openingCash = updatedStatus.openingCash;
+          siblingClosing.expectedCash = updatedStatus.expectedClosing;
+          siblingClosing.cashDifference = round2Cash(
+            siblingClosing.actualCashCount - siblingClosing.expectedCash
+          );
+          siblingClosing.approvalStatus =
+            siblingClosing.cashDifference !== 0 ? 'Pending Admin Approval' : 'Approved';
+          siblingClosing.correctionAudit.push({
+            action: 'RECOMPUTED_FROM_OPENING_EDIT',
+            actor: actor.userId,
+            note: `Opening updated to ₹${nextActual}; Expected Closing recalculated to ₹${siblingClosing.expectedCash}`,
+            at: now,
+          });
+          linkedClosingToCommit = siblingClosing;
+        }
+      }
+
+      erpStore?.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: `CASHBOOK_${record.entryType || 'CLOSING'}_EDITED`,
+        previousValue: `₹${prevActual}`,
+        newValue: `₹${nextActual}`,
+        reason: cleanEditReason,
+        ipAddress: req.socket?.remoteAddress || '127.0.0.1',
+      });
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: `CASHBOOK_${record.entryType || 'CLOSING'}_EDITED`,
+        result: 'SUCCESS',
+        ipAddress: req.socket?.remoteAddress || '127.0.0.1',
+        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+        summary: `Edited ${record.closingCode} (${targetCounter} · ${normDate}) ₹${prevActual} -> ₹${nextActual}: ${cleanEditReason}`,
+      });
+
+      await commitRecordRevision({
+        req,
+        collection: 'dailyCashClosings',
+        docId: record.closingCode,
+        record: record as unknown as Record<string, unknown>,
+        actorUserId: actor.userId,
+      });
+      if (linkedClosingToCommit) {
+        await commitRecordRevision({
+          req,
+          collection: 'dailyCashClosings',
+          docId: linkedClosingToCommit.closingCode,
+          record: linkedClosingToCommit as unknown as Record<string, unknown>,
+          actorUserId: actor.userId,
+        });
+      }
+      return apiOk(res, record, `Cash record ${record.closingCode} updated and audited.`);
+    } catch (err) {
+      if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
+        p3.dailyCashClosings = prevSnap;
+      }
+      if (err instanceof FirestorePersistenceError) {
+        return apiFail(res, err.message, err.statusCode);
+      }
+      return apiFail(res, err instanceof Error ? err.message : 'Failed to edit daily cash record.', 503);
+    }
+  });
+
   app.post(
     '/api/daily-cash/:code/approve',
     requireAuth,
@@ -1572,12 +2258,21 @@ export function registerPhase03Routes(
       const prevSnap = structuredClone(record);
       try {
         record.approvalStatus = 'Approved';
+        record.isLocked = true;
         record.approvedBy = actor.userId;
         record.correctionAudit.push({
           action: 'ADMIN_APPROVED_VARIANCE',
           actor: actor.userId,
           note: sanitizeText(String(req.body?.note || 'Variance approved by Admin')),
           at: new Date().toISOString(),
+        });
+        securityStore.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: 'CASHBOOK_VARIANCE_APPROVED',
+          result: 'SUCCESS',
+          ipAddress: req.socket?.remoteAddress || '127.0.0.1',
+          deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+          summary: `Approved cash closing ${record.closingCode} (${record.counterCode} · ${record.closingDate})`,
         });
         await commitRecordRevision({
           req,

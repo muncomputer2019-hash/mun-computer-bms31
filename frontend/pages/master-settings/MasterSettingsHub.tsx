@@ -642,6 +642,7 @@ export const MasterSettingsHub: React.FC<MasterSettingsHubProps> = ({
             counters={overview.counters}
             currentUser={currentUser}
             onRefresh={loadAll}
+            onNavigate={onNavigate}
             onShowToast={onShowToast}
           />
         );

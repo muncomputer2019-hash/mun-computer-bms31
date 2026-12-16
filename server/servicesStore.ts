@@ -12,6 +12,7 @@ import {
   UnifiedSubcategory,
 } from '../shared/unifiedServicesTypes.js';
 import { computeApplicationPaymentState } from '../shared/paymentLedger.js';
+import { computeCanonicalCatalogCounts } from '../shared/catalogStats.js';
 import { round2 } from './finance/accountingEngine.js';
 
 export interface UnifiedServicesFilter {
@@ -132,7 +133,14 @@ export class UnifiedServicesStore {
     const linkedCsc = this.findLinkedCscService(svc, cscLookups);
     const cat = this.erp.serviceCategories.find((c) => c.id === svc.categoryId);
 
-    const erpTotal = round2(Number(svc.totalCustomerCharge ?? svc.customerCharge ?? 0));
+    const rawTotal = round2(Number(svc.totalCustomerCharge ?? 0));
+    const rawCustomerCharge = round2(Number(svc.customerCharge ?? 0));
+    const rawLineSum = round2(
+      Number(svc.serviceCharge ?? 0) +
+        Number(svc.govtFee ?? 0) +
+        Number(svc.additionalCharges ?? 0)
+    );
+    const erpTotal = rawTotal > 0 ? rawTotal : rawCustomerCharge > 0 ? rawCustomerCharge : rawLineSum;
     const useCscRates = Boolean(
       linkedCsc &&
         linkedCsc.rateConfigured &&
@@ -335,31 +343,26 @@ export class UnifiedServicesStore {
     fromDate?: string;
     toDate?: string;
   }): UnifiedCatalogStats {
-    const activeCats = this.erp.serviceCategories.filter(
-      (c) => c.status !== 'archived'
-    );
-    const activeSubs = this.erp.serviceSubcategories.filter(
-      (sc) => sc.status !== 'archived'
-    );
     const allSvcs = this.listServices({ includeInternalCost: false });
-    const activeSvcs = allSvcs.filter((s) => s.active);
-    const inactiveSvcs = allSvcs.length - activeSvcs.length;
-    const configuredRateServices = allSvcs.filter((s) => s.rateConfigured).length;
-    const blankRateServices = allSvcs.length - configuredRateServices;
+    const canonical = computeCanonicalCatalogCounts({
+      categories: this.erp.serviceCategories,
+      subcategories: this.erp.serviceSubcategories,
+      services: allSvcs,
+    });
 
     const base: UnifiedCatalogStats = {
-      categories: activeCats.length,
-      totalCategories: activeCats.length,
-      subcategories: activeSubs.length,
-      totalSubcategories: activeSubs.length,
-      total_services: allSvcs.length,
-      totalServices: allSvcs.length,
-      active_services: activeSvcs.length,
-      activeServices: activeSvcs.length,
-      inactive_services: inactiveSvcs,
-      inactiveServices: inactiveSvcs,
-      configuredRateServices,
-      blankRateServices,
+      categories: canonical.categories,
+      totalCategories: canonical.totalCategories,
+      subcategories: canonical.subcategories,
+      totalSubcategories: canonical.totalSubcategories,
+      total_services: canonical.total_services,
+      totalServices: canonical.totalServices,
+      active_services: canonical.active_services,
+      activeServices: canonical.activeServices,
+      inactive_services: canonical.inactive_services,
+      inactiveServices: canonical.inactiveServices,
+      configuredRateServices: canonical.configuredRateServices,
+      blankRateServices: canonical.blankRateServices,
     };
 
     if (options?.includeOrders === false) {
@@ -673,5 +676,55 @@ export class UnifiedServicesStore {
     }
 
     return cscSvc ?? null;
+  }
+
+  /**
+   * Synchronizes changes made in Master Settings -> Service Rate Management into ErpStore + CscStore.
+   */
+  public syncFromPhase03Rate(
+    rate: {
+      serviceCode: string;
+      serviceName: string;
+      customerCharge: number;
+      serviceCost: number;
+      status?: 'active' | 'inactive';
+    },
+    actorId = 'SYSTEM_SYNC'
+  ): ErpService | null {
+    const codeUpper = String(rate.serviceCode || '').trim().toUpperCase();
+    const normName = normalizeServiceName(rate.serviceName || '');
+    const erpSvc = this.erp.services.find(
+      (s) =>
+        !s.deletedAt &&
+        (s.serviceCode.toUpperCase() === codeUpper ||
+          s.serviceId.toUpperCase() === codeUpper ||
+          (normName && normalizeServiceName(s.name) === normName))
+    );
+    if (!erpSvc) return null;
+
+    const now = new Date().toISOString();
+    const total = round2(Math.max(0, Number(rate.customerCharge || 0)));
+    const cost = round2(Math.max(0, Number(rate.serviceCost || 0)));
+    const govtFee = round2(Math.max(0, Number(erpSvc.govtFee || 0)));
+    const additional = round2(Math.max(0, Number(erpSvc.additionalCharges || 0)));
+    const serviceCharge = round2(Math.max(0, total - govtFee - additional));
+
+    erpSvc.serviceCharge = serviceCharge;
+    erpSvc.serviceCost = cost;
+    erpSvc.totalCustomerCharge = total;
+    erpSvc.customerCharge = total;
+    erpSvc.profitAmount = round2(serviceCharge + additional - cost);
+    if (rate.status === 'inactive') {
+      erpSvc.status = 'Inactive';
+      erpSvc.availability = 'Unavailable';
+    } else if (rate.status === 'active') {
+      erpSvc.status = 'Active';
+      erpSvc.availability = 'Available';
+    }
+    erpSvc.updatedBy = actorId;
+    erpSvc.updatedAt = now;
+
+    this.syncFromErpService(erpSvc, actorId);
+    return erpSvc;
   }
 }

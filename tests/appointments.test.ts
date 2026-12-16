@@ -547,13 +547,13 @@ test('Appointments: Concurrent double-booking lock, 30/day shared capacity, Admi
       `/api/appointments/${encodeURIComponent(urgentId)}/assign`,
       {
         assignedStaffId: staffUser.userId,
-        assignedCounterCode: 'CTR-01',
+        assignedCounterCode: 'COUNTER-2',
         notes: 'Assigned at front desk',
       },
       adminCookies
     );
     assert.equal(assignRes.status, 200);
-    assert.equal(assignRes.body.data.appointment.assignedCounterCode, 'CTR-01');
+    assert.equal(assignRes.body.data.appointment.assignedCounterCode, 'COUNTER-2');
 
     for (const status of ['Checked In', 'Serving', 'Completed'] as const) {
       const stRes = await apiReq(

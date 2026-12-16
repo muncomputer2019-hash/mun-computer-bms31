@@ -552,7 +552,18 @@ export interface ErpPaymentRecord {
   paymentMethod: 'Cash' | 'UPI' | 'Card' | 'Bank Transfer' | 'Other';
   upiReference?: string;
   amount: number;
-  verificationStatus: 'Confirmed' | 'Pending Verification' | 'Rejected';
+  signedAmount?: number;
+  entryKind?: 'PAYMENT' | 'REVERSAL' | 'ADJUSTMENT' | 'REFUND_ADJUSTMENT';
+  linkedTransactionId?: string;
+  correctionId?: string;
+  refundId?: string;
+  verificationStatus:
+    | 'Confirmed'
+    | 'Pending Verification'
+    | 'Rejected'
+    | 'Reversed'
+    | 'Voided'
+    | 'Adjustment';
   verifiedBy: string | null;
   verifiedAt: string | null;
   recordedAt: string;
@@ -562,6 +573,12 @@ export interface ErpPaymentRecord {
   voidedBy?: string | null;
   voidCorrectionId?: string | null;
   voidReason?: string;
+  isReversed?: boolean;
+  reversedAt?: string | null;
+  reversedBy?: string | null;
+  reversalReason?: string;
+  isDuplicate?: boolean;
+  idempotencyKey?: string;
   ledgerStatus?: 'ACTIVE' | 'VOIDED' | 'ADJUSTED' | 'REFUNDED';
   editedAt?: string;
   editedBy?: string;
@@ -597,8 +614,20 @@ export interface ErpExpenseRecord {
   amount: number;
   expenseDate: string;
   recordedBy: string;
-  status: 'Approved' | 'Pending';
+  status: 'Approved' | 'Pending' | 'Rejected' | 'Reversed';
+  approvedBy?: string | null;
+  approvedAt?: string | null;
+  rejectedBy?: string | null;
+  rejectedAt?: string | null;
+  rejectionReason?: string;
+  reversedBy?: string | null;
+  reversedAt?: string | null;
+  reversalReason?: string;
+  reversalVoucherNo?: string;
+  editedBy?: string | null;
+  editedAt?: string | null;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface ErpNotificationDispatch {
@@ -738,6 +767,9 @@ export interface ErpIncomeRecord {
   counterCode: string;
   paymentMethod: string;
   amount: number;
+  serviceCost?: number;
+  profitAmount?: number;
+  glVoucherNo?: string;
   incomeDate: string;
   recordedBy: string;
   status: 'Approved' | 'Pending';
