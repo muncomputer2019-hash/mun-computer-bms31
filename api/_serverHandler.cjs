@@ -73670,36 +73670,31 @@ var CscStore = class _CscStore {
       }
     }
     const useShopCustomRate = mode === "WHOLESALE" && shop && shop.customRatePerCard !== void 0 && shop.customRatePerCard !== null && shop.customRatePerCard >= 0;
-    const quotedLines = input.items.map((line, idx) => {
+    const normalizedLines = input.items.map((line, idx) => {
       const cardType = this.pvcCardTypes.find((c) => c.id === line.cardTypeId);
       const qty = Number(line.quantity);
       if (!Number.isInteger(qty) || qty < 1) {
         throw new Error(`Invalid card quantity at line ${idx + 1}.`);
       }
-      if (useShopCustomRate && shop) {
-        const ratePerCard = round2(Number(shop.customRatePerCard));
-        return {
-          lineId: `PVL-${idx + 1}`,
-          cardTypeId: line.cardTypeId,
-          cardTypeName: cardType?.name || line.cardTypeId,
-          quantity: qty,
-          ratePerCard,
-          lineTotal: round2(qty * ratePerCard),
-          slabId: "SHOP_CUSTOM"
-        };
-      }
-      const slab = this.resolvePvcSlab(mode, qty);
       return {
-        lineId: `PVL-${idx + 1}`,
         cardTypeId: line.cardTypeId,
         cardTypeName: cardType?.name || line.cardTypeId,
-        quantity: qty,
-        ratePerCard: slab.ratePerCard,
-        lineTotal: round2(qty * slab.ratePerCard),
-        slabId: slab.id
+        qty
       };
     });
-    const totalCards = quotedLines.reduce((s2, l) => s2 + l.quantity, 0);
+    const totalCards = normalizedLines.reduce((s2, l) => s2 + l.qty, 0);
+    const matchedSlab = useShopCustomRate && shop ? null : this.resolvePvcSlab(mode, totalCards);
+    const appliedRatePerCard = useShopCustomRate && shop ? round2(Number(shop.customRatePerCard)) : matchedSlab.ratePerCard;
+    const appliedSlabId = useShopCustomRate && shop ? "SHOP_CUSTOM" : matchedSlab.id;
+    const quotedLines = normalizedLines.map((line, idx) => ({
+      lineId: `PVL-${idx + 1}`,
+      cardTypeId: line.cardTypeId,
+      cardTypeName: line.cardTypeName,
+      quantity: line.qty,
+      ratePerCard: appliedRatePerCard,
+      lineTotal: round2(line.qty * appliedRatePerCard),
+      slabId: appliedSlabId
+    }));
     const subtotalAmount = round2(quotedLines.reduce((s2, l) => s2 + l.lineTotal, 0));
     const billing = calculateDiscountedBilling({
       subtotal: subtotalAmount,
@@ -73719,6 +73714,15 @@ var CscStore = class _CscStore {
     return {
       mode,
       appliedRateType,
+      appliedRatePerCard,
+      appliedSlab: matchedSlab ? {
+        id: matchedSlab.id,
+        mode: matchedSlab.mode,
+        minQty: matchedSlab.minQty,
+        maxQty: matchedSlab.maxQty,
+        ratePerCard: matchedSlab.ratePerCard
+      } : null,
+      appliedSlabRange: matchedSlab ? `${matchedSlab.minQty}-${matchedSlab.maxQty}` : null,
       items: quotedLines,
       totalCards,
       subtotalAmount,

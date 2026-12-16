@@ -257,7 +257,7 @@ test('CSC Part 5: PVC Individual slabs preloaded vs Wholesale slabs start EMPTY 
     assert.equal(whSlabsRes.status, 200);
     assert.equal(whSlabsRes.body.data.length, 0, 'Wholesale PVC slabs MUST initialize completely EMPTY');
 
-    // Individual multi-item quote: qty 1 -> 80, qty 5 -> 75 => 80 + 375 = 455
+    // Individual multi-item quote: combined qty 1 + 5 = 6 -> 5–6 PC slab (₹75) => 6 * 75 = 450
     const indQuote = await requestApi(
       baseUrl,
       'POST',
@@ -272,7 +272,10 @@ test('CSC Part 5: PVC Individual slabs preloaded vs Wholesale slabs start EMPTY 
       adminCookies
     );
     assert.equal(indQuote.status, 200);
-    assert.equal(indQuote.body.data.grandTotal, 455);
+    assert.equal(indQuote.body.data.totalCards, 6);
+    assert.equal(indQuote.body.data.appliedSlabRange, '5-6');
+    assert.equal(indQuote.body.data.appliedRatePerCard, 75);
+    assert.equal(indQuote.body.data.grandTotal, 450);
 
     // Register Wholesale Shop
     const shopRes = await requestApi(
@@ -1067,3 +1070,219 @@ test('CscStore PVC PERCENT/FLAT discounts, maxDiscountPercent guardrail, and rel
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('PVC Combined-Quantity Slab Quoting: Individual, Wholesale, Shop Custom Rate, Single-Line Parity & Old Saved Order Invoice Preservation', async () => {
+  const { server, securityStore, cscStore } = startCscTestServer();
+  await new Promise<void>((resolve) => server.listen(0, resolve));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    const adminCookies = await loginAs(baseUrl, securityStore, 'MC2627110001', '8101352105');
+    const cardA = cscStore.pvcCardTypes[0];
+    const cardB = cscStore.pvcCardTypes[1];
+    const cardC = cscStore.pvcCardTypes[2];
+    assert.ok(cardA && cardB && cardC);
+
+    // 1. Individual: 2 card types, 3 + 4 cards -> combined 7 -> both lines use the 7-10 slab (₹72.50)
+    const indApiQuote = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/csc/pvc/quote',
+      {
+        mode: 'INDIVIDUAL',
+        items: [
+          { cardTypeId: cardA.id, quantity: 3 },
+          { cardTypeId: cardB.id, quantity: 4 },
+        ],
+      },
+      adminCookies
+    );
+    assert.equal(indApiQuote.status, 200);
+    const indQ = indApiQuote.body.data;
+    assert.equal(indQ.totalCards, 7);
+    assert.equal(indQ.appliedRateType, 'INDIVIDUAL_SLAB');
+    assert.equal(indQ.appliedRatePerCard, 72.5);
+    assert.equal(indQ.appliedSlabRange, '7-10');
+    assert.deepEqual(indQ.appliedSlab, {
+      id: 'PVC-IND-SLAB-4',
+      mode: 'INDIVIDUAL',
+      minQty: 7,
+      maxQty: 10,
+      ratePerCard: 72.5,
+    });
+    assert.equal(indQ.items.length, 2);
+    assert.equal(indQ.items[0].slabId, 'PVC-IND-SLAB-4');
+    assert.equal(indQ.items[0].ratePerCard, 72.5);
+    assert.equal(indQ.items[0].lineTotal, 217.5);
+    assert.equal(indQ.items[1].slabId, 'PVC-IND-SLAB-4');
+    assert.equal(indQ.items[1].ratePerCard, 72.5);
+    assert.equal(indQ.items[1].lineTotal, 290);
+    assert.equal(indQ.subtotalAmount, 507.5);
+    assert.equal(indQ.grandTotal, 507.5);
+
+    // Verify no matching slab for combined quantity throws clear error
+    assert.throws(
+      () =>
+        cscStore.quotePvcOrder({
+          mode: 'INDIVIDUAL',
+          items: [
+            { cardTypeId: cardA.id, quantity: 8 },
+            { cardTypeId: cardB.id, quantity: 7 },
+          ],
+        }),
+      /No matching individual PVC rate slab configured for 15 card\(s\)\./
+    );
+
+    // 2. Wholesale: combined 120 cards across 3 types (30 + 40 + 50) -> all lines use the 101-200 slab (₹35)
+    const whSlab1 = cscStore.savePvcRateSlab(
+      { mode: 'WHOLESALE', minQty: 1, maxQty: 50, ratePerCard: 45, reason: 'Tier 1' },
+      'MC2627110001'
+    );
+    cscStore.savePvcRateSlab(
+      { mode: 'WHOLESALE', minQty: 51, maxQty: 100, ratePerCard: 40, reason: 'Tier 2' },
+      'MC2627110001'
+    );
+    const whSlab3 = cscStore.savePvcRateSlab(
+      { mode: 'WHOLESALE', minQty: 101, maxQty: 200, ratePerCard: 35, reason: 'Tier 3' },
+      'MC2627110001'
+    );
+    const slabShop = cscStore.createWholesaleShop({
+      shopName: 'Slab Rate Wholesale Partner',
+      ownerName: 'Sujit Pal',
+      mobile: '9830112233',
+      address: 'Barasat',
+      customRatePerCard: null,
+    });
+
+    const whQuote = cscStore.quotePvcOrder({
+      mode: 'WHOLESALE',
+      shopId: slabShop.id,
+      items: [
+        { cardTypeId: cardA.id, quantity: 30 },
+        { cardTypeId: cardB.id, quantity: 40 },
+        { cardTypeId: cardC.id, quantity: 50 },
+      ],
+    });
+    assert.equal(whQuote.totalCards, 120);
+    assert.equal(whQuote.appliedRateType, 'WHOLESALE_SLAB');
+    assert.equal(whQuote.appliedRatePerCard, 35);
+    assert.equal(whQuote.appliedSlabRange, '101-200');
+    assert.equal(whQuote.appliedSlab?.id, whSlab3.id);
+    assert.ok(whQuote.items.every((it) => it.slabId === whSlab3.id && it.ratePerCard === 35));
+    assert.equal(whQuote.items[0].lineTotal, 1050);
+    assert.equal(whQuote.items[1].lineTotal, 1400);
+    assert.equal(whQuote.items[2].lineTotal, 1750);
+    assert.equal(whQuote.subtotalAmount, 4200);
+    assert.equal(whQuote.grandTotal, 4200);
+
+    // 3. Shop with custom rate: still overrides slabs & uses SHOP_CUSTOM across all lines
+    const customShop = cscStore.createWholesaleShop({
+      shopName: 'Custom Rate Partner',
+      ownerName: 'Biplab Das',
+      mobile: '9830445566',
+      address: 'Bongaon',
+      customRatePerCard: 30,
+    });
+    const customQuote = cscStore.quotePvcOrder({
+      mode: 'WHOLESALE',
+      shopId: customShop.id,
+      items: [
+        { cardTypeId: cardA.id, quantity: 10 },
+        { cardTypeId: cardB.id, quantity: 15 },
+      ],
+    });
+    assert.equal(customQuote.totalCards, 25);
+    assert.equal(customQuote.appliedRateType, 'SHOP_CUSTOM_RATE');
+    assert.equal(customQuote.appliedRatePerCard, 30);
+    assert.equal(customQuote.appliedSlab, null);
+    assert.equal(customQuote.appliedSlabRange, null);
+    assert.ok(customQuote.items.every((it) => it.slabId === 'SHOP_CUSTOM' && it.ratePerCard === 30));
+    assert.equal(customQuote.grandTotal, 750);
+
+    // 4. Single-line order gives the exact same price as before
+    const singleInd = cscStore.quotePvcOrder({
+      mode: 'INDIVIDUAL',
+      items: [{ cardTypeId: cardA.id, quantity: 3 }],
+    });
+    assert.equal(singleInd.appliedRatePerCard, 77.5);
+    assert.equal(singleInd.grandTotal, 232.5);
+
+    const singleWh = cscStore.quotePvcOrder({
+      mode: 'WHOLESALE',
+      shopId: slabShop.id,
+      items: [{ cardTypeId: cardA.id, quantity: 20 }],
+    });
+    assert.equal(singleWh.appliedSlab?.id, whSlab1.id);
+    assert.equal(singleWh.appliedRatePerCard, 45);
+    assert.equal(singleWh.grandTotal, 900);
+
+    // 5. Existing saved order must NOT be recalculated & prints the exact same invoice as before
+    const legacySavedOrderId = 'PVC-LEGACY-2026-0001';
+    cscStore.pvcOrders.unshift({
+      id: legacySavedOrderId,
+      orderId: legacySavedOrderId,
+      orderMode: 'INDIVIDUAL',
+      customerName: 'Legacy Saved Customer',
+      mobile: '9830001122',
+      address: 'Krishnanagar',
+      country: 'India',
+      items: [
+        {
+          lineId: 'PVL-1',
+          cardTypeId: cardA.id,
+          cardTypeName: cardA.name,
+          quantity: 3,
+          ratePerCard: 77.5,
+          lineTotal: 232.5,
+          slabId: 'PVC-IND-SLAB-2',
+        },
+        {
+          lineId: 'PVL-2',
+          cardTypeId: cardB.id,
+          cardTypeName: cardB.name,
+          quantity: 4,
+          ratePerCard: 77.5,
+          lineTotal: 310,
+          slabId: 'PVC-IND-SLAB-2',
+        },
+      ],
+      totalCards: 7,
+      subtotalAmount: 542.5,
+      discountType: 'FLAT',
+      discountValue: 0,
+      discountAmount: 0,
+      appliedRateType: 'INDIVIDUAL_SLAB',
+      grandTotal: 542.5,
+      advancePayment: 542.5,
+      additionalPayments: 0,
+      totalPaid: 542.5,
+      remainingDue: 0,
+      paymentStatus: 'Paid',
+      deliveryStatus: 'Delivered',
+      orderDate: '2026-10-01',
+      operatorId: 'MC2627110001',
+      operatorName: 'Admin',
+      payments: [],
+      createdAt: '2026-10-01T10:00:00.000Z',
+      updatedAt: '2026-10-01T10:00:00.000Z',
+    });
+
+    const legacyInvoiceRes = await requestApi(
+      baseUrl,
+      'GET',
+      `/api/csc/pvc/orders/${legacySavedOrderId}/invoice`,
+      undefined,
+      adminCookies
+    );
+    assert.equal(legacyInvoiceRes.status, 200);
+    assert.equal(legacyInvoiceRes.body.data.orderSummary.subtotalAmount, 542.5);
+    assert.equal(legacyInvoiceRes.body.data.orderSummary.totalAmount, 542.5);
+    assert.equal(legacyInvoiceRes.body.data.orderSummary.items[0].serviceCharge, 77.5);
+    assert.equal(legacyInvoiceRes.body.data.orderSummary.items[0].total, 232.5);
+    assert.equal(legacyInvoiceRes.body.data.orderSummary.items[1].serviceCharge, 77.5);
+    assert.equal(legacyInvoiceRes.body.data.orderSummary.items[1].total, 310);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+

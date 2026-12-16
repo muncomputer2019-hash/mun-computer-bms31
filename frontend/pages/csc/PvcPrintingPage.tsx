@@ -409,6 +409,12 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
   const [quoteSubtotal, setQuoteSubtotal] = useState(0);
   const [quoteDiscount, setQuoteDiscount] = useState(0);
   const [quoteGrandTotal, setQuoteGrandTotal] = useState(0);
+  const [quoteMeta, setQuoteMeta] = useState<{
+    totalCards: number;
+    appliedRateType?: PvcOrder['appliedRateType'];
+    appliedRatePerCard?: number;
+    appliedSlabRange?: string | null;
+  } | null>(null);
   const [quoteError, setQuoteError] = useState<string | null>(null);
   const [advancePayment, setAdvancePayment] = useState('0');
   const [paymentMethod, setPaymentMethod] = useState('Cash');
@@ -637,7 +643,7 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
     [shops, selectedShopId]
   );
 
-  // Per-line local quote matching server/cscStore.ts (with shop custom rate + Flat/Percent discount)
+  // Combined-quantity local quote matching server/cscStore.ts (with shop custom rate + Flat/Percent discount)
   const computeLocalQuote = useCallback(
     (
       mode: 'INDIVIDUAL' | 'WHOLESALE',
@@ -647,51 +653,47 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
       discValParam = 0
     ) => {
       const shop = mode === 'WHOLESALE' && shopIdParam ? shops.find((s) => s.id === shopIdParam) : undefined;
-      const items: PvcOrderItem[] = [];
-      let totalCards = 0;
+      const validLines = lines
+        .map((l) => ({
+          cardTypeId: l.cardTypeId,
+          qty: Math.max(0, Math.round(Number(l.quantity || 0))),
+        }))
+        .filter((l) => l.qty > 0);
+      if (validLines.length === 0) return null;
 
-      for (let idx = 0; idx < lines.length; idx++) {
-        const l = lines[idx];
-        const qty = Math.max(0, Math.round(Number(l.quantity || 0)));
-        if (qty <= 0) continue;
-        totalCards += qty;
-        const ct = cardTypes.find((c) => c.id === l.cardTypeId);
+      const totalCards = validLines.reduce((sum, l) => sum + l.qty, 0);
+      const useShopCustomRate =
+        mode === 'WHOLESALE' &&
+        shop &&
+        shop.customRatePerCard !== null &&
+        shop.customRatePerCard !== undefined &&
+        Number(shop.customRatePerCard) >= 0;
 
-        if (
-          mode === 'WHOLESALE' &&
-          shop &&
-          shop.customRatePerCard !== null &&
-          shop.customRatePerCard !== undefined &&
-          Number(shop.customRatePerCard) >= 0
-        ) {
-          const rate = Number(shop.customRatePerCard);
-          items.push({
-            lineId: `PVCL-${Date.now().toString(36).toUpperCase()}-${idx + 1}`,
-            cardTypeId: l.cardTypeId,
-            cardTypeName: ct?.name || l.cardTypeId,
-            quantity: qty,
-            ratePerCard: rate,
-            lineTotal: Math.round((rate * qty + Number.EPSILON) * 100) / 100,
-            slabId: 'SHOP_CUSTOM',
-          });
-        } else {
-          const matchedSlab = slabs.find(
-            (s) => s.mode === mode && s.active && qty >= s.minQty && qty <= s.maxQty
+      const matchedSlab = useShopCustomRate
+        ? null
+        : slabs.find(
+            (s) => s.mode === mode && s.active && totalCards >= s.minQty && totalCards <= s.maxQty
           );
-          if (!matchedSlab) return null;
-          items.push({
-            lineId: `PVCL-${Date.now().toString(36).toUpperCase()}-${idx + 1}`,
-            cardTypeId: l.cardTypeId,
-            cardTypeName: ct?.name || l.cardTypeId,
-            quantity: qty,
-            ratePerCard: matchedSlab.ratePerCard,
-            lineTotal: Math.round((matchedSlab.ratePerCard * qty + Number.EPSILON) * 100) / 100,
-            slabId: matchedSlab.id,
-          });
-        }
-      }
+      if (!useShopCustomRate && !matchedSlab) return null;
 
-      if (items.length === 0) return null;
+      const appliedRatePerCard = useShopCustomRate
+        ? Number(shop!.customRatePerCard)
+        : matchedSlab!.ratePerCard;
+      const appliedSlabId = useShopCustomRate ? 'SHOP_CUSTOM' : matchedSlab!.id;
+
+      const items: PvcOrderItem[] = validLines.map((l, idx) => {
+        const ct = cardTypes.find((c) => c.id === l.cardTypeId);
+        return {
+          lineId: `PVCL-${Date.now().toString(36).toUpperCase()}-${idx + 1}`,
+          cardTypeId: l.cardTypeId,
+          cardTypeName: ct?.name || l.cardTypeId,
+          quantity: l.qty,
+          ratePerCard: appliedRatePerCard,
+          lineTotal: Math.round((appliedRatePerCard * l.qty + Number.EPSILON) * 100) / 100,
+          slabId: appliedSlabId,
+        };
+      });
+
       const subtotalAmount = Math.round((items.reduce((sum, i) => sum + i.lineTotal, 0) + Number.EPSILON) * 100) / 100;
       const billing = calculateDiscountedBilling({
         subtotal: subtotalAmount,
@@ -703,6 +705,24 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
       return {
         items,
         totalCards,
+        appliedRateType: (
+          mode === 'INDIVIDUAL'
+            ? 'INDIVIDUAL_SLAB'
+            : useShopCustomRate
+            ? 'SHOP_CUSTOM_RATE'
+            : 'WHOLESALE_SLAB'
+        ) as PvcOrder['appliedRateType'],
+        appliedRatePerCard,
+        appliedSlab: matchedSlab
+          ? {
+              id: matchedSlab.id,
+              mode: matchedSlab.mode,
+              minQty: matchedSlab.minQty,
+              maxQty: matchedSlab.maxQty,
+              ratePerCard: matchedSlab.ratePerCard,
+            }
+          : null,
+        appliedSlabRange: matchedSlab ? `${matchedSlab.minQty}-${matchedSlab.maxQty}` : null,
         subtotalAmount: billing.subtotal,
         discountType: billing.discountType,
         discountValue: billing.discountValue,
@@ -724,10 +744,12 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
       setQuoteSubtotal(0);
       setQuoteDiscount(0);
       setQuoteGrandTotal(0);
+      setQuoteMeta(null);
       setQuoteError(null);
       return;
     }
     if (orderMode === 'WHOLESALE' && selectedShop && selectedShop.approvalStatus && selectedShop.approvalStatus !== 'Approved') {
+      setQuoteMeta(null);
       setQuoteError(`Selected shop (${selectedShop.shopName}) is currently "${selectedShop.approvalStatus}". Admin must set status to Approved before creating orders.`);
       return;
     }
@@ -737,6 +759,12 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
       setQuoteSubtotal(localPreview.subtotalAmount);
       setQuoteDiscount(localPreview.discountAmount);
       setQuoteGrandTotal(localPreview.grandTotal);
+      setQuoteMeta({
+        totalCards: localPreview.totalCards,
+        appliedRateType: localPreview.appliedRateType,
+        appliedRatePerCard: localPreview.appliedRatePerCard,
+        appliedSlabRange: localPreview.appliedSlabRange,
+      });
       setQuoteError(`Discount (${localPreview.effectiveDiscountPercent}%) exceeds configured cap (${maxDiscountPercent}%).`);
       return;
     }
@@ -754,6 +782,14 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
         setQuoteSubtotal(res.data.subtotalAmount ?? res.data.grandTotal);
         setQuoteDiscount(res.data.discountAmount ?? 0);
         setQuoteGrandTotal(res.data.grandTotal);
+        setQuoteMeta({
+          totalCards: res.data.totalCards,
+          appliedRateType: res.data.appliedRateType,
+          appliedRatePerCard: res.data.appliedRatePerCard ?? res.data.items[0]?.ratePerCard,
+          appliedSlabRange:
+            res.data.appliedSlabRange ??
+            (res.data.appliedSlab ? `${res.data.appliedSlab.minQty}-${res.data.appliedSlab.maxQty}` : null),
+        });
         setQuoteError(null);
       })
       .catch((err) => {
@@ -762,6 +798,12 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
           setQuoteSubtotal(localPreview.subtotalAmount);
           setQuoteDiscount(localPreview.discountAmount);
           setQuoteGrandTotal(localPreview.grandTotal);
+          setQuoteMeta({
+            totalCards: localPreview.totalCards,
+            appliedRateType: localPreview.appliedRateType,
+            appliedRatePerCard: localPreview.appliedRatePerCard,
+            appliedSlabRange: localPreview.appliedSlabRange,
+          });
           setQuoteError(null);
           return;
         }
@@ -769,6 +811,7 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
         setQuoteSubtotal(0);
         setQuoteDiscount(0);
         setQuoteGrandTotal(0);
+        setQuoteMeta(null);
         setQuoteError(err instanceof Error ? err.message : 'No matching slab configured.');
       });
   }, [orderMode, draftLines, selectedShopId, selectedShop, discountType, discountValue, maxDiscountPercent, slabs, computeLocalQuote]);
@@ -2044,6 +2087,13 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
             ) : (
               quoteItems.length > 0 && (
                 <div className="p-3 rounded bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-1.5">
+                  {quoteMeta && (
+                    <div className="text-[11px] font-medium text-blue-900 dark:text-blue-300 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 rounded px-2 py-1 font-mono">
+                      {quoteMeta.appliedRateType === 'SHOP_CUSTOM_RATE'
+                        ? `Combined quantity: ${quoteMeta.totalCards} cards, Shop Custom Rate, rate ${formatINR(quoteMeta.appliedRatePerCard ?? quoteItems[0]?.ratePerCard ?? 0)}`
+                        : `Combined quantity: ${quoteMeta.totalCards} cards, slab ${quoteMeta.appliedSlabRange ?? '—'}, rate ${formatINR(quoteMeta.appliedRatePerCard ?? quoteItems[0]?.ratePerCard ?? 0)}`}
+                    </div>
+                  )}
                   {quoteItems.map((q, i) => (
                     <div key={i} className="flex justify-between font-mono tabular-nums">
                       <span className="truncate">

@@ -332,6 +332,15 @@ export const cscApi = {
     return apiRequest<{
       mode: 'INDIVIDUAL' | 'WHOLESALE';
       appliedRateType: PvcOrder['appliedRateType'];
+      appliedRatePerCard?: number;
+      appliedSlab?: {
+        id: string;
+        mode: 'INDIVIDUAL' | 'WHOLESALE';
+        minQty: number;
+        maxQty: number;
+        ratePerCard: number;
+      } | null;
+      appliedSlabRange?: string | null;
       items: PvcOrderItem[];
       totalCards: number;
       subtotalAmount: number;
