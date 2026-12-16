@@ -9,6 +9,7 @@ import { ServerUser } from '../types.js';
 import { buildCscReportDataset, CSC_REPORT_CATALOG_ITEMS } from './cscReportBuilders.js';
 import { ReportStore } from './reportStore.js';
 import { formatDateTime12hIST } from '../../shared/appointmentHelpers.js';
+import { resolveBlockMunicipalityDisplay } from '../../shared/blockMunicipalityMaster.js';
 import {
   computeApplicationPaymentState,
   computeCustomerBalanceSummary,
@@ -180,6 +181,8 @@ export const BUILDER_DATA_SOURCES: Record<
       { key: 'fullName', label: 'Full Name', type: 'text' },
       { key: 'mobile', label: 'Mobile', type: 'text', sensitive: true },
       { key: 'village', label: 'Village', type: 'text' },
+      { key: 'areaType', label: 'Area Type', type: 'status' },
+      { key: 'blockMunicipality', label: 'Block / Municipality', type: 'text' },
       { key: 'policeStation', label: 'Ward / P.S.', type: 'text' },
       { key: 'pinCode', label: 'PIN Code', type: 'text' },
       { key: 'segment', label: 'Segment', type: 'status' },
@@ -837,7 +840,8 @@ export class ReportDataEngine {
         reportKey,
         user,
         filters,
-        base
+        base,
+        this.p3.blockMunicipalityMaster
       );
     }
 
@@ -859,11 +863,14 @@ export class ReportDataEngine {
         sumApps += st.appCount;
         sumPaid += st.netCollected;
         sumDue += st.due;
+        const resolvedBlock = resolveBlockMunicipalityDisplay(this.p3.blockMunicipalityMaster, c);
         return {
           customerId: c.customerId,
           fullName: c.fullName,
           mobile: isStaff ? `XXXXXX${c.mobile.slice(-4)}` : c.mobile,
           village: c.village,
+          areaType: resolvedBlock.areaType || c.areaType || '—',
+          blockMunicipality: resolvedBlock.blockMunicipality || '—',
           pinCode: c.pinCode || '—',
           verificationStatus: c.verificationStatus,
           status: c.status,
@@ -886,6 +893,8 @@ export class ReportDataEngine {
           { key: 'fullName', label: 'Customer Name', labelBn: 'গ্রাহকের নাম', type: 'text' },
           { key: 'mobile', label: 'Mobile', labelBn: 'মোবাইল', type: 'text', sensitive: true },
           { key: 'village', label: 'Village', labelBn: 'গ্রাম', type: 'text' },
+          { key: 'areaType', label: 'Area Type', type: 'status' },
+          { key: 'blockMunicipality', label: 'Block / Municipality', type: 'text' },
           { key: 'pinCode', label: 'PIN Code', labelBn: 'পিন কোড', type: 'text' },
           { key: 'verificationStatus', label: 'Verification', type: 'status' },
           { key: 'status', label: 'Status', labelBn: 'স্থিতি', type: 'status' },
@@ -908,6 +917,9 @@ export class ReportDataEngine {
             customerId: c.customerId,
             fullName: c.fullName,
             village: c.village,
+            blockMunicipality:
+              resolveBlockMunicipalityDisplay(this.p3.blockMunicipalityMaster, c)
+                .blockMunicipality || '—',
             mobile: isStaff ? `XXXXXX${c.mobile.slice(-4)}` : c.mobile,
             appCount: st.appCount,
             totalBilled: st.totalBilled,
@@ -923,6 +935,7 @@ export class ReportDataEngine {
           { key: 'customerId', label: 'Customer ID', type: 'text' },
           { key: 'fullName', label: 'Customer Name', type: 'text' },
           { key: 'village', label: 'Village', type: 'text' },
+          { key: 'blockMunicipality', label: 'Block / Municipality', type: 'text' },
           { key: 'mobile', label: 'Mobile', type: 'text', sensitive: true },
           { key: 'appCount', label: 'Active Apps', type: 'number', align: 'right' },
           { key: 'totalBilled', label: 'Total Billed (₹)', type: 'currency', align: 'right' },
@@ -1027,6 +1040,9 @@ export class ReportDataEngine {
               customerId: c.customerId,
               fullName: c.fullName,
               village: c.village,
+              blockMunicipality:
+                resolveBlockMunicipalityDisplay(this.p3.blockMunicipalityMaster, c)
+                  .blockMunicipality || '—',
               status: c.status,
               createdAt: formatDateISTServer(c.createdAt),
             });
@@ -1040,6 +1056,7 @@ export class ReportDataEngine {
           { key: 'customerId', label: 'Customer ID', type: 'text' },
           { key: 'fullName', label: 'Full Name', type: 'text' },
           { key: 'village', label: 'Village', type: 'text' },
+          { key: 'blockMunicipality', label: 'Block / Municipality', type: 'text' },
           { key: 'status', label: 'Status', type: 'status' },
           { key: 'createdAt', label: 'Created Date', type: 'date' },
         ],
@@ -2432,11 +2449,14 @@ export class ReportDataEngine {
       const custStatsMap = this.buildCustomerFinancialStatsMap();
       rawRows = this.getScopedCustomers(user).map((c) => {
         const st = custStatsMap.get(c.customerId) ?? ReportDataEngine.EMPTY_CUST_STATS;
+        const resolvedBlock = resolveBlockMunicipalityDisplay(this.p3.blockMunicipalityMaster, c);
         return {
           customerId: c.customerId,
           fullName: c.fullName,
           mobile: isStaff ? `XXXXXX${c.mobile.slice(-4)}` : c.mobile,
           village: c.village,
+          areaType: resolvedBlock.areaType || c.areaType || '—',
+          blockMunicipality: resolvedBlock.blockMunicipality || '—',
           policeStation: c.policeStation,
           pinCode: c.pinCode,
           segment: c.segment,

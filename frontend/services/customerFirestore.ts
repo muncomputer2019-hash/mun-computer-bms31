@@ -104,6 +104,18 @@ export function mapFirestoreCustomerDoc(
     pan: panNumber,
     voterId: data.voterId ? String(data.voterId) : undefined,
     village: String(data.village || ''),
+    areaType:
+      data.areaType === 'Rural' || data.areaType === 'Urban'
+        ? data.areaType
+        : undefined,
+    blockMunicipalityId:
+      typeof data.blockMunicipalityId === 'string' && data.blockMunicipalityId.trim()
+        ? data.blockMunicipalityId.trim()
+        : undefined,
+    blockMunicipality:
+      typeof data.blockMunicipality === 'string' && data.blockMunicipality.trim()
+        ? data.blockMunicipality.trim()
+        : undefined,
     postOffice: String(data.postOffice || ''),
     policeStation: String(data.policeStation || ''),
     district: String(data.district || ''),

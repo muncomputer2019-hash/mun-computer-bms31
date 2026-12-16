@@ -46,6 +46,11 @@ import { CscReceiptPrintModal } from './CscReceiptPrintModal';
 import { extractFriendlyErrorMessage } from '../../services/firebase';
 import { useServicesStore } from '../../services/servicesStore';
 import { API_SYNC_TOPICS, emitApiSyncTopic } from '../../services/realtimeApiSync';
+import {
+  BlockAreaType,
+  getBlockMunicipalityDropdownOptions,
+  useBlockMunicipalityMaster,
+} from '../../services/blockMunicipalityApi';
 
 interface CscOrdersPageProps {
   currentUser: UserProfile;
@@ -95,10 +100,13 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
 
   // Multi-Service Order Builder
   const [builderOpen, setBuilderOpen] = useState(false);
+  const { records: blockMasterRecords } = useBlockMunicipalityMaster();
   const [custName, setCustName] = useState('');
   const [custMobile, setCustMobile] = useState('');
   const [custAddress, setCustAddress] = useState('');
   const [custDistrict, setCustDistrict] = useState('North 24 Parganas');
+  const [custAreaType, setCustAreaType] = useState<'' | BlockAreaType>('');
+  const [custBlockId, setCustBlockId] = useState('');
   const [custBlock, setCustBlock] = useState('');
   const [svcSearch, setSvcSearch] = useState('');
   const [cart, setCart] = useState<Array<{ service: CscService; quantity: number }>>([]);
@@ -292,7 +300,9 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
           mobile: custMobile.trim(),
           address: custAddress.trim(),
           district: custDistrict.trim(),
-          blockOrMunicipality: custBlock.trim(),
+          areaType: custAreaType || undefined,
+          blockMunicipalityId: custBlockId || undefined,
+          blockOrMunicipality: custBlock.trim() || undefined,
           items: cart.map((c) => ({ serviceId: c.service.id, quantity: c.quantity })),
           discountType: cartTotals.discountType,
           discountValue: cartTotals.discountValue,
@@ -397,8 +407,13 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
           applicationDetails: {
             address: custAddress.trim(),
             district: custDistrict.trim(),
+            ...(custAreaType ? { areaType: custAreaType } : {}),
+            ...(custBlockId ? { blockMunicipalityId: custBlockId } : {}),
             blockOrMunicipality: custBlock.trim(),
           },
+          ...(custAreaType ? { areaType: custAreaType } : {}),
+          ...(custBlockId ? { blockMunicipalityId: custBlockId } : {}),
+          ...(custBlock.trim() ? { blockOrMunicipality: custBlock.trim() } : {}),
           documents: [],
           serviceCharge: totalSC,
           govtFee: totalGF,
@@ -449,6 +464,10 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
       setCart([]);
       setCustName('');
       setCustMobile('');
+      setCustAddress('');
+      setCustAreaType('');
+      setCustBlockId('');
+      setCustBlock('');
       setDiscountType('FLAT');
       setDiscountValue('0');
       setDiscountReason('');
@@ -1241,14 +1260,51 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
               placeholder="Village / Street Address"
               className="h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
             />
-            <div className="grid grid-cols-2 gap-2">
-              <input
-                type="text"
-                value={custBlock}
-                onChange={(e) => setCustBlock(e.target.value)}
-                placeholder="Block / Municipality"
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 sm:col-span-2">
+              <select
+                aria-label="CSC Order Area Type"
+                value={custAreaType}
+                onChange={(e) => {
+                  const nextArea = e.target.value as '' | BlockAreaType;
+                  setCustAreaType(nextArea);
+                  setCustBlockId('');
+                  setCustBlock('');
+                }}
                 className="h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
-              />
+              >
+                <option value="">Area Type (Rural / Urban)</option>
+                <option value="Rural">Rural (Block)</option>
+                <option value="Urban">Urban (Municipality)</option>
+              </select>
+              {(() => {
+                const blockOptions = getBlockMunicipalityDropdownOptions(
+                  blockMasterRecords,
+                  custAreaType,
+                  null
+                );
+                return (
+                  <select
+                    aria-label="CSC Order Block / Municipality"
+                    disabled={!custAreaType}
+                    value={custBlockId}
+                    onChange={(e) => {
+                      const chosen = blockOptions.find((opt) => opt.id === e.target.value);
+                      setCustBlockId(chosen?.id || '');
+                      setCustBlock(chosen?.name || '');
+                    }}
+                    className="h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded disabled:opacity-60"
+                  >
+                    <option value="">
+                      {custAreaType ? 'Select Block / Municipality' : 'Select Area Type first'}
+                    </option>
+                    {blockOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                );
+              })()}
               <input
                 type="text"
                 value={custDistrict}

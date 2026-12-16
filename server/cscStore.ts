@@ -1515,6 +1515,8 @@ export class CscStore {
     email?: string;
     address: string;
     district?: string;
+    areaType?: 'Rural' | 'Urban';
+    blockMunicipalityId?: string;
     blockOrMunicipality?: string;
     aadhaarRawOrLast4?: string;
     remarks?: string;
@@ -1549,8 +1551,14 @@ export class CscStore {
         existing.email = sanitizeText(input.email || '');
         existing.address = address;
         existing.district = sanitizeText(input.district || existing.district);
+        if (input.areaType === 'Rural' || input.areaType === 'Urban') {
+          existing.areaType = input.areaType;
+        }
+        if (input.blockMunicipalityId !== undefined) {
+          existing.blockMunicipalityId = sanitizeText(input.blockMunicipalityId) || undefined;
+        }
         existing.blockOrMunicipality = sanitizeText(
-          input.blockOrMunicipality || existing.blockOrMunicipality
+          input.blockOrMunicipality ?? existing.blockOrMunicipality
         );
         if (aadhaarMasked) existing.aadhaarMasked = aadhaarMasked;
         if (input.remarks !== undefined) existing.remarks = sanitizeText(input.remarks);
@@ -1576,6 +1584,12 @@ export class CscStore {
       email: sanitizeText(input.email || ''),
       address: address || 'Local Address',
       district: sanitizeText(input.district || 'North 24 Parganas'),
+      ...(input.areaType === 'Rural' || input.areaType === 'Urban'
+        ? { areaType: input.areaType }
+        : {}),
+      ...(input.blockMunicipalityId
+        ? { blockMunicipalityId: sanitizeText(input.blockMunicipalityId) }
+        : {}),
       blockOrMunicipality: sanitizeText(input.blockOrMunicipality || ''),
       aadhaarMasked,
       registrationDate: now.slice(0, 10),
@@ -1602,6 +1616,10 @@ export class CscStore {
       customerName?: string;
       mobile?: string;
       address?: string;
+      district?: string;
+      areaType?: 'Rural' | 'Urban';
+      blockMunicipalityId?: string;
+      blockOrMunicipality?: string;
       items: Array<{ serviceId: string; quantity?: number }>;
       applicationDetails?: Record<string, string>;
       discountType?: DiscountType;
@@ -1646,6 +1664,10 @@ export class CscStore {
           fullName: input.customerName,
           mobile: input.mobile,
           address: input.address || 'Walk-in Citizen',
+          district: input.district,
+          areaType: input.areaType,
+          blockMunicipalityId: input.blockMunicipalityId,
+          blockOrMunicipality: input.blockOrMunicipality,
         });
       }
     }
@@ -1743,6 +1765,17 @@ export class CscStore {
         sanitizedDetails[sanitizeText(k)] = maskAadhaarString(sanitizeText(String(v ?? '')));
       }
     }
+    const resolvedOrderAreaType = input.areaType ?? customer.areaType;
+    const resolvedOrderBlockId = input.blockMunicipalityId ?? customer.blockMunicipalityId;
+    const resolvedOrderBlockName = sanitizeText(
+      input.blockOrMunicipality ?? customer.blockOrMunicipality ?? ''
+    );
+    if (resolvedOrderAreaType) sanitizedDetails.areaType = resolvedOrderAreaType;
+    if (resolvedOrderBlockId) sanitizedDetails.blockMunicipalityId = resolvedOrderBlockId;
+    if (resolvedOrderBlockName) {
+      sanitizedDetails.blockOrMunicipality = resolvedOrderBlockName;
+      sanitizedDetails.blockMunicipality = resolvedOrderBlockName;
+    }
 
     const payments: CscPaymentEntry[] = [];
     if (advancePayment > 0) {
@@ -1774,6 +1807,9 @@ export class CscStore {
       customerId: customer.customerId,
       customerName: customer.fullName,
       mobile: customer.mobile,
+      ...(resolvedOrderAreaType ? { areaType: resolvedOrderAreaType } : {}),
+      ...(resolvedOrderBlockId ? { blockMunicipalityId: resolvedOrderBlockId } : {}),
+      ...(resolvedOrderBlockName ? { blockOrMunicipality: resolvedOrderBlockName } : {}),
       selectedCategoryId: primarySnap.categoryId,
       selectedCategoryName: primarySnap.categoryName,
       selectedServiceId: primarySnap.serviceId,
@@ -2145,6 +2181,8 @@ export class CscStore {
       mobile: string;
       address?: string;
       district?: string;
+      areaType?: 'Rural' | 'Urban';
+      blockMunicipalityId?: string;
       blockOrMunicipality?: string;
       complaintCategory: string;
       serviceType: GrievanceServiceType;
@@ -2189,6 +2227,11 @@ export class CscStore {
 
     const now = new Date().toISOString();
     const trackingId = this.nextGrievanceId();
+    const resolvedAreaType = input.areaType ?? linkedCust?.areaType;
+    const resolvedBlockId = input.blockMunicipalityId ?? linkedCust?.blockMunicipalityId;
+    const resolvedBlockName = sanitizeText(
+      input.blockOrMunicipality ?? linkedCust?.blockOrMunicipality ?? ''
+    );
     const record: GrievanceRecord = {
       id: trackingId,
       internalTrackingId: trackingId,
@@ -2198,7 +2241,9 @@ export class CscStore {
       mobile,
       address: sanitizeText(input.address || linkedCust?.address || ''),
       district: sanitizeText(input.district || 'North 24 Parganas'),
-      blockOrMunicipality: sanitizeText(input.blockOrMunicipality || ''),
+      ...(resolvedAreaType ? { areaType: resolvedAreaType } : {}),
+      ...(resolvedBlockId ? { blockMunicipalityId: resolvedBlockId } : {}),
+      blockOrMunicipality: resolvedBlockName,
       complaintCategory: sanitizeText(input.complaintCategory),
       serviceType: input.serviceType,
       department: sanitizeText(input.department || 'General Administration'),

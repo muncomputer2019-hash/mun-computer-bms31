@@ -13,6 +13,7 @@ import {
   History,
   KeyRound,
   LayoutGrid,
+  MapPin,
   Palette,
   Printer,
   QrCode,
@@ -88,9 +89,11 @@ import {
   SettingsHistoryPanel,
   SettingsProposalsPanel,
 } from './GovernanceSecurityPanels';
+import { BlockMunicipalityMasterPanel } from './BlockMunicipalityMasterPanel';
 
 export type MasterSettingsSectionKey =
   | 'company-profile'
+  | 'block-municipalities'
   | 'service-rates'
   | 'localization'
   | 'global-config'
@@ -130,6 +133,7 @@ interface SectionMeta {
 
 const SECTIONS: SectionMeta[] = [
   { id: 'company-profile', label: 'Company Profile', category: 'Business & Rates', managerAllowed: false, icon: Building2 },
+  { id: 'block-municipalities', label: 'Block / Municipality Master', category: 'Business & Rates', managerAllowed: false, icon: MapPin },
   { id: 'service-rates', label: 'Service Rate Management', category: 'Business & Rates', managerAllowed: true, icon: BadgeIndianRupee },
   { id: 'localization', label: 'Language & Localization', category: 'Business & Rates', managerAllowed: true, icon: Globe },
   { id: 'global-config', label: 'Global Configuration & FY', category: 'Business & Rates', managerAllowed: false, icon: Settings2 },
@@ -586,6 +590,13 @@ export const MasterSettingsHub: React.FC<MasterSettingsHubProps> = ({
             initial={overview.companyProfile}
             isAdmin={isAdmin}
             onRequestSave={(draft, reason) => setPendingCompanySave({ draft, reason })}
+            onShowToast={onShowToast}
+          />
+        );
+      case 'block-municipalities':
+        return (
+          <BlockMunicipalityMasterPanel
+            isAdmin={isAdmin}
             onShowToast={onShowToast}
           />
         );

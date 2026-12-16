@@ -587,6 +587,8 @@ export function filterCustomers(
         c.whatsapp,
         c.customerId,
         c.village,
+        c.blockMunicipality,
+        c.areaType,
         c.presentAddress,
         c.pinCode,
         c.district,

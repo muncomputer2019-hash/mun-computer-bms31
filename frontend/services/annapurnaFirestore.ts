@@ -42,6 +42,8 @@ export interface AnnapurnaCustomerSearchItem {
   guardianName: string;
   mobile: string;
   village: string;
+  areaType?: 'Rural' | 'Urban';
+  blockMunicipalityId?: string;
   blockMunicipality: string;
   district: string;
   pinCode: string;

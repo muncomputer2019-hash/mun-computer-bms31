@@ -32,6 +32,12 @@ import {
 import { extractFriendlyErrorMessage } from '../../services/firebase';
 import { formatDateIST, formatINR, getTodayIsoIST } from '../../services/formatters';
 import { UserProfile } from '../../modules/types';
+import {
+  BlockAreaType,
+  getBlockMunicipalityDropdownOptions,
+  resolveBlockMunicipalityDisplay,
+  useBlockMunicipalityMaster,
+} from '../../services/blockMunicipalityApi';
 import { Button } from '../Button';
 import { Modal } from '../Modal';
 import { StatusText } from '../StatusText';
@@ -89,6 +95,12 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
   // Sync Customer Snapshot
   const [syncingProfile, setSyncingProfile] = useState(false);
 
+  const { records: blockMasterRecords } = useBlockMunicipalityMaster();
+  const resolvedCaseBlock = useMemo(
+    () => resolveBlockMunicipalityDisplay(blockMasterRecords, caseItem),
+    [blockMasterRecords, caseItem]
+  );
+
   // Edit Fees & Case Details
   const [editServiceCharge, setEditServiceCharge] = useState(
     caseItem.serviceCharge !== null && caseItem.serviceCharge !== undefined
@@ -104,6 +116,13 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
   const [editGuardianName, setEditGuardianName] = useState(caseItem.guardianName || '');
   const [editHeadOfFamily, setEditHeadOfFamily] = useState(caseItem.headOfFamilyName || '');
   const [editPortalRefNo, setEditPortalRefNo] = useState(caseItem.portalClaimRefNo || '');
+  const [editAreaType, setEditAreaType] = useState<'' | BlockAreaType>(
+    resolvedCaseBlock.areaType || ''
+  );
+  const [editBlockId, setEditBlockId] = useState<string>(resolvedCaseBlock.blockMunicipalityId || '');
+  const [editBlockName, setEditBlockName] = useState<string>(
+    resolvedCaseBlock.blockMunicipality || ''
+  );
   const [editRemarks, setEditRemarks] = useState(caseItem.remarks || '');
   const [savingEdit, setSavingEdit] = useState(false);
 
@@ -299,6 +318,9 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
         guardianName: editGuardianName,
         headOfFamilyName: editHeadOfFamily,
         portalClaimRefNo: editPortalRefNo,
+        areaType: editAreaType || undefined,
+        blockMunicipalityId: editBlockId || undefined,
+        blockMunicipality: editBlockName || undefined,
         remarks: editRemarks,
       });
       await saveAnnapurnaCaseToFirestore(res.data);
@@ -639,7 +661,10 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
               <div>
                 <span className="text-neutral-500">Address Snapshot:</span>{' '}
                 <span className="font-medium">
-                  {caseItem.village}, {caseItem.blockMunicipality}, {caseItem.district} — {caseItem.pinCode}
+                  {[caseItem.village, resolvedCaseBlock.blockMunicipality, caseItem.district]
+                    .filter(Boolean)
+                    .join(', ')}
+                  {caseItem.pinCode ? ` — ${caseItem.pinCode}` : ''}
                 </span>
               </div>
               {canViewFamily && (
@@ -730,6 +755,65 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
                       placeholder="Audit note for fee change"
                       className="w-full h-8 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
                     />
+                  </div>
+                  <div>
+                    <label className="block font-medium mb-1">Area Type</label>
+                    <select
+                      aria-label="Edit Case Area Type"
+                      value={editAreaType}
+                      onChange={(e) => {
+                        const nextArea = e.target.value as '' | BlockAreaType;
+                        setEditAreaType(nextArea);
+                        setEditBlockId('');
+                        setEditBlockName('');
+                      }}
+                      className="w-full h-8 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
+                    >
+                      <option value="">Select Area Type</option>
+                      <option value="Rural">Rural (Block)</option>
+                      <option value="Urban">Urban (Municipality)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-medium mb-1">Block / Municipality</label>
+                    {(() => {
+                      const caseBlockOptions = getBlockMunicipalityDropdownOptions(
+                        blockMasterRecords,
+                        editAreaType,
+                        { id: editBlockId, name: editBlockName }
+                      );
+                      const selectedValue =
+                        caseBlockOptions.find((opt) => opt.id === editBlockId)?.id ||
+                        caseBlockOptions.find(
+                          (opt) =>
+                            editBlockName &&
+                            opt.name.toLowerCase() === editBlockName.trim().toLowerCase()
+                        )?.id ||
+                        '';
+                      return (
+                        <select
+                          aria-label="Edit Case Block / Municipality"
+                          disabled={!editAreaType && caseBlockOptions.length === 0}
+                          value={selectedValue}
+                          onChange={(e) => {
+                            const chosen = caseBlockOptions.find((opt) => opt.id === e.target.value);
+                            if (chosen?.areaType) setEditAreaType(chosen.areaType);
+                            setEditBlockId(chosen && !chosen.isLegacyUnmatched ? chosen.id : '');
+                            setEditBlockName(chosen?.name || '');
+                          }}
+                          className="w-full h-8 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded disabled:opacity-60"
+                        >
+                          <option value="">
+                            {editAreaType ? 'Select Block / Municipality' : 'Select Area Type first'}
+                          </option>
+                          {caseBlockOptions.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      );
+                    })()}
                   </div>
                 </div>
                 <div className="flex flex-wrap items-end gap-3">

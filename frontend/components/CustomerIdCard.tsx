@@ -46,6 +46,7 @@ export interface CustomerCardData {
   village?: string;
   postOffice?: string;
   policeStation?: string;
+  blockMunicipality?: string;
   district?: string;
   state?: string;
   pinCode?: string;
@@ -114,6 +115,7 @@ export function buildCustomerAddressDisplay(
     | 'presentAddress'
     | 'postOffice'
     | 'policeStation'
+    | 'blockMunicipality'
     | 'district'
     | 'state'
     | 'pinCode'
@@ -124,6 +126,7 @@ export function buildCustomerAddressDisplay(
   const presentAddress = String(card.presentAddress || '').trim();
   const postOffice = String(card.postOffice || '').trim();
   const policeStation = String(card.policeStation || '').trim();
+  const blockMunicipality = String(card.blockMunicipality || '').trim();
   const district = String(card.district || '').trim();
   const state = String(card.state || '').trim();
   const pinCode = String(card.pinCode || '').trim();
@@ -153,6 +156,9 @@ export function buildCustomerAddressDisplay(
   }
   if (policeStation && !hasToken(policeStation)) {
     parts.push(`PS: ${policeStation}`);
+  }
+  if (blockMunicipality && !hasToken(blockMunicipality)) {
+    parts.push(blockMunicipality);
   }
   if (district && !hasToken(district)) {
     parts.push(district);
@@ -215,6 +221,7 @@ export function buildCustomerCardData(
     village: customer.village ? String(customer.village).trim() : '',
     postOffice: customer.postOffice ? String(customer.postOffice).trim() : '',
     policeStation: customer.policeStation ? String(customer.policeStation).trim() : '',
+    blockMunicipality: customer.blockMunicipality ? String(customer.blockMunicipality).trim() : '',
     district: customer.district ? String(customer.district).trim() : '',
     state: stateCandidate,
     pinCode: customer.pinCode ? String(customer.pinCode).trim() : '',

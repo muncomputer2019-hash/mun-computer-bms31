@@ -2,6 +2,10 @@ import { CscStore } from '../cscStore.js';
 import { round2 } from '../finance/accountingEngine.js';
 import { SecurityStore } from '../securityStore.js';
 import { ServerUser } from '../types.js';
+import {
+  BlockMunicipalityRecord,
+  resolveBlockMunicipalityDisplay,
+} from '../../shared/blockMunicipalityMaster.js';
 import { ReportCatalogItem, ReportDataset, ReportFilterInput } from './reportTypes.js';
 
 function inDateRangeCsc(dateStr: string | null | undefined, filters?: ReportFilterInput): boolean {
@@ -46,7 +50,8 @@ export function buildCscReportDataset(
   reportKey: string,
   _user: ServerUser,
   filters: ReportFilterInput,
-  base: Omit<ReportDataset, 'columns' | 'rows' | 'totals' | 'totalRowsBeforeLimit'>
+  base: Omit<ReportDataset, 'columns' | 'rows' | 'totals' | 'totalRowsBeforeLimit'>,
+  blockMaster: ReadonlyArray<BlockMunicipalityRecord> = []
 ): Omit<ReportDataset, 'totalRowsBeforeLimit'> {
   const orders = csc.orders.filter((o) => inDateRangeCsc(o.orderDate, filters));
   const pvcOrders = csc.pvcOrders.filter((p) => inDateRangeCsc(p.orderDate, filters));
@@ -448,6 +453,11 @@ export function buildCscReportDataset(
           customerId: c.customerId,
           fullName: c.fullName,
           mobile: c.mobile,
+          blockOrMunicipality:
+            resolveBlockMunicipalityDisplay(blockMaster, {
+              blockMunicipalityId: c.blockMunicipalityId,
+              blockMunicipality: c.blockOrMunicipality,
+            }).blockMunicipality || '—',
           district: c.district,
           cscOrders: custOrderSet.size,
           pvcOrders: custPvcSet.size,
@@ -463,6 +473,7 @@ export function buildCscReportDataset(
           { key: 'customerId', label: 'Customer ID', type: 'text' },
           { key: 'fullName', label: 'Name', type: 'text' },
           { key: 'mobile', label: 'Mobile', type: 'text' },
+          { key: 'blockOrMunicipality', label: 'Block / Municipality', type: 'text' },
           { key: 'district', label: 'District', type: 'text' },
           { key: 'cscOrders', label: 'CSC Orders', type: 'number', align: 'right' },
           { key: 'pvcOrders', label: 'PVC Orders', type: 'number', align: 'right' },
@@ -729,6 +740,11 @@ export function buildCscReportDataset(
         externalAckNo: g.externalAckNo || 'Pending',
         customerName: g.customerName,
         mobile: g.mobile,
+        blockOrMunicipality:
+          resolveBlockMunicipalityDisplay(blockMaster, {
+            blockMunicipalityId: g.blockMunicipalityId,
+            blockMunicipality: g.blockOrMunicipality,
+          }).blockMunicipality || '—',
         complaintCategory: g.complaintCategory,
         serviceType: g.serviceType,
         department: g.department,
@@ -745,6 +761,7 @@ export function buildCscReportDataset(
           { key: 'externalAckNo', label: 'Govt Ack #', type: 'text' },
           { key: 'customerName', label: 'Applicant', type: 'text' },
           { key: 'mobile', label: 'Mobile', type: 'text' },
+          { key: 'blockOrMunicipality', label: 'Block / Municipality', type: 'text' },
           { key: 'complaintCategory', label: 'Category', type: 'text' },
           { key: 'serviceType', label: 'Service Type', type: 'text' },
           { key: 'department', label: 'Department', type: 'text' },
@@ -882,6 +899,11 @@ export function buildCscReportDataset(
           customerId: c.customerId,
           fullName: c.fullName,
           mobile: c.mobile,
+          blockOrMunicipality:
+            resolveBlockMunicipalityDisplay(blockMaster, {
+              blockMunicipalityId: c.blockMunicipalityId,
+              blockMunicipality: c.blockOrMunicipality,
+            }).blockMunicipality || '—',
           serviceOrders: custOrderSet.size,
           pvcOrders: custPvcSet.size,
           grievanceRtiCases: custGrvSet.size,
@@ -896,6 +918,7 @@ export function buildCscReportDataset(
           { key: 'customerId', label: 'Customer ID', type: 'text' },
           { key: 'fullName', label: 'Customer Name', type: 'text' },
           { key: 'mobile', label: 'Mobile', type: 'text' },
+          { key: 'blockOrMunicipality', label: 'Block / Municipality', type: 'text' },
           { key: 'serviceOrders', label: 'Service Orders', type: 'number', align: 'right' },
           { key: 'pvcOrders', label: 'PVC Orders', type: 'number', align: 'right' },
           { key: 'grievanceRtiCases', label: 'Grievance / RTI', type: 'number', align: 'right' },

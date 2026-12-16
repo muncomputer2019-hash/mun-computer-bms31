@@ -20,6 +20,11 @@ import {
 import { useCloudSync } from '../../services/cloudSync';
 import { formatDateIST, formatINR } from '../../services/formatters';
 import { extractFriendlyErrorMessage } from '../../services/firebase';
+import {
+  BlockAreaType,
+  getBlockMunicipalityDropdownOptions,
+  useBlockMunicipalityMaster,
+} from '../../services/blockMunicipalityApi';
 
 interface GrievanceRtiPageProps {
   currentUser: UserProfile;
@@ -53,7 +58,10 @@ export const GrievanceRtiPage: React.FC<GrievanceRtiPageProps> = ({ currentUser,
   const [createError, setCreateError] = useState<string | null>(null);
   const [custName, setCustName] = useState('');
   const [custMobile, setCustMobile] = useState('');
+  const { records: blockMasterRecords } = useBlockMunicipalityMaster();
   const [district, setDistrict] = useState('North 24 Parganas');
+  const [areaType, setAreaType] = useState<'' | BlockAreaType>('');
+  const [blockMunId, setBlockMunId] = useState('');
   const [blockMun, setBlockMun] = useState('');
   const [category, setCategory] = useState('CPGRAMS Central Public Grievance');
   const [serviceType, setServiceType] = useState<GrievanceServiceType>('Online Grievance Filing Assistance');
@@ -153,7 +161,9 @@ export const GrievanceRtiPage: React.FC<GrievanceRtiPageProps> = ({ currentUser,
         customerName: custName.trim(),
         mobile: custMobile.trim(),
         district: district.trim(),
-        blockOrMunicipality: blockMun.trim(),
+        areaType: areaType || undefined,
+        blockMunicipalityId: blockMunId || undefined,
+        blockOrMunicipality: blockMun.trim() || undefined,
         complaintCategory: category,
         serviceType,
         department: department.trim(),
@@ -522,13 +532,52 @@ export const GrievanceRtiPage: React.FC<GrievanceRtiPageProps> = ({ currentUser,
               placeholder="District"
               className="h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
             />
-            <input
-              type="text"
-              value={blockMun}
-              onChange={(e) => setBlockMun(e.target.value)}
-              placeholder="Block / Municipality"
-              className="h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
-            />
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                aria-label="Grievance Area Type"
+                value={areaType}
+                onChange={(e) => {
+                  const nextArea = e.target.value as '' | BlockAreaType;
+                  setAreaType(nextArea);
+                  setBlockMunId('');
+                  setBlockMun('');
+                }}
+                className="h-9 px-2 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
+              >
+                <option value="">Area Type</option>
+                <option value="Rural">Rural (Block)</option>
+                <option value="Urban">Urban (Municipality)</option>
+              </select>
+              {(() => {
+                const blockOptions = getBlockMunicipalityDropdownOptions(
+                  blockMasterRecords,
+                  areaType,
+                  null
+                );
+                return (
+                  <select
+                    aria-label="Grievance Block / Municipality"
+                    disabled={!areaType}
+                    value={blockMunId}
+                    onChange={(e) => {
+                      const chosen = blockOptions.find((opt) => opt.id === e.target.value);
+                      setBlockMunId(chosen?.id || '');
+                      setBlockMun(chosen?.name || '');
+                    }}
+                    className="h-9 px-2 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded disabled:opacity-60"
+                  >
+                    <option value="">
+                      {areaType ? 'Select Block / Municipality' : 'Select Area Type'}
+                    </option>
+                    {blockOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                );
+              })()}
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

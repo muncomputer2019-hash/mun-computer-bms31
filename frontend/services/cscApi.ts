@@ -472,6 +472,8 @@ export const cscApi = {
     mobile: string;
     address?: string;
     district?: string;
+    areaType?: 'Rural' | 'Urban';
+    blockMunicipalityId?: string;
     blockOrMunicipality?: string;
     items: Array<{ serviceId: string; quantity: number }>;
     discountType?: 'FLAT' | 'PERCENT';
@@ -580,6 +582,8 @@ export const cscApi = {
     mobile: string;
     address?: string;
     district?: string;
+    areaType?: 'Rural' | 'Urban';
+    blockMunicipalityId?: string;
     blockOrMunicipality?: string;
     complaintCategory: string;
     serviceType: GrievanceServiceType;

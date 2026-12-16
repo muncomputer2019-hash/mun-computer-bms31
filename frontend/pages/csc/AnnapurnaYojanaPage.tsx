@@ -42,6 +42,12 @@ import {
 import { useCloudSync } from '../../services/cloudSync';
 import { extractFriendlyErrorMessage } from '../../services/firebase';
 import { formatDateIST, formatINR, getCurrentFyLabelIST } from '../../services/formatters';
+import {
+  BlockAreaType,
+  getBlockMunicipalityDropdownOptions,
+  resolveBlockMunicipalityDisplay,
+  useBlockMunicipalityMaster,
+} from '../../services/blockMunicipalityApi';
 
 interface AnnapurnaYojanaPageProps {
   currentUser: UserProfile;
@@ -108,10 +114,13 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
   const [selectedCustomer, setSelectedCustomer] = useState<AnnapurnaCustomerSearchItem | null>(null);
 
   // 17 Case Form Fields
+  const { records: blockMasterRecords } = useBlockMunicipalityMaster();
   const [beneficiaryName, setBeneficiaryName] = useState('');
   const [guardianName, setGuardianName] = useState('');
   const [mobile, setMobile] = useState('');
   const [village, setVillage] = useState('');
+  const [areaType, setAreaType] = useState<'' | BlockAreaType>('');
+  const [blockMunicipalityId, setBlockMunicipalityId] = useState('');
   const [blockMunicipality, setBlockMunicipality] = useState('');
   const [district, setDistrict] = useState('');
   const [pinCode, setPinCode] = useState('');
@@ -257,7 +266,15 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
     setGuardianName(c.guardianName || '');
     setMobile(c.mobile || '');
     setVillage(c.village || '');
-    setBlockMunicipality(c.blockMunicipality || '');
+    const resolvedBlock = resolveBlockMunicipalityDisplay(blockMasterRecords, c);
+    setAreaType(resolvedBlock.areaType || '');
+    if (resolvedBlock.masterStatus === 'Inactive') {
+      setBlockMunicipalityId('');
+      setBlockMunicipality('');
+    } else {
+      setBlockMunicipalityId(resolvedBlock.blockMunicipalityId || '');
+      setBlockMunicipality(resolvedBlock.blockMunicipality || c.blockMunicipality || '');
+    }
     setDistrict(c.district || '');
     setPinCode(c.pinCode || '');
     setAadhaarLast4(String(c.aadhaarLast4 || '').replace(/\D/g, '').slice(-4));
@@ -274,6 +291,8 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
     setGuardianName('');
     setMobile('');
     setVillage('');
+    setAreaType('');
+    setBlockMunicipalityId('');
     setBlockMunicipality('');
     setDistrict('');
     setPinCode('');
@@ -344,7 +363,9 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
         guardianName,
         mobile,
         village,
-        blockMunicipality,
+        areaType: areaType || undefined,
+        blockMunicipalityId: blockMunicipalityId || undefined,
+        blockMunicipality: blockMunicipality || undefined,
         district,
         pinCode,
         headOfFamilyName,
@@ -735,7 +756,13 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                             )}
                           </div>
                           <div className="text-[11px] text-neutral-500">
-                            {c.mobile} · {c.village}, {c.blockMunicipality}
+                            {c.mobile} ·{' '}
+                            {[
+                              c.village,
+                              resolveBlockMunicipalityDisplay(blockMasterRecords, c).blockMunicipality,
+                            ]
+                              .filter(Boolean)
+                              .join(', ')}
                           </div>
                         </td>
                         <td className="px-4 py-3 font-mono">
@@ -889,23 +916,21 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                 <span className="font-semibold">{selectedCustomer.fullName}</span>
                 {selectedCustomer.guardianName ? ` (C/O ${selectedCustomer.guardianName})` : ''} ·{' '}
                 <span className="font-mono">{selectedCustomer.mobile}</span>
-                {[
-                  selectedCustomer.village,
-                  selectedCustomer.blockMunicipality,
-                  selectedCustomer.district,
-                  selectedCustomer.pinCode,
-                ]
-                  .filter(Boolean)
-                  .join(', ')
-                  ? ` · ${[
-                      selectedCustomer.village,
-                      selectedCustomer.blockMunicipality,
-                      selectedCustomer.district,
-                      selectedCustomer.pinCode,
-                    ]
-                      .filter(Boolean)
-                      .join(', ')}`
-                  : ''}
+                {(() => {
+                  const resolvedSelBlock = resolveBlockMunicipalityDisplay(
+                    blockMasterRecords,
+                    selectedCustomer
+                  );
+                  const addr = [
+                    selectedCustomer.village,
+                    resolvedSelBlock.blockMunicipality,
+                    selectedCustomer.district,
+                    selectedCustomer.pinCode,
+                  ]
+                    .filter(Boolean)
+                    .join(', ');
+                  return addr ? ` · ${addr}` : '';
+                })()}
               </div>
             )}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -948,7 +973,7 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                   const chosen = selectedCustomer?.customerId === cust.customerId;
                   const addressLine = [
                     cust.village,
-                    cust.blockMunicipality,
+                    resolveBlockMunicipalityDisplay(blockMasterRecords, cust).blockMunicipality,
                     cust.district,
                     cust.pinCode,
                   ]
@@ -1086,12 +1111,72 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
               />
             </div>
             <div>
-              <label className="block font-medium mb-1">7. Block / Municipality</label>
-              <input
-                value={blockMunicipality}
-                onChange={(e) => setBlockMunicipality(e.target.value)}
+              <label className="block font-medium mb-1">7a. Area Type</label>
+              <select
+                aria-label="Annapurna Area Type"
+                value={areaType}
+                onChange={(e) => {
+                  const nextArea = e.target.value as '' | BlockAreaType;
+                  setAreaType(nextArea);
+                  setBlockMunicipalityId('');
+                  setBlockMunicipality('');
+                }}
                 className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              />
+              >
+                <option value="">Select Area Type</option>
+                <option value="Rural">Rural (Block)</option>
+                <option value="Urban">Urban (Municipality)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium mb-1">7b. Block / Municipality</label>
+              {(() => {
+                const blockOptions = getBlockMunicipalityDropdownOptions(
+                  blockMasterRecords,
+                  areaType,
+                  null
+                );
+                const selectedOptId =
+                  blockOptions.find((opt) => opt.id === blockMunicipalityId)?.id ||
+                  blockOptions.find(
+                    (opt) =>
+                      blockMunicipality &&
+                      opt.name.toLowerCase() === blockMunicipality.trim().toLowerCase()
+                  )?.id ||
+                  '';
+                const selectedCustResolved = selectedCustomer
+                  ? resolveBlockMunicipalityDisplay(blockMasterRecords, selectedCustomer)
+                  : null;
+                return (
+                  <>
+                    <select
+                      aria-label="Annapurna Block / Municipality"
+                      disabled={!areaType}
+                      value={selectedOptId}
+                      onChange={(e) => {
+                        const chosen = blockOptions.find((opt) => opt.id === e.target.value);
+                        setBlockMunicipalityId(chosen?.id || '');
+                        setBlockMunicipality(chosen?.name || '');
+                      }}
+                      className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md disabled:opacity-60"
+                    >
+                      <option value="">
+                        {areaType ? 'Select Block / Municipality' : 'Select Area Type first'}
+                      </option>
+                      {blockOptions.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                    {selectedCustResolved?.masterStatus === 'Inactive' && !blockMunicipalityId && (
+                      <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-400">
+                        Customer&apos;s linked block ({selectedCustResolved.blockMunicipality}) is inactive — select an Active block above.
+                      </p>
+                    )}
+                  </>
+                );
+              })()}
             </div>
             <div>
               <label className="block font-medium mb-1">8. District</label>

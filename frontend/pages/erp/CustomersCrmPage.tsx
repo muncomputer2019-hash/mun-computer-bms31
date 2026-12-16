@@ -35,6 +35,12 @@ import {
   formatPaymentStatusLabel,
 } from '../../../shared/paymentLedger';
 import { erpApi } from '../../services/erpApi';
+import {
+  BlockAreaType,
+  getBlockMunicipalityDropdownOptions,
+  resolveBlockMunicipalityDisplay,
+  useBlockMunicipalityMaster,
+} from '../../services/blockMunicipalityApi';
 import { Button } from '../../components/Button';
 import { Modal } from '../../components/Modal';
 import { MobileNumberInput } from '../../components/MobileNumberInput';
@@ -159,6 +165,7 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
   const [deletedCustomerIds, setDeletedCustomerIds] = useState<string[]>(() =>
     loadCachedCustomerTombstones()
   );
+  const { records: blockMasterRecords } = useBlockMunicipalityMaster();
   const cloudSync = useCloudSync();
   const activeFirebaseUid =
     cloudSync.sessionUserId ||
@@ -225,6 +232,9 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     panNumber: '',
     voterId: '',
     village: '',
+    areaType: '' as '' | BlockAreaType,
+    blockMunicipalityId: '',
+    blockMunicipality: '',
     postOffice: '',
     policeStation: '',
     district: 'Murshidabad',
@@ -319,6 +329,9 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     whatsapp: '',
     email: '',
     village: '',
+    areaType: '' as '' | BlockAreaType,
+    blockMunicipalityId: '',
+    blockMunicipality: '',
     district: 'Murshidabad',
     country: 'India',
     pinCode: '',
@@ -855,6 +868,9 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
       panNumber: '',
       voterId: '',
       village: '',
+      areaType: '',
+      blockMunicipalityId: '',
+      blockMunicipality: '',
       postOffice: '',
       policeStation: '',
       district: 'Murshidabad',
@@ -1283,6 +1299,9 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
         mobile: cleanMobile,
         whatsapp: cleanWhatsapp,
         village: cleanVillage,
+        areaType: form.areaType || undefined,
+        blockMunicipalityId: form.blockMunicipalityId || undefined,
+        blockMunicipality: form.blockMunicipality || undefined,
         district: form.district.trim() || 'Murshidabad',
         country: form.country.trim() || 'India',
         pinCode: cleanPin,
@@ -1489,6 +1508,7 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     setEditPinNotice(null);
     setEditPhoto(null);
     setEditPhotoUploadProgress(null);
+    const resolvedBlock = resolveBlockMunicipalityDisplay(blockMasterRecords, c);
     setEditForm({
       customerId: c.customerId,
       fullName: c.fullName || c.name || '',
@@ -1497,6 +1517,9 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
       whatsapp: c.whatsapp || c.mobile || '',
       email: c.email || '',
       village: c.village || '',
+      areaType: resolvedBlock.areaType || '',
+      blockMunicipalityId: resolvedBlock.blockMunicipalityId || '',
+      blockMunicipality: resolvedBlock.blockMunicipality || '',
       district: c.district || 'Murshidabad',
       country: c.country || 'India',
       pinCode: c.pinCode || '',
@@ -1592,6 +1615,12 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
         mobile: editForm.mobile.trim(),
         whatsapp: editForm.whatsapp.trim() || editForm.mobile.trim(),
         village: editForm.village.trim(),
+        areaType:
+          editForm.areaType === 'Rural' || editForm.areaType === 'Urban'
+            ? editForm.areaType
+            : undefined,
+        blockMunicipalityId: editForm.blockMunicipalityId || '',
+        blockMunicipality: editForm.blockMunicipality || '',
         district: editForm.district.trim(),
         country: editForm.country.trim() || 'India',
         pinCode: editForm.pinCode.trim(),
@@ -2312,7 +2341,12 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                 )}
               </div>
               <div className="text-xs text-neutral-500 dark:text-neutral-400">
-                {r.village || '—'} · {r.district || 'Murshidabad'}
+                {(() => {
+                  const resolvedBlock = resolveBlockMunicipalityDisplay(blockMasterRecords, r);
+                  return [r.village || '—', resolvedBlock.blockMunicipality, r.district || 'Murshidabad']
+                    .filter(Boolean)
+                    .join(' · ');
+                })()}
                 {r.pinCode ? ` - ${r.pinCode}` : ''} ({r.segment || 'Regular'})
               </div>
             </div>
@@ -2854,12 +2888,22 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
 
             <div className="p-4 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-950/50">
               <CustomerIdCardPreview
-                card={buildCustomerCardData(registrationSuccess.customer, {
-                  customerId: registrationSuccess.customerId,
-                  referenceNo: registrationSuccess.referenceNo,
-                  photoUrl: registrationSuccess.photoDownloadURL,
-                  photoFallbackDataUrl: registrationSuccess.photoFallbackDataUrl,
-                })}
+                card={buildCustomerCardData(
+                  {
+                    ...registrationSuccess.customer,
+                    blockMunicipality:
+                      resolveBlockMunicipalityDisplay(
+                        blockMasterRecords,
+                        registrationSuccess.customer
+                      ).blockMunicipality || undefined,
+                  },
+                  {
+                    customerId: registrationSuccess.customerId,
+                    referenceNo: registrationSuccess.referenceNo,
+                    photoUrl: registrationSuccess.photoDownloadURL,
+                    photoFallbackDataUrl: registrationSuccess.photoFallbackDataUrl,
+                  }
+                )}
                 onShowToast={onShowToast}
               />
             </div>
@@ -3325,6 +3369,64 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
               </div>
 
               <div>
+                <label className="block font-medium mb-1">Area Type</label>
+                <select
+                  aria-label="Registration Area Type"
+                  value={form.areaType}
+                  onChange={(e) => {
+                    const nextArea = e.target.value as '' | BlockAreaType;
+                    setForm((prev) => ({
+                      ...prev,
+                      areaType: nextArea,
+                      blockMunicipalityId: '',
+                      blockMunicipality: '',
+                    }));
+                  }}
+                  className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950"
+                >
+                  <option value="">Select Area Type</option>
+                  <option value="Rural">Rural (Block)</option>
+                  <option value="Urban">Urban (Municipality)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block font-medium mb-1">Block / Municipality</label>
+                {(() => {
+                  const blockOptions = getBlockMunicipalityDropdownOptions(
+                    blockMasterRecords,
+                    form.areaType,
+                    null
+                  );
+                  return (
+                    <select
+                      aria-label="Registration Block / Municipality"
+                      disabled={!form.areaType}
+                      value={form.blockMunicipalityId}
+                      onChange={(e) => {
+                        const chosen = blockOptions.find((opt) => opt.id === e.target.value);
+                        setForm((prev) => ({
+                          ...prev,
+                          blockMunicipalityId: chosen?.id || '',
+                          blockMunicipality: chosen?.name || '',
+                        }));
+                      }}
+                      className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950 disabled:opacity-60"
+                    >
+                      <option value="">
+                        {form.areaType ? 'Select Block / Municipality' : 'Select Area Type first'}
+                      </option>
+                      {blockOptions.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  );
+                })()}
+              </div>
+
+              <div>
                 <div className="flex items-center justify-between mb-1">
                   <label className="block font-medium">District &amp; PIN Code</label>
                   <span
@@ -3714,9 +3816,33 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                   <div>Present Address: <span className="font-medium">{profileData.customer.presentAddress}</span></div>
                   <div>Permanent Address: <span className="font-medium">{profileData.customer.permanentAddress}</span></div>
                   <div>
+                    Area / Block / Municipality:{' '}
+                    <span className="font-medium">
+                      {(() => {
+                        const resolvedBlock = resolveBlockMunicipalityDisplay(
+                          blockMasterRecords,
+                          profileData.customer
+                        );
+                        if (!resolvedBlock.blockMunicipality && !resolvedBlock.areaType) {
+                          return '—';
+                        }
+                        return resolvedBlock.areaType
+                          ? `${resolvedBlock.blockMunicipality || '—'} (${resolvedBlock.areaType})`
+                          : resolvedBlock.blockMunicipality;
+                      })()}
+                    </span>
+                  </div>
+                  <div>
                     Village / PS / District / Country:{' '}
                     <span className="font-medium">
-                      {[profileData.customer.village, profileData.customer.policeStation, profileData.customer.district].filter(Boolean).join(', ')}
+                      {[
+                        profileData.customer.village,
+                        resolveBlockMunicipalityDisplay(blockMasterRecords, profileData.customer).blockMunicipality,
+                        profileData.customer.policeStation,
+                        profileData.customer.district,
+                      ]
+                        .filter(Boolean)
+                        .join(', ')}
                       {profileData.customer.pinCode ? ` - ${profileData.customer.pinCode}` : ''}, {profileData.customer.country || 'India'}
                     </span>
                   </div>
@@ -4275,9 +4401,19 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
               <div className="space-y-4">
                 <div className="p-4 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-950/50">
                   <CustomerIdCardPreview
-                    card={buildCustomerCardData(profileData.customer, {
-                      photoFallbackDataUrl: photoFallbackMap[profileData.customer.customerId],
-                    })}
+                    card={buildCustomerCardData(
+                      {
+                        ...profileData.customer,
+                        blockMunicipality:
+                          resolveBlockMunicipalityDisplay(
+                            blockMasterRecords,
+                            profileData.customer
+                          ).blockMunicipality || undefined,
+                      },
+                      {
+                        photoFallbackDataUrl: photoFallbackMap[profileData.customer.customerId],
+                      }
+                    )}
                     onShowToast={onShowToast}
                   />
                 </div>
@@ -4689,6 +4825,74 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                 onChange={(e) => setEditForm((prev) => ({ ...prev, village: e.target.value }))}
                 className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950"
               />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Area Type</label>
+              <select
+                aria-label="Edit Area Type"
+                value={editForm.areaType}
+                onChange={(e) => {
+                  const nextArea = e.target.value as '' | BlockAreaType;
+                  setEditForm((prev) => ({
+                    ...prev,
+                    areaType: nextArea,
+                    blockMunicipalityId: '',
+                    blockMunicipality: '',
+                  }));
+                }}
+                className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950"
+              >
+                <option value="">Select Area Type</option>
+                <option value="Rural">Rural (Block)</option>
+                <option value="Urban">Urban (Municipality)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Block / Municipality</label>
+              {(() => {
+                const editBlockOptions = getBlockMunicipalityDropdownOptions(
+                  blockMasterRecords,
+                  editForm.areaType,
+                  {
+                    id: editForm.blockMunicipalityId,
+                    name: editForm.blockMunicipality,
+                  }
+                );
+                const selectedValue =
+                  editBlockOptions.find((opt) => opt.id === editForm.blockMunicipalityId)?.id ||
+                  editBlockOptions.find(
+                    (opt) =>
+                      editForm.blockMunicipality &&
+                      opt.name.toLowerCase() === editForm.blockMunicipality.trim().toLowerCase()
+                  )?.id ||
+                  '';
+                return (
+                  <select
+                    aria-label="Edit Block / Municipality"
+                    disabled={!editForm.areaType && editBlockOptions.length === 0}
+                    value={selectedValue}
+                    onChange={(e) => {
+                      const chosen = editBlockOptions.find((opt) => opt.id === e.target.value);
+                      setEditForm((prev) => ({
+                        ...prev,
+                        areaType: chosen?.areaType || prev.areaType,
+                        blockMunicipalityId: chosen && !chosen.isLegacyUnmatched ? chosen.id : '',
+                        blockMunicipality: chosen?.name || '',
+                      }));
+                    }}
+                    className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950 disabled:opacity-60"
+                  >
+                    <option value="">
+                      {editForm.areaType ? 'Select Block / Municipality' : 'Select Area Type first'}
+                    </option>
+                    {editBlockOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                );
+              })()}
             </div>
             <div>
               <label className="block font-medium mb-1">District</label>

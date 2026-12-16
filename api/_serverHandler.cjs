@@ -38902,9 +38902,17 @@ var ErpStore = class {
     const derivedPrivateUrl = !rawCandidate && typeof c.photoStoragePath === "string" && isSafeStorageRelativePath(c.photoStoragePath, /* @__PURE__ */ new Set(["customers"])) ? buildPrivateStorageFileUrl(c.photoStoragePath) : void 0;
     const safeDownloadUrl = rawCandidate || derivedPrivateUrl;
     const base = isCustomerOtpConsentLocked(c) ? applyPermanentOtpConsentLockToCustomer(c) : c;
+    const resolvedBlock = this.phase03Store.resolveBlockMunicipality({
+      blockMunicipalityId: base.blockMunicipalityId,
+      blockMunicipality: base.blockMunicipality,
+      areaType: base.areaType
+    });
     const photoNicVerified = typeof base.photoNicVerified === "boolean" ? base.photoNicVerified : Boolean(safeDownloadUrl);
     return {
       ...base,
+      ...resolvedBlock.areaType ? { areaType: resolvedBlock.areaType } : {},
+      ...resolvedBlock.blockMunicipalityId ? { blockMunicipalityId: resolvedBlock.blockMunicipalityId } : {},
+      ...resolvedBlock.blockMunicipality ? { blockMunicipality: resolvedBlock.blockMunicipality } : {},
       referenceNo: base.referenceNo || (base.customerId ? `MCR-${base.customerId.replace(/^MCC-/, "")}` : void 0),
       referralCode: base.referralCode || (base.customerId ? `REF-${base.customerId.replace(/^MCC-/, "")}` : void 0),
       referredByCustomerId: base.referredByCustomerId ?? null,
@@ -49653,7 +49661,15 @@ function buildDomainOps(domain, stores) {
       ["maintenanceSettings", p3.maintenanceSettings],
       ["userLanguagePrefs", { prefs: Object.fromEntries(p3.userLanguagePrefs.entries()) }],
       ["userUiPrefs", { prefs: Object.fromEntries(p3.userUiPrefs.entries()) }],
-      ["integrationsConfig", p3.exportIntegrationsSnapshot()]
+      ["integrationsConfig", p3.exportIntegrationsSnapshot()],
+      [
+        "blockMunicipalityMaster",
+        {
+          items: p3.blockMunicipalityMaster,
+          seeded: p3.blockMunicipalityMasterSeeded,
+          nextSeq: p3.exportCounters().blockMunicipalityNextSeq
+        }
+      ]
     ];
     for (const [docId, docData] of masterDocs) {
       ops.push({ collection: "masterSettings", id: docId, data: { ...docData, docId } });
@@ -49663,6 +49679,13 @@ function buildDomainOps(domain, stores) {
       manifestId: "settingsHistory",
       shardCollection: "masterSettingsShards",
       bundle: { items: p3.settingsHistory },
+      anchor: stores
+    });
+    pushShardedBundleOps(ops, {
+      manifestCollection: "masterSettings",
+      manifestId: "blockMunicipalityAuditLogs",
+      shardCollection: "masterSettingsShards",
+      bundle: { items: p3.blockMunicipalityAuditLogs },
       anchor: stores
     });
     pushShardedBundleOps(ops, {
@@ -51184,6 +51207,7 @@ async function hydrateAllStoresFromFirestore(stores, opts) {
     delete copy._phase03VaultDoc;
     return copy;
   });
+  const bmMasterDoc = masterMap.get("blockMunicipalityMaster");
   stores.phase03Store.hydrateSnapshot({
     ...masterMap.get("companyProfile") ? { companyProfile: masterMap.get("companyProfile") } : {},
     ...masterMap.get("globalConfig") ? { globalConfig: masterMap.get("globalConfig") } : {},
@@ -51200,7 +51224,11 @@ async function hydrateAllStoresFromFirestore(stores, opts) {
     ...masterMap.get("userLanguagePrefs")?.prefs ? { userLanguagePrefs: masterMap.get("userLanguagePrefs").prefs } : {},
     ...masterMap.get("userUiPrefs")?.prefs ? { userUiPrefs: masterMap.get("userUiPrefs").prefs } : {},
     ...Array.isArray(reconstructShardedBundle(void 0, masterMap.get("settingsHistory"), masterSettingsShardDocs).items) ? { settingsHistory: reconstructShardedBundle(void 0, masterMap.get("settingsHistory"), masterSettingsShardDocs).items } : {},
+    ...Array.isArray(reconstructShardedBundle(void 0, masterMap.get("blockMunicipalityAuditLogs"), masterSettingsShardDocs).items) ? { blockMunicipalityAuditLogs: reconstructShardedBundle(void 0, masterMap.get("blockMunicipalityAuditLogs"), masterSettingsShardDocs).items } : {},
     ...Array.isArray(reconstructShardedBundle(void 0, masterMap.get("completedRateSnapshots"), masterSettingsShardDocs).items) ? { completedRateSnapshots: reconstructShardedBundle(void 0, masterMap.get("completedRateSnapshots"), masterSettingsShardDocs).items } : {},
+    ...Array.isArray(bmMasterDoc?.items) ? { blockMunicipalityMaster: bmMasterDoc.items } : {},
+    ...typeof bmMasterDoc?.seeded === "boolean" ? { blockMunicipalityMasterSeeded: bmMasterDoc.seeded } : {},
+    ...typeof bmMasterDoc?.nextSeq === "number" ? { blockMunicipalityNextSeq: bmMasterDoc.nextSeq } : {},
     ...serviceRates.length > 0 ? { serviceRates: serviceRates.map((d) => d.data) } : {},
     ...branches.length > 0 ? { branches: branches.map((d) => d.data) } : {},
     ...counters.length > 0 ? { counters: counters.map((d) => d.data) } : {},
@@ -51216,6 +51244,7 @@ async function hydrateAllStoresFromFirestore(stores, opts) {
       ...typeof p3Counters.nextRateId === "number" ? { nextRateId: p3Counters.nextRateId } : {},
       ...typeof p3Counters.nextBackupId === "number" ? { nextBackupId: p3Counters.nextBackupId } : {},
       ...typeof p3Counters.nextClosingId === "number" ? { nextClosingId: p3Counters.nextClosingId } : {},
+      ...typeof p3Counters.blockMunicipalityNextSeq === "number" ? { blockMunicipalityNextSeq: p3Counters.blockMunicipalityNextSeq } : {},
       ...p3Counters.lastSuccessfulBackupAt !== void 0 ? { lastSuccessfulBackupAt: p3Counters.lastSuccessfulBackupAt } : {}
     } : {}
   });
@@ -52003,6 +52032,9 @@ function resolveDomainsForApiPath(method, reqPath) {
   }
   if (clean.startsWith("/api/qa/") || clean.startsWith("/api/v1/qa/")) {
     return ["qa", "phase08"];
+  }
+  if (clean.startsWith("/api/master-settings/block-municipalities")) {
+    return ["phase03", "erp", "csc", "annapurna", "phase08"];
   }
   if ([
     "/api/master-settings",
@@ -57137,6 +57169,173 @@ function registerAuthRoutes(deps) {
 
 // server/phase03Store.ts
 var import_node_crypto9 = __toESM(require("node:crypto"), 1);
+
+// shared/blockMunicipalityMaster.ts
+var BLOCK_MUNICIPALITY_NAME_MAX_LENGTH = 60;
+var BLOCK_MUNICIPALITY_SEED_TIMESTAMP = "2026-04-01T00:00:00.000Z";
+var BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ = 6;
+var BLOCK_MUNICIPALITY_SEED = [
+  {
+    id: "BM-0001",
+    name: "Domkal",
+    areaType: "Rural",
+    status: "Active",
+    createdAt: BLOCK_MUNICIPALITY_SEED_TIMESTAMP,
+    updatedAt: BLOCK_MUNICIPALITY_SEED_TIMESTAMP
+  },
+  {
+    id: "BM-0002",
+    name: "Raninagar I",
+    areaType: "Rural",
+    status: "Active",
+    createdAt: BLOCK_MUNICIPALITY_SEED_TIMESTAMP,
+    updatedAt: BLOCK_MUNICIPALITY_SEED_TIMESTAMP
+  },
+  {
+    id: "BM-0003",
+    name: "Raninagar II",
+    areaType: "Rural",
+    status: "Active",
+    createdAt: BLOCK_MUNICIPALITY_SEED_TIMESTAMP,
+    updatedAt: BLOCK_MUNICIPALITY_SEED_TIMESTAMP
+  },
+  {
+    id: "BM-0004",
+    name: "Jalangi",
+    areaType: "Rural",
+    status: "Active",
+    createdAt: BLOCK_MUNICIPALITY_SEED_TIMESTAMP,
+    updatedAt: BLOCK_MUNICIPALITY_SEED_TIMESTAMP
+  },
+  {
+    id: "BM-0005",
+    name: "Domkal Municipality",
+    areaType: "Urban",
+    status: "Active",
+    createdAt: BLOCK_MUNICIPALITY_SEED_TIMESTAMP,
+    updatedAt: BLOCK_MUNICIPALITY_SEED_TIMESTAMP
+  }
+];
+function cloneDefaultBlockMunicipalitySeed() {
+  return BLOCK_MUNICIPALITY_SEED.map((item) => ({ ...item }));
+}
+function formatBlockMunicipalityId(seq) {
+  const safe = Math.max(1, Math.trunc(Number(seq) || 1));
+  return `BM-${String(safe).padStart(4, "0")}`;
+}
+function parseBlockMunicipalitySeq(id) {
+  const match = /^BM-(\d+)$/i.exec(String(id ?? "").trim());
+  if (!match) return 0;
+  const num = Number(match[1]);
+  return Number.isFinite(num) ? Math.trunc(num) : 0;
+}
+function sanitizeBlockMunicipalityName(value) {
+  return String(value ?? "").replace(/[\r\n\t]+/g, " ").trim().replace(/\s+/g, " ");
+}
+function normalizeBlockNameKey(value) {
+  return sanitizeBlockMunicipalityName(value).toLowerCase();
+}
+function normalizeBlockAreaType(value) {
+  const clean = String(value ?? "").trim().toLowerCase();
+  if (clean === "rural") return "Rural";
+  if (clean === "urban") return "Urban";
+  return "";
+}
+function formatBlockIstTimestamp(input) {
+  const d = input instanceof Date ? input : input ? new Date(input) : /* @__PURE__ */ new Date();
+  const safe = Number.isNaN(d.getTime()) ? /* @__PURE__ */ new Date() : d;
+  try {
+    const formatted = new Intl.DateTimeFormat("en-IN", {
+      timeZone: "Asia/Kolkata",
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: true
+    }).format(safe);
+    return `${formatted} IST`;
+  } catch {
+    return `${safe.toISOString()} (IST)`;
+  }
+}
+function validateBlockMunicipalityInput(records, input) {
+  const name = sanitizeBlockMunicipalityName(input.name);
+  if (!name) {
+    return { ok: false, error: "Block / Municipality name is required.", field: "name" };
+  }
+  if (name.length > BLOCK_MUNICIPALITY_NAME_MAX_LENGTH) {
+    return {
+      ok: false,
+      error: `Name must be ${BLOCK_MUNICIPALITY_NAME_MAX_LENGTH} characters or fewer.`,
+      field: "name"
+    };
+  }
+  const areaType = normalizeBlockAreaType(input.areaType);
+  if (!areaType) {
+    return { ok: false, error: "Area Type must be Rural or Urban.", field: "areaType" };
+  }
+  const key = normalizeBlockNameKey(name);
+  const dup = records.find(
+    (rec) => rec.id !== input.excludeId && rec.areaType === areaType && normalizeBlockNameKey(rec.name) === key
+  );
+  if (dup) {
+    return {
+      ok: false,
+      error: `A Block / Municipality named "${dup.name}" already exists in ${areaType}.`,
+      field: "name"
+    };
+  }
+  return { ok: true, name, areaType };
+}
+function resolveBlockMunicipalityRecord(records, input) {
+  if (!input || records.length === 0) return void 0;
+  const id = String(input.blockMunicipalityId ?? "").trim();
+  if (id) {
+    const byId = records.find((rec) => rec.id === id);
+    if (byId) return byId;
+  }
+  const rawName = sanitizeBlockMunicipalityName(
+    input.blockMunicipality ?? input.blockOrMunicipality ?? ""
+  );
+  if (!rawName) return void 0;
+  const key = normalizeBlockNameKey(rawName);
+  const areaType = normalizeBlockAreaType(input.areaType);
+  if (areaType) {
+    const exactScoped = records.find(
+      (rec) => rec.areaType === areaType && normalizeBlockNameKey(rec.name) === key
+    );
+    if (exactScoped) return exactScoped;
+  }
+  const nameMatches = records.filter((rec) => normalizeBlockNameKey(rec.name) === key);
+  if (nameMatches.length === 1) return nameMatches[0];
+  return nameMatches.find((rec) => rec.status === "Active") ?? nameMatches[0];
+}
+function resolveBlockMunicipalityDisplay(records, input) {
+  const rawId = String(input?.blockMunicipalityId ?? "").trim();
+  const rawName = sanitizeBlockMunicipalityName(
+    input?.blockMunicipality ?? input?.blockOrMunicipality ?? ""
+  );
+  const rawAreaType = normalizeBlockAreaType(input?.areaType);
+  const matched = resolveBlockMunicipalityRecord(records, input);
+  if (matched) {
+    return {
+      blockMunicipalityId: matched.id,
+      blockMunicipality: matched.name,
+      areaType: matched.areaType,
+      masterStatus: matched.status
+    };
+  }
+  return {
+    blockMunicipalityId: rawId,
+    blockMunicipality: rawName,
+    areaType: rawAreaType,
+    masterStatus: void 0
+  };
+}
+
+// server/phase03Store.ts
 var DocumentSequenceGenerator = class {
   constructor() {
     this.counters = /* @__PURE__ */ new Map();
@@ -57706,6 +57905,10 @@ var Phase03Store = class {
     this.backupLogs = [];
     this.lastSuccessfulBackupAt = null;
     this.nextScheduledBackupNote = "Requires server Cron Job (daily at 23:30 IST) \u2014 automatic server cron is not active in preview sandbox.";
+    this.blockMunicipalityMaster = cloneDefaultBlockMunicipalitySeed();
+    this.blockMunicipalityMasterSeeded = true;
+    this.blockMunicipalityAuditLogs = [];
+    this.blockMunicipalityNextSeq = BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ;
     this.nextHistoryId = 2;
     this.nextProposalNum = 1;
     this.nextRateId = 4;
@@ -57740,6 +57943,31 @@ var Phase03Store = class {
     const n = this.nextClosingId++;
     const istDate = new Date(Date.now() + 330 * 6e4).toISOString().slice(0, 10);
     return `DCC-${istDate}-${String(n).padStart(2, "0")}`;
+  }
+  nextBlockMunicipalityId() {
+    const existingIds = new Set(this.blockMunicipalityMaster.map((item) => item.id));
+    let candidate = formatBlockMunicipalityId(this.blockMunicipalityNextSeq++);
+    while (existingIds.has(candidate)) {
+      candidate = formatBlockMunicipalityId(this.blockMunicipalityNextSeq++);
+    }
+    return candidate;
+  }
+  addBlockMunicipalityAudit(entry) {
+    const now = /* @__PURE__ */ new Date();
+    const record = {
+      id: `BMA-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
+      ...entry,
+      timestampIso: now.toISOString(),
+      timestampIst: formatBlockIstTimestamp(now)
+    };
+    this.blockMunicipalityAuditLogs.unshift(record);
+    if (this.blockMunicipalityAuditLogs.length > 500) {
+      this.blockMunicipalityAuditLogs = this.blockMunicipalityAuditLogs.slice(0, 500);
+    }
+    return record;
+  }
+  resolveBlockMunicipality(input) {
+    return resolveBlockMunicipalityDisplay(this.blockMunicipalityMaster, input);
   }
   saveIntegrationCredential(channel, rawSecret) {
     const cleaned = channel === "SMS" ? cleanFast2SmsApiKey(rawSecret) : rawSecret.trim();
@@ -57879,7 +58107,10 @@ var Phase03Store = class {
       securityPolicy: this.securityPolicy,
       branches: this.branches,
       counters: this.counters,
-      customerPrivacy: this.customerPrivacy
+      customerPrivacy: this.customerPrivacy,
+      blockMunicipalityMaster: this.blockMunicipalityMaster,
+      blockMunicipalityMasterSeeded: this.blockMunicipalityMasterSeeded,
+      blockMunicipalityNextSeq: this.blockMunicipalityNextSeq
     });
     const encryptedPayload = encryptSensitiveField(snapshot);
     const checksumSha256 = sha256(encryptedPayload);
@@ -57907,6 +58138,7 @@ var Phase03Store = class {
       nextRateId: this.nextRateId,
       nextBackupId: this.nextBackupId,
       nextClosingId: this.nextClosingId,
+      blockMunicipalityNextSeq: this.blockMunicipalityNextSeq,
       lastSuccessfulBackupAt: this.lastSuccessfulBackupAt
     };
   }
@@ -57936,6 +58168,10 @@ var Phase03Store = class {
       maintenanceSettings: this.maintenanceSettings,
       backupLogs: this.backupLogs,
       lastSuccessfulBackupAt: this.lastSuccessfulBackupAt,
+      blockMunicipalityMaster: this.blockMunicipalityMaster,
+      blockMunicipalityMasterSeeded: this.blockMunicipalityMasterSeeded,
+      blockMunicipalityAuditLogs: this.blockMunicipalityAuditLogs,
+      blockMunicipalityNextSeq: this.blockMunicipalityNextSeq,
       nextHistoryId: this.nextHistoryId,
       nextProposalNum: this.nextProposalNum,
       nextRateId: this.nextRateId,
@@ -58019,6 +58255,28 @@ var Phase03Store = class {
     if (typeof snapshot.nextClosingId === "number") {
       this.nextClosingId = exact ? snapshot.nextClosingId : Math.max(this.nextClosingId, snapshot.nextClosingId);
     }
+    if (Array.isArray(snapshot.blockMunicipalityMaster)) {
+      this.blockMunicipalityMaster = snapshot.blockMunicipalityMaster.map((item) => ({ ...item }));
+      this.blockMunicipalityMasterSeeded = true;
+    } else if (snapshot.blockMunicipalityMasterSeeded === true) {
+      this.blockMunicipalityMaster = [];
+      this.blockMunicipalityMasterSeeded = true;
+    } else if (!this.blockMunicipalityMasterSeeded) {
+      this.blockMunicipalityMaster = cloneDefaultBlockMunicipalitySeed();
+      this.blockMunicipalityMasterSeeded = true;
+    }
+    if (Array.isArray(snapshot.blockMunicipalityAuditLogs)) {
+      this.blockMunicipalityAuditLogs = snapshot.blockMunicipalityAuditLogs.map((a) => ({ ...a }));
+    }
+    const maxItemSeq = this.blockMunicipalityMaster.reduce(
+      (max, item) => Math.max(max, parseBlockMunicipalitySeq(item.id) + 1),
+      BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ
+    );
+    if (typeof snapshot.blockMunicipalityNextSeq === "number") {
+      this.blockMunicipalityNextSeq = exact ? Math.max(snapshot.blockMunicipalityNextSeq, maxItemSeq) : Math.max(this.blockMunicipalityNextSeq, snapshot.blockMunicipalityNextSeq, maxItemSeq);
+    } else {
+      this.blockMunicipalityNextSeq = Math.max(this.blockMunicipalityNextSeq, maxItemSeq);
+    }
   }
 };
 
@@ -58071,7 +58329,7 @@ function apiFail(res, message2, status = 400, errors) {
     ...errors ? { errors } : {}
   });
 }
-function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecurityState, erpStore) {
+function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecurityState, erpStore, extraDeps) {
   const logUnauthorized = (user, req) => {
     securityStore.addSecurityLog({
       actorUserId: user.userId,
@@ -58097,6 +58355,188 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       return apiFail(res, "Forbidden: Only Master Admin is authorized for this configuration.", 403);
     }
     return next();
+  };
+  const requireStrictAdminRole = (req, res, next) => {
+    const user = req.authUser;
+    if (!user || user.role !== "ADMIN") {
+      if (user) logUnauthorized(user, req);
+      return apiFail(
+        res,
+        "Forbidden: Only Admin role can manage Block / Municipality Master.",
+        403
+      );
+    }
+    return next();
+  };
+  const computeBlockUsageMap = () => {
+    const counts = /* @__PURE__ */ new Map();
+    for (const rec of p3.blockMunicipalityMaster) {
+      counts.set(rec.id, { customerCount: 0, caseCount: 0, totalUsageCount: 0 });
+    }
+    const matchMasterId = (refId, refName, refArea) => {
+      const cleanId = String(refId ?? "").trim();
+      if (cleanId && counts.has(cleanId)) return cleanId;
+      const matched = resolveBlockMunicipalityRecord(p3.blockMunicipalityMaster, {
+        blockMunicipalityId: cleanId,
+        blockMunicipality: refName,
+        areaType: refArea
+      });
+      return matched ? matched.id : null;
+    };
+    const countedCustomerIds = /* @__PURE__ */ new Set();
+    for (const cust of erpStore?.customers ?? []) {
+      if (cust.deletedAt || cust.isArchived) continue;
+      const matchedId = matchMasterId(
+        cust.blockMunicipalityId,
+        cust.blockMunicipality,
+        cust.areaType
+      );
+      if (matchedId) {
+        const entry = counts.get(matchedId);
+        entry.customerCount += 1;
+        entry.totalUsageCount += 1;
+      }
+      if (cust.customerId) {
+        countedCustomerIds.add(cust.customerId);
+      }
+    }
+    for (const cscCust of extraDeps?.cscStore?.customers ?? []) {
+      if (cscCust.customerId && countedCustomerIds.has(cscCust.customerId)) continue;
+      const matchedId = matchMasterId(
+        cscCust.blockMunicipalityId,
+        cscCust.blockOrMunicipality,
+        cscCust.areaType
+      );
+      if (matchedId) {
+        const entry = counts.get(matchedId);
+        entry.customerCount += 1;
+        entry.totalUsageCount += 1;
+      }
+    }
+    for (const aCase of extraDeps?.annapurnaStore?.cases ?? []) {
+      if (aCase.isArchived) continue;
+      const matchedId = matchMasterId(
+        aCase.blockMunicipalityId ?? aCase.customerSnapshot?.blockMunicipalityId,
+        aCase.blockMunicipality || aCase.customerSnapshot?.blockMunicipality,
+        aCase.areaType ?? aCase.customerSnapshot?.areaType
+      );
+      if (matchedId) {
+        const entry = counts.get(matchedId);
+        entry.caseCount += 1;
+        entry.totalUsageCount += 1;
+      }
+    }
+    for (const grievance of extraDeps?.cscStore?.grievances ?? []) {
+      const matchedId = matchMasterId(
+        grievance.blockMunicipalityId,
+        grievance.blockOrMunicipality,
+        grievance.areaType
+      );
+      if (matchedId) {
+        const entry = counts.get(matchedId);
+        entry.caseCount += 1;
+        entry.totalUsageCount += 1;
+      }
+    }
+    for (const order of extraDeps?.cscStore?.orders ?? []) {
+      const appDetails = order.applicationDetails ?? {};
+      const matchedId = matchMasterId(
+        order.blockMunicipalityId ?? appDetails.blockMunicipalityId,
+        order.blockOrMunicipality ?? appDetails.blockOrMunicipality ?? appDetails.blockMunicipality,
+        order.areaType ?? appDetails.areaType
+      );
+      if (matchedId) {
+        const entry = counts.get(matchedId);
+        entry.caseCount += 1;
+        entry.totalUsageCount += 1;
+      }
+    }
+    return counts;
+  };
+  const propagateBlockMasterUpdateToLinkedRecords = (updated, prevName, prevAreaType) => {
+    const prevKey = normalizeBlockNameKey(prevName);
+    const nowIso = updated.updatedAt;
+    const matchesRef = (refId, refName, refArea) => {
+      const cleanId = String(refId ?? "").trim();
+      if (cleanId) return cleanId === updated.id;
+      const nameKey = normalizeBlockNameKey(refName);
+      if (!nameKey || nameKey !== prevKey) return false;
+      const normArea = normalizeBlockAreaType(refArea);
+      return !normArea || normArea === prevAreaType;
+    };
+    for (const cust of erpStore?.customers ?? []) {
+      if (matchesRef(cust.blockMunicipalityId, cust.blockMunicipality, cust.areaType)) {
+        cust.blockMunicipalityId = updated.id;
+        cust.blockMunicipality = updated.name;
+        cust.areaType = updated.areaType;
+        cust.updatedAt = nowIso;
+      }
+    }
+    for (const appItem of erpStore?.applications ?? []) {
+      const snap = appItem.customerSnapshot;
+      if (snap && matchesRef(snap.blockMunicipalityId, snap.blockMunicipality, snap.areaType)) {
+        snap.blockMunicipalityId = updated.id;
+        snap.blockMunicipality = updated.name;
+        snap.areaType = updated.areaType;
+      }
+    }
+    for (const aCase of extraDeps?.annapurnaStore?.cases ?? []) {
+      let touched = false;
+      if (matchesRef(aCase.blockMunicipalityId, aCase.blockMunicipality, aCase.areaType)) {
+        aCase.blockMunicipalityId = updated.id;
+        aCase.blockMunicipality = updated.name;
+        aCase.areaType = updated.areaType;
+        touched = true;
+      }
+      if (aCase.customerSnapshot && matchesRef(
+        aCase.customerSnapshot.blockMunicipalityId,
+        aCase.customerSnapshot.blockMunicipality,
+        aCase.customerSnapshot.areaType
+      )) {
+        aCase.customerSnapshot.blockMunicipalityId = updated.id;
+        aCase.customerSnapshot.blockMunicipality = updated.name;
+        aCase.customerSnapshot.areaType = updated.areaType;
+        touched = true;
+      }
+      if (touched) {
+        aCase.updatedAt = nowIso;
+      }
+    }
+    for (const cscCust of extraDeps?.cscStore?.customers ?? []) {
+      if (matchesRef(cscCust.blockMunicipalityId, cscCust.blockOrMunicipality, cscCust.areaType)) {
+        cscCust.blockMunicipalityId = updated.id;
+        cscCust.blockOrMunicipality = updated.name;
+        cscCust.areaType = updated.areaType;
+        cscCust.updatedAt = nowIso;
+      }
+    }
+    for (const grievance of extraDeps?.cscStore?.grievances ?? []) {
+      if (matchesRef(grievance.blockMunicipalityId, grievance.blockOrMunicipality, grievance.areaType)) {
+        grievance.blockMunicipalityId = updated.id;
+        grievance.blockOrMunicipality = updated.name;
+        grievance.areaType = updated.areaType;
+        grievance.updatedAt = nowIso;
+      }
+    }
+    for (const order of extraDeps?.cscStore?.orders ?? []) {
+      const details = order.applicationDetails ?? {};
+      if (matchesRef(
+        order.blockMunicipalityId ?? details.blockMunicipalityId,
+        order.blockOrMunicipality ?? details.blockOrMunicipality ?? details.blockMunicipality,
+        order.areaType ?? details.areaType
+      )) {
+        order.blockMunicipalityId = updated.id;
+        order.blockOrMunicipality = updated.name;
+        order.areaType = updated.areaType;
+        if (order.applicationDetails) {
+          order.applicationDetails.blockMunicipalityId = updated.id;
+          order.applicationDetails.blockOrMunicipality = updated.name;
+          order.applicationDetails.blockMunicipality = updated.name;
+          order.applicationDetails.areaType = updated.areaType;
+        }
+        order.updatedAt = nowIso;
+      }
+    }
   };
   const requireProposalApprove = (req, res, next) => {
     const user = req.authUser;
@@ -59615,6 +60055,300 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     }
     return apiOk(res, updated, "UI preferences saved.");
   });
+  app.get("/api/master-settings/block-municipalities", requireAuth, (req, res) => {
+    const user = req.authUser;
+    const isAdmin = user.role === "ADMIN";
+    const usageMap = isAdmin ? computeBlockUsageMap() : null;
+    const areaFilter = normalizeBlockAreaType(req.query.areaType);
+    const statusFilter = req.query.status === "Active" || req.query.status === "Inactive" ? req.query.status : "";
+    const q = normalizeBlockNameKey(req.query.q ?? "");
+    const list = p3.blockMunicipalityMaster.filter((rec) => {
+      if (areaFilter && rec.areaType !== areaFilter) return false;
+      if (statusFilter && rec.status !== statusFilter) return false;
+      if (q && !normalizeBlockNameKey(rec.name).includes(q)) return false;
+      return true;
+    }).map((rec) => {
+      if (!isAdmin || !usageMap) return { ...rec };
+      const usage = usageMap.get(rec.id) ?? {
+        customerCount: 0,
+        caseCount: 0,
+        totalUsageCount: 0
+      };
+      return {
+        ...rec,
+        ...usage
+      };
+    });
+    return apiOk(res, {
+      items: list,
+      seeded: p3.blockMunicipalityMasterSeeded,
+      nextSeq: isAdmin ? p3.exportCounters().blockMunicipalityNextSeq : void 0,
+      isAdmin
+    });
+  });
+  app.get(
+    "/api/master-settings/block-municipalities/audit-logs",
+    requireAuth,
+    requireStrictAdminRole,
+    (_req, res) => {
+      return apiOk(res, p3.blockMunicipalityAuditLogs);
+    }
+  );
+  app.post(
+    "/api/master-settings/block-municipalities",
+    requireAuth,
+    requireStrictAdminRole,
+    (req, res) => {
+      const actor = req.authUser;
+      const validation = validateBlockMunicipalityInput(p3.blockMunicipalityMaster, {
+        name: req.body?.name,
+        areaType: req.body?.areaType
+      });
+      if (!validation.ok) {
+        return apiFail(res, validation.error, 422, { [validation.field]: [validation.error] });
+      }
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      const created = {
+        id: p3.nextBlockMunicipalityId(),
+        name: validation.name,
+        areaType: validation.areaType,
+        status: "Active",
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+      p3.blockMunicipalityMaster.push(created);
+      p3.blockMunicipalityMasterSeeded = true;
+      p3.addBlockMunicipalityAudit({
+        action: "ADD",
+        recordId: created.id,
+        recordName: created.name,
+        areaType: created.areaType,
+        actorUserId: actor.userId,
+        actorName: actor.fullName || actor.userId,
+        actorRole: actor.role,
+        oldValue: "None",
+        newValue: `${created.name} (${created.areaType}, Active)`
+      });
+      p3.addHistory({
+        settingModule: "Block / Municipality Master",
+        settingName: `${created.id} \u2014 ${created.name}`,
+        oldValue: "None",
+        newValue: `${created.name} (${created.areaType}, Active)`,
+        changeReason: "Admin created Block / Municipality record",
+        changedBy: actor.userId,
+        approvedBy: actor.userId
+      });
+      persistSecurityState?.();
+      extraDeps?.onPersistRuntime?.();
+      return apiOk(
+        res,
+        {
+          ...created,
+          customerCount: 0,
+          caseCount: 0,
+          totalUsageCount: 0
+        },
+        `Block / Municipality "${created.name}" added.`,
+        201
+      );
+    }
+  );
+  app.put(
+    "/api/master-settings/block-municipalities/:id",
+    requireAuth,
+    requireStrictAdminRole,
+    (req, res) => {
+      const actor = req.authUser;
+      const targetId = String(req.params.id ?? "").trim();
+      const target = p3.blockMunicipalityMaster.find((item) => item.id === targetId);
+      if (!target) {
+        return apiFail(res, "Block / Municipality record not found.", 404);
+      }
+      const validation = validateBlockMunicipalityInput(p3.blockMunicipalityMaster, {
+        name: req.body?.name ?? target.name,
+        areaType: req.body?.areaType ?? target.areaType,
+        excludeId: target.id
+      });
+      if (!validation.ok) {
+        return apiFail(res, validation.error, 422, { [validation.field]: [validation.error] });
+      }
+      const usageMap = computeBlockUsageMap();
+      const usage = usageMap.get(target.id) ?? {
+        customerCount: 0,
+        caseCount: 0,
+        totalUsageCount: 0
+      };
+      if (validation.areaType !== target.areaType && usage.totalUsageCount > 0) {
+        return apiFail(
+          res,
+          "This block is already used. Create a new one or deactivate this one instead.",
+          409,
+          {
+            areaType: ["This block is already used. Create a new one or deactivate this one instead."]
+          }
+        );
+      }
+      const prevName = target.name;
+      const prevAreaType = target.areaType;
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      target.name = validation.name;
+      target.areaType = validation.areaType;
+      target.updatedAt = nowIso;
+      if (prevName !== target.name || prevAreaType !== target.areaType) {
+        propagateBlockMasterUpdateToLinkedRecords(target, prevName, prevAreaType);
+      }
+      const isRenameOnly = prevName !== target.name && prevAreaType === target.areaType;
+      p3.addBlockMunicipalityAudit({
+        action: isRenameOnly ? "RENAME" : "EDIT",
+        recordId: target.id,
+        recordName: target.name,
+        areaType: target.areaType,
+        actorUserId: actor.userId,
+        actorName: actor.fullName || actor.userId,
+        actorRole: actor.role,
+        oldValue: `${prevName} (${prevAreaType})`,
+        newValue: `${target.name} (${target.areaType})`
+      });
+      p3.addHistory({
+        settingModule: "Block / Municipality Master",
+        settingName: `${target.id} \u2014 ${target.name}`,
+        oldValue: `${prevName} (${prevAreaType})`,
+        newValue: `${target.name} (${target.areaType})`,
+        changeReason: isRenameOnly ? "Admin renamed Block / Municipality" : "Admin updated Block / Municipality",
+        changedBy: actor.userId,
+        approvedBy: actor.userId
+      });
+      persistSecurityState?.();
+      extraDeps?.onPersistRuntime?.();
+      return apiOk(
+        res,
+        {
+          ...target,
+          ...usage
+        },
+        `Block / Municipality "${target.name}" updated.`
+      );
+    }
+  );
+  app.patch(
+    "/api/master-settings/block-municipalities/:id/status",
+    requireAuth,
+    requireStrictAdminRole,
+    (req, res) => {
+      const actor = req.authUser;
+      const targetId = String(req.params.id ?? "").trim();
+      const target = p3.blockMunicipalityMaster.find((item) => item.id === targetId);
+      if (!target) {
+        return apiFail(res, "Block / Municipality record not found.", 404);
+      }
+      const nextStatus = req.body?.status === "Active" || req.body?.status === "Inactive" ? req.body.status : target.status === "Active" ? "Inactive" : "Active";
+      const prevStatus = target.status;
+      target.status = nextStatus;
+      target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      const usageMap = computeBlockUsageMap();
+      const usage = usageMap.get(target.id) ?? {
+        customerCount: 0,
+        caseCount: 0,
+        totalUsageCount: 0
+      };
+      if (prevStatus !== nextStatus) {
+        const auditAction = nextStatus === "Active" ? "ACTIVATE" : "DEACTIVATE";
+        p3.addBlockMunicipalityAudit({
+          action: auditAction,
+          recordId: target.id,
+          recordName: target.name,
+          areaType: target.areaType,
+          actorUserId: actor.userId,
+          actorName: actor.fullName || actor.userId,
+          actorRole: actor.role,
+          oldValue: `${target.name} (${prevStatus})`,
+          newValue: `${target.name} (${nextStatus})`
+        });
+        p3.addHistory({
+          settingModule: "Block / Municipality Master",
+          settingName: `${target.id} \u2014 ${target.name}`,
+          oldValue: prevStatus,
+          newValue: nextStatus,
+          changeReason: `Admin ${nextStatus === "Active" ? "activated" : "deactivated"} Block / Municipality`,
+          changedBy: actor.userId,
+          approvedBy: actor.userId
+        });
+      }
+      persistSecurityState?.();
+      extraDeps?.onPersistRuntime?.();
+      return apiOk(
+        res,
+        {
+          ...target,
+          ...usage
+        },
+        `Block / Municipality "${target.name}" marked ${nextStatus}.`
+      );
+    }
+  );
+  app.delete(
+    "/api/master-settings/block-municipalities/:id",
+    requireAuth,
+    requireStrictAdminRole,
+    (req, res) => {
+      const actor = req.authUser;
+      const targetId = String(req.params.id ?? "").trim();
+      const idx = p3.blockMunicipalityMaster.findIndex((item) => item.id === targetId);
+      if (idx === -1) {
+        return apiFail(res, "Block / Municipality record not found.", 404);
+      }
+      const target = p3.blockMunicipalityMaster[idx];
+      const usageMap = computeBlockUsageMap();
+      const usage = usageMap.get(target.id) ?? {
+        customerCount: 0,
+        caseCount: 0,
+        totalUsageCount: 0
+      };
+      if (usage.totalUsageCount > 0) {
+        return res.status(409).json({
+          success: false,
+          code: "BLOCK_IN_USE",
+          message: `Used by ${usage.totalUsageCount} customers / cases. You can deactivate it instead.`,
+          data: {
+            id: target.id,
+            name: target.name,
+            ...usage,
+            canDeactivate: true
+          },
+          meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      }
+      p3.blockMunicipalityMaster.splice(idx, 1);
+      p3.blockMunicipalityMasterSeeded = true;
+      p3.addBlockMunicipalityAudit({
+        action: "DELETE",
+        recordId: target.id,
+        recordName: target.name,
+        areaType: target.areaType,
+        actorUserId: actor.userId,
+        actorName: actor.fullName || actor.userId,
+        actorRole: actor.role,
+        oldValue: `${target.name} (${target.areaType}, ${target.status})`,
+        newValue: "Deleted permanently"
+      });
+      p3.addHistory({
+        settingModule: "Block / Municipality Master",
+        settingName: `${target.id} \u2014 ${target.name}`,
+        oldValue: `${target.name} (${target.areaType}, ${target.status})`,
+        newValue: "Deleted permanently",
+        changeReason: "Admin permanently deleted unused Block / Municipality record",
+        changedBy: actor.userId,
+        approvedBy: actor.userId
+      });
+      persistSecurityState?.();
+      extraDeps?.onPersistRuntime?.();
+      return apiOk(
+        res,
+        { id: target.id, name: target.name, deleted: true },
+        `Block / Municipality "${target.name}" permanently deleted.`
+      );
+    }
+  );
 }
 
 // server/erpRoutes.ts
@@ -61943,6 +62677,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const presentAddress = String(rec.presentAddress ?? "").trim();
     const postOffice = String(rec.postOffice ?? "").trim();
     const policeStation = String(rec.policeStation ?? "").trim();
+    const blockMunicipality = String(rec.blockMunicipality ?? "").trim();
     const district = String(rec.district ?? "").trim();
     const state = String(rec.state ?? rec.stateName ?? "").trim();
     const pinCode = String(rec.pinCode ?? "").trim();
@@ -61964,6 +62699,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const hasToken = (token) => parts.some((p) => p.toLowerCase().includes(token.toLowerCase()));
     if (postOffice && !hasToken(postOffice)) parts.push(`PO: ${postOffice}`);
     if (policeStation && !hasToken(policeStation)) parts.push(`PS: ${policeStation}`);
+    if (blockMunicipality && !hasToken(blockMunicipality)) parts.push(blockMunicipality);
     if (district && !hasToken(district)) parts.push(district);
     if (state && !hasToken(state)) parts.push(state);
     const base = parts.filter(Boolean).join(", ");
@@ -62058,6 +62794,17 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       matched.photoNicVerified ?? safePhotoUrl
     );
     const photoNicVerifiedAt = typeof matched.photoNicVerifiedAt === "string" && String(matched.photoNicVerifiedAt).trim() ? String(matched.photoNicVerifiedAt).trim() : photoNicVerified ? String(matched.updatedAt || matched.createdAt || "").trim() || null : null;
+    const resolvedBlock = p3.resolveBlockMunicipality({
+      blockMunicipalityId: matched.blockMunicipalityId,
+      blockMunicipality: matched.blockMunicipality,
+      areaType: matched.areaType
+    });
+    const matchedWithLiveBlock = {
+      ...matched,
+      ...resolvedBlock.areaType ? { areaType: resolvedBlock.areaType } : {},
+      ...resolvedBlock.blockMunicipalityId ? { blockMunicipalityId: resolvedBlock.blockMunicipalityId } : {},
+      ...resolvedBlock.blockMunicipality ? { blockMunicipality: resolvedBlock.blockMunicipality } : {}
+    };
     return ok(
       res,
       {
@@ -62069,9 +62816,12 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         fatherOrHusbandName: String(matched.fatherOrHusbandName || "").trim(),
         maskedMobile: maskPublicMobile(matched.mobile ?? matched.phone),
         village: String(matched.village || "").trim(),
+        ...resolvedBlock.areaType ? { areaType: resolvedBlock.areaType } : {},
+        ...resolvedBlock.blockMunicipalityId ? { blockMunicipalityId: resolvedBlock.blockMunicipalityId } : {},
+        ...resolvedBlock.blockMunicipality ? { blockMunicipality: resolvedBlock.blockMunicipality } : {},
         district: String(matched.district || "").trim(),
         pinCode: String(matched.pinCode || "").trim(),
-        addressDisplay: buildPublicAddressDisplay(matched),
+        addressDisplay: buildPublicAddressDisplay(matchedWithLiveBlock),
         issuedDate: String(matched.createdAt || "").trim(),
         accountStatus: String(matched.status || "Active").trim(),
         verificationStatus,
@@ -62103,6 +62853,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       if (status && c.status !== status) return false;
       if (segment && c.segment !== segment) return false;
       if (search) {
+        const resolvedBlock = p3.resolveBlockMunicipality({
+          blockMunicipalityId: c.blockMunicipalityId,
+          blockMunicipality: c.blockMunicipality,
+          areaType: c.areaType
+        });
         const hay = [
           c.customerId,
           c.fullName,
@@ -62110,6 +62865,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           c.mobile,
           c.whatsapp,
           c.village,
+          resolvedBlock.blockMunicipality,
+          resolvedBlock.areaType,
           c.email,
           c.panNumber ?? ""
         ].join(" ").toLowerCase();
@@ -62924,6 +63681,40 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       }
     }
     const rawPhotoUrl = rawPhotoUrlInput || (rawPhotoStoragePath && !errors.photoStoragePath ? buildPrivateStorageFileUrl(rawPhotoStoragePath) : "");
+    const requestedAreaType = normalizeBlockAreaType(b.areaType);
+    const requestedBlockId = String(b.blockMunicipalityId ?? "").trim();
+    const requestedBlockName = sanitizeBlockMunicipalityName(
+      b.blockMunicipality ?? b.blockOrMunicipality ?? ""
+    );
+    let resolvedBlockId;
+    let resolvedBlockName;
+    let resolvedAreaType = requestedAreaType || void 0;
+    if (requestedBlockId || requestedBlockName) {
+      const matchedBlock = resolveBlockMunicipalityRecord(p3.blockMunicipalityMaster, {
+        blockMunicipalityId: requestedBlockId,
+        blockMunicipality: requestedBlockName,
+        areaType: requestedAreaType
+      });
+      if (matchedBlock) {
+        if (matchedBlock.status !== "Active") {
+          errors.blockMunicipality = [
+            `"${matchedBlock.name}" is inactive. Please choose an active Block / Municipality.`
+          ];
+        } else if (requestedAreaType && matchedBlock.areaType !== requestedAreaType) {
+          errors.blockMunicipality = [
+            `"${matchedBlock.name}" belongs to ${matchedBlock.areaType}, not ${requestedAreaType}.`
+          ];
+        } else {
+          resolvedBlockId = matchedBlock.id;
+          resolvedBlockName = matchedBlock.name;
+          resolvedAreaType = matchedBlock.areaType;
+        }
+      } else if (requestedBlockId) {
+        errors.blockMunicipality = ["Selected Block / Municipality record does not exist."];
+      } else if (requestedBlockName) {
+        resolvedBlockName = requestedBlockName;
+      }
+    }
     if (Object.keys(errors).length > 0) {
       return fail(res, "Customer validation failed.", 422, errors, "VALIDATION_FAILED");
     }
@@ -63102,6 +63893,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             village,
             postOffice: sanitizeText(String(b.postOffice ?? "")),
             policeStation: sanitizeText(String(b.policeStation ?? "")),
+            ...resolvedAreaType ? { areaType: resolvedAreaType } : {},
+            ...resolvedBlockId ? { blockMunicipalityId: resolvedBlockId } : {},
+            ...resolvedBlockName ? { blockMunicipality: resolvedBlockName } : {},
             district: sanitizeText(String(b.district ?? "Murshidabad")),
             country: sanitizeText(String(b.country ?? "India")) || "India",
             pinCode: rawPin,
@@ -63301,6 +64095,52 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         ];
       }
     }
+    const hasBlockEditInput = b.areaType !== void 0 || b.blockMunicipalityId !== void 0 || b.blockMunicipality !== void 0 || b.blockOrMunicipality !== void 0;
+    let nextAreaType = customer.areaType;
+    let nextBlockId = customer.blockMunicipalityId;
+    let nextBlockName = customer.blockMunicipality;
+    if (hasBlockEditInput) {
+      const requestedArea = b.areaType !== void 0 ? normalizeBlockAreaType(b.areaType) : customer.areaType || "";
+      const requestedId = b.blockMunicipalityId !== void 0 ? String(b.blockMunicipalityId ?? "").trim() : "";
+      const requestedName = sanitizeBlockMunicipalityName(
+        b.blockMunicipality ?? b.blockOrMunicipality ?? ""
+      );
+      if ((b.blockMunicipalityId === "" || b.blockMunicipalityId === null) && !requestedName) {
+        nextBlockId = void 0;
+        nextBlockName = void 0;
+        nextAreaType = requestedArea || void 0;
+      } else if (requestedId || requestedName) {
+        const matchedBlock = resolveBlockMunicipalityRecord(p3.blockMunicipalityMaster, {
+          blockMunicipalityId: requestedId,
+          blockMunicipality: requestedName,
+          areaType: requestedArea
+        });
+        if (matchedBlock) {
+          const isKeepingExistingBinding = Boolean(customer.blockMunicipalityId && matchedBlock.id === customer.blockMunicipalityId) || !customer.blockMunicipalityId && Boolean(customer.blockMunicipality) && matchedBlock.name.toLowerCase() === customer.blockMunicipality.trim().toLowerCase();
+          if (matchedBlock.status !== "Active" && !isKeepingExistingBinding) {
+            errors.blockMunicipality = [
+              `"${matchedBlock.name}" is inactive. Please choose an active Block / Municipality.`
+            ];
+          } else if (requestedArea && matchedBlock.areaType !== requestedArea) {
+            errors.blockMunicipality = [
+              `"${matchedBlock.name}" belongs to ${matchedBlock.areaType}, not ${requestedArea}.`
+            ];
+          } else {
+            nextBlockId = matchedBlock.id;
+            nextBlockName = matchedBlock.name;
+            nextAreaType = matchedBlock.areaType;
+          }
+        } else if (requestedId && !requestedId.startsWith("__legacy__:")) {
+          errors.blockMunicipality = ["Selected Block / Municipality record does not exist."];
+        } else {
+          nextBlockId = void 0;
+          nextBlockName = requestedName || void 0;
+          nextAreaType = requestedArea || void 0;
+        }
+      } else if (b.areaType !== void 0) {
+        nextAreaType = requestedArea || void 0;
+      }
+    }
     if (Object.keys(errors).length > 0) {
       return fail(res, "Customer validation failed.", 422, errors);
     }
@@ -63350,6 +64190,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       if (typeof b.village === "string" && b.village.trim()) customer.village = sanitizeText(b.village);
       if (typeof b.postOffice === "string") customer.postOffice = sanitizeText(b.postOffice);
       if (typeof b.policeStation === "string") customer.policeStation = sanitizeText(b.policeStation);
+      if (hasBlockEditInput) {
+        customer.areaType = nextAreaType;
+        customer.blockMunicipalityId = nextBlockId;
+        customer.blockMunicipality = nextBlockName;
+      }
       if (typeof b.district === "string") customer.district = sanitizeText(b.district);
       if (typeof b.country === "string") customer.country = sanitizeText(b.country) || "India";
       if (typeof b.pinCode === "string") customer.pinCode = sanitizeText(b.pinCode.trim());
@@ -72057,8 +72902,14 @@ var CscStore = class _CscStore {
         existing.email = sanitizeText(input.email || "");
         existing.address = address;
         existing.district = sanitizeText(input.district || existing.district);
+        if (input.areaType === "Rural" || input.areaType === "Urban") {
+          existing.areaType = input.areaType;
+        }
+        if (input.blockMunicipalityId !== void 0) {
+          existing.blockMunicipalityId = sanitizeText(input.blockMunicipalityId) || void 0;
+        }
         existing.blockOrMunicipality = sanitizeText(
-          input.blockOrMunicipality || existing.blockOrMunicipality
+          input.blockOrMunicipality ?? existing.blockOrMunicipality
         );
         if (aadhaarMasked) existing.aadhaarMasked = aadhaarMasked;
         if (input.remarks !== void 0) existing.remarks = sanitizeText(input.remarks);
@@ -72083,6 +72934,8 @@ var CscStore = class _CscStore {
       email: sanitizeText(input.email || ""),
       address: address || "Local Address",
       district: sanitizeText(input.district || "North 24 Parganas"),
+      ...input.areaType === "Rural" || input.areaType === "Urban" ? { areaType: input.areaType } : {},
+      ...input.blockMunicipalityId ? { blockMunicipalityId: sanitizeText(input.blockMunicipalityId) } : {},
       blockOrMunicipality: sanitizeText(input.blockOrMunicipality || ""),
       aadhaarMasked,
       registrationDate: now.slice(0, 10),
@@ -72114,7 +72967,11 @@ var CscStore = class _CscStore {
         customer = this.upsertCustomer({
           fullName: input.customerName,
           mobile: input.mobile,
-          address: input.address || "Walk-in Citizen"
+          address: input.address || "Walk-in Citizen",
+          district: input.district,
+          areaType: input.areaType,
+          blockMunicipalityId: input.blockMunicipalityId,
+          blockOrMunicipality: input.blockOrMunicipality
         });
       }
     }
@@ -72198,6 +73055,17 @@ var CscStore = class _CscStore {
         sanitizedDetails[sanitizeText(k)] = maskAadhaarString(sanitizeText(String(v ?? "")));
       }
     }
+    const resolvedOrderAreaType = input.areaType ?? customer.areaType;
+    const resolvedOrderBlockId = input.blockMunicipalityId ?? customer.blockMunicipalityId;
+    const resolvedOrderBlockName = sanitizeText(
+      input.blockOrMunicipality ?? customer.blockOrMunicipality ?? ""
+    );
+    if (resolvedOrderAreaType) sanitizedDetails.areaType = resolvedOrderAreaType;
+    if (resolvedOrderBlockId) sanitizedDetails.blockMunicipalityId = resolvedOrderBlockId;
+    if (resolvedOrderBlockName) {
+      sanitizedDetails.blockOrMunicipality = resolvedOrderBlockName;
+      sanitizedDetails.blockMunicipality = resolvedOrderBlockName;
+    }
     const payments = [];
     if (advancePayment > 0) {
       payments.push({
@@ -72226,6 +73094,9 @@ var CscStore = class _CscStore {
       customerId: customer.customerId,
       customerName: customer.fullName,
       mobile: customer.mobile,
+      ...resolvedOrderAreaType ? { areaType: resolvedOrderAreaType } : {},
+      ...resolvedOrderBlockId ? { blockMunicipalityId: resolvedOrderBlockId } : {},
+      ...resolvedOrderBlockName ? { blockOrMunicipality: resolvedOrderBlockName } : {},
       selectedCategoryId: primarySnap.categoryId,
       selectedCategoryName: primarySnap.categoryName,
       selectedServiceId: primarySnap.serviceId,
@@ -72527,6 +73398,11 @@ var CscStore = class _CscStore {
     }
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const trackingId = this.nextGrievanceId();
+    const resolvedAreaType = input.areaType ?? linkedCust?.areaType;
+    const resolvedBlockId = input.blockMunicipalityId ?? linkedCust?.blockMunicipalityId;
+    const resolvedBlockName = sanitizeText(
+      input.blockOrMunicipality ?? linkedCust?.blockOrMunicipality ?? ""
+    );
     const record = {
       id: trackingId,
       internalTrackingId: trackingId,
@@ -72536,7 +73412,9 @@ var CscStore = class _CscStore {
       mobile,
       address: sanitizeText(input.address || linkedCust?.address || ""),
       district: sanitizeText(input.district || "North 24 Parganas"),
-      blockOrMunicipality: sanitizeText(input.blockOrMunicipality || ""),
+      ...resolvedAreaType ? { areaType: resolvedAreaType } : {},
+      ...resolvedBlockId ? { blockMunicipalityId: resolvedBlockId } : {},
+      blockOrMunicipality: resolvedBlockName,
       complaintCategory: sanitizeText(input.complaintCategory),
       serviceType: input.serviceType,
       department: sanitizeText(input.department || "General Administration"),
@@ -73122,7 +74000,7 @@ var CSC_REPORT_CATALOG_ITEMS = [
   { reportKey: "CSC_RPT_24", title: "24. Cyber Crime Assistance Report", titleBn: "\u09B8\u09BE\u0987\u09AC\u09BE\u09B0 \u0995\u09CD\u09B0\u09BE\u0987\u09AE \u09B8\u09B9\u09BE\u09AF\u09BC\u09A4\u09BE \u09B0\u09BF\u09AA\u09CB\u09B0\u09CD\u099F", category: "CSC_OPERATIONS", description: "Cyber Crime Portal / 1930 helpline complaint drafting, fraud amounts, and ack tracking.", financialRestricted: false },
   { reportKey: "CSC_RPT_25", title: "25. Customer-wise Grievance & Application Combined Report", titleBn: "\u0997\u09CD\u09B0\u09BE\u09B9\u0995 \u0985\u09AD\u09BF\u09AF\u09CB\u0997 \u0993 \u0986\u09AC\u09C7\u09A6\u09A8 \u09B8\u09AE\u09A8\u09CD\u09AC\u09BF\u09A4 \u09B0\u09BF\u09AA\u09CB\u09B0\u09CD\u099F", category: "CSC_OPERATIONS", description: "Unified 360-degree view of service orders, PVC orders, and grievances per customer.", financialRestricted: false }
 ];
-function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, base) {
+function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, base, blockMaster = []) {
   const orders = csc.orders.filter((o) => inDateRangeCsc(o.orderDate, filters));
   const pvcOrders = csc.pvcOrders.filter((p) => inDateRangeCsc(p.orderDate, filters));
   const grievances = csc.grievances.filter((g) => inDateRangeCsc(g.submissionDate, filters));
@@ -73504,6 +74382,10 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           customerId: c.customerId,
           fullName: c.fullName,
           mobile: c.mobile,
+          blockOrMunicipality: resolveBlockMunicipalityDisplay(blockMaster, {
+            blockMunicipalityId: c.blockMunicipalityId,
+            blockMunicipality: c.blockOrMunicipality
+          }).blockMunicipality || "\u2014",
           district: c.district,
           cscOrders: custOrderSet.size,
           pvcOrders: custPvcSet.size,
@@ -73519,6 +74401,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           { key: "customerId", label: "Customer ID", type: "text" },
           { key: "fullName", label: "Name", type: "text" },
           { key: "mobile", label: "Mobile", type: "text" },
+          { key: "blockOrMunicipality", label: "Block / Municipality", type: "text" },
           { key: "district", label: "District", type: "text" },
           { key: "cscOrders", label: "CSC Orders", type: "number", align: "right" },
           { key: "pvcOrders", label: "PVC Orders", type: "number", align: "right" },
@@ -73769,6 +74652,10 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
         externalAckNo: g.externalAckNo || "Pending",
         customerName: g.customerName,
         mobile: g.mobile,
+        blockOrMunicipality: resolveBlockMunicipalityDisplay(blockMaster, {
+          blockMunicipalityId: g.blockMunicipalityId,
+          blockMunicipality: g.blockOrMunicipality
+        }).blockMunicipality || "\u2014",
         complaintCategory: g.complaintCategory,
         serviceType: g.serviceType,
         department: g.department,
@@ -73785,6 +74672,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           { key: "externalAckNo", label: "Govt Ack #", type: "text" },
           { key: "customerName", label: "Applicant", type: "text" },
           { key: "mobile", label: "Mobile", type: "text" },
+          { key: "blockOrMunicipality", label: "Block / Municipality", type: "text" },
           { key: "complaintCategory", label: "Category", type: "text" },
           { key: "serviceType", label: "Service Type", type: "text" },
           { key: "department", label: "Department", type: "text" },
@@ -73919,6 +74807,10 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           customerId: c.customerId,
           fullName: c.fullName,
           mobile: c.mobile,
+          blockOrMunicipality: resolveBlockMunicipalityDisplay(blockMaster, {
+            blockMunicipalityId: c.blockMunicipalityId,
+            blockMunicipality: c.blockOrMunicipality
+          }).blockMunicipality || "\u2014",
           serviceOrders: custOrderSet.size,
           pvcOrders: custPvcSet.size,
           grievanceRtiCases: custGrvSet.size,
@@ -73933,6 +74825,7 @@ function buildCscReportDataset(csc, securityStore, reportKey, _user, filters, ba
           { key: "customerId", label: "Customer ID", type: "text" },
           { key: "fullName", label: "Customer Name", type: "text" },
           { key: "mobile", label: "Mobile", type: "text" },
+          { key: "blockOrMunicipality", label: "Block / Municipality", type: "text" },
           { key: "serviceOrders", label: "Service Orders", type: "number", align: "right" },
           { key: "pvcOrders", label: "PVC Orders", type: "number", align: "right" },
           { key: "grievanceRtiCases", label: "Grievance / RTI", type: "number", align: "right" },
@@ -74075,6 +74968,8 @@ var BUILDER_DATA_SOURCES = {
       { key: "fullName", label: "Full Name", type: "text" },
       { key: "mobile", label: "Mobile", type: "text", sensitive: true },
       { key: "village", label: "Village", type: "text" },
+      { key: "areaType", label: "Area Type", type: "status" },
+      { key: "blockMunicipality", label: "Block / Municipality", type: "text" },
       { key: "policeStation", label: "Ward / P.S.", type: "text" },
       { key: "pinCode", label: "PIN Code", type: "text" },
       { key: "segment", label: "Segment", type: "status" },
@@ -74634,7 +75529,8 @@ var ReportDataEngine = class _ReportDataEngine {
         reportKey,
         user,
         filters,
-        base
+        base,
+        this.p3.blockMunicipalityMaster
       );
     }
     if (reportKey === "CUST_COMPLETE_LIST" || reportKey === "CUST_NEW_REGISTRATIONS" || reportKey === "CUST_ACTIVE_INACTIVE") {
@@ -74654,11 +75550,14 @@ var ReportDataEngine = class _ReportDataEngine {
         sumApps += st.appCount;
         sumPaid += st.netCollected;
         sumDue += st.due;
+        const resolvedBlock = resolveBlockMunicipalityDisplay(this.p3.blockMunicipalityMaster, c);
         return {
           customerId: c.customerId,
           fullName: c.fullName,
           mobile: isStaff ? `XXXXXX${c.mobile.slice(-4)}` : c.mobile,
           village: c.village,
+          areaType: resolvedBlock.areaType || c.areaType || "\u2014",
+          blockMunicipality: resolvedBlock.blockMunicipality || "\u2014",
           pinCode: c.pinCode || "\u2014",
           verificationStatus: c.verificationStatus,
           status: c.status,
@@ -74681,6 +75580,8 @@ var ReportDataEngine = class _ReportDataEngine {
           { key: "fullName", label: "Customer Name", labelBn: "\u0997\u09CD\u09B0\u09BE\u09B9\u0995\u09C7\u09B0 \u09A8\u09BE\u09AE", type: "text" },
           { key: "mobile", label: "Mobile", labelBn: "\u09AE\u09CB\u09AC\u09BE\u0987\u09B2", type: "text", sensitive: true },
           { key: "village", label: "Village", labelBn: "\u0997\u09CD\u09B0\u09BE\u09AE", type: "text" },
+          { key: "areaType", label: "Area Type", type: "status" },
+          { key: "blockMunicipality", label: "Block / Municipality", type: "text" },
           { key: "pinCode", label: "PIN Code", labelBn: "\u09AA\u09BF\u09A8 \u0995\u09CB\u09A1", type: "text" },
           { key: "verificationStatus", label: "Verification", type: "status" },
           { key: "status", label: "Status", labelBn: "\u09B8\u09CD\u09A5\u09BF\u09A4\u09BF", type: "status" },
@@ -74701,6 +75602,7 @@ var ReportDataEngine = class _ReportDataEngine {
           customerId: c.customerId,
           fullName: c.fullName,
           village: c.village,
+          blockMunicipality: resolveBlockMunicipalityDisplay(this.p3.blockMunicipalityMaster, c).blockMunicipality || "\u2014",
           mobile: isStaff ? `XXXXXX${c.mobile.slice(-4)}` : c.mobile,
           appCount: st.appCount,
           totalBilled: st.totalBilled,
@@ -74715,6 +75617,7 @@ var ReportDataEngine = class _ReportDataEngine {
           { key: "customerId", label: "Customer ID", type: "text" },
           { key: "fullName", label: "Customer Name", type: "text" },
           { key: "village", label: "Village", type: "text" },
+          { key: "blockMunicipality", label: "Block / Municipality", type: "text" },
           { key: "mobile", label: "Mobile", type: "text", sensitive: true },
           { key: "appCount", label: "Active Apps", type: "number", align: "right" },
           { key: "totalBilled", label: "Total Billed (\u20B9)", type: "currency", align: "right" },
@@ -74816,6 +75719,7 @@ var ReportDataEngine = class _ReportDataEngine {
               customerId: c.customerId,
               fullName: c.fullName,
               village: c.village,
+              blockMunicipality: resolveBlockMunicipalityDisplay(this.p3.blockMunicipalityMaster, c).blockMunicipality || "\u2014",
               status: c.status,
               createdAt: formatDateISTServer(c.createdAt)
             });
@@ -74829,6 +75733,7 @@ var ReportDataEngine = class _ReportDataEngine {
           { key: "customerId", label: "Customer ID", type: "text" },
           { key: "fullName", label: "Full Name", type: "text" },
           { key: "village", label: "Village", type: "text" },
+          { key: "blockMunicipality", label: "Block / Municipality", type: "text" },
           { key: "status", label: "Status", type: "status" },
           { key: "createdAt", label: "Created Date", type: "date" }
         ],
@@ -76110,11 +77015,14 @@ var ReportDataEngine = class _ReportDataEngine {
       const custStatsMap = this.buildCustomerFinancialStatsMap();
       rawRows = this.getScopedCustomers(user).map((c) => {
         const st = custStatsMap.get(c.customerId) ?? _ReportDataEngine.EMPTY_CUST_STATS;
+        const resolvedBlock = resolveBlockMunicipalityDisplay(this.p3.blockMunicipalityMaster, c);
         return {
           customerId: c.customerId,
           fullName: c.fullName,
           mobile: isStaff ? `XXXXXX${c.mobile.slice(-4)}` : c.mobile,
           village: c.village,
+          areaType: resolvedBlock.areaType || c.areaType || "\u2014",
+          blockMunicipality: resolvedBlock.blockMunicipality || "\u2014",
           policeStation: c.policeStation,
           pinCode: c.pinCode,
           segment: c.segment,
@@ -96359,8 +97267,50 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
             referredByCustomerId = refCheck.referrer?.customerId;
             referredByCode = refCheck.referralCodeUsed;
           }
+          const reqArea = normalizeBlockAreaType(b.areaType);
+          const reqBlockId = String(b.blockMunicipalityId ?? "").trim();
+          const reqBlockName = sanitizeBlockMunicipalityName(
+            b.blockOrMunicipality ?? b.blockMunicipality ?? ""
+          );
+          let resolvedBlockPatch = {};
+          if (reqBlockId || reqBlockName) {
+            const matched = resolveBlockMunicipalityRecord(
+              phase03Store?.blockMunicipalityMaster ?? [],
+              {
+                blockMunicipalityId: reqBlockId,
+                blockMunicipality: reqBlockName,
+                areaType: reqArea
+              }
+            );
+            if (matched) {
+              if (matched.status !== "Active" && matched.id !== existing?.blockMunicipalityId) {
+                throw new Error(
+                  `"${matched.name}" is inactive. Please choose an active Block / Municipality.`
+                );
+              }
+              if (reqArea && matched.areaType !== reqArea) {
+                throw new Error(
+                  `"${matched.name}" belongs to ${matched.areaType}, not ${reqArea}.`
+                );
+              }
+              resolvedBlockPatch = {
+                areaType: matched.areaType,
+                blockMunicipalityId: matched.id,
+                blockOrMunicipality: matched.name
+              };
+            } else {
+              resolvedBlockPatch = {
+                ...reqArea ? { areaType: reqArea } : {},
+                ...reqBlockId ? { blockMunicipalityId: reqBlockId } : {},
+                ...reqBlockName ? { blockOrMunicipality: reqBlockName } : {}
+              };
+            }
+          } else if (reqArea) {
+            resolvedBlockPatch = { areaType: reqArea };
+          }
           const savedCust = cscStore.upsertCustomer({
             ...b,
+            ...resolvedBlockPatch,
             referredByCustomerId,
             referredByCode,
             referralLocked: Boolean(referredByCustomerId)
@@ -96503,9 +97453,51 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
               };
             }
           }
+          const reqArea = normalizeBlockAreaType(b.areaType);
+          const reqBlockId = String(b.blockMunicipalityId ?? "").trim();
+          const reqBlockName = sanitizeBlockMunicipalityName(
+            b.blockOrMunicipality ?? b.blockMunicipality ?? ""
+          );
+          let resolvedOrderBlockPatch = {};
+          if (reqBlockId || reqBlockName) {
+            const matched = resolveBlockMunicipalityRecord(
+              phase03Store?.blockMunicipalityMaster ?? [],
+              {
+                blockMunicipalityId: reqBlockId,
+                blockMunicipality: reqBlockName,
+                areaType: reqArea
+              }
+            );
+            if (matched) {
+              if (matched.status !== "Active") {
+                throw new Error(
+                  `"${matched.name}" is inactive. Please choose an active Block / Municipality.`
+                );
+              }
+              if (reqArea && matched.areaType !== reqArea) {
+                throw new Error(
+                  `"${matched.name}" belongs to ${matched.areaType}, not ${reqArea}.`
+                );
+              }
+              resolvedOrderBlockPatch = {
+                areaType: matched.areaType,
+                blockMunicipalityId: matched.id,
+                blockOrMunicipality: matched.name
+              };
+            } else {
+              resolvedOrderBlockPatch = {
+                ...reqArea ? { areaType: reqArea } : {},
+                ...reqBlockId ? { blockMunicipalityId: reqBlockId } : {},
+                ...reqBlockName ? { blockOrMunicipality: reqBlockName } : {}
+              };
+            }
+          } else if (reqArea) {
+            resolvedOrderBlockPatch = { areaType: reqArea };
+          }
           const createdOrder = cscStore.createCscOrder(
             {
               ...b,
+              ...resolvedOrderBlockPatch,
               maxDiscountPercent: phase03Store?.globalConfig?.maxDiscountPercent,
               rewardPreview
             },
@@ -96867,24 +97859,71 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
   app.post("/api/csc/grievances", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role === "CUSTOMER") {
-      const cust = resolveCustomerForPortal(actor);
-      const created = cscStore.createGrievance(
-        {
-          ...req.body ?? {},
-          customerId: cust?.customerId,
-          customerName: cust?.fullName || actor.fullName,
-          mobile: cust?.mobile || actor.mobile
-        },
-        actor
+    const resolveGrievanceBlockPatch = (raw) => {
+      const reqArea = normalizeBlockAreaType(raw.areaType);
+      const reqBlockId = String(raw.blockMunicipalityId ?? "").trim();
+      const reqBlockName = sanitizeBlockMunicipalityName(
+        raw.blockOrMunicipality ?? raw.blockMunicipality ?? ""
       );
-      return ok7(res, created, "Grievance / RTI dossier registered.", 201);
+      if (!reqBlockId && !reqBlockName) {
+        return reqArea ? { areaType: reqArea } : {};
+      }
+      const matched = resolveBlockMunicipalityRecord(
+        phase03Store?.blockMunicipalityMaster ?? [],
+        {
+          blockMunicipalityId: reqBlockId,
+          blockMunicipality: reqBlockName,
+          areaType: reqArea
+        }
+      );
+      if (matched) {
+        if (matched.status !== "Active") {
+          throw new Error(
+            `"${matched.name}" is inactive. Please choose an active Block / Municipality.`
+          );
+        }
+        if (reqArea && matched.areaType !== reqArea) {
+          throw new Error(`"${matched.name}" belongs to ${matched.areaType}, not ${reqArea}.`);
+        }
+        return {
+          areaType: matched.areaType,
+          blockMunicipalityId: matched.id,
+          blockOrMunicipality: matched.name
+        };
+      }
+      return {
+        ...reqArea ? { areaType: reqArea } : {},
+        ...reqBlockId ? { blockMunicipalityId: reqBlockId } : {},
+        ...reqBlockName ? { blockOrMunicipality: reqBlockName } : {}
+      };
+    };
+    if (actor.role === "CUSTOMER") {
+      try {
+        const cust = resolveCustomerForPortal(actor);
+        const body = req.body ?? {};
+        const blockPatch = resolveGrievanceBlockPatch(body);
+        const created = cscStore.createGrievance(
+          {
+            ...req.body ?? {},
+            ...blockPatch,
+            customerId: cust?.customerId,
+            customerName: cust?.fullName || actor.fullName,
+            mobile: cust?.mobile || actor.mobile
+          },
+          actor
+        );
+        return ok7(res, created, "Grievance / RTI dossier registered.", 201);
+      } catch (err) {
+        return fail7(res, err instanceof Error ? err.message : "Unable to create grievance.", 422);
+      }
     }
     if (!hasOperatorPerm(actor, "csc.appEntry") && !hasOperatorPerm(actor, "csc.orderCreate")) {
       return fail7(res, "Forbidden: missing csc.appEntry permission.", 403);
     }
     try {
-      const created = cscStore.createGrievance(req.body ?? {}, actor);
+      const body = req.body ?? {};
+      const blockPatch = resolveGrievanceBlockPatch(body);
+      const created = cscStore.createGrievance({ ...req.body ?? {}, ...blockPatch }, actor);
       return ok7(res, created, "Grievance / RTI dossier created.", 201);
     } catch (err) {
       return fail7(res, err instanceof Error ? err.message : "Unable to create grievance.", 422);
@@ -97949,6 +98988,18 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       (c) => !c.deletedAt && c.customerId.toUpperCase() === clean
     );
   };
+  const resolveMasterBlock = (input) => resolveBlockMunicipalityDisplay(phase03Store?.blockMunicipalityMaster ?? [], input);
+  const resolveCustomerBlockFromMaster = (c) => {
+    if (!c) {
+      return { blockMunicipalityId: "", blockMunicipality: "", areaType: "" };
+    }
+    const fallbackName = resolveBlockMunicipalityFromCustomer(c);
+    return resolveMasterBlock({
+      blockMunicipalityId: c.blockMunicipalityId,
+      blockMunicipality: c.blockMunicipality || fallbackName,
+      areaType: c.areaType
+    });
+  };
   const computeCustomerDiff = (record) => {
     if (!record.customerId || !record.customerSnapshot) {
       return { profileSyncAvailable: false, profileDiffFields: [] };
@@ -97959,7 +99010,12 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     const diffs = [];
     const liveGuardian = resolveGuardianNameFromCustomer(live);
     const liveVillage = resolveVillageWardFromCustomer(live);
-    const liveBlock = resolveBlockMunicipalityFromCustomer(live);
+    const liveBlock = resolveCustomerBlockFromMaster(live).blockMunicipality;
+    const snapBlock = resolveMasterBlock({
+      blockMunicipalityId: snap.blockMunicipalityId,
+      blockMunicipality: snap.blockMunicipality,
+      areaType: snap.areaType
+    }).blockMunicipality;
     if (sanitizeText(live.fullName || "") !== sanitizeText(snap.fullName || "")) diffs.push("Beneficiary Name");
     if (liveGuardian !== sanitizeText(snap.fatherOrHusbandName || "")) {
       diffs.push("Guardian Name");
@@ -97968,7 +99024,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       diffs.push("Mobile");
     }
     if (liveVillage !== sanitizeText(snap.village || "")) diffs.push("Village / Ward");
-    if (liveBlock !== sanitizeText(snap.blockMunicipality || "")) diffs.push("Block / Municipality");
+    if (liveBlock !== sanitizeText(snapBlock || "")) diffs.push("Block / Municipality");
     if (sanitizeText(live.district || "") !== sanitizeText(snap.district || "")) diffs.push("District");
     if (sanitizeText(live.pinCode || "") !== sanitizeText(snap.pinCode || "")) diffs.push("PIN Code");
     return {
@@ -97984,8 +99040,29 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     const caseRefs = annapurnaStore.references.filter(
       (r) => r.caseId === record.caseId && !r.isArchived
     );
+    const resolvedCaseBlock = resolveMasterBlock({
+      blockMunicipalityId: record.blockMunicipalityId,
+      blockMunicipality: record.blockMunicipality,
+      areaType: record.areaType
+    });
+    const resolvedSnapBlock = record.customerSnapshot ? resolveMasterBlock({
+      blockMunicipalityId: record.customerSnapshot.blockMunicipalityId,
+      blockMunicipality: record.customerSnapshot.blockMunicipality,
+      areaType: record.customerSnapshot.areaType
+    }) : null;
     return {
       ...record,
+      ...resolvedCaseBlock.areaType ? { areaType: resolvedCaseBlock.areaType } : {},
+      ...resolvedCaseBlock.blockMunicipalityId ? { blockMunicipalityId: resolvedCaseBlock.blockMunicipalityId } : {},
+      blockMunicipality: resolvedCaseBlock.blockMunicipality || record.blockMunicipality,
+      ...record.customerSnapshot && resolvedSnapBlock ? {
+        customerSnapshot: {
+          ...record.customerSnapshot,
+          ...resolvedSnapBlock.areaType ? { areaType: resolvedSnapBlock.areaType } : {},
+          ...resolvedSnapBlock.blockMunicipalityId ? { blockMunicipalityId: resolvedSnapBlock.blockMunicipalityId } : {},
+          blockMunicipality: resolvedSnapBlock.blockMunicipality || record.customerSnapshot.blockMunicipality
+        }
+      } : {},
       temporaryApplicationId: record.temporaryApplicationId || record.caseId,
       rationCardNumber: canSeeFullRation ? record.rationCardNumber : maskedRation,
       rationCardMasked: maskedRation,
@@ -98096,7 +99173,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       if (!q) return true;
       const guardian = resolveGuardianNameFromCustomer(c).toLowerCase();
       const villageWard = resolveVillageWardFromCustomer(c).toLowerCase();
-      const blockMun = resolveBlockMunicipalityFromCustomer(c).toLowerCase();
+      const blockMun = resolveCustomerBlockFromMaster(c).blockMunicipality.toLowerCase();
       return c.customerId.toLowerCase().includes(q) || c.fullName.toLowerCase().includes(q) || guardian.includes(q) || c.mobile.toLowerCase().includes(q) || (c.whatsapp || "").toLowerCase().includes(q) || villageWard.includes(q) || blockMun.includes(q) || (c.district || "").toLowerCase().includes(q) || (c.pinCode || "").toLowerCase().includes(q) || (c.presentAddress || "").toLowerCase().includes(q);
     }).sort(
       (a, b) => String(b.updatedAt || b.createdAt || "").localeCompare(
@@ -98114,6 +99191,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
         customerId: c.customerId,
         mobile: mobile10
       });
+      const resolvedBlock = resolveCustomerBlockFromMaster(c);
       return {
         customerId: c.customerId,
         customerDocId: c.customerId,
@@ -98122,7 +99200,9 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
         guardianName: resolveGuardianNameFromCustomer(c),
         mobile: mobile10,
         village: resolveVillageWardFromCustomer(c),
-        blockMunicipality: resolveBlockMunicipalityFromCustomer(c),
+        ...resolvedBlock.areaType ? { areaType: resolvedBlock.areaType } : {},
+        ...resolvedBlock.blockMunicipalityId ? { blockMunicipalityId: resolvedBlock.blockMunicipalityId } : {},
+        blockMunicipality: resolvedBlock.blockMunicipality,
         district: sanitizeText(String(c.district || "")).trim(),
         pinCode: String(c.pinCode || "").replace(/\D/g, "").slice(0, 6),
         aadhaarLast4: resolveCustomerAadhaarLast4(c),
@@ -98317,6 +99397,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
               verifiedAt: item.verified ? now : void 0
             })) : DEFAULT_ANNAPURNA_CHECKLIST.map((d) => ({ ...d }));
             const remarksText = body.remarks ? sanitizeText(String(body.remarks)).slice(0, 500) : "";
+            const customerMasterBlock = resolveCustomerBlockFromMaster(linkedCustomer);
             const snapshot = linkedCustomer ? {
               customerId: linkedCustomer.customerId,
               customerDocId: linkedCustomer.customerId,
@@ -98324,7 +99405,9 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
               fatherOrHusbandName: resolveGuardianNameFromCustomer(linkedCustomer),
               mobile: String(linkedCustomer.mobile || linkedCustomer.whatsapp || "").replace(/\D/g, "").slice(-10),
               village: resolveVillageWardFromCustomer(linkedCustomer),
-              blockMunicipality: resolveBlockMunicipalityFromCustomer(linkedCustomer),
+              ...customerMasterBlock.areaType ? { areaType: customerMasterBlock.areaType } : {},
+              ...customerMasterBlock.blockMunicipalityId ? { blockMunicipalityId: customerMasterBlock.blockMunicipalityId } : {},
+              blockMunicipality: customerMasterBlock.blockMunicipality,
               district: sanitizeText(String(linkedCustomer.district || "")).trim(),
               pinCode: String(linkedCustomer.pinCode || "").replace(/\D/g, "").slice(0, 6),
               smsConsent: Boolean(
@@ -98382,9 +99465,38 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
               familyMembersCount: Math.max(1, Math.min(30, Number(body.familyMembersCount || 1) || 1)),
               headOfFamilyAge: body.headOfFamilyAge ? Math.max(1, Math.min(120, Number(body.headOfFamilyAge) || 60)) : void 0,
               village: sanitizeText(String(body.village ?? resolveVillageWardFromCustomer(linkedCustomer))).slice(0, 120),
-              blockMunicipality: sanitizeText(
-                String(body.blockMunicipality ?? resolveBlockMunicipalityFromCustomer(linkedCustomer))
-              ).slice(0, 120),
+              ...(() => {
+                const reqArea = normalizeBlockAreaType(body.areaType);
+                const reqId = String(body.blockMunicipalityId ?? "").trim();
+                const reqName = sanitizeBlockMunicipalityName(body.blockMunicipality ?? "");
+                if (reqId || reqName) {
+                  const matched = resolveBlockMunicipalityRecord(
+                    phase03Store?.blockMunicipalityMaster ?? [],
+                    {
+                      blockMunicipalityId: reqId,
+                      blockMunicipality: reqName,
+                      areaType: reqArea
+                    }
+                  );
+                  if (matched) {
+                    return {
+                      areaType: matched.areaType,
+                      blockMunicipalityId: matched.id,
+                      blockMunicipality: matched.name
+                    };
+                  }
+                  return {
+                    ...reqArea ? { areaType: reqArea } : {},
+                    ...reqId && !reqId.startsWith("__legacy__:") ? { blockMunicipalityId: reqId } : {},
+                    blockMunicipality: reqName
+                  };
+                }
+                return {
+                  ...customerMasterBlock.areaType || reqArea ? { areaType: customerMasterBlock.areaType || reqArea } : {},
+                  ...customerMasterBlock.blockMunicipalityId ? { blockMunicipalityId: customerMasterBlock.blockMunicipalityId } : {},
+                  blockMunicipality: customerMasterBlock.blockMunicipality
+                };
+              })(),
               district: sanitizeText(String(body.district ?? linkedCustomer?.district ?? "")).slice(0, 120),
               pinCode,
               bankAccountMasked: body.bankAccountNumber ? maskBankAccount(String(body.bankAccountNumber)) : void 0,
@@ -98559,7 +99671,8 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const nextGuardian = resolveGuardianNameFromCustomer(live);
     const nextVillage = resolveVillageWardFromCustomer(live);
-    const nextBlock = resolveBlockMunicipalityFromCustomer(live);
+    const nextMasterBlock = resolveCustomerBlockFromMaster(live);
+    const nextBlock = nextMasterBlock.blockMunicipality;
     const prevFields = {
       beneficiaryName: target.beneficiaryName,
       guardianName: target.guardianName,
@@ -98573,6 +99686,10 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     if (nextGuardian) target.guardianName = nextGuardian;
     target.mobile = String(live.mobile || live.whatsapp || "").replace(/\D/g, "").slice(-10) || target.mobile;
     target.village = nextVillage || target.village;
+    if (nextMasterBlock.areaType) target.areaType = nextMasterBlock.areaType;
+    if (nextMasterBlock.blockMunicipalityId) {
+      target.blockMunicipalityId = nextMasterBlock.blockMunicipalityId;
+    }
     target.blockMunicipality = nextBlock || target.blockMunicipality;
     target.district = live.district || target.district;
     target.pinCode = live.pinCode || target.pinCode;
@@ -98583,6 +99700,8 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       fatherOrHusbandName: nextGuardian,
       mobile: String(live.mobile || live.whatsapp || "").replace(/\D/g, "").slice(-10),
       village: nextVillage,
+      ...nextMasterBlock.areaType ? { areaType: nextMasterBlock.areaType } : {},
+      ...nextMasterBlock.blockMunicipalityId ? { blockMunicipalityId: nextMasterBlock.blockMunicipalityId } : {},
       blockMunicipality: nextBlock,
       district: live.district || "",
       pinCode: live.pinCode || "",
@@ -99122,8 +100241,43 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     if (typeof body.village === "string") {
       target.village = sanitizeText(body.village).slice(0, 120);
     }
-    if (typeof body.blockMunicipality === "string") {
-      target.blockMunicipality = sanitizeText(body.blockMunicipality).slice(0, 120);
+    if (body.areaType !== void 0 || body.blockMunicipalityId !== void 0 || typeof body.blockMunicipality === "string") {
+      const reqArea = body.areaType !== void 0 ? normalizeBlockAreaType(body.areaType) : target.areaType || "";
+      const reqId = body.blockMunicipalityId !== void 0 ? String(body.blockMunicipalityId ?? "").trim() : "";
+      const reqName = body.blockMunicipality !== void 0 ? sanitizeBlockMunicipalityName(body.blockMunicipality) : "";
+      if ((body.blockMunicipalityId === "" || body.blockMunicipalityId === null) && !reqName) {
+        target.blockMunicipalityId = void 0;
+        target.blockMunicipality = "";
+        target.areaType = reqArea || void 0;
+      } else if (reqId || reqName) {
+        const matched = resolveBlockMunicipalityRecord(
+          phase03Store?.blockMunicipalityMaster ?? [],
+          {
+            blockMunicipalityId: reqId,
+            blockMunicipality: reqName,
+            areaType: reqArea
+          }
+        );
+        if (matched) {
+          const keepingExisting = Boolean(target.blockMunicipalityId && matched.id === target.blockMunicipalityId) || !target.blockMunicipalityId && Boolean(target.blockMunicipality) && matched.name.toLowerCase() === target.blockMunicipality.trim().toLowerCase();
+          if (matched.status !== "Active" && !keepingExisting) {
+            return fail8(
+              res,
+              `"${matched.name}" is inactive. Please choose an active Block / Municipality.`,
+              422
+            );
+          }
+          target.areaType = matched.areaType;
+          target.blockMunicipalityId = matched.id;
+          target.blockMunicipality = matched.name;
+        } else {
+          target.areaType = reqArea || target.areaType;
+          target.blockMunicipalityId = void 0;
+          target.blockMunicipality = reqName.slice(0, 120);
+        }
+      } else if (body.areaType !== void 0) {
+        target.areaType = reqArea || void 0;
+      }
     }
     if (typeof body.district === "string") {
       target.district = sanitizeText(body.district).slice(0, 120);
@@ -105032,7 +106186,11 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     persistSecurityState();
     return apiSuccess(res, notif, "Notification marked read.");
   });
-  registerPhase03Routes(app, store, phase03Store, requireAuth, persistSecurityState, erpStore);
+  registerPhase03Routes(app, store, phase03Store, requireAuth, persistSecurityState, erpStore, {
+    cscStore,
+    annapurnaStore,
+    onPersistRuntime: () => persistRuntimeState()
+  });
   registerErpRoutes(app, store, phase03Store, erpStore, requireAuth, financeStore, cscStore);
   registerRewardsRoutes(
     app,

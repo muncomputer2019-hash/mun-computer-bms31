@@ -820,6 +820,9 @@ export interface ErpCustomerItem {
   pan?: string;
   voterId?: string;
   village: string;
+  areaType?: 'Rural' | 'Urban';
+  blockMunicipalityId?: string;
+  blockMunicipality?: string;
   postOffice: string;
   policeStation: string;
   district: string;

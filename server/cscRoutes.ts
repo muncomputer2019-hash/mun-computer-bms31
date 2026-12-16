@@ -8,6 +8,11 @@ import type { Phase03Store } from './phase03Store.js';
 import type { ErpStore } from './erpStore.js';
 import type { ErpCustomer } from './erpTypes.js';
 import type { CscCustomerExtended, CscOrderRecord } from '../shared/cscTypes.js';
+import {
+  normalizeBlockAreaType,
+  resolveBlockMunicipalityRecord,
+  sanitizeBlockMunicipalityName,
+} from '../shared/blockMunicipalityMaster.js';
 import { sendFast2SmsTemplateMessage } from './fast2smsService.js';
 import {
   creditReferralIncomeForInvoice,
@@ -968,8 +973,55 @@ export function registerCscRoutes(
             referredByCode = refCheck.referralCodeUsed;
           }
 
+          const reqArea = normalizeBlockAreaType(b.areaType);
+          const reqBlockId = String(b.blockMunicipalityId ?? '').trim();
+          const reqBlockName = sanitizeBlockMunicipalityName(
+            b.blockOrMunicipality ?? b.blockMunicipality ?? ''
+          );
+          let resolvedBlockPatch: {
+            areaType?: 'Rural' | 'Urban';
+            blockMunicipalityId?: string;
+            blockOrMunicipality?: string;
+          } = {};
+          if (reqBlockId || reqBlockName) {
+            const matched = resolveBlockMunicipalityRecord(
+              phase03Store?.blockMunicipalityMaster ?? [],
+              {
+                blockMunicipalityId: reqBlockId,
+                blockMunicipality: reqBlockName,
+                areaType: reqArea,
+              }
+            );
+            if (matched) {
+              if (matched.status !== 'Active' && matched.id !== existing?.blockMunicipalityId) {
+                throw new Error(
+                  `"${matched.name}" is inactive. Please choose an active Block / Municipality.`
+                );
+              }
+              if (reqArea && matched.areaType !== reqArea) {
+                throw new Error(
+                  `"${matched.name}" belongs to ${matched.areaType}, not ${reqArea}.`
+                );
+              }
+              resolvedBlockPatch = {
+                areaType: matched.areaType,
+                blockMunicipalityId: matched.id,
+                blockOrMunicipality: matched.name,
+              };
+            } else {
+              resolvedBlockPatch = {
+                ...(reqArea ? { areaType: reqArea } : {}),
+                ...(reqBlockId ? { blockMunicipalityId: reqBlockId } : {}),
+                ...(reqBlockName ? { blockOrMunicipality: reqBlockName } : {}),
+              };
+            }
+          } else if (reqArea) {
+            resolvedBlockPatch = { areaType: reqArea };
+          }
+
           const savedCust = cscStore.upsertCustomer({
             ...b,
+            ...resolvedBlockPatch,
             referredByCustomerId,
             referredByCode,
             referralLocked: Boolean(referredByCustomerId),
@@ -1139,9 +1191,56 @@ export function registerCscRoutes(
             }
           }
 
+          const reqArea = normalizeBlockAreaType(b.areaType);
+          const reqBlockId = String(b.blockMunicipalityId ?? '').trim();
+          const reqBlockName = sanitizeBlockMunicipalityName(
+            b.blockOrMunicipality ?? b.blockMunicipality ?? ''
+          );
+          let resolvedOrderBlockPatch: {
+            areaType?: 'Rural' | 'Urban';
+            blockMunicipalityId?: string;
+            blockOrMunicipality?: string;
+          } = {};
+          if (reqBlockId || reqBlockName) {
+            const matched = resolveBlockMunicipalityRecord(
+              phase03Store?.blockMunicipalityMaster ?? [],
+              {
+                blockMunicipalityId: reqBlockId,
+                blockMunicipality: reqBlockName,
+                areaType: reqArea,
+              }
+            );
+            if (matched) {
+              if (matched.status !== 'Active') {
+                throw new Error(
+                  `"${matched.name}" is inactive. Please choose an active Block / Municipality.`
+                );
+              }
+              if (reqArea && matched.areaType !== reqArea) {
+                throw new Error(
+                  `"${matched.name}" belongs to ${matched.areaType}, not ${reqArea}.`
+                );
+              }
+              resolvedOrderBlockPatch = {
+                areaType: matched.areaType,
+                blockMunicipalityId: matched.id,
+                blockOrMunicipality: matched.name,
+              };
+            } else {
+              resolvedOrderBlockPatch = {
+                ...(reqArea ? { areaType: reqArea } : {}),
+                ...(reqBlockId ? { blockMunicipalityId: reqBlockId } : {}),
+                ...(reqBlockName ? { blockOrMunicipality: reqBlockName } : {}),
+              };
+            }
+          } else if (reqArea) {
+            resolvedOrderBlockPatch = { areaType: reqArea };
+          }
+
           const createdOrder = cscStore.createCscOrder(
             {
               ...b,
+              ...resolvedOrderBlockPatch,
               maxDiscountPercent: phase03Store?.globalConfig?.maxDiscountPercent,
               rewardPreview,
             },
@@ -1551,24 +1650,72 @@ export function registerCscRoutes(
 
   app.post('/api/csc/grievances', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role === 'CUSTOMER') {
-      const cust = resolveCustomerForPortal(actor);
-      const created = cscStore.createGrievance(
-        {
-          ...(req.body ?? {}),
-          customerId: cust?.customerId,
-          customerName: cust?.fullName || actor.fullName,
-          mobile: cust?.mobile || actor.mobile,
-        },
-        actor
+    const resolveGrievanceBlockPatch = (raw: Record<string, unknown>) => {
+      const reqArea = normalizeBlockAreaType(raw.areaType);
+      const reqBlockId = String(raw.blockMunicipalityId ?? '').trim();
+      const reqBlockName = sanitizeBlockMunicipalityName(
+        raw.blockOrMunicipality ?? raw.blockMunicipality ?? ''
       );
-      return ok(res, created, 'Grievance / RTI dossier registered.', 201);
+      if (!reqBlockId && !reqBlockName) {
+        return reqArea ? { areaType: reqArea } : {};
+      }
+      const matched = resolveBlockMunicipalityRecord(
+        phase03Store?.blockMunicipalityMaster ?? [],
+        {
+          blockMunicipalityId: reqBlockId,
+          blockMunicipality: reqBlockName,
+          areaType: reqArea,
+        }
+      );
+      if (matched) {
+        if (matched.status !== 'Active') {
+          throw new Error(
+            `"${matched.name}" is inactive. Please choose an active Block / Municipality.`
+          );
+        }
+        if (reqArea && matched.areaType !== reqArea) {
+          throw new Error(`"${matched.name}" belongs to ${matched.areaType}, not ${reqArea}.`);
+        }
+        return {
+          areaType: matched.areaType,
+          blockMunicipalityId: matched.id,
+          blockOrMunicipality: matched.name,
+        };
+      }
+      return {
+        ...(reqArea ? { areaType: reqArea } : {}),
+        ...(reqBlockId ? { blockMunicipalityId: reqBlockId } : {}),
+        ...(reqBlockName ? { blockOrMunicipality: reqBlockName } : {}),
+      };
+    };
+
+    if (actor.role === 'CUSTOMER') {
+      try {
+        const cust = resolveCustomerForPortal(actor);
+        const body = (req.body ?? {}) as Record<string, unknown>;
+        const blockPatch = resolveGrievanceBlockPatch(body);
+        const created = cscStore.createGrievance(
+          {
+            ...(req.body ?? {}),
+            ...blockPatch,
+            customerId: cust?.customerId,
+            customerName: cust?.fullName || actor.fullName,
+            mobile: cust?.mobile || actor.mobile,
+          },
+          actor
+        );
+        return ok(res, created, 'Grievance / RTI dossier registered.', 201);
+      } catch (err) {
+        return fail(res, err instanceof Error ? err.message : 'Unable to create grievance.', 422);
+      }
     }
     if (!hasOperatorPerm(actor, 'csc.appEntry') && !hasOperatorPerm(actor, 'csc.orderCreate')) {
       return fail(res, 'Forbidden: missing csc.appEntry permission.', 403);
     }
     try {
-      const created = cscStore.createGrievance(req.body ?? {}, actor);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const blockPatch = resolveGrievanceBlockPatch(body);
+      const created = cscStore.createGrievance({ ...(req.body ?? {}), ...blockPatch }, actor);
       return ok(res, created, 'Grievance / RTI dossier created.', 201);
     } catch (err) {
       return fail(res, err instanceof Error ? err.message : 'Unable to create grievance.', 422);
