@@ -2429,7 +2429,16 @@ test('Phase 5, 6 & 11: Agriculture & Farmer Services Category, Preserved Service
     assert.ok(fieldKeys.has('father_or_husband_name'));
     assert.ok(fieldKeys.has('aadhaar_number'));
     assert.ok(fieldKeys.has('village_mouza_block'));
-    assert.ok(fieldKeys.has('land_khatian_dag'));
+    assert.ok(fieldKeys.has('mouza'));
+    assert.ok(fieldKeys.has('jlNo'));
+    assert.ok(fieldKeys.has('khatian'));
+    assert.ok(fieldKeys.has('dagDetails'));
+    assert.equal(fieldKeys.has('land_khatian_dag'), false);
+    assert.equal(fieldKeys.has('bank_account_ifsc'), false);
+    assert.equal(
+      farmerIdSvc.formVersions[0].fields.find((f) => f.fieldKey === 'village_mouza_block')?.label,
+      'Village / Block'
+    );
     assert.ok(farmerIdSvc.requiredDocuments.some((d) => d.docKey === 'land_khatian_porcha'));
 
     // 4. Legacy CAT-01 agriculture service with customized rate is migrated to CAT-22 WITHOUT overwriting rate
@@ -2477,7 +2486,10 @@ test('Phase 5, 6 & 11: Agriculture & Farmer Services Category, Preserved Service
           applicant_mobile: '9831055443',
           aadhaar_number: '123456789012',
           village_mouza_block: 'Memari, Purba Bardhaman',
-          land_khatian_dag: 'Khatian 412, Dag 88/1',
+          mouza: 'Memari',
+          jlNo: '42',
+          khatian: '412',
+          dagDetails: 'Dag 88/1, 88/2',
         },
       },
       adminCookies

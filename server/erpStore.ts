@@ -44,11 +44,16 @@ import { compareCustomerFreshness } from './customerIntegrity.js';
 import { fastCloneSnapshotValue } from './snapshotClone.js';
 import {
   ADDITIVE_PAN_TAX_SERVICE_NAMES,
+  AGRICULTURE_CATEGORY_CODE,
+  AGRICULTURE_SERVICE_INSTRUCTIONS,
+  buildStandardizedCat22FormFields,
   CATALOG_CATEGORIES_21,
   CATALOG_SERVICES_675,
   CATALOG_SUBCATEGORIES,
   MAX_SEEDED_SERVICE_NUM,
+  OLD_AGRICULTURE_INSTRUCTIONS,
   RETIRED_SEED_SERVICE_CODES,
+  type SeedServiceDef,
 } from '../shared/servicesCatalog675.js';
 import {
   dedupeServicesByNormalizedName,
@@ -1553,11 +1558,16 @@ export class ErpStore {
           break;
         }
         case 'aadhaar': {
+          const maskedMatch = /^X{4}-?X{4}-?(\d{4}|\d{12})$/i.exec(strVal);
+          if (maskedMatch) {
+            cleaned[field.fieldKey] = maskAadhaar(maskedMatch[1].slice(-4));
+            break;
+          }
           const digits = strVal.replace(/[\s-]/g, '');
           if (!/^\d{12}$/.test(digits)) {
-            errors[field.fieldKey] = `${field.label} must be exactly 12 digits.`;
+            errors[field.fieldKey] = `${field.label} must be 12 digits or masked format (XXXX-XXXX-1234).`;
           } else {
-            cleaned[field.fieldKey] = maskAadhaar(digits);
+            cleaned[field.fieldKey] = maskAadhaar(digits.slice(-4));
           }
           break;
         }
@@ -2003,18 +2013,8 @@ export class ErpStore {
         (s) => s.serviceId === def.serviceId || s.serviceCode === def.serviceCode
       );
       if (normName && existingNormalizedNames.has(normName)) {
-        if (
-          existingMatch &&
-          !existingMatch.deletedAt &&
-          def.categoryCode === 'CAT-22' &&
-          existingMatch.categoryId === 1
-        ) {
-          existingMatch.categoryId = def.categoryId;
-          existingMatch.categoryName = def.categoryName;
-          existingMatch.subcategoryId = def.subcategoryId;
-          existingMatch.subcategoryName = def.subcategoryName;
-          existingMatch.updatedBy = actorUserId;
-          existingMatch.updatedAt = now;
+        if (existingMatch && !existingMatch.deletedAt && def.categoryCode === AGRICULTURE_CATEGORY_CODE) {
+          this.standardizePersistedCat22Service(existingMatch, def, actorUserId, now);
         }
         continue;
       }
@@ -2025,18 +2025,8 @@ export class ErpStore {
 
       if (existingMatch) {
         if (!isAdditiveAllocatable) {
-          // Safely re-home legacy CAT-01 agriculture seed services to CAT-22 without overwriting rates, forms, SLA, docs, or IDs
-          if (
-            !existingMatch.deletedAt &&
-            def.categoryCode === 'CAT-22' &&
-            existingMatch.categoryId === 1
-          ) {
-            existingMatch.categoryId = def.categoryId;
-            existingMatch.categoryName = def.categoryName;
-            existingMatch.subcategoryId = def.subcategoryId;
-            existingMatch.subcategoryName = def.subcategoryName;
-            existingMatch.updatedBy = actorUserId;
-            existingMatch.updatedAt = now;
+          if (!existingMatch.deletedAt && def.categoryCode === AGRICULTURE_CATEGORY_CODE) {
+            this.standardizePersistedCat22Service(existingMatch, def, actorUserId, now);
           }
           continue;
         }
@@ -2156,5 +2146,69 @@ export class ErpStore {
     this.backfillPvcServiceMappings();
     this.reindexServiceDisplayOrder();
     this.syncSequencesFromCollections();
+  }
+
+  private standardizePersistedCat22Service(
+    svc: ErpService,
+    def: SeedServiceDef,
+    actorUserId: string,
+    now: string
+  ): void {
+    let changed = false;
+
+    if (svc.categoryId === 1) {
+      svc.categoryId = def.categoryId;
+      svc.categoryName = def.categoryName;
+      svc.subcategoryId = def.subcategoryId;
+      svc.subcategoryName = def.subcategoryName;
+      changed = true;
+    }
+
+    if (!svc.serviceInstructions || svc.serviceInstructions === OLD_AGRICULTURE_INSTRUCTIONS) {
+      svc.serviceInstructions = AGRICULTURE_SERVICE_INSTRUCTIONS;
+      changed = true;
+    }
+    if (svc.termsAndConditions === OLD_AGRICULTURE_INSTRUCTIONS) {
+      svc.termsAndConditions = AGRICULTURE_SERVICE_INSTRUCTIONS;
+      changed = true;
+    }
+
+    const activeVer =
+      svc.formVersions.find((v) => v.versionNo === svc.currentFormVersion) ??
+      svc.formVersions[svc.formVersions.length - 1];
+    const activeFields = activeVer?.fields ?? [];
+    const hasRemovedKey = activeFields.some(
+      (f) => f.fieldKey === 'land_khatian_dag' || f.fieldKey === 'bank_account_ifsc'
+    );
+    const missingSeparatedLand = ['mouza', 'jlNo', 'khatian', 'dagDetails'].some(
+      (k) => !activeFields.some((f) => f.fieldKey === k)
+    );
+    const hasOldVillageLabel = activeFields.some(
+      (f) => f.fieldKey === 'village_mouza_block' && f.label === 'Village / Mouza / Block'
+    );
+
+    if (hasRemovedKey || missingSeparatedLand || hasOldVillageLabel) {
+      for (const v of svc.formVersions) {
+        if (v.status === 'published') v.status = 'archived';
+      }
+      const nextVerNo = Math.max(0, ...svc.formVersions.map((v) => v.versionNo)) + 1;
+      const standardizedFields = buildStandardizedCat22FormFields(activeFields, {
+        requireCoreLand: svc.serviceId === 'MCS-2026-27-000641',
+      }) as DynamicFormFieldDef[];
+      svc.formVersions.push({
+        versionNo: nextVerNo,
+        publishedAt: now,
+        publishedBy: actorUserId,
+        status: 'published',
+        fields: standardizedFields,
+      });
+      svc.currentFormVersion = nextVerNo;
+      changed = true;
+    }
+
+    if (changed) {
+      svc.updatedBy = actorUserId;
+      svc.updatedAt = now;
+    }
   }
 }

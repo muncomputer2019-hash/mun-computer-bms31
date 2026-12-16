@@ -37,6 +37,7 @@ import {
   normalizeServiceName,
 } from '../../../shared/serviceDedupe';
 import { computeCanonicalCatalogCounts } from '../../../shared/catalogStats';
+import { resolveFieldColSpan } from '../../../shared/farmerFormHelpers';
 import { erpApi, ErpTombstonesPayload } from '../../services/erpApi';
 import { PvcPrintingPage } from '../csc/PvcPrintingPage';
 import { Button } from '../../components/Button';
@@ -3822,72 +3823,79 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
               <div className="font-semibold text-neutral-950 dark:text-white">
                 Dynamic Form Inputs &amp; Required Checklist
               </div>
-              <div className="p-3 border border-neutral-200 dark:border-neutral-800 rounded bg-white dark:bg-neutral-900 space-y-3">
+              <div className="p-3 border border-neutral-200 dark:border-neutral-800 rounded bg-white dark:bg-neutral-900 grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {(
                   applyingService.formVersions.find(
                     (v) => v.versionNo === applyingService.currentFormVersion
                   )?.fields ?? []
                 )
                   .filter((f) => f.enabled !== false)
-                  .map((field) => (
-                    <div key={field.fieldKey}>
-                      <label className="block font-medium mb-1">
-                        {field.label} {field.required && <span className="text-red-500">*</span>}
-                      </label>
-                      {field.fieldType === 'yes_no' ? (
-                        <select
-                          required={field.required}
-                          value={applyFormData[field.fieldKey] ?? ''}
-                          onChange={(e) =>
-                            setApplyFormData({ ...applyFormData, [field.fieldKey]: e.target.value })
-                          }
-                          className="w-full h-9 px-3 border rounded bg-neutral-50 dark:bg-neutral-950 text-xs"
-                        >
-                          <option value="">Select Yes / No</option>
-                          <option value="Yes">Yes</option>
-                          <option value="No">No</option>
-                        </select>
-                      ) : field.fieldType === 'dropdown' && field.options?.length ? (
-                        <select
-                          required={field.required}
-                          value={applyFormData[field.fieldKey] ?? ''}
-                          onChange={(e) =>
-                            setApplyFormData({ ...applyFormData, [field.fieldKey]: e.target.value })
-                          }
-                          className="w-full h-9 px-3 border rounded bg-neutral-50 dark:bg-neutral-950 text-xs"
-                        >
-                          <option value="">Select {field.label}...</option>
-                          {field.options.map((opt) => (
-                            <option key={opt} value={opt}>
-                              {opt}
-                            </option>
-                          ))}
-                        </select>
-                      ) : field.fieldType === 'long_text' ? (
-                        <textarea
-                          rows={2}
-                          required={field.required}
-                          value={applyFormData[field.fieldKey] ?? ''}
-                          onChange={(e) =>
-                            setApplyFormData({ ...applyFormData, [field.fieldKey]: e.target.value })
-                          }
-                          placeholder={`Enter ${field.label}...`}
-                          className="w-full p-2 border rounded bg-neutral-50 dark:bg-neutral-950 text-xs"
-                        />
-                      ) : (
-                        <input
-                          required={field.required}
-                          type={field.fieldType === 'date' ? 'date' : field.fieldType === 'number' ? 'number' : 'text'}
-                          value={applyFormData[field.fieldKey] ?? ''}
-                          onChange={(e) =>
-                            setApplyFormData({ ...applyFormData, [field.fieldKey]: e.target.value })
-                          }
-                          placeholder={`Enter ${field.label}...`}
-                          className="w-full h-9 px-3 border rounded bg-neutral-50 dark:bg-neutral-950 text-xs"
-                        />
-                      )}
-                    </div>
-                  ))}
+                  .map((field) => {
+                    const span = resolveFieldColSpan(field);
+                    return (
+                      <div key={field.fieldKey} className={span === 2 ? 'sm:col-span-2' : ''}>
+                        <label className="block font-medium mb-1">
+                          {field.label} {field.required && <span className="text-red-500">*</span>}
+                        </label>
+                        {field.fieldType === 'yes_no' ? (
+                          <select
+                            required={field.required}
+                            value={applyFormData[field.fieldKey] ?? ''}
+                            onChange={(e) =>
+                              setApplyFormData({ ...applyFormData, [field.fieldKey]: e.target.value })
+                            }
+                            className="w-full h-9 px-3 border rounded bg-neutral-50 dark:bg-neutral-950 text-xs"
+                          >
+                            <option value="">Select Yes / No</option>
+                            <option value="Yes">Yes</option>
+                            <option value="No">No</option>
+                          </select>
+                        ) : field.fieldType === 'dropdown' && field.options?.length ? (
+                          <select
+                            required={field.required}
+                            value={applyFormData[field.fieldKey] ?? ''}
+                            onChange={(e) =>
+                              setApplyFormData({ ...applyFormData, [field.fieldKey]: e.target.value })
+                            }
+                            className="w-full h-9 px-3 border rounded bg-neutral-50 dark:bg-neutral-950 text-xs"
+                          >
+                            <option value="">Select {field.label}...</option>
+                            {field.options.map((opt) => (
+                              <option key={opt} value={opt}>
+                                {opt}
+                              </option>
+                            ))}
+                          </select>
+                        ) : field.fieldType === 'long_text' || field.fieldType === 'address' ? (
+                          <textarea
+                            rows={2}
+                            required={field.required}
+                            value={applyFormData[field.fieldKey] ?? ''}
+                            onChange={(e) =>
+                              setApplyFormData({ ...applyFormData, [field.fieldKey]: e.target.value })
+                            }
+                            placeholder={`Enter ${field.label}...`}
+                            className="w-full p-2 border rounded bg-neutral-50 dark:bg-neutral-950 text-xs"
+                          />
+                        ) : (
+                          <input
+                            required={field.required}
+                            type={field.fieldType === 'date' ? 'date' : field.fieldType === 'number' ? 'number' : 'text'}
+                            value={applyFormData[field.fieldKey] ?? ''}
+                            onChange={(e) =>
+                              setApplyFormData({ ...applyFormData, [field.fieldKey]: e.target.value })
+                            }
+                            placeholder={
+                              field.fieldType === 'aadhaar'
+                                ? '12 digits (auto-masked)'
+                                : `Enter ${field.label}...`
+                            }
+                            className="w-full h-9 px-3 border rounded bg-neutral-50 dark:bg-neutral-950 text-xs"
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
               </div>
             </div>
           )}

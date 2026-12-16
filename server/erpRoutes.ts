@@ -7139,7 +7139,17 @@ export function registerErpRoutes(
 
     const prevApp = fastCloneSnapshotValue(application);
     try {
-      application.formData = validation.cleaned;
+      const snapshotKeys = new Set(application.serviceSnapshot.formFieldsSnapshot.map((f) => f.fieldKey));
+      const preservedHistorical: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(application.formData ?? {})) {
+        if (!snapshotKeys.has(k) && v !== undefined && v !== null && String(v).trim() !== '') {
+          preservedHistorical[k] = v;
+        }
+      }
+      application.formData = {
+        ...preservedHistorical,
+        ...validation.cleaned,
+      };
       application.updatedAt = new Date().toISOString();
 
       await commitRecordRevision({

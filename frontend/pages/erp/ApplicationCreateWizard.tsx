@@ -7,12 +7,13 @@ import {
   ErpServiceItem,
   UserProfile,
 } from '../../modules/types';
+import { resolveFieldColSpan } from '../../../shared/farmerFormHelpers';
 import { dedupeServicesByNormalizedName } from '../../../shared/serviceDedupe';
 import { calculateDiscountedBilling, DiscountType } from '../../../shared/billingDiscount';
 import type { WholesaleShop } from '../../../shared/cscTypes';
 import { erpApi } from '../../services/erpApi';
 import { cscApi, PvcLinesQuoteResult } from '../../services/cscApi';
-import { securityRequest } from '../../services/securityApi';
+import { SecurityApiError, securityRequest } from '../../services/securityApi';
 import { useCompanyBranding } from '../../services/companyBranding';
 import { saveRuntimeSnapshotNow } from '../../services/runtimeSync';
 import {
@@ -109,6 +110,11 @@ export function resolveAutoPopulatedFieldValue(
     return buildCustomerServiceNotesSummary(customer);
   }
 
+  if (key === 'village_mouza_block') {
+    const combined = [customer.village, customer.blockMunicipality].filter(Boolean).join(', ');
+    return combined || String(customer.presentAddress || '').trim();
+  }
+
   if (field.fieldType === 'address' || key === 'address' || key === 'present_address') {
     return String(customer.presentAddress || customer.village || '').trim();
   }
@@ -123,6 +129,13 @@ export function resolveAutoPopulatedFieldValue(
 
   if (/father|husband|guardian/i.test(key) || /father|husband|guardian/i.test(label)) {
     return String(customer.fatherOrHusbandName || '').trim();
+  }
+
+  if (field.fieldType === 'aadhaar' || key === 'aadhaar_number') {
+    if (customer.aadhaarMasked && /^X{4}-?X{4}-?\d{4}$/i.test(customer.aadhaarMasked)) {
+      return customer.aadhaarMasked;
+    }
+    return undefined;
   }
 
   return undefined;
@@ -477,6 +490,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
 
   // Dynamic form values
   const [formData, setFormData] = useState<Record<string, unknown>>({});
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [duplicateWarning, setDuplicateWarning] = useState<
     Array<{ applicationNo: string; status: string }>
   >([]);
@@ -922,6 +936,10 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
       })
     );
 
+    if (isInitialServicePick || isCustomerChange) {
+      setFieldErrors({});
+    }
+
     lastServiceKeyRef.current = nextServiceKey;
     lastCustomerIdRef.current = nextCustomerId;
   }, [selectedServicesList, activeFormFields, selectedCustomer]);
@@ -1019,6 +1037,30 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
       );
       return;
     }
+
+    if (submitMode === 'Submitted') {
+      const nextErrors: Record<string, string> = {};
+      for (const field of activeFormFields) {
+        if (!field.required || !field.enabled) continue;
+        const val = formData[field.fieldKey];
+        if (field.fieldType === 'checkbox' && val !== true && String(val) !== 'true') {
+          nextErrors[field.fieldKey] = `${field.label} must be checked.`;
+        } else if (field.fieldType === 'multi_select') {
+          if (!Array.isArray(val) || val.length === 0) {
+            nextErrors[field.fieldKey] = `${field.label} requires at least one selection.`;
+          }
+        } else if (val === undefined || val === null || String(val).trim() === '') {
+          nextErrors[field.fieldKey] = `${field.label} is required.`;
+        }
+      }
+      if (Object.keys(nextErrors).length > 0) {
+        setFieldErrors(nextErrors);
+        const firstMsg = Object.values(nextErrors)[0];
+        onShowToast('error', 'Required Fields Missing', firstMsg);
+        return;
+      }
+    }
+    setFieldErrors({});
     setSubmitting(true);
     try {
       const serviceItemsPayload = selectedServicesList.map((item) =>
@@ -1086,6 +1128,17 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
       onShowToast('success', `Application ${savedApp.applicationNo} (${submitMode}) Saved to Cloud`);
       onCreated(savedApp);
     } catch (err) {
+      if (err instanceof SecurityApiError && err.errors) {
+        const serverFieldErrors: Record<string, string> = {};
+        for (const [key, messages] of Object.entries(err.errors)) {
+          if (Array.isArray(messages) && messages[0]) {
+            serverFieldErrors[key] = String(messages[0]);
+          }
+        }
+        if (Object.keys(serverFieldErrors).length > 0) {
+          setFieldErrors(serverFieldErrors);
+        }
+      }
       onShowToast('error', 'Submission Blocked', extractFriendlyErrorMessage(err));
     } finally {
       setSubmitting(false);
@@ -1116,9 +1169,19 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
 
   const renderFieldInput = (field: DynamicFormFieldDef) => {
     const val = formData[field.fieldKey];
+    const hasError = Boolean(fieldErrors[field.fieldKey]);
+    const borderCls = hasError
+      ? 'border-red-500 dark:border-red-500'
+      : 'border-neutral-300 dark:border-neutral-700';
     const setVal = (v: unknown) => {
       manuallyEditedKeysRef.current.add(field.fieldKey);
       setFormData((prev) => ({ ...prev, [field.fieldKey]: v }));
+      setFieldErrors((prev) => {
+        if (!prev[field.fieldKey]) return prev;
+        const copy = { ...prev };
+        delete copy[field.fieldKey];
+        return copy;
+      });
     };
 
     switch (field.fieldType) {
@@ -1129,7 +1192,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
             rows={2}
             value={String(val ?? '')}
             onChange={(e) => setVal(e.target.value)}
-            className="w-full p-2 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950 text-xs"
+            className={`w-full p-2 border ${borderCls} rounded bg-white dark:bg-neutral-950 text-xs`}
           />
         );
       case 'dropdown':
@@ -1137,7 +1200,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
           <select
             value={String(val ?? '')}
             onChange={(e) => setVal(e.target.value)}
-            className="w-full h-9 px-2 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950 text-xs"
+            className={`w-full h-9 px-2 border ${borderCls} rounded bg-white dark:bg-neutral-950 text-xs`}
           >
             <option value="">-- Select --</option>
             {(field.options ?? []).map((opt) => (
@@ -1213,7 +1276,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
             type="date"
             value={String(val ?? '')}
             onChange={(e) => setVal(e.target.value)}
-            className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950 text-xs"
+            className={`w-full h-9 px-3 border ${borderCls} rounded bg-white dark:bg-neutral-950 text-xs`}
           />
         );
       case 'number':
@@ -1222,7 +1285,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
             type="number"
             value={String(val ?? '')}
             onChange={(e) => setVal(e.target.value)}
-            className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950 text-xs font-mono"
+            className={`w-full h-9 px-3 border ${borderCls} rounded bg-white dark:bg-neutral-950 text-xs font-mono`}
           />
         );
       default:
@@ -1232,7 +1295,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
             value={String(val ?? '')}
             onChange={(e) => setVal(e.target.value)}
             placeholder={field.fieldType === 'pan' ? 'ABCDE1234F' : field.fieldType === 'aadhaar' ? '12 digits (auto-masked)' : ''}
-            className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950 text-xs"
+            className={`w-full h-9 px-3 border ${borderCls} rounded bg-white dark:bg-neutral-950 text-xs`}
           />
         );
     }
@@ -1668,15 +1731,24 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
                 </span>
               )}
             </div>
-            <div className="space-y-3 text-xs">
-              {activeFormFields.map((field) => (
-                <div key={field.fieldKey}>
-                  <label className="block font-medium mb-1">
-                    {field.label} {field.required && <span className="text-red-600">*</span>}
-                  </label>
-                  {renderFieldInput(field)}
-                </div>
-              ))}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              {activeFormFields.map((field) => {
+                const span = resolveFieldColSpan(field);
+                const errText = fieldErrors[field.fieldKey];
+                return (
+                  <div key={field.fieldKey} className={span === 2 ? 'sm:col-span-2' : ''}>
+                    <label className="block font-medium mb-1">
+                      {field.label} {field.required && <span className="text-red-600">*</span>}
+                    </label>
+                    {renderFieldInput(field)}
+                    {errText && (
+                      <p className="mt-1 text-[11px] font-medium text-red-600 dark:text-red-400">
+                        {errText}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
 

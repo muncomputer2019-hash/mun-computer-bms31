@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   CreditCard,
   Download,
+  Edit3,
   FileCheck2,
   Printer,
   Send,
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react';
 import {
   ApplicationServiceLineItem,
+  DynamicFormFieldDef,
   ErpApplicationItem,
   ErpApplicationStatus,
   ErpPaymentItem,
@@ -25,10 +27,15 @@ import {
 } from '../../modules/types';
 import type { PvcOrder } from '../../../shared/cscTypes';
 import {
+  collectDisplayableFormEntries,
+  resolveFieldColSpan,
+} from '../../../shared/farmerFormHelpers';
+import {
   computeApplicationPaymentState,
   formatPaymentStatusLabel,
 } from '../../../shared/paymentLedger';
 import { erpApi, readFileAsBase64 } from '../../services/erpApi';
+import { SecurityApiError } from '../../services/securityApi';
 import { cscApi, CscReceiptPayload } from '../../services/cscApi';
 import { CscReceiptPrintModal } from '../csc/CscReceiptPrintModal';
 import {
@@ -150,6 +157,10 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
   const [deletingApp, setDeletingApp] = useState(false);
   const [archivingApp, setArchivingApp] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [editingForm, setEditingForm] = useState(false);
+  const [editFormValues, setEditFormValues] = useState<Record<string, unknown>>({});
+  const [editFormErrors, setEditFormErrors] = useState<Record<string, string>>({});
+  const [savingFormEdit, setSavingFormEdit] = useState(false);
 
   const [catalogServices, setCatalogServices] = useState<ErpServiceItem[]>([]);
   const [printCopyLayout, setPrintCopyLayout] = useState<'dual' | 'single'>('dual');
@@ -186,6 +197,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
         loadedServices = svcRes.data || [];
       }
       setApp(loadedApp);
+      setEditingForm(false);
+      setEditFormErrors({});
       setLinkedPvcOrders(loadedLinkedPvcOrders);
       setRefFields(loadedRefs);
       if (loadedServices.length > 0) setCatalogServices(loadedServices);
@@ -1028,24 +1041,261 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                 </div>
               )}
 
-              {/* Submitted Form Values (Snapshot Versioned) */}
-              <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-2">
-                <div className="font-semibold text-sm">
-                  Submitted Form Data (Form v{app.serviceSnapshot.appliedFormVersion} Snapshot)
-                </div>
-                <dl className="divide-y divide-neutral-100 dark:divide-neutral-800">
-                  {app.serviceSnapshot.formFieldsSnapshot.map((f) => (
-                    <div key={f.fieldKey} className="py-1.5 flex justify-between gap-4">
-                      <dt className="text-neutral-500">{f.label}</dt>
-                      <dd className="font-medium text-right">
-                        {Array.isArray(app.formData[f.fieldKey])
-                          ? (app.formData[f.fieldKey] as string[]).join(', ')
-                          : String(app.formData[f.fieldKey] ?? '-')}
-                      </dd>
+              {/* Submitted Form Values (Snapshot Versioned + Historical Fallback + Inline Edit) */}
+              {(() => {
+                const displayEntries = collectDisplayableFormEntries(
+                  app.serviceSnapshot.formFieldsSnapshot,
+                  app.formData
+                );
+                const historicalExtras = displayEntries.filter((e) => e.isHistoricalExtra);
+                const canEditFormData =
+                  !app.archivedAt &&
+                  (currentUser.role === 'ADMIN' ||
+                    currentUser.role === 'MANAGER' ||
+                    currentUser.role === 'STAFF' ||
+                    currentUser.role === 'EMPLOYEE');
+                const snapshotFields = [...app.serviceSnapshot.formFieldsSnapshot]
+                  .filter((f) => f.enabled !== false)
+                  .sort((a, b) => (a.displayOrder ?? 0) - (b.displayOrder ?? 0));
+
+                const startEditForm = () => {
+                  const initial: Record<string, unknown> = {};
+                  for (const field of snapshotFields) {
+                    const cur = app.formData?.[field.fieldKey];
+                    if (field.fieldType === 'checkbox') {
+                      initial[field.fieldKey] = Boolean(cur);
+                    } else if (field.fieldType === 'multi_select') {
+                      initial[field.fieldKey] = Array.isArray(cur) ? [...cur] : [];
+                    } else {
+                      initial[field.fieldKey] = cur ?? field.defaultValue ?? '';
+                    }
+                  }
+                  setEditFormValues(initial);
+                  setEditFormErrors({});
+                  setEditingForm(true);
+                };
+
+                const handleSaveFormEdit = async () => {
+                  const enforceRequired = app.status !== 'Draft';
+                  if (enforceRequired) {
+                    const localErrors: Record<string, string> = {};
+                    for (const f of snapshotFields) {
+                      if (!f.required) continue;
+                      const v = editFormValues[f.fieldKey];
+                      if (f.fieldType === 'checkbox' && v !== true && String(v) !== 'true') {
+                        localErrors[f.fieldKey] = `${f.label} must be checked.`;
+                      } else if (f.fieldType === 'multi_select') {
+                        if (!Array.isArray(v) || v.length === 0) {
+                          localErrors[f.fieldKey] = `${f.label} requires at least one selection.`;
+                        }
+                      } else if (v === undefined || v === null || String(v).trim() === '') {
+                        localErrors[f.fieldKey] = `${f.label} is required.`;
+                      }
+                    }
+                    if (Object.keys(localErrors).length > 0) {
+                      setEditFormErrors(localErrors);
+                      onShowToast('error', 'Validation Failed', Object.values(localErrors)[0]);
+                      return;
+                    }
+                  }
+                  setEditFormErrors({});
+                  setSavingFormEdit(true);
+                  try {
+                    const payload: Record<string, unknown> = {};
+                    for (const f of snapshotFields) {
+                      payload[f.fieldKey] = editFormValues[f.fieldKey] ?? '';
+                    }
+                    const res = await erpApi.updateFormData(app.applicationNo, payload);
+                    await syncMutatedApp(() => res.data);
+                    setEditingForm(false);
+                    onShowToast('success', 'Form Data Updated', `Saved updated details for ${app.applicationNo}.`);
+                    onUpdated();
+                  } catch (err) {
+                    if (err instanceof SecurityApiError && err.errors) {
+                      const nextErrs: Record<string, string> = {};
+                      for (const [k, msgs] of Object.entries(err.errors)) {
+                        if (Array.isArray(msgs) && msgs[0]) nextErrs[k] = String(msgs[0]);
+                      }
+                      if (Object.keys(nextErrs).length > 0) setEditFormErrors(nextErrs);
+                    }
+                    onShowToast('error', 'Failed to Save Form Data', extractFriendlyErrorMessage(err));
+                  } finally {
+                    setSavingFormEdit(false);
+                  }
+                };
+
+                const renderEditFieldInput = (field: DynamicFormFieldDef) => {
+                  const val = editFormValues[field.fieldKey];
+                  const borderCls = editFormErrors[field.fieldKey]
+                    ? 'border-red-500 dark:border-red-500'
+                    : 'border-neutral-300 dark:border-neutral-700';
+                  const setFieldVal = (nextVal: unknown) => {
+                    setEditFormValues((prev) => ({ ...prev, [field.fieldKey]: nextVal }));
+                    setEditFormErrors((prev) => {
+                      if (!prev[field.fieldKey]) return prev;
+                      const cp = { ...prev };
+                      delete cp[field.fieldKey];
+                      return cp;
+                    });
+                  };
+
+                  if (field.fieldType === 'long_text' || field.fieldType === 'address') {
+                    return (
+                      <textarea
+                        rows={2}
+                        value={String(val ?? '')}
+                        onChange={(e) => setFieldVal(e.target.value)}
+                        className={`w-full p-2 border ${borderCls} rounded bg-white dark:bg-neutral-950 text-xs`}
+                      />
+                    );
+                  }
+                  if (field.fieldType === 'dropdown') {
+                    return (
+                      <select
+                        value={String(val ?? '')}
+                        onChange={(e) => setFieldVal(e.target.value)}
+                        className={`w-full h-8 px-2 border ${borderCls} rounded bg-white dark:bg-neutral-950 text-xs`}
+                      >
+                        <option value="">-- Select --</option>
+                        {(field.options ?? []).map((opt) => (
+                          <option key={opt} value={opt}>{opt}</option>
+                        ))}
+                      </select>
+                    );
+                  }
+                  if (field.fieldType === 'yes_no') {
+                    return (
+                      <select
+                        value={String(val ?? '')}
+                        onChange={(e) => setFieldVal(e.target.value)}
+                        className={`w-full h-8 px-2 border ${borderCls} rounded bg-white dark:bg-neutral-950 text-xs`}
+                      >
+                        <option value="">-- Select --</option>
+                        <option value="Yes">Yes</option>
+                        <option value="No">No</option>
+                      </select>
+                    );
+                  }
+                  if (field.fieldType === 'checkbox') {
+                    return (
+                      <label className="inline-flex items-center gap-2 text-xs pt-1 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(val)}
+                          onChange={(e) => setFieldVal(e.target.checked)}
+                        />
+                        <span>Confirmed</span>
+                      </label>
+                    );
+                  }
+                  return (
+                    <input
+                      type={field.fieldType === 'date' ? 'date' : field.fieldType === 'number' ? 'number' : 'text'}
+                      value={String(val ?? '')}
+                      onChange={(e) => setFieldVal(e.target.value)}
+                      className={`w-full h-8 px-2.5 border ${borderCls} rounded bg-white dark:bg-neutral-950 text-xs`}
+                    />
+                  );
+                };
+
+                return (
+                  <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="font-semibold text-sm">
+                        Submitted Form Data (Form v{app.serviceSnapshot.appliedFormVersion} Snapshot)
+                      </div>
+                      {canEditFormData && !editingForm && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          icon={<Edit3 className="h-3 w-3" />}
+                          onClick={startEditForm}
+                        >
+                          Edit Form
+                        </Button>
+                      )}
                     </div>
-                  ))}
-                </dl>
-              </div>
+
+                    {editingForm ? (
+                      <div className="space-y-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                          {snapshotFields.map((field) => {
+                            const span = resolveFieldColSpan(field);
+                            const errMsg = editFormErrors[field.fieldKey];
+                            return (
+                              <div key={field.fieldKey} className={span === 2 ? 'sm:col-span-2' : ''}>
+                                <label className="block font-medium mb-1">
+                                  {field.label} {field.required && <span className="text-red-600">*</span>}
+                                </label>
+                                {renderEditFieldInput(field)}
+                                {errMsg && (
+                                  <p className="mt-1 text-[11px] font-medium text-red-600 dark:text-red-400">
+                                    {errMsg}
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {historicalExtras.length > 0 && (
+                          <div className="rounded border border-amber-200 dark:border-amber-800/50 bg-amber-50/60 dark:bg-amber-950/20 p-2.5 text-[11px] space-y-1">
+                            <div className="font-semibold text-amber-800 dark:text-amber-300">
+                              Preserved Historical Fields (Read-Only)
+                            </div>
+                            {historicalExtras.map((entry) => (
+                              <div key={entry.fieldKey} className="flex justify-between gap-3">
+                                <span className="text-neutral-600 dark:text-neutral-400">{entry.label}</span>
+                                <span className="font-medium text-right">{entry.valueText}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="flex justify-end gap-2 pt-2 border-t border-neutral-200 dark:border-neutral-800">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={savingFormEdit}
+                            onClick={() => {
+                              setEditingForm(false);
+                              setEditFormErrors({});
+                            }}
+                          >
+                            Cancel
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            loading={savingFormEdit}
+                            onClick={handleSaveFormEdit}
+                          >
+                            Save Form Changes
+                          </Button>
+                        </div>
+                      </div>
+                    ) : (
+                      <dl className="divide-y divide-neutral-100 dark:divide-neutral-800">
+                        {displayEntries.map((entry) => (
+                          <div key={entry.fieldKey} className="py-1.5 flex justify-between gap-4">
+                            <dt className="text-neutral-500">
+                              {entry.label}
+                              {entry.isHistoricalExtra && (
+                                <span className="ml-1.5 text-[10px] font-mono text-amber-700 dark:text-amber-400">
+                                  (Historical)
+                                </span>
+                              )}
+                            </dt>
+                            <dd className="font-medium text-right whitespace-pre-wrap break-words">
+                              {entry.valueText}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Right: Timeline & Consent-Gated Notification Dispatch */}
@@ -2425,6 +2675,32 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                   </tbody>
                 </table>
               </div>
+
+              {(() => {
+                const ackEntries = collectDisplayableFormEntries(
+                  app.serviceSnapshot.formFieldsSnapshot,
+                  app.formData
+                ).filter((e) => e.valueText && e.valueText !== '-');
+                if (ackEntries.length === 0) return null;
+                return (
+                  <div className="border border-neutral-200 rounded p-2 bg-neutral-50">
+                    <div className="text-[9px] uppercase tracking-wider font-semibold text-neutral-500 mb-1">
+                      Submitted Form &amp; Land Details
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-3 gap-y-0.5 text-[10px]">
+                      {ackEntries.map((entry) => (
+                        <div
+                          key={`${copyTitle}-${entry.fieldKey}`}
+                          className={entry.colSpan === 2 && entry.valueText.length > 48 ? 'col-span-2 sm:col-span-3' : ''}
+                        >
+                          <span className="text-neutral-500">{entry.label}: </span>
+                          <span className="font-medium text-neutral-950">{entry.valueText}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-stretch print-avoid-break">
                 <div className="sm:col-span-7 border border-neutral-300 rounded p-2 bg-neutral-50 flex flex-col justify-between gap-1.5">

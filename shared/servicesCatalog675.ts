@@ -54,6 +54,7 @@ export interface SeedFormFieldDef {
     | 'yes_no';
   required: boolean;
   displayOrder: number;
+  colSpan?: 1 | 2;
   enabled: boolean;
   description?: string;
 }
@@ -733,6 +734,159 @@ const RAW_21_CATEGORIES: RawCategoryBuildInput[] = [
 ];
 
 export const AGRICULTURE_CATEGORY_CODE = 'CAT-22';
+export const OLD_AGRICULTURE_INSTRUCTIONS =
+  'Verify farmer identity, land record (Khatian/Porcha/Dag), and Aadhaar-seeded bank details before submitting agricultural portal applications.';
+export const AGRICULTURE_SERVICE_INSTRUCTIONS =
+  'Verify farmer identity and land record documents (Village / Block, Mouza, J.L. No, Khatian / Porcha, and Dag details) before submitting agricultural portal applications. Only review the optional Bank Passbook Front Page Copy when uploaded by the applicant.';
+
+const REMOVED_FARMER_FIELD_KEYS = new Set<string>(['land_khatian_dag', 'bank_account_ifsc']);
+const SEPARATED_LAND_FIELD_KEYS = new Set<string>(['mouza', 'jlNo', 'khatian', 'dagDetails']);
+
+export function buildSeparatedFarmerLandFields(options?: {
+  requireCoreLand?: boolean;
+  startOrder?: number;
+}): SeedFormFieldDef[] {
+  const requireCoreLand = Boolean(options?.requireCoreLand);
+  const startOrder = options?.startOrder ?? 1;
+  return [
+    {
+      fieldKey: 'mouza',
+      label: 'Mouza',
+      fieldType: 'short_text',
+      required: requireCoreLand,
+      displayOrder: startOrder,
+      colSpan: 2,
+      enabled: true,
+    },
+    {
+      fieldKey: 'jlNo',
+      label: 'J.L. No',
+      fieldType: 'short_text',
+      required: false,
+      displayOrder: startOrder + 1,
+      colSpan: 1,
+      enabled: true,
+    },
+    {
+      fieldKey: 'khatian',
+      label: 'Khatian',
+      fieldType: 'short_text',
+      required: requireCoreLand,
+      displayOrder: startOrder + 2,
+      colSpan: 1,
+      enabled: true,
+    },
+    {
+      fieldKey: 'dagDetails',
+      label: 'Dag Details',
+      fieldType: 'long_text',
+      required: requireCoreLand,
+      displayOrder: startOrder + 3,
+      colSpan: 2,
+      enabled: true,
+    },
+  ];
+}
+
+export function buildStandardizedCat22FormFields<T extends SeedFormFieldDef>(
+  existingFields?: T[],
+  options?: { requireCoreLand?: boolean }
+): T[] {
+  const requireCoreLand = Boolean(options?.requireCoreLand);
+  const baseFields: T[] =
+    Array.isArray(existingFields) && existingFields.length > 0
+      ? existingFields
+      : ([
+          {
+            fieldKey: 'applicant_name',
+            label: 'Applicant Full Name',
+            fieldType: 'short_text',
+            required: true,
+            displayOrder: 1,
+            colSpan: 2,
+            enabled: true,
+          },
+          {
+            fieldKey: 'applicant_mobile',
+            label: 'Mobile Number',
+            fieldType: 'mobile',
+            required: true,
+            displayOrder: 2,
+            colSpan: 2,
+            enabled: true,
+          },
+          {
+            fieldKey: 'service_notes',
+            label: 'Service Request Notes / Details',
+            fieldType: 'long_text',
+            required: false,
+            displayOrder: 3,
+            colSpan: 2,
+            enabled: true,
+          },
+        ] as T[]);
+
+  const orderedSorted = [...baseFields].sort(
+    (a, b) => (a.displayOrder ?? 0) - (b.displayOrder ?? 0)
+  );
+  const seenKeys = new Set<string>();
+  const keptBeforeNotes: T[] = [];
+  let notesField: T | null = null;
+  let hasVillageField = false;
+
+  for (const field of orderedSorted) {
+    if (
+      REMOVED_FARMER_FIELD_KEYS.has(field.fieldKey) ||
+      SEPARATED_LAND_FIELD_KEYS.has(field.fieldKey) ||
+      seenKeys.has(field.fieldKey)
+    ) {
+      continue;
+    }
+    seenKeys.add(field.fieldKey);
+    if (field.fieldKey === 'village_mouza_block') {
+      hasVillageField = true;
+      keptBeforeNotes.push({
+        ...field,
+        label: 'Village / Block',
+        colSpan: field.colSpan ?? 2,
+      });
+    } else if (field.fieldKey === 'service_notes') {
+      notesField = {
+        ...field,
+        colSpan: field.colSpan ?? 2,
+      };
+    } else {
+      keptBeforeNotes.push({
+        ...field,
+        colSpan: field.colSpan ?? 2,
+      });
+    }
+  }
+
+  if (!hasVillageField) {
+    keptBeforeNotes.push({
+      fieldKey: 'village_mouza_block',
+      label: 'Village / Block',
+      fieldType: 'address',
+      required: false,
+      displayOrder: keptBeforeNotes.length + 1,
+      colSpan: 2,
+      enabled: true,
+    } as T);
+  }
+
+  const landFields = buildSeparatedFarmerLandFields({ requireCoreLand }) as T[];
+  const combined: T[] = [...keptBeforeNotes, ...landFields];
+  if (notesField) {
+    combined.push(notesField);
+  }
+
+  return combined.map((field, index) => ({
+    ...field,
+    displayOrder: index + 1,
+  }));
+}
+
 export {
   ADDITIVE_PAN_TAX_SERVICE_NAMES,
   BUSINESS_TAX_CATEGORY_CODE,
@@ -861,8 +1015,7 @@ export const CATALOG_SERVICES_675: SeedServiceDef[] = [];
   // Existing agriculture services keep their 100% identical original serviceId/serviceCode while moving to CAT-22.
   const agriCatId = CATALOG_CATEGORIES_21.length + 1; // 22
   const agriCatName = 'Agriculture & Farmer Services';
-  const agriInstructions =
-    'Verify farmer identity, land record (Khatian/Porcha/Dag), and Aadhaar-seeded bank details before submitting agricultural portal applications.';
+  const agriInstructions = AGRICULTURE_SERVICE_INSTRUCTIONS;
   CATALOG_CATEGORIES_21.push({
     id: agriCatId,
     code: AGRICULTURE_CATEGORY_CODE,
@@ -944,6 +1097,7 @@ export const CATALOG_SERVICES_675: SeedServiceDef[] = [];
       fieldType: 'short_text',
       required: true,
       displayOrder: 1,
+      colSpan: 2,
       enabled: true,
     },
     {
@@ -952,6 +1106,7 @@ export const CATALOG_SERVICES_675: SeedServiceDef[] = [];
       fieldType: 'short_text',
       required: true,
       displayOrder: 2,
+      colSpan: 2,
       enabled: true,
     },
     {
@@ -960,6 +1115,7 @@ export const CATALOG_SERVICES_675: SeedServiceDef[] = [];
       fieldType: 'mobile',
       required: true,
       displayOrder: 3,
+      colSpan: 2,
       enabled: true,
     },
     {
@@ -968,38 +1124,26 @@ export const CATALOG_SERVICES_675: SeedServiceDef[] = [];
       fieldType: 'aadhaar',
       required: true,
       displayOrder: 4,
+      colSpan: 2,
       enabled: true,
     },
     {
       fieldKey: 'village_mouza_block',
-      label: 'Village / Mouza / Block',
+      label: 'Village / Block',
       fieldType: 'address',
       required: true,
       displayOrder: 5,
+      colSpan: 2,
       enabled: true,
     },
-    {
-      fieldKey: 'land_khatian_dag',
-      label: 'Land Record / Khatian / Dag Details',
-      fieldType: 'long_text',
-      required: true,
-      displayOrder: 6,
-      enabled: true,
-    },
-    {
-      fieldKey: 'bank_account_ifsc',
-      label: 'Bank Account & IFSC Details',
-      fieldType: 'short_text',
-      required: false,
-      displayOrder: 7,
-      enabled: true,
-    },
+    ...buildSeparatedFarmerLandFields({ requireCoreLand: true, startOrder: 6 }),
     {
       fieldKey: 'service_notes',
       label: 'Service Request Notes / Details',
       fieldType: 'long_text',
       required: false,
-      displayOrder: 8,
+      displayOrder: 10,
+      colSpan: 2,
       enabled: true,
     },
   ];
@@ -1122,8 +1266,16 @@ export const CATALOG_SERVICES_675: SeedServiceDef[] = [];
       displayOrder: orderNum,
       expectedDays: spec.expectedDays ?? 5,
       requiredDocuments: spec.requiredDocuments ?? agriDefaultDocs,
-      formFields: spec.formFields,
+      formFields: spec.formFields ?? buildStandardizedCat22FormFields(),
       serviceInstructions: agriInstructions,
+    });
+  }
+
+  for (const svc of CATALOG_SERVICES_675) {
+    if (svc.categoryCode !== AGRICULTURE_CATEGORY_CODE) continue;
+    if (svc.serviceId === 'MCS-2026-27-000641') continue;
+    svc.formFields = buildStandardizedCat22FormFields(svc.formFields, {
+      requireCoreLand: false,
     });
   }
 

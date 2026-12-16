@@ -977,6 +977,7 @@ export interface DynamicFormFieldDef {
   options?: string[];
   minValue?: number;
   maxValue?: number;
+  colSpan?: 1 | 2;
   enabled: boolean;
 }
 

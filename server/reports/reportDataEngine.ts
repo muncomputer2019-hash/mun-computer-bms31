@@ -10,6 +10,7 @@ import { buildCscReportDataset, CSC_REPORT_CATALOG_ITEMS } from './cscReportBuil
 import { ReportStore } from './reportStore.js';
 import { formatDateTime12hIST } from '../../shared/appointmentHelpers.js';
 import { resolveBlockMunicipalityDisplay } from '../../shared/blockMunicipalityMaster.js';
+import { buildFormDataSummaryText } from '../../shared/farmerFormHelpers.js';
 import {
   computeApplicationPaymentState,
   computeCustomerBalanceSummary,
@@ -1198,6 +1199,7 @@ export class ReportDataEngine {
           serviceName: a.serviceSnapshot.name,
           assignedStaffId: a.assignedStaffId || 'Unassigned',
           status: a.status,
+          formSummary: buildFormDataSummaryText(a.formData, a.serviceSnapshot?.formFieldsSnapshot),
           serviceCharge: activeBill,
           netCollected: st.netCollected,
           balanceDue: st.balanceDue,
@@ -1213,6 +1215,7 @@ export class ReportDataEngine {
           { key: 'serviceName', label: 'Service', type: 'text' },
           { key: 'assignedStaffId', label: 'Staff', type: 'text' },
           { key: 'status', label: 'Status', type: 'status' },
+          { key: 'formSummary', label: 'Submitted Form / Land Details', type: 'text' },
           { key: 'serviceCharge', label: 'Fee (₹)', type: 'currency', align: 'right' },
           { key: 'netCollected', label: 'Collected (₹)', type: 'currency', align: 'right' },
           { key: 'balanceDue', label: 'Due (₹)', type: 'currency', align: 'right' },
