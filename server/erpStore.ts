@@ -4,13 +4,6 @@ import {
   isSafeCustomerPhotoUrl,
   isSafeStorageRelativePath,
 } from '../shared/photoPolicy.js';
-import type {
-  CustomerPromiseRecord,
-  PaymentAuditLogRecord,
-  PaymentCorrectionRecord,
-  PaymentFollowUpRecord,
-  ReminderEventRecord,
-} from '../shared/paymentRecovery.js';
 import {
   ApplicationAssignmentEvent,
   ApplicationDeliveryRecord,
@@ -36,6 +29,7 @@ import {
   ErpPaymentRecord,
   ErpRefundRecord,
   ErpService,
+  PaymentCorrectionRecord,
   ReassignmentRequest,
   ReferenceFieldDefinition,
   RoleName,
@@ -53,6 +47,8 @@ import {
   CATALOG_CATEGORIES_21,
   CATALOG_SERVICES_675,
   CATALOG_SUBCATEGORIES,
+  MAX_SEEDED_SERVICE_NUM,
+  RETIRED_SEED_SERVICE_CODES,
 } from '../shared/servicesCatalog675.js';
 import {
   dedupeServicesByNormalizedName,
@@ -233,6 +229,7 @@ export interface ErpSnapshot {
   deliveries: ApplicationDeliveryRecord[];
   cancellationRequests: CancellationRequestRecord[];
   payments: ErpPaymentRecord[];
+  paymentCorrections?: PaymentCorrectionRecord[];
   refunds: ErpRefundRecord[];
   expenses: ErpExpenseRecord[];
   incomeVouchers?: ErpIncomeRecord[];
@@ -258,11 +255,6 @@ export interface ErpSnapshot {
   rewardLedger?: RewardLedgerEntry[];
   referralEarnings?: ReferralEarningRecord[];
   campaignAuditLogs?: CampaignRateAuditRecord[];
-  paymentCorrections?: PaymentCorrectionRecord[];
-  customerPromises?: CustomerPromiseRecord[];
-  recoveryFollowUps?: PaymentFollowUpRecord[];
-  reminderEvents?: ReminderEventRecord[];
-  paymentAuditLogs?: PaymentAuditLogRecord[];
 }
 
 export function createDefaultRewardCampaignSettings(actor = 'MC2627110001'): RewardCampaignSettings {
@@ -311,6 +303,7 @@ export class ErpStore {
   public deliveries: ApplicationDeliveryRecord[] = [];
   public cancellationRequests: CancellationRequestRecord[] = [];
   public payments: ErpPaymentRecord[] = [];
+  public paymentCorrections: PaymentCorrectionRecord[] = [];
   public refunds: ErpRefundRecord[] = [];
   public expenses: ErpExpenseRecord[] = [];
   public incomeVouchers: ErpIncomeRecord[] = [];
@@ -318,11 +311,6 @@ export class ErpStore {
   public notifications: ErpNotificationDispatch[] = [];
   public activities: ErpActivityEntry[] = [];
   public exportLogs: ErpExportLog[] = [];
-  public paymentCorrections: PaymentCorrectionRecord[] = [];
-  public customerPromises: CustomerPromiseRecord[] = [];
-  public recoveryFollowUps: PaymentFollowUpRecord[] = [];
-  public reminderEvents: ReminderEventRecord[] = [];
-  public paymentAuditLogs: PaymentAuditLogRecord[] = [];
   public appointments: AppointmentRecord[] = [];
   public appointmentSettings: AppointmentSettings = {
     publicBookingEnabled: true,
@@ -385,6 +373,7 @@ export class ErpStore {
     delivery: 1,
     cancelReq: 1,
     payment: 1,
+    paymentCorrection: 1,
     refund: 1,
     expense: 1,
     income: 1,
@@ -811,6 +800,7 @@ export class ErpStore {
       deliveries: this.deliveries,
       cancellationRequests: this.cancellationRequests,
       payments: this.payments,
+      paymentCorrections: this.paymentCorrections,
       refunds: this.refunds,
       expenses: this.expenses,
       incomeVouchers: this.incomeVouchers,
@@ -836,11 +826,6 @@ export class ErpStore {
       rewardLedger: this.rewardLedger,
       referralEarnings: this.referralEarnings,
       campaignAuditLogs: this.campaignAuditLogs,
-      paymentCorrections: this.paymentCorrections,
-      customerPromises: this.customerPromises,
-      recoveryFollowUps: this.recoveryFollowUps,
-      reminderEvents: this.reminderEvents,
-      paymentAuditLogs: this.paymentAuditLogs,
     };
   }
 
@@ -989,6 +974,9 @@ export class ErpStore {
       this.cancellationRequests = snapshot.cancellationRequests;
     }
     if (Array.isArray(snapshot.payments)) this.payments = snapshot.payments;
+    if (Array.isArray(snapshot.paymentCorrections)) {
+      this.paymentCorrections = snapshot.paymentCorrections;
+    }
     if (Array.isArray(snapshot.refunds)) this.refunds = snapshot.refunds;
     if (Array.isArray(snapshot.expenses)) this.expenses = snapshot.expenses;
     if (Array.isArray(snapshot.incomeVouchers)) this.incomeVouchers = snapshot.incomeVouchers;
@@ -996,21 +984,6 @@ export class ErpStore {
     if (Array.isArray(snapshot.notifications)) this.notifications = snapshot.notifications;
     if (Array.isArray(snapshot.activities)) this.activities = snapshot.activities;
     if (Array.isArray(snapshot.exportLogs)) this.exportLogs = snapshot.exportLogs;
-    if (Array.isArray(snapshot.paymentCorrections)) {
-      this.paymentCorrections = snapshot.paymentCorrections;
-    }
-    if (Array.isArray(snapshot.customerPromises)) {
-      this.customerPromises = snapshot.customerPromises;
-    }
-    if (Array.isArray(snapshot.recoveryFollowUps)) {
-      this.recoveryFollowUps = snapshot.recoveryFollowUps;
-    }
-    if (Array.isArray(snapshot.reminderEvents)) {
-      this.reminderEvents = snapshot.reminderEvents;
-    }
-    if (Array.isArray(snapshot.paymentAuditLogs)) {
-      this.paymentAuditLogs = snapshot.paymentAuditLogs;
-    }
 
     if (snapshot.nextIds && typeof snapshot.nextIds === 'object') {
       for (const [k, v] of Object.entries(snapshot.nextIds)) {
@@ -1131,6 +1104,14 @@ export class ErpStore {
     for (const c of this.customers) {
       this.seedCustomerSequenceFromId(c.customerId);
     }
+    for (const retiredCode of RETIRED_SEED_SERVICE_CODES) {
+      this.issuedServiceCodes.add(retiredCode);
+    }
+    this.serviceCodeSequences['2627'] = Math.max(
+      this.serviceCodeSequences['2627'] ?? 0,
+      MAX_SEEDED_SERVICE_NUM
+    );
+    this.phase03Store.docSequence.seed('SERVICE', 'MCS', '2026-27', MAX_SEEDED_SERVICE_NUM);
     for (const svc of this.services) {
       const mCode = /^MC(\d{4})SRV-(\d+)$/.exec(String(svc.serviceCode ?? '').trim());
       if (mCode) {
@@ -1170,6 +1151,10 @@ export class ErpStore {
     for (const ref of this.refunds) {
       const mRef = parsePrefixSeq(ref.refundId, 'MCRF');
       if (mRef) this.phase03Store.docSequence.seed('REFUND', 'MCRF', mRef.fy, mRef.seq);
+    }
+    for (const corr of this.paymentCorrections) {
+      const mCorr = parsePrefixSeq(corr.correctionId, 'MCPC');
+      if (mCorr) this.phase03Store.docSequence.seed('PAYMENT_CORRECTION', 'MCPC', mCorr.fy, mCorr.seq);
     }
     const aptPrefix = this.phase03Store.globalConfig.prefixes.APPOINTMENT || 'MAP';
     for (const apt of this.appointments) {
@@ -1579,11 +1564,14 @@ export class ErpStore {
       };
     });
 
-    // 2b. Service Subcategories (All Subcategories linked by unique categoryId)
+    // 2b. Service Subcategories (All Subcategories preserve immutable ids/codes & link by unique categoryId)
+    let maxSubId = 0;
+    const subIdByCode = new Map<string, number>();
     this.serviceSubcategories = CATALOG_SUBCATEGORIES.map((sub) => {
-      const id = this.nextNumericId('subcategory');
+      maxSubId = Math.max(maxSubId, sub.id);
+      subIdByCode.set(sub.code, sub.id);
       return {
-        id,
+        id: sub.id,
         code: sub.code,
         categoryId: sub.categoryId,
         categoryName: sub.categoryName,
@@ -1597,8 +1585,9 @@ export class ErpStore {
         updatedAt: now,
       };
     });
+    this.nextIds.subcategory = Math.max(this.nextIds.subcategory, maxSubId + 1);
 
-    // 3. Complete 675 Services Integration (Category -> Subcategory -> Individual Service)
+    // 3. Complete Services Catalog Integration (Category -> Subcategory -> Individual Service)
     this.services = CATALOG_SERVICES_675.map((def) => {
       const numId = this.nextNumericId('service');
       this.issuedServiceCodes.add(def.serviceCode);
@@ -1609,7 +1598,7 @@ export class ErpStore {
         name: def.name,
         categoryId: def.categoryId,
         categoryName: def.categoryName,
-        subcategoryId: def.subcategoryId,
+        subcategoryId: subIdByCode.get(def.subcategoryCode) ?? def.subcategoryId,
         subcategoryName: def.subcategoryName,
         description: def.description,
         serviceCharge: 0,
@@ -1689,8 +1678,11 @@ export class ErpStore {
         updatedAt: now,
       };
     });
-    this.serviceCodeSequences['2627'] = CATALOG_SERVICES_675.length;
-    this.phase03Store.docSequence.seed('SERVICE', 'MCS', '2026-27', CATALOG_SERVICES_675.length);
+    for (const retiredCode of RETIRED_SEED_SERVICE_CODES) {
+      this.issuedServiceCodes.add(retiredCode);
+    }
+    this.serviceCodeSequences['2627'] = MAX_SEEDED_SERVICE_NUM;
+    this.phase03Store.docSequence.seed('SERVICE', 'MCS', '2026-27', MAX_SEEDED_SERVICE_NUM);
 
     // 4. Default 7 Dynamic Reference Fields (Section 4 & 36)
     const refDefs: Array<[string, string, 'text' | 'number' | 'date', 'NONE' | 'GLOBAL' | 'PER_SERVICE']> = [
@@ -1954,11 +1946,14 @@ export class ErpStore {
         updatedAt: now,
       });
     }
+    for (const retiredCode of RETIRED_SEED_SERVICE_CODES) {
+      this.issuedServiceCodes.add(retiredCode);
+    }
     this.serviceCodeSequences['2627'] = Math.max(
       this.serviceCodeSequences['2627'] ?? 0,
-      CATALOG_SERVICES_675.length
+      MAX_SEEDED_SERVICE_NUM
     );
-    this.phase03Store.docSequence.seed('SERVICE', 'MCS', '2026-27', CATALOG_SERVICES_675.length);
+    this.phase03Store.docSequence.seed('SERVICE', 'MCS', '2026-27', MAX_SEEDED_SERVICE_NUM);
     this.reindexServiceDisplayOrder();
     this.syncSequencesFromCollections();
   }

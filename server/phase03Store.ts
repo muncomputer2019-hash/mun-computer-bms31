@@ -680,6 +680,7 @@ export class Phase03Store {
     this.docSequence.seed('DELIVERY', 'MCD', '2026-27', 0);
     this.docSequence.seed('REFUND', 'MCRF', '2026-27', 0);
     this.docSequence.seed('APPOINTMENT', 'MAP', '2026-27', 0);
+    this.docSequence.seed('PAYMENT_CORRECTION', 'MCPC', '2026-27', 0);
   }
 
   public addHistory(

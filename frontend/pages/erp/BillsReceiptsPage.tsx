@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { FileText, Printer, Receipt, RefreshCw, Search, ShieldCheck } from 'lucide-react';
+import { FileText, Printer, Receipt, RefreshCw, Search } from 'lucide-react';
 import {
   ErpApplicationItem,
   ErpPaymentItem,
@@ -17,8 +17,6 @@ import { formatDateIST, formatIndianMobile } from '../../services/formatters';
 import { Button } from '../../components/Button';
 import { Pagination } from '../../components/Pagination';
 import { ApplicationProfileView } from './ApplicationProfileView';
-import { PaymentCorrectionModal } from '../../components/recovery/PaymentCorrectionModal';
-import { DueRecoveryReportModal } from '../../components/recovery/DueRecoveryReportModal';
 import {
   BillFilterKind,
   BillOrReceiptRow,
@@ -50,8 +48,6 @@ export const BillsReceiptsPage: React.FC<BillsReceiptsPageProps> = ({
   const [page, setPage] = useState(1);
   const [printAppNo, setPrintAppNo] = useState<string | null>(null);
   const [printInitialTab, setPrintInitialTab] = useState<'print' | 'overview'>('print');
-  const [recoveryAppNo, setRecoveryAppNo] = useState<string | null>(null);
-  const [showRecoveryReport, setShowRecoveryReport] = useState(false);
 
   const activeSessionUid =
     cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
@@ -162,6 +158,7 @@ export const BillsReceiptsPage: React.FC<BillsReceiptsPageProps> = ({
     let totalDueAmount = 0;
     for (const a of mergedApplications) {
       appNoSet.add(a.applicationNo);
+      if (a.status === 'Cancelled' || a.status === 'Rejected') continue;
       const due = Math.max(0, Number(a.financialSummary?.balanceDue ?? 0));
       if (due > 0) {
         dueCount += 1;
@@ -197,25 +194,15 @@ export const BillsReceiptsPage: React.FC<BillsReceiptsPageProps> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            size="sm"
-            variant="primary"
-            onClick={() => setShowRecoveryReport(true)}
-            icon={<ShieldCheck className="h-3.5 w-3.5" />}
-          >
-            Due &amp; Recovery Report
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            loading={loading}
-            onClick={() => void loadData()}
-            icon={<RefreshCw className="h-3.5 w-3.5" />}
-          >
-            Refresh Bills
-          </Button>
-        </div>
+        <Button
+          size="sm"
+          variant="outline"
+          loading={loading}
+          onClick={() => void loadData()}
+          icon={<RefreshCw className="h-3.5 w-3.5" />}
+        >
+          Refresh Bills
+        </Button>
       </div>
 
       {/* Quick KPI Summary */}
@@ -376,7 +363,7 @@ export const BillsReceiptsPage: React.FC<BillsReceiptsPageProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-2">
                     <Button
                       size="sm"
                       variant="primary"
@@ -387,14 +374,6 @@ export const BillsReceiptsPage: React.FC<BillsReceiptsPageProps> = ({
                       }}
                     >
                       View / Print Bill
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      icon={<ShieldCheck className="h-3.5 w-3.5" />}
-                      onClick={() => setRecoveryAppNo(row.applicationNo)}
-                    >
-                      {currentUser.role === 'ADMIN' ? 'Correct / Recovery' : 'Recovery'}
                     </Button>
                     <Button
                       size="sm"
@@ -427,30 +406,6 @@ export const BillsReceiptsPage: React.FC<BillsReceiptsPageProps> = ({
           onOpenCustomerProfile={onOpenCustomerProfile}
           onClose={() => setPrintAppNo(null)}
           onUpdated={loadData}
-          onShowToast={onShowToast}
-        />
-      )}
-
-      {recoveryAppNo && (
-        <PaymentCorrectionModal
-          applicationNo={recoveryAppNo}
-          currentUser={currentUser}
-          onClose={() => setRecoveryAppNo(null)}
-          onUpdated={() => {
-            void loadData();
-          }}
-          onShowToast={onShowToast}
-        />
-      )}
-
-      {showRecoveryReport && (
-        <DueRecoveryReportModal
-          currentUser={currentUser}
-          onOpenCustomerProfile={onOpenCustomerProfile}
-          onClose={() => {
-            setShowRecoveryReport(false);
-            void loadData();
-          }}
           onShowToast={onShowToast}
         />
       )}

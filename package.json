@@ -14,7 +14,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/login_ui_lock.test.ts tests/security.test.ts tests/sl01_20_hardening.test.ts tests/step5_rate_limit_and_ip.test.ts tests/serverless_deploy_hardening.test.ts tests/phase03.test.ts tests/erp.test.ts tests/customer_crm_sync.test.ts tests/finance.test.ts tests/reports.test.ts tests/phase08.test.ts tests/phase09.test.ts tests/csc.test.ts tests/firebase_backup.test.ts tests/appointments.test.ts tests/client_auth.test.ts tests/phase2_auth_and_sync.test.ts tests/role_listeners_and_auth.test.ts tests/phase2_data_integrity_fixes.test.ts tests/master_audit_security_and_journal.test.ts tests/devils_advocate_remediation.test.ts tests/sl01_05_wave1_remediation.test.ts tests/phase2_phase3_sl15_30_remediation.test.ts tests/firebase_storage_permanent_repair.test.ts"
+    "test": "tsx --test tests/login_ui_lock.test.ts tests/security.test.ts tests/sl01_20_hardening.test.ts tests/step5_rate_limit_and_ip.test.ts tests/serverless_deploy_hardening.test.ts tests/phase03.test.ts tests/erp.test.ts tests/d1_ledger_correctness.test.ts tests/customer_crm_sync.test.ts tests/finance.test.ts tests/reports.test.ts tests/phase08.test.ts tests/phase09.test.ts tests/csc.test.ts tests/firebase_backup.test.ts tests/appointments.test.ts tests/client_auth.test.ts tests/phase2_auth_and_sync.test.ts tests/role_listeners_and_auth.test.ts tests/phase2_data_integrity_fixes.test.ts tests/master_audit_security_and_journal.test.ts tests/devils_advocate_remediation.test.ts tests/sl01_05_wave1_remediation.test.ts tests/phase2_phase3_sl15_30_remediation.test.ts tests/firebase_storage_permanent_repair.test.ts"
   },
   "dependencies": {
     "@google/genai": "2.4.0",

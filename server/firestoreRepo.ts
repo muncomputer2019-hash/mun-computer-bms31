@@ -618,32 +618,10 @@ export function pushShardedBundleOps(
   });
 }
 
-const SELF_HEALING_TOMBSTONE_ARRAY_SECTIONS = new Set<string>([
-  'deletedServiceNames',
-  'deletedCategoryCodes',
-  'deletedSubcategoryCodes',
-  'deletedApplicationNos',
-]);
-
-export interface ReconstructShardedBundleArrayRepair {
-  sectionKey: string;
-  expectedCount: number;
-  actualCount: number;
-  rawReconstructedCount: number;
-  shardIds: string[];
-  repairedItems: string[];
-}
-
-export interface ReconstructShardedBundleOptions {
-  selfHealArraySections?: ReadonlySet<string>;
-  onArrayCountRepaired?: (info: ReconstructShardedBundleArrayRepair) => void;
-}
-
 export function reconstructShardedBundle(
   legacyDoc: Record<string, unknown> | undefined,
   manifestDoc: Record<string, unknown> | undefined,
-  shardDocs: Array<{ id: string; data: Record<string, unknown> }>,
-  opts?: ReconstructShardedBundleOptions
+  shardDocs: Array<{ id: string; data: Record<string, unknown> }>
 ): Record<string, unknown> {
   const base: Record<string, unknown> = legacyDoc ? { ...legacyDoc } : {};
   if (!manifestDoc || manifestDoc.sharded !== true) {
@@ -712,35 +690,6 @@ export function reconstructShardedBundle(
         merged.push(...sData.items);
       }
       if (typeof ref.count === 'number' && merged.length !== ref.count) {
-        if (
-          opts?.selfHealArraySections?.has(key) &&
-          merged.every((item) => typeof item === 'string')
-        ) {
-          const seen = new Set<string>();
-          const repairedItems: string[] = [];
-          for (const rawItem of merged as string[]) {
-            const normalized =
-              key === 'deletedServiceNames'
-                ? rawItem.trim().replace(/\s+/g, ' ').toLowerCase()
-                : rawItem.trim();
-            if (!normalized || seen.has(normalized)) continue;
-            seen.add(normalized);
-            repairedItems.push(normalized);
-          }
-          console.warn(
-            `[FirestoreRepo] Self-healed tombstone array count mismatch for section ${key}: manifest expected ${ref.count}, reconstructed ${merged.length} (${repairedItems.length} unique preserved).`
-          );
-          opts.onArrayCountRepaired?.({
-            sectionKey: key,
-            expectedCount: ref.count,
-            actualCount: repairedItems.length,
-            rawReconstructedCount: merged.length,
-            shardIds: [...ids],
-            repairedItems,
-          });
-          base[key] = repairedItems;
-          continue;
-        }
         throw new FirestorePersistenceError(
           `Array item count mismatch for section ${key}: expected ${ref.count}, reconstructed ${merged.length}.`,
           503,
@@ -4121,7 +4070,8 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
               customerId: p.customerId,
               amount: p.amount,
               method: p.paymentMethod,
-              status: p.verificationStatus,
+              status: p.isVoided ? 'Voided' : p.verificationStatus,
+              isVoided: Boolean(p.isVoided),
               date: p.recordedAt,
               createdBy: p.collectedBy,
             },
@@ -4162,13 +4112,9 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
           followUps: erp.followUps,
           notes: erp.notes,
           cancellationRequests: erp.cancellationRequests,
+          paymentCorrections: erp.paymentCorrections,
           activities: erp.activities,
           exportLogs: erp.exportLogs,
-          paymentCorrections: erp.paymentCorrections,
-          customerPromises: erp.customerPromises,
-          recoveryFollowUps: erp.recoveryFollowUps,
-          reminderEvents: erp.reminderEvents,
-          paymentAuditLogs: erp.paymentAuditLogs,
           deletedCategoryCodes: Array.from(erp.deletedCategoryCodes),
           deletedSubcategoryCodes: Array.from(erp.deletedSubcategoryCodes),
           deletedServiceNames: Array.from(erp.deletedServiceNames),
@@ -4176,6 +4122,14 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
         },
         anchor: stores,
       });
+      for (const corr of erp.paymentCorrections) {
+        if (!corr || !corr.correctionId) continue;
+        ops.push({
+          collection: 'masterSettings',
+          id: `paymentCorrection:${corr.correctionId}`,
+          data: { ...(corr as unknown as Record<string, unknown>) },
+        });
+      }
       ops.push({
         collection: 'sequences',
         id: 'erpSequences',
@@ -4682,90 +4636,6 @@ export async function commitDomainToFirestore(
           ? op
           : { ...op, data: stripUndefinedDeep(op.data ?? {}) as Record<string, unknown> }
       );
-    }
-  }
-
-  // Atomic sharded-bundle invariant for masterSettings/erpWorkflowAux tombstone arrays:
-  // If the manifest is being written (even due to an unrelated section like activities/followUps),
-  // ALWAYS include every companion tombstone shard op in the SAME Firestore batch so a warm/stale
-  // serverless instance can never overwrite manifest.shardRefs.<key>.count without updating its shard.
-  const erpAuxManifestIdx = changedOps.findIndex(
-    (op) => !op.delete && op.collection === 'masterSettings' && sanitizeKey(op.id) === 'erpWorkflowAux'
-  );
-  if (erpAuxManifestIdx !== -1) {
-    const manifestOp = changedOps[erpAuxManifestIdx];
-    const tombstoneShardIds = new Set<string>();
-    const manifestShardRefs = (manifestOp.data?.shardRefs ?? {}) as Record<
-      string,
-      { shardIds?: string[] }
-    >;
-    for (const secKey of SELF_HEALING_TOMBSTONE_ARRAY_SECTIONS) {
-      const refIds = manifestShardRefs[secKey]?.shardIds;
-      if (Array.isArray(refIds)) {
-        for (const sid of refIds) {
-          tombstoneShardIds.add(sanitizeKey(sid));
-        }
-      }
-    }
-    if (tombstoneShardIds.size > 0) {
-      const companionOps: PendingDocOp[] = [];
-      for (const op of ops) {
-        if (
-          !op.delete &&
-          op.collection === 'masterSettingsShards' &&
-          tombstoneShardIds.has(sanitizeKey(op.id))
-        ) {
-          const cleanId = sanitizeKey(op.id);
-          const alreadyIncluded = changedOps.some(
-            (c) => !c.delete && c.collection === 'masterSettingsShards' && sanitizeKey(c.id) === cleanId
-          );
-          if (!alreadyIncluded) {
-            companionOps.push({
-              ...op,
-              data: stripUndefinedDeep(op.data ?? {}) as Record<string, unknown>,
-            });
-          }
-        }
-      }
-      if (companionOps.length > 0) {
-        changedOps.splice(erpAuxManifestIdx, 0, ...companionOps);
-      }
-
-      // Ensure the manifest + ALL its tombstone shard ops stay inside ONE Firestore batch
-      // even on >MAX_BATCH_OPS multi-batch commits (never split across batch boundary).
-      const groupKeys = new Set<string>([makeDocKey('masterSettings', 'erpWorkflowAux')]);
-      for (const sid of tombstoneShardIds) {
-        groupKeys.add(makeDocKey('masterSettingsShards', sid));
-      }
-      const groupOps: PendingDocOp[] = [];
-      const nonGroupOps: PendingDocOp[] = [];
-      for (const op of changedOps) {
-        const k = makeDocKey(op.collection, sanitizeKey(op.id));
-        if (groupKeys.has(k)) {
-          groupOps.push(op);
-        } else {
-          nonGroupOps.push(op);
-        }
-      }
-      if (groupOps.length > 0 && groupOps.length <= MAX_BATCH_OPS) {
-        const manifestFirst = groupOps.filter(
-          (op) => !(op.collection === 'masterSettings' && sanitizeKey(op.id) === 'erpWorkflowAux')
-        );
-        const manifestOnly = groupOps.filter(
-          (op) => op.collection === 'masterSettings' && sanitizeKey(op.id) === 'erpWorkflowAux'
-        );
-        const orderedGroup = [...manifestFirst, ...manifestOnly];
-        const remainder = nonGroupOps.length % MAX_BATCH_OPS;
-        if (remainder > 0 && remainder + orderedGroup.length > MAX_BATCH_OPS) {
-          // Place the intact group at the start of the next batch cleanly
-          const padIdx = Math.max(0, nonGroupOps.length - remainder);
-          changedOps.length = 0;
-          changedOps.push(...nonGroupOps.slice(0, padIdx), ...orderedGroup, ...nonGroupOps.slice(padIdx));
-        } else {
-          changedOps.length = 0;
-          changedOps.push(...nonGroupOps, ...orderedGroup);
-        }
-      }
     }
   }
   const activeDomains: Array<Exclude<RepoDomain, 'all'>> =
@@ -5789,68 +5659,11 @@ export async function hydrateAllStoresFromFirestore(
   }
 
   // Hydrate ERP Core + Appointments + Rewards
-  const repairedErpAuxSections: ReconstructShardedBundleArrayRepair[] = [];
   const erpAux = reconstructShardedBundle(
     undefined,
     masterMap.get('erpWorkflowAux'),
-    masterSettingsShardDocs,
-    {
-      selfHealArraySections: SELF_HEALING_TOMBSTONE_ARRAY_SECTIONS,
-      onArrayCountRepaired: (info) => repairedErpAuxSections.push(info),
-    }
+    masterSettingsShardDocs
   );
-  if (repairedErpAuxSections.length > 0) {
-    // Invalidate local hashes so subsequent writes re-emit consistent manifest + shard state
-    const manifestKey = makeDocKey('masterSettings', 'erpWorkflowAux');
-    hashMap.delete(manifestKey);
-    rawSigMap.delete(manifestKey);
-    getShardedManifestMetaMap(stores).delete(manifestKey);
-    const patchShardRefs: Record<string, { count: number }> = {};
-    const repairOps: PendingDocOp[] = [];
-    for (const rep of repairedErpAuxSections) {
-      patchShardRefs[rep.sectionKey] = { count: rep.actualCount };
-      for (const sid of rep.shardIds) {
-        const shardKey = makeDocKey('masterSettingsShards', sanitizeKey(sid));
-        hashMap.delete(shardKey);
-        rawSigMap.delete(shardKey);
-      }
-      if (rep.shardIds.length === 1 && rep.actualCount !== rep.rawReconstructedCount) {
-        repairOps.push({
-          collection: 'masterSettingsShards',
-          id: sanitizeKey(rep.shardIds[0]),
-          data: {
-            manifestId: 'erpWorkflowAux',
-            sectionKey: rep.sectionKey,
-            kind: 'array',
-            chunkIndex: 0,
-            chunkCount: 1,
-            items: rep.repairedItems,
-          },
-        });
-      }
-    }
-    const nowRepairIso = new Date().toISOString();
-    repairOps.push({
-      collection: 'masterSettings',
-      id: 'erpWorkflowAux',
-      data: {
-        shardRefs: patchShardRefs,
-        updatedAt: nowRepairIso,
-      },
-    });
-    // Non-fatal atomic repair so Firestore converges immediately without blocking read hydration
-    try {
-      await writeOpsSliceBatch(firestore, repairOps);
-      console.warn(
-        `[FirestoreRepo] Persisted atomic self-heal repair for masterSettings/erpWorkflowAux (${repairedErpAuxSections.map((r) => `${r.sectionKey}:${r.expectedCount}->${r.actualCount}`).join(', ')}).`
-      );
-    } catch (repairErr) {
-      console.warn(
-        '[FirestoreRepo] Non-fatal tombstone manifest self-heal write skipped:',
-        repairErr instanceof Error ? repairErr.message : String(repairErr)
-      );
-    }
-  }
   const erpSeq = seqMap.get('erpSequences') ?? {};
   const rawAppSettingsDoc = appSettingsDocs.find((d) => d.id === 'appointmentSettings')?.data;
   const appSettingsDoc = rawAppSettingsDoc
@@ -5945,23 +5758,40 @@ export async function hydrateAllStoresFromFirestore(
     ...(Array.isArray(erpAux.cancellationRequests)
       ? { cancellationRequests: erpAux.cancellationRequests as never }
       : {}),
+    ...(() => {
+      const mergedCorrections = new Map<string, Record<string, unknown>>();
+      const auxList = Array.isArray(erpAux.paymentCorrections) ? erpAux.paymentCorrections : [];
+      for (const item of auxList) {
+        if (item && typeof item === 'object' && typeof (item as { correctionId?: unknown }).correctionId === 'string') {
+          mergedCorrections.set((item as { correctionId: string }).correctionId, item as Record<string, unknown>);
+        }
+      }
+      for (const d of masterSettingsDocs) {
+        if (!d.id.startsWith('paymentCorrection:')) continue;
+        const cid = typeof d.data?.correctionId === 'string'
+          ? d.data.correctionId
+          : d.id.replace(/^paymentCorrection:/, '');
+        if (!cid) continue;
+        const prev = mergedCorrections.get(cid);
+        if (!prev) {
+          mergedCorrections.set(cid, d.data);
+          continue;
+        }
+        const prevRev = Number(prev._rev ?? 0);
+        const nextRev = Number(d.data?._rev ?? 0);
+        const prevUpd = String(prev.updatedAt ?? '');
+        const nextUpd = String(d.data?.updatedAt ?? '');
+        if (nextRev > prevRev || (nextRev === prevRev && nextUpd >= prevUpd)) {
+          mergedCorrections.set(cid, d.data);
+        }
+      }
+      const list = Array.from(mergedCorrections.values()).sort((a, b) =>
+        String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? ''))
+      );
+      return list.length > 0 ? { paymentCorrections: list as never } : {};
+    })(),
     ...(Array.isArray(erpAux.activities) ? { activities: erpAux.activities as never } : {}),
     ...(Array.isArray(erpAux.exportLogs) ? { exportLogs: erpAux.exportLogs as never } : {}),
-    ...(Array.isArray(erpAux.paymentCorrections)
-      ? { paymentCorrections: erpAux.paymentCorrections as never }
-      : {}),
-    ...(Array.isArray(erpAux.customerPromises)
-      ? { customerPromises: erpAux.customerPromises as never }
-      : {}),
-    ...(Array.isArray(erpAux.recoveryFollowUps)
-      ? { recoveryFollowUps: erpAux.recoveryFollowUps as never }
-      : {}),
-    ...(Array.isArray(erpAux.reminderEvents)
-      ? { reminderEvents: erpAux.reminderEvents as never }
-      : {}),
-    ...(Array.isArray(erpAux.paymentAuditLogs)
-      ? { paymentAuditLogs: erpAux.paymentAuditLogs as never }
-      : {}),
     ...(Array.isArray(erpAux.deletedCategoryCodes)
       ? { deletedCategoryCodes: erpAux.deletedCategoryCodes as never }
       : {}),
@@ -6841,8 +6671,7 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
     clean === '/api/erp/refunds' ||
     clean.startsWith('/api/erp/refunds/') ||
     clean === '/api/erp/expenses' ||
-    clean.startsWith('/api/erp/expenses/') ||
-    clean.startsWith('/api/erp/recovery/')
+    clean.startsWith('/api/erp/expenses/')
   ) {
     return ['finance', 'erp', 'phase08'];
   }

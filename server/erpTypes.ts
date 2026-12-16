@@ -3,6 +3,14 @@ import type {
   ServiceAppointmentSetting,
 } from '../shared/appointmentHelpers.js';
 export type { AppointmentHolidayRecord, ServiceAppointmentSetting };
+export type {
+  CanonicalPaymentStatus,
+  PaymentStatusDisplay,
+  PaymentCorrectionType,
+  PaymentAdjustmentDirection,
+  PaymentCorrectionStatus,
+  PaymentCorrectionRecord,
+} from '../shared/paymentLedger.js';
 
 export type RoleName = 'ADMIN' | 'MANAGER' | 'STAFF' | 'CUSTOMER' | 'AUDITOR' | 'EMPLOYEE';
 
@@ -541,29 +549,17 @@ export interface ErpPaymentRecord {
   paymentMethod: 'Cash' | 'UPI' | 'Card' | 'Bank Transfer' | 'Other';
   upiReference?: string;
   amount: number;
-  signedAmount?: number;
-  entryKind?: 'PAYMENT' | 'REVERSAL' | 'ADJUSTMENT' | 'REFUND_ADJUSTMENT';
-  linkedTransactionId?: string;
-  correctionId?: string;
-  refundId?: string;
-  isReversed?: boolean;
-  reversedAt?: string;
-  reversedBy?: string;
-  reversalReason?: string;
-  isVoided?: boolean;
-  isDuplicate?: boolean;
-  idempotencyKey?: string;
-  verificationStatus:
-    | 'Confirmed'
-    | 'Pending Verification'
-    | 'Rejected'
-    | 'Reversed'
-    | 'Voided'
-    | 'Adjustment';
+  verificationStatus: 'Confirmed' | 'Pending Verification' | 'Rejected';
   verifiedBy: string | null;
   verifiedAt: string | null;
   recordedAt: string;
   notes: string;
+  isVoided?: boolean;
+  voidedAt?: string | null;
+  voidedBy?: string | null;
+  voidCorrectionId?: string | null;
+  voidReason?: string;
+  ledgerStatus?: 'ACTIVE' | 'VOIDED' | 'ADJUSTED' | 'REFUNDED';
   editedAt?: string;
   editedBy?: string;
   editHistory?: PaymentEditHistoryEntry[];

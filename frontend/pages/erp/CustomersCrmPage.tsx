@@ -21,7 +21,19 @@ import {
   UserMinus,
   Users,
 } from 'lucide-react';
-import { CustomerSegment, ErpApplicationItem, ErpCustomerItem, ErpPaymentItem, UserProfile } from '../../modules/types';
+import {
+  CustomerSegment,
+  ErpApplicationItem,
+  ErpCustomerItem,
+  ErpPaymentItem,
+  ErpRefundItem,
+  PaymentCorrectionItem,
+  UserProfile,
+} from '../../modules/types';
+import {
+  computeCustomerBalanceSummary,
+  formatPaymentStatusLabel,
+} from '../../../shared/paymentLedger';
 import { erpApi } from '../../services/erpApi';
 import { Button } from '../../components/Button';
 import { Modal } from '../../components/Modal';
@@ -32,7 +44,6 @@ import {
   buildCustomerCardData,
   CustomerIdCardPreview,
 } from '../../components/CustomerIdCard';
-import { CustomerRecoveryPanel } from '../../components/recovery/CustomerRecoveryPanel';
 import { DataTable, TableColumn } from '../../components/DataTable';
 import { formatCurrency, paginateArray } from '../../services/apiClient';
 import { formatDateIST, formatIndianMobile } from '../../services/formatters';
@@ -234,6 +245,8 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     customer: ErpCustomerItem;
     applications: ErpApplicationItem[];
     payments: ErpPaymentItem[];
+    refunds?: ErpRefundItem[];
+    paymentCorrections?: PaymentCorrectionItem[];
   } | null>(null);
   const [profileTab, setProfileTab] = useState<'overview' | 'timeline' | 'consents' | 'apps' | 'bills' | 'notes' | 'idcard'>('overview');
   const [billSearch, setBillSearch] = useState('');
@@ -809,6 +822,8 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
         payments: Array.from(payMap.values()).sort((a, b) =>
           (b.recordedAt || '').localeCompare(a.recordedAt || '')
         ),
+        refunds: apiRes?.data.refunds ?? [],
+        paymentCorrections: apiRes?.data.paymentCorrections ?? [],
       });
     } catch (err) {
       onShowToast('error', 'Failed to inspect Customer', extractFriendlyErrorMessage(err));
@@ -3456,18 +3471,15 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
               ...profileData.payments.map((p) => (p.recordedAt || '').slice(0, 10)),
             ].filter(Boolean)
           );
-          const totalBilled = profileData.applications.reduce(
-            (s, a) => s + Number(a.financialSummary.netPayable ?? a.financialSummary.serviceCharge ?? 0),
-            0
-          );
-          const totalPaid = profileData.applications.reduce(
-            (s, a) => s + Number(a.financialSummary.netCollected ?? a.financialSummary.totalPaid ?? 0),
-            0
-          );
-          const totalBalanceDue = profileData.applications.reduce(
-            (s, a) => s + Math.max(0, Number(a.financialSummary.balanceDue ?? 0)),
-            0
-          );
+          const custBalSummary = computeCustomerBalanceSummary({
+            applications: profileData.applications,
+            payments: profileData.payments,
+            refunds: profileData.refunds ?? [],
+            corrections: profileData.paymentCorrections ?? [],
+          });
+          const totalBilled = custBalSummary.totalBilled;
+          const totalPaid = custBalSummary.netCollected;
+          const totalBalanceDue = custBalSummary.balanceDue;
           return (
           <div className="space-y-4">
             {/* Persistent Customer 360 Cumulative Totals Strip */}
@@ -3627,11 +3639,6 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                 (Boolean(profilePhotoSrc) && profileData.customer.photoNicVerified !== false);
               return (
               <div className="space-y-4 text-xs">
-              <CustomerRecoveryPanel
-                customerId={profileData.customer.customerId}
-                currentUser={currentUser}
-                onShowToast={onShowToast}
-              />
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="border border-neutral-200 dark:border-neutral-800 rounded p-4 space-y-2">
                   <div className="flex items-start gap-3 pb-2 border-b border-neutral-100 dark:border-neutral-800">
@@ -3714,7 +3721,7 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                     </span>
                   </div>
                   <div className="pt-2 border-t border-neutral-100 dark:border-neutral-800">
-                    Payments Settled: <span className="font-mono font-bold">{formatCurrency(profileData.payments.filter((p) => p.verificationStatus === 'Confirmed').reduce((s, p) => s + p.amount, 0))}</span>
+                    Payments Settled: <span className="font-mono font-bold">{formatCurrency(profileData.payments.filter((p) => p.verificationStatus === 'Confirmed' && !p.isVoided).reduce((s, p) => s + p.amount, 0))}</span>
                   </div>
                 </div>
               </div>
@@ -3810,11 +3817,13 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                         const visitOrdinal = sortedDays.length - idx;
                         const dayPaid =
                           group.apps.reduce((s, a) => s + Number(a.financialSummary.netCollected ?? a.financialSummary.totalPaid ?? 0), 0) +
-                          group.orphanPayments.filter((p) => p.verificationStatus === 'Confirmed').reduce((s, p) => s + p.amount, 0);
-                        const dayBilled = group.apps.reduce(
-                          (s, a) => s + Number(a.financialSummary.netPayable ?? a.financialSummary.serviceCharge ?? 0),
-                          0
-                        );
+                          group.orphanPayments.filter((p) => p.verificationStatus === 'Confirmed' && !p.isVoided).reduce((s, p) => s + p.amount, 0);
+                        const dayBilled = group.apps
+                          .filter((a) => a.status !== 'Cancelled' && a.status !== 'Rejected')
+                          .reduce(
+                            (s, a) => s + Number(a.financialSummary.netPayable ?? a.financialSummary.serviceCharge ?? 0),
+                            0
+                          );
                         return (
                           <div key={group.date} className="border border-neutral-200 dark:border-neutral-800 rounded-lg overflow-hidden">
                             <div className="px-4 py-2.5 bg-neutral-50 dark:bg-neutral-950 border-b border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-2">
@@ -3846,7 +3855,7 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                                       </div>
                                       <div className="text-neutral-600 dark:text-neutral-300">
                                         Status: <span className="font-semibold">{app.status}</span> · Payment:{' '}
-                                        <span className="font-semibold">{app.financialSummary.paymentStatus}</span>
+                                        <span className="font-semibold">{app.financialSummary.paymentStatusDisplay || formatPaymentStatusLabel(app.financialSummary.paymentStatus)}</span>
                                         {invNo ? ` · Invoice ${invNo}` : ''}
                                       </div>
                                       {linkedPays.length > 0 && (
@@ -3854,9 +3863,9 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                                           {linkedPays.map((p) => (
                                             <span
                                               key={p.transactionId}
-                                              className="font-mono text-[11px] px-2 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700"
+                                              className={`font-mono text-[11px] px-2 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 ${p.isVoided ? 'line-through text-neutral-400' : ''}`}
                                             >
-                                              {p.receiptNo}: {formatCurrency(p.amount)} ({p.paymentMethod} · {p.verificationStatus})
+                                              {p.receiptNo}: {formatCurrency(p.amount)} ({p.paymentMethod} · {p.isVoided ? 'VOIDED' : p.verificationStatus})
                                             </span>
                                           ))}
                                         </div>
@@ -4151,7 +4160,7 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                           <div>
                             <div className="font-mono font-bold">{a.applicationNo} · {a.serviceSnapshot.name}</div>
                             <div className="text-neutral-500">
-                              Issued: {formatDateIST((a.submissionDate || a.createdAt).slice(0, 10))} · Status: {a.status} · Payment: {a.financialSummary.paymentStatus}
+                              Issued: {formatDateIST((a.submissionDate || a.createdAt).slice(0, 10))} · Status: {a.status} · Payment: {a.financialSummary.paymentStatusDisplay || formatPaymentStatusLabel(a.financialSummary.paymentStatus)}
                             </div>
                           </div>
                           <div className="flex items-center gap-3">
@@ -4190,15 +4199,17 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                       filteredPays.map((p) => (
                         <div key={p.transactionId} className="border border-neutral-200 dark:border-neutral-800 rounded p-3 flex flex-wrap items-center justify-between gap-3">
                           <div>
-                            <div className="font-mono font-bold">
+                            <div className={`font-mono font-bold ${p.isVoided ? 'line-through text-neutral-400' : ''}`}>
                               {p.receiptNo} {p.invoiceNo ? `· ${p.invoiceNo}` : ''} · {p.applicationNo}
                             </div>
                             <div className="text-neutral-500">
-                              {p.serviceName} · {p.paymentMethod} · {formatDateIST(p.recordedAt.slice(0, 10))} · {p.verificationStatus}
+                              {p.serviceName} · {p.paymentMethod} · {formatDateIST(p.recordedAt.slice(0, 10))} · {p.isVoided ? 'VOIDED' : p.verificationStatus}
                             </div>
                           </div>
                           <div className="flex items-center gap-3">
-                            <span className="font-mono font-bold text-sm">{formatCurrency(p.amount)}</span>
+                            <span className={`font-mono font-bold text-sm ${p.isVoided ? 'line-through text-neutral-400' : ''}`}>
+                              {formatCurrency(p.amount)}
+                            </span>
                             {onOpenApplicationBill && p.applicationNo && (
                               <Button
                                 size="sm"

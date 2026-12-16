@@ -11,6 +11,7 @@ import {
   splitLoanEmi,
 } from './accountingEngine.js';
 import { JournalLineInput, PnbCspTxnType, VoucherType } from './financeTypes.js';
+import { computeApplicationPaymentState } from '../../shared/paymentLedger.js';
 import { FirestorePersistenceError } from '../firebaseAdminDb.js';
 import {
   commitRecordRevision,
@@ -2518,25 +2519,46 @@ export function registerFinanceRoutes(
       if (list) list.push(p);
       else custPaymentsByApp.set(p.applicationNo, [p]);
     }
+    const custRefundsByApp = new Map<string, typeof finance.erpStore.refunds>();
+    for (const r of finance.erpStore.refunds) {
+      if (r.customerId !== cust.customerId && !r.applicationNo) continue;
+      const list = custRefundsByApp.get(r.applicationNo);
+      if (list) list.push(r);
+      else custRefundsByApp.set(r.applicationNo, [r]);
+    }
+    const custCorrectionsByApp = new Map<string, typeof finance.erpStore.paymentCorrections>();
+    for (const c of finance.erpStore.paymentCorrections) {
+      if (c.customerId !== cust.customerId && !c.applicationNo) continue;
+      const list = custCorrectionsByApp.get(c.applicationNo);
+      if (list) list.push(c);
+      else custCorrectionsByApp.set(c.applicationNo, [c]);
+    }
     const apps = finance.erpStore.applications
       .filter((a) => a.customerId === cust.customerId && !a.archivedAt)
       .map((a) => {
         const payments = custPaymentsByApp.get(a.applicationNo) ?? [];
-        const paid = payments
-          .filter((p) => p.verificationStatus === 'Confirmed')
-          .reduce((s, p) => s + p.amount, 0);
+        const refunds = custRefundsByApp.get(a.applicationNo) ?? [];
+        const corrections = custCorrectionsByApp.get(a.applicationNo) ?? [];
+        const st = computeApplicationPaymentState({
+          application: a,
+          payments,
+          refunds,
+          corrections,
+        });
         return {
           applicationNo: a.applicationNo,
           serviceName: a.serviceSnapshot.name,
           status: a.status,
-          fee: a.serviceSnapshot.customerChargeSnapshot,
-          paid,
-          balanceDue: Math.max(0, a.serviceSnapshot.customerChargeSnapshot - paid),
+          fee: st.netPayable,
+          paid: st.netCollected,
+          balanceDue: st.balanceDue,
+          paymentStatus: st.paymentStatusDisplay,
           receipts: payments.map((p) => ({
             receiptNo: p.receiptNo,
             amount: p.amount,
             method: p.paymentMethod,
-            status: p.verificationStatus,
+            status: p.isVoided ? 'Voided' : p.verificationStatus,
+            isVoided: Boolean(p.isVoided),
             recordedAt: p.recordedAt,
           })),
         };

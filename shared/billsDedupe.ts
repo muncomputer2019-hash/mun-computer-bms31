@@ -1,3 +1,5 @@
+import { formatPaymentStatusLabel } from './paymentLedger';
+
 export type BillFilterKind = 'all' | 'bills' | 'receipts' | 'due';
 
 export interface BillApplicationLike {
@@ -23,6 +25,7 @@ export interface BillApplicationLike {
     transactionId?: string;
     receiptNo?: string;
     paymentMethod?: string;
+    isVoided?: boolean;
   }>;
   financialSummary?: {
     subtotalAmount?: number;
@@ -35,6 +38,7 @@ export interface BillApplicationLike {
     netCollected?: number;
     balanceDue?: number;
     paymentStatus?: string;
+    paymentStatusDisplay?: string;
   };
 }
 
@@ -49,6 +53,7 @@ export interface BillPaymentLike {
   paymentMethod?: string;
   amount: number;
   verificationStatus?: string;
+  isVoided?: boolean;
   recordedAt: string;
 }
 
@@ -102,15 +107,19 @@ export function buildUnifiedBillAndReceiptRows(params: {
       const appLinkedPayments = paymentsByAppNo.get(app.applicationNo) ?? [];
       const receiptSet = new Set<string>();
       for (const p of app.payments || []) {
-        if (p.receiptNo) receiptSet.add(p.receiptNo);
+        if (p.receiptNo) receiptSet.add(p.isVoided ? `${p.receiptNo} [VOID]` : p.receiptNo);
       }
       for (const p of appLinkedPayments) {
-        if (p.receiptNo) receiptSet.add(p.receiptNo);
+        if (p.receiptNo) receiptSet.add(p.isVoided ? `${p.receiptNo} [VOID]` : p.receiptNo);
       }
       const linkedReceiptNos = Array.from(receiptSet);
       const receiptSuffix = linkedReceiptNos.length > 0 ? ` (${linkedReceiptNos.join(', ')})` : '';
-      const latestPaymentMethod =
-        appLinkedPayments[0]?.paymentMethod || app.payments?.[0]?.paymentMethod;
+      const latestActivePayment =
+        appLinkedPayments.find((p) => !p.isVoided) ||
+        appLinkedPayments[0] ||
+        app.payments?.find((p) => !p.isVoided) ||
+        app.payments?.[0];
+      const latestPaymentMethod = latestActivePayment?.paymentMethod;
 
       const discountAmount = Math.max(
         0,
@@ -140,6 +149,9 @@ export function buildUnifiedBillAndReceiptRows(params: {
         0,
         Number(app.financialSummary?.balanceDue ?? Math.max(0, netPayable - paidAmount))
       );
+      const paymentStatusText =
+        app.financialSummary?.paymentStatusDisplay ||
+        formatPaymentStatusLabel(app.financialSummary?.paymentStatus);
 
       rows.push({
         rowKey: `BILL:${app.applicationNo}`,
@@ -159,7 +171,7 @@ export function buildUnifiedBillAndReceiptRows(params: {
         totalAmount: netPayable,
         paidAmount,
         balanceDue,
-        statusLabel: `${app.financialSummary?.paymentStatus || 'Unpaid'} · ${app.status}`,
+        statusLabel: `${paymentStatusText} · ${app.status}`,
         paymentMethod: latestPaymentMethod,
         linkedReceiptNos,
       });
@@ -218,9 +230,11 @@ export function buildUnifiedBillAndReceiptRows(params: {
         discountAmount,
         discountReason: linkedApp?.discountReason ?? linkedApp?.financialSummary?.discountReason,
         totalAmount: netPayable,
-        paidAmount: Number(pay.amount ?? 0),
+        paidAmount: pay.isVoided ? 0 : Number(pay.amount ?? 0),
         balanceDue: Number(linkedApp?.financialSummary?.balanceDue ?? 0),
-        statusLabel: `${pay.paymentMethod || 'Cash'} · ${pay.verificationStatus || 'Confirmed'}`,
+        statusLabel: pay.isVoided
+          ? `${pay.paymentMethod || 'Cash'} · VOID`
+          : `${pay.paymentMethod || 'Cash'} · ${pay.verificationStatus || 'Confirmed'}`,
         paymentMethod: pay.paymentMethod,
         linkedReceiptNos: pay.receiptNo ? [pay.receiptNo] : [],
       });

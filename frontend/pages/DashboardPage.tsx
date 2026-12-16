@@ -41,7 +41,6 @@ import { formatDateIST, formatINR, getCurrentFyLabelIST, getTodayIsoIST } from '
 import { QuickCreateMode } from '../components/QuickCreateModal';
 import { useLanguage } from '../i18n/translations';
 import { useServicesStore } from '../services/servicesStore';
-import { DueRecoverySection } from '../components/recovery/DueRecoverySection';
 
 interface DashboardPageProps {
   currentUser?: UserProfile;
@@ -303,7 +302,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   );
 
   const pendingPaymentsTotal = useMemo(() => {
-    if (erpSummary?.recentApplications) {
+    if (typeof erpSummary?.kpis?.totalOutstanding === 'number') {
+      return Math.max(0, erpSummary.kpis.totalOutstanding);
+    }
+    if (erpSummary?.recentApplications && erpSummary.kpis.totalApplications <= erpSummary.recentApplications.length) {
       return erpSummary.recentApplications.reduce(
         (sum, app) => sum + Math.max(0, app.financialSummary.balanceDue),
         0
@@ -896,14 +898,6 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             </div>
           </button>
         </section>
-      )}
-
-      {currentUser && (
-        <DueRecoverySection
-          currentUser={currentUser}
-          onOpenCustomerProfile={onOpenCustomerProfile}
-          onShowToast={onShowToast}
-        />
       )}
 
       {/* 5 Quick Actions Strip */}

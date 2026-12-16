@@ -32,6 +32,7 @@ import {
   CATALOG_CATEGORIES_21,
   CATALOG_SERVICES_675,
   CATALOG_SUBCATEGORIES,
+  MAX_SEEDED_SERVICE_NUM,
 } from '../shared/servicesCatalog675';
 import { normalizeServiceName } from '../shared/serviceDedupe';
 import {
@@ -53,7 +54,10 @@ const BASE_SUBCATEGORY_COUNT = CATALOG_SUBCATEGORIES.length;
 const BASE_CATALOG_COUNT = CATALOG_SERVICES_675.length;
 const pad3 = (n: number) => String(n).padStart(3, '0');
 const pad6 = (n: number) => String(n).padStart(6, '0');
-const LAST_SEEDED_CODE = `MC2627SRV-${pad3(BASE_CATALOG_COUNT)}`;
+const LAST_SEEDED_CODE =
+  CATALOG_SERVICES_675[CATALOG_SERVICES_675.length - 1]?.serviceCode ||
+  `MC2627SRV-${pad3(MAX_SEEDED_SERVICE_NUM)}`;
+const NEXT_NEW_SERVICE_NUM = MAX_SEEDED_SERVICE_NUM + 1;
 
 interface HttpResult {
   status: number;
@@ -374,14 +378,15 @@ test('Q13-Q35: Dynamic Form Versioning, Private Docs, 12-Status State Machine, S
     const adminCookies = await loginAs(baseUrl, securityStore, 'MC2627110001', '8101352105');
     const managerCookies = await loginAs(baseUrl, securityStore, 'MC2627110002', 'Manager@2026!');
     const staffUser = await createTestUser(baseUrl, adminCookies, { role: 'STAFF' });
+    // Get seeded active service (MCS-2026-27-000001 fallback matching testFixtures) & customer
+    const servicesRes = await requestApi(baseUrl, 'GET', '/api/erp/services', undefined, adminCookies);
+    const service =
+      servicesRes.body.data.find((s: any) => s.serviceId === 'MCS-2026-27-000002') ??
+      servicesRes.body.data[0];
     await grantStaffServiceAccess(baseUrl, adminCookies, managerCookies, staffUser.userId, [
-      'MCS-2026-27-000002',
+      service.serviceId,
     ]);
     const staffCookies = await loginAs(baseUrl, securityStore, staffUser.userId, staffUser.password);
-
-    // Get seeded PAN/Passport service (MCS-2026-27-000002) & customer
-    const servicesRes = await requestApi(baseUrl, 'GET', '/api/erp/services', undefined, adminCookies);
-    const service = servicesRes.body.data.find((s: any) => s.serviceId === 'MCS-2026-27-000002') ?? servicesRes.body.data[0];
     const custRes = await requestApi(baseUrl, 'GET', '/api/erp/customers', undefined, adminCookies);
     const customer = custRes.body.data[0];
     const customer2 = custRes.body.data[1];
@@ -883,7 +888,7 @@ test('Q36-Q51: Delivery Handover, Payments/UPI Verification, Refunds Guard, Note
   }
 });
 
-test('Services Module: 22 Categories, 81 Subcategories, 682 Services (MC2627SRV-001..682), CRUD & Sync', async () => {
+test('Services Module: 22 Categories, 80 Subcategories, 632 Services (Next ID MC2627SRV-654), CRUD & Sync', async () => {
   const { server, securityStore } = startTestServer();
   await new Promise<void>((resolve) => server.listen(0, resolve));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -941,8 +946,8 @@ test('Services Module: 22 Categories, 81 Subcategories, 682 Services (MC2627SRV-
     );
     assert.equal(createRes.status, 201);
     const created = createRes.body.data;
-    assert.match(created.serviceId, new RegExp(`^MCS-\\d{4}-\\d{2}-${pad6(BASE_CATALOG_COUNT + 1)}$`));
-    assert.match(created.serviceCode, new RegExp(`^MC\\d{4}SRV-${pad3(BASE_CATALOG_COUNT + 1)}$`));
+    assert.match(created.serviceId, new RegExp(`^MCS-\\d{4}-\\d{2}-${pad6(NEXT_NEW_SERVICE_NUM)}$`));
+    assert.match(created.serviceCode, new RegExp(`^MC\\d{4}SRV-${pad3(NEXT_NEW_SERVICE_NUM)}$`));
     assert.equal(created.totalCustomerCharge, 275);
     assert.equal(created.profitAmount, 185);
 
@@ -1299,9 +1304,9 @@ test('Deletion Tombstones & Disk Persistence: deleted services/categories/subcat
 
     const svcsRes = await requestApi(baseUrl, 'GET', '/api/erp/services', undefined, adminCookies);
     const seededTarget = svcsRes.body.data.find(
-      (s: any) => s.serviceCode === 'MC2627SRV-010' && (s.applicationCount ?? 0) === 0
+      (s: any) => s.serviceCode === 'MC2627SRV-004' && (s.applicationCount ?? 0) === 0
     );
-    assert.ok(seededTarget, 'MC2627SRV-010 should exist and have zero applications');
+    assert.ok(seededTarget, 'MC2627SRV-004 should exist and have zero applications');
 
     // Delete the seeded service, then subcategory, then category
     const delSvc = await requestApi(
@@ -1335,11 +1340,11 @@ test('Deletion Tombstones & Disk Persistence: deleted services/categories/subcat
     const tombRes = await requestApi(baseUrl, 'GET', '/api/erp/tombstones', undefined, adminCookies);
     assert.equal(tombRes.status, 200);
     assert.ok(tombRes.body.data.deletedServiceIds.includes(seededTarget.serviceId));
-    assert.ok(tombRes.body.data.deletedServiceCodes.includes('MC2627SRV-010'));
+    assert.ok(tombRes.body.data.deletedServiceCodes.includes('MC2627SRV-004'));
     assert.ok(tombRes.body.data.deletedSubcategoryCodes.includes(customSub.code));
     assert.ok(tombRes.body.data.deletedCategoryCodes.includes(customCat.code));
 
-    // Running sync-catalog (without restoreDeleted: true) MUST NOT resurrect MC2627SRV-010
+    // Running sync-catalog (without restoreDeleted: true) MUST NOT resurrect MC2627SRV-004
     const syncKeepRes = await requestApi(
       baseUrl,
       'POST',
@@ -1353,7 +1358,7 @@ test('Deletion Tombstones & Disk Persistence: deleted services/categories/subcat
     const afterSyncList = await requestApi(baseUrl, 'GET', '/api/erp/services', undefined, adminCookies);
     assert.equal(afterSyncList.body.data.length, BASE_CATALOG_COUNT - 1);
     assert.equal(
-      afterSyncList.body.data.some((s: any) => s.serviceCode === 'MC2627SRV-010'),
+      afterSyncList.body.data.some((s: any) => s.serviceCode === 'MC2627SRV-004'),
       false
     );
 
@@ -1369,7 +1374,7 @@ test('Deletion Tombstones & Disk Persistence: deleted services/categories/subcat
 
     assert.equal(restartedErp.services.length, BASE_CATALOG_COUNT - 1);
     assert.equal(
-      restartedErp.services.some((s) => s.serviceCode === 'MC2627SRV-010'),
+      restartedErp.services.some((s) => s.serviceCode === 'MC2627SRV-004'),
       false
     );
     assert.equal(
@@ -1380,7 +1385,7 @@ test('Deletion Tombstones & Disk Persistence: deleted services/categories/subcat
       restartedErp.serviceSubcategories.some((sc) => sc.code === customSub.code),
       false
     );
-    assert.ok(restartedErp.deletedServiceCodes.has('MC2627SRV-010'));
+    assert.ok(restartedErp.deletedServiceCodes.has('MC2627SRV-004'));
 
     // Explicit restoreDeleted: true restores the deleted seeded service
     const restoreSync = await requestApi(
@@ -2720,7 +2725,7 @@ test('PAN Card Reprint & PAN Card Find: Business & Tax catalog placement, collis
   try {
     const adminCookies = await loginAs(baseUrl, securityStore, 'MC2627110001', '8101352105');
 
-    // 1. Default seeded catalog places both under Business & Tax Services -> GST & Income Tax Services alongside PAN Application
+    // 1. Default seeded catalog places PAN Card Services under Business & Tax Services -> SUB-11-04
     const [catsRes, subsRes, svcsRes] = await Promise.all([
       requestApi(baseUrl, 'GET', '/api/erp/service-categories', undefined, adminCookies),
       requestApi(baseUrl, 'GET', '/api/erp/service-subcategories', undefined, adminCookies),
@@ -2729,27 +2734,29 @@ test('PAN Card Reprint & PAN Card Find: Business & Tax catalog placement, collis
     assert.equal(catsRes.status, 200);
     assert.equal(subsRes.status, 200);
     assert.equal(svcsRes.status, 200);
+    assert.equal(catsRes.body.data.length, 22);
+    assert.equal(subsRes.body.data.length, 80);
+    assert.equal(svcsRes.body.data.length, 632);
 
     const bizTaxCat = catsRes.body.data.find((c: any) => c.name === 'Business & Tax Services');
     assert.ok(bizTaxCat);
     assert.equal(bizTaxCat.code, 'CAT-11');
 
-    const gstTaxSub = subsRes.body.data.find(
-      (sc: any) => sc.categoryId === bizTaxCat.id && sc.name === 'GST & Income Tax Services'
+    const panTaxSub = subsRes.body.data.find(
+      (sc: any) => sc.categoryId === bizTaxCat.id && sc.code === 'SUB-11-04' && sc.name === 'PAN Card Services'
     );
-    assert.ok(gstTaxSub);
+    assert.ok(panTaxSub);
+    assert.equal(subsRes.body.data.some((sc: any) => sc.code === 'SUB-02-02'), false);
+    assert.equal(subsRes.body.data.some((sc: any) => sc.code === 'SUB-16-01'), false);
 
-    const panApp = svcsRes.body.data.find((s: any) => s.name === 'PAN Application');
     const panReprint = svcsRes.body.data.find((s: any) => s.name === 'PAN Card Reprint');
     const panFind = svcsRes.body.data.find((s: any) => s.name === 'PAN Card Find');
-    assert.ok(panApp);
     assert.ok(panReprint);
     assert.ok(panFind);
-    assert.equal(panApp.subcategoryId, gstTaxSub.id);
     assert.equal(panReprint.categoryId, bizTaxCat.id);
     assert.equal(panReprint.categoryName, 'Business & Tax Services');
-    assert.equal(panReprint.subcategoryId, gstTaxSub.id);
-    assert.equal(panReprint.subcategoryName, 'GST & Income Tax Services');
+    assert.equal(panReprint.subcategoryId, panTaxSub.id);
+    assert.equal(panReprint.subcategoryName, 'PAN Card Services');
     assert.equal(panReprint.status, 'Active');
     assert.equal(panReprint.availability, 'Available');
     assert.match(panReprint.serviceId, /^MCS-2026-27-\d{6}$/);
@@ -2757,12 +2764,25 @@ test('PAN Card Reprint & PAN Card Find: Business & Tax catalog placement, collis
 
     assert.equal(panFind.categoryId, bizTaxCat.id);
     assert.equal(panFind.categoryName, 'Business & Tax Services');
-    assert.equal(panFind.subcategoryId, gstTaxSub.id);
-    assert.equal(panFind.subcategoryName, 'GST & Income Tax Services');
+    assert.equal(panFind.subcategoryId, panTaxSub.id);
+    assert.equal(panFind.subcategoryName, 'PAN Card Services');
     assert.equal(panFind.status, 'Active');
     assert.equal(panFind.availability, 'Available');
     assert.match(panFind.serviceId, /^MCS-2026-27-\d{6}$/);
     assert.match(panFind.serviceCode, /^MC2627SRV-\d{3}$/);
+
+    const panSubServices = svcsRes.body.data
+      .filter((s: any) => s.subcategoryId === panTaxSub.id)
+      .map((s: any) => s.serviceCode);
+    assert.deepEqual(panSubServices, [
+      'MC2627SRV-648',
+      'MC2627SRV-649',
+      'MC2627SRV-063',
+      'MC2627SRV-064',
+      'MC2627SRV-065',
+      'MC2627SRV-066',
+      'MC2627SRV-067',
+    ]);
 
     // Verify continuous S.No 001..BASE_CATALOG_COUNT
     svcsRes.body.data.forEach((svc: any, idx: number) => {
