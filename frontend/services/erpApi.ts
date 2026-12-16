@@ -1,4 +1,5 @@
 import {
+  CashDenominationBreakdown,
   DailyCashClosingRecord,
   DynamicFormFieldDef,
   ErpApplicationItem,
@@ -782,6 +783,9 @@ export const erpApi = {
           counterCode: 'COUNTER-2';
           date: string;
           previousApprovedClosing: number | null;
+          previousApprovedAccountBalance?: number | null;
+          previousApprovedCashInHand?: number | null;
+          previousApprovedDenomination?: CashDenominationBreakdown | null;
           openingRecord: DailyCashClosingRecord | null;
           closingRecord: DailyCashClosingRecord | null;
           openingSaved: boolean;
@@ -792,6 +796,7 @@ export const erpApi = {
             cashPayments: number;
             cashIncome: number;
             cashExpenses: number;
+            salaryExpenses?: number;
             cashRefunds: number;
             cashTransfersNet: number;
             cashIn: number;
@@ -802,18 +807,20 @@ export const erpApi = {
           counterCode: 'COUNTER-1';
           date: string;
           previousApprovedClosing: number | null;
+          previousApprovedAccountBalance?: number | null;
+          previousApprovedCashInHand?: number | null;
+          previousApprovedDenomination?: CashDenominationBreakdown | null;
           openingRecord: DailyCashClosingRecord | null;
           closingRecord: DailyCashClosingRecord | null;
           openingSaved: boolean;
           closingSaved: boolean;
           openingCash: number;
+          openingAccountBalance?: number;
+          openingCashInHand?: number;
+          kioskCommissionRef?: number;
           expectedClosing: number;
           breakdown: {
-            deposits: number;
-            settlements: number;
-            dmt: number;
-            withdrawals: number;
-            aeps: number;
+            kioskCommission: number;
             cashIn: number;
             cashOut: number;
           };
@@ -824,6 +831,10 @@ export const erpApi = {
         shopClosing: number;
         kioskOpening: number;
         kioskClosing: number;
+        kioskOpeningAccountBalance?: number;
+        kioskOpeningCashInHand?: number;
+        kioskClosingAccountBalance?: number;
+        kioskClosingCashInHand?: number;
         grandOpeningTotal: number;
         grandClosingTotal: number;
         grandTotal: number;
@@ -834,6 +845,8 @@ export const erpApi = {
     entryType: 'OPENING' | 'CLOSING';
     counterCode: 'COUNTER-1' | 'COUNTER-2';
     closingDate: string;
+    accountBalance?: number;
+    cashInHand?: number;
     denominationBreakdown: {
       n500: number;
       n200: number;
@@ -853,6 +866,8 @@ export const erpApi = {
   editDailyCashCount: (
     closingCode: string,
     payload: {
+      accountBalance?: number;
+      cashInHand?: number;
       denominationBreakdown: {
         n500: number;
         n200: number;

@@ -613,6 +613,9 @@ export interface ErpExpenseRecord {
   counterCode: string;
   amount: number;
   expenseDate: string;
+  paymentMode?: 'Cash' | 'Bank';
+  payrollRunId?: string;
+  glVoucherNo?: string;
   recordedBy: string;
   status: 'Approved' | 'Pending' | 'Rejected' | 'Reversed';
   approvedBy?: string | null;

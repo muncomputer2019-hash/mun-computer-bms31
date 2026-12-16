@@ -662,6 +662,8 @@ export interface DailyCashClosingRecord {
   counterCode: string;
   closingDate: string;
   entryType?: 'OPENING' | 'CLOSING';
+  accountBalance?: number;
+  cashInHand?: number;
   denominationBreakdown?: CashDenominationBreakdown;
   openingCash: number;
   cashReceived: number;
@@ -1402,6 +1404,9 @@ export interface ErpExpenseItem {
   counterCode: string;
   amount: number;
   expenseDate: string;
+  paymentMode?: 'Cash' | 'Bank';
+  payrollRunId?: string;
+  glVoucherNo?: string;
   recordedBy: string;
   status: 'Approved' | 'Pending' | 'Rejected' | 'Reversed';
   approvedBy?: string | null;

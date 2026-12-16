@@ -25,7 +25,9 @@ import {
   UserProfile,
 } from '../../modules/types';
 import { erpApi } from '../../services/erpApi';
+import { financeApi } from '../../services/financeApi';
 import {
+  PayrollRunDoc,
   saveApplicationToFirestore,
   saveExpenseToFirestore,
   savePaymentToFirestore,
@@ -57,6 +59,17 @@ import { StatusText } from '../../components/StatusText';
 import { formatCurrency, paginateArray } from '../../services/apiClient';
 import { formatAmountInWordsINR, formatDateIST, getTodayIsoIST } from '../../services/formatters';
 import { CashbookDailyCounting } from './CashbookDailyCounting';
+
+const EXPENSE_CATEGORIES = [
+  'Employee Salary',
+  'Office Utilities',
+  'Rent & Premises',
+  'Internet & Telecom',
+  'Stationery & Printing',
+  'Equipment & Maintenance',
+  'Staff Welfare',
+  'Travel & Conveyance',
+] as const;
 
 interface FinancialLedgerPageProps {
   currentUser: UserProfile;
@@ -93,12 +106,16 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
   const [savingExp, setSavingExp] = useState(false);
   const [savingInc, setSavingInc] = useState(false);
 
+  const [payrollRuns, setPayrollRuns] = useState<PayrollRunDoc[]>([]);
   const [expModalOpen, setExpModalOpen] = useState(false);
   const [expForm, setExpForm] = useState({
-    category: 'Office Utilities',
+    category: 'Employee Salary',
+    customCategory: '',
     description: '',
     counterCode: 'COUNTER-2',
     amount: 0,
+    expenseDate: getTodayIsoIST(),
+    payrollRunId: '',
     requireApproval: false,
   });
 
@@ -186,17 +203,19 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
   const loadFinance = useCallback(async () => {
     setLoading(true);
     try {
-      const [res, incRes, appsRes, corrRes] = await Promise.all([
+      const [res, incRes, appsRes, corrRes, empRes] = await Promise.all([
         erpApi.getFinanceLedger(),
         erpApi.listIncome().catch(() => ({ data: [] as IncomeVoucherDoc[] })),
         erpApi.listApplications().catch(() => ({ data: [] as ErpApplicationItem[] })),
         erpApi.listPaymentCorrections().catch(() => ({ data: [] as PaymentCorrectionItem[] })),
+        financeApi.getEmployees().catch(() => ({ data: { employees: [], payrollRuns: [] as PayrollRunDoc[] } })),
       ]);
       setBasePayments(res.data.payments);
       setBaseRefunds(res.data.refunds);
       setBaseExpenses(res.data.expenses);
       setBaseIncome(incRes.data);
       setBaseApplications(appsRes.data);
+      setPayrollRuns(Array.isArray(empRes.data?.payrollRuns) ? empRes.data.payrollRuns : []);
       setCorrections(
         Array.isArray(res.data.corrections) && res.data.corrections.length > 0
           ? res.data.corrections
@@ -968,9 +987,19 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
                       <StatusText status={e.status} />
                     </div>
                     <div className="text-neutral-600 dark:text-neutral-300">
-                      {e.description} · Counter {e.counterCode} · Date {formatDateIST(e.expenseDate)} · By {e.recordedBy}
+                      {e.description} · Counter {e.counterCode} · Mode {e.paymentMode || 'Cash'} · Date {formatDateIST(e.expenseDate)} · By {e.recordedBy}
                     </div>
                     <div className="text-[11px] text-neutral-500 flex flex-wrap items-center gap-2">
+                      {e.payrollRunId && (
+                        <span className="font-mono text-neutral-700 dark:text-neutral-300">
+                          Payroll Run: {e.payrollRunId}
+                        </span>
+                      )}
+                      {e.glVoucherNo && (
+                        <span className="font-mono text-neutral-700 dark:text-neutral-300">
+                          GL: {e.glVoucherNo}
+                        </span>
+                      )}
                       {e.approvedBy && <span>Approved by {e.approvedBy}</span>}
                       {e.rejectedBy && (
                         <span className="text-red-600 dark:text-red-400">
@@ -1216,13 +1245,24 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
         <form
           onSubmit={async (e) => {
             e.preventDefault();
+            const resolvedCategory =
+              expForm.category === '__CUSTOM__'
+                ? expForm.customCategory.trim()
+                : expForm.category.trim();
+            if (!resolvedCategory) {
+              onShowToast('error', 'Category Required', 'Select or enter an expense category.');
+              return;
+            }
             setSavingExp(true);
             try {
               const res = await erpApi.createExpense({
-                category: expForm.category,
+                category: resolvedCategory,
                 description: expForm.description,
                 counterCode: expForm.counterCode,
                 amount: Number(expForm.amount),
+                expenseDate: expForm.expenseDate || getTodayIsoIST(),
+                paymentMode: 'Cash',
+                ...(expForm.payrollRunId ? { payrollRunId: expForm.payrollRunId } : {}),
                 ...(expForm.requireApproval ? { requireApproval: true, status: 'Pending' } : {}),
               });
               const saved = await saveExpenseToFirestore(res.data);
@@ -1233,15 +1273,19 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
               ]);
               setExpModalOpen(false);
               setExpForm({
-                category: 'Office Utilities',
+                category: 'Employee Salary',
+                customCategory: '',
                 description: '',
                 counterCode: 'COUNTER-2',
                 amount: 0,
+                expenseDate: getTodayIsoIST(),
+                payrollRunId: '',
                 requireApproval: false,
               });
+              void loadFinance();
               onShowToast(
                 'success',
-                saved.status === 'Pending' ? 'Expense Submitted for Approval' : 'Expense Approved & Saved',
+                saved.status === 'Pending' ? 'Expense Submitted for Approval' : 'Expense Approved & Saved to GL',
                 saved.voucherNo
               );
             } catch (err) {
@@ -1252,13 +1296,78 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
           }}
           className="space-y-3 text-xs"
         >
-          <input
-            required
-            value={expForm.category}
-            onChange={(e) => setExpForm({ ...expForm, category: e.target.value })}
-            placeholder="Expense Category"
-            className="w-full h-9 px-3 border rounded bg-white dark:bg-neutral-950"
-          />
+          <div>
+            <label className="block text-[11px] text-neutral-500 mb-1">Expense Category</label>
+            <select
+              value={expForm.category}
+              onChange={(e) =>
+                setExpForm((prev) => ({
+                  ...prev,
+                  category: e.target.value,
+                  payrollRunId: e.target.value === 'Employee Salary' ? prev.payrollRunId : '',
+                }))
+              }
+              className="w-full h-9 px-3 border rounded bg-white dark:bg-neutral-950"
+            >
+              {EXPENSE_CATEGORIES.map((cat) => (
+                <option key={cat} value={cat}>
+                  {cat}
+                </option>
+              ))}
+              <option value="__CUSTOM__">Other (Custom Category)</option>
+            </select>
+          </div>
+
+          {expForm.category === '__CUSTOM__' && (
+            <input
+              required
+              value={expForm.customCategory}
+              onChange={(e) => setExpForm({ ...expForm, customCategory: e.target.value })}
+              placeholder="Enter custom expense category"
+              className="w-full h-9 px-3 border rounded bg-white dark:bg-neutral-950"
+            />
+          )}
+
+          {expForm.category === 'Employee Salary' && payrollRuns.length > 0 && (
+            <div className="p-2.5 rounded border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-950 space-y-1.5">
+              <label className="block text-[11px] font-medium text-neutral-700 dark:text-neutral-300">
+                Link Payroll Run from Employees &amp; Payroll (Optional)
+              </label>
+              <select
+                value={expForm.payrollRunId}
+                onChange={(e) => {
+                  const runId = e.target.value;
+                  const chosen = payrollRuns.find((r) => r.runId === runId);
+                  if (!chosen) {
+                    setExpForm((prev) => ({ ...prev, payrollRunId: '' }));
+                    return;
+                  }
+                  setExpForm((prev) => ({
+                    ...prev,
+                    payrollRunId: chosen.runId,
+                    description: `Salary Disbursement · Payroll ${chosen.monthCode} (${chosen.runId}, ${chosen.employeeCount} staff)`,
+                    amount: Number(chosen.netPayableTotal ?? chosen.totalNet ?? 0),
+                    expenseDate: chosen.runDate || getTodayIsoIST(),
+                  }));
+                }}
+                className="w-full h-8 px-2.5 border rounded bg-white dark:bg-neutral-950 font-mono"
+              >
+                <option value="">-- Manual Salary Entry (No Payroll Batch Link) --</option>
+                {payrollRuns.map((run) => {
+                  const alreadyLinked = Boolean(run.expenseVoucherNo) || expenses.some(
+                    (ex) => ex.payrollRunId === run.runId && ex.status !== 'Rejected' && ex.status !== 'Reversed'
+                  );
+                  return (
+                    <option key={run.runId} value={run.runId} disabled={alreadyLinked}>
+                      {run.runId} · {run.monthCode} · {formatCurrency(run.netPayableTotal ?? run.totalNet ?? 0)}
+                      {alreadyLinked ? ` (Already linked: ${run.expenseVoucherNo || 'Recorded'})` : ''}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+          )}
+
           <input
             required
             value={expForm.description}
@@ -1266,7 +1375,7 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
             placeholder="Description"
             className="w-full h-9 px-3 border rounded bg-white dark:bg-neutral-950"
           />
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-3 gap-2">
             <input
               type="number"
               required
@@ -1282,6 +1391,12 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
               onChange={(e) => setExpForm({ ...expForm, counterCode: e.target.value })}
               className="h-9 px-3 border rounded font-mono bg-white dark:bg-neutral-950"
             />
+            <input
+              type="date"
+              value={expForm.expenseDate}
+              onChange={(e) => setExpForm({ ...expForm, expenseDate: e.target.value })}
+              className="h-9 px-3 border rounded font-mono bg-white dark:bg-neutral-950"
+            />
           </div>
           {canApproveExpenses ? (
             <label className="flex items-center gap-2 text-neutral-600 dark:text-neutral-300">
@@ -1290,7 +1405,7 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
                 checked={expForm.requireApproval}
                 onChange={(e) => setExpForm({ ...expForm, requireApproval: e.target.checked })}
               />
-              <span>Submit as Pending for two-person review (otherwise auto-approved)</span>
+              <span>Submit as Pending for two-person review (otherwise auto-approved &amp; posted to GL)</span>
             </label>
           ) : (
             <div className="text-[11px] text-amber-700 dark:text-amber-400">
@@ -1342,13 +1457,40 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
             }}
             className="space-y-3 text-xs"
           >
-            <input
-              required
-              value={editExpForm.category}
-              onChange={(e) => setEditExpForm({ ...editExpForm, category: e.target.value })}
-              placeholder="Expense Category"
-              className="w-full h-9 px-3 border rounded bg-white dark:bg-neutral-950"
-            />
+            <div>
+              <label className="block text-[11px] text-neutral-500 mb-1">Expense Category</label>
+              <select
+                value={
+                  (EXPENSE_CATEGORIES as readonly string[]).includes(editExpForm.category)
+                    ? editExpForm.category
+                    : '__CUSTOM__'
+                }
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setEditExpForm({
+                    ...editExpForm,
+                    category: val === '__CUSTOM__' ? '' : val,
+                  });
+                }}
+                className="w-full h-9 px-3 border rounded bg-white dark:bg-neutral-950"
+              >
+                {EXPENSE_CATEGORIES.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
+                <option value="__CUSTOM__">Other (Custom)</option>
+              </select>
+              {!(EXPENSE_CATEGORIES as readonly string[]).includes(editExpForm.category) && (
+                <input
+                  required
+                  value={editExpForm.category}
+                  onChange={(e) => setEditExpForm({ ...editExpForm, category: e.target.value })}
+                  placeholder="Custom Expense Category"
+                  className="w-full h-9 px-3 mt-2 border rounded bg-white dark:bg-neutral-950"
+                />
+              )}
+            </div>
             <input
               required
               value={editExpForm.description}

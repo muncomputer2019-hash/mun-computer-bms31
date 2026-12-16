@@ -9654,12 +9654,26 @@ export function registerErpRoutes(
     const actor = checkPerm(req, res, 'expenses', 'ADD');
     if (!actor) return;
 
-    const { category, description, counterCode, amount, expenseDate, clientTxnRef, externalRef, requireApproval, status: requestedStatus } = req.body ?? {};
+    const {
+      category,
+      description,
+      counterCode,
+      amount,
+      expenseDate,
+      paymentMode,
+      payrollRunId,
+      clientTxnRef,
+      externalRef,
+      requireApproval,
+      status: requestedStatus,
+    } = req.body ?? {};
     const amt = round2(Number(amount));
     if (!category || !description || !Number.isFinite(amt) || amt <= 0) {
       return fail(res, 'Category, description, and positive amount are required.', 422);
     }
     const cleanExpExtRef = sanitizeText(String(clientTxnRef ?? externalRef ?? '')).trim().slice(0, 120);
+    const cleanPayrollRunId = sanitizeText(String(payrollRunId ?? '')).trim().slice(0, 80);
+    const resolvedPaymentMode: 'Cash' | 'Bank' = paymentMode === 'Bank' ? 'Bank' : 'Cash';
 
     const prevExpensesLen = erp.expenses.length;
     const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
@@ -9686,20 +9700,47 @@ export function registerErpRoutes(
               );
             }
           }
+          let linkedRun: (NonNullable<typeof financeStore>['payrollRuns'])[number] | null = null;
+          if (cleanPayrollRunId && financeStore) {
+            linkedRun = financeStore.payrollRuns.find((r) => r.runId === cleanPayrollRunId) ?? null;
+            if (!linkedRun) {
+              throw new HttpValidationError(`Payroll run ${cleanPayrollRunId} not found.`, 404);
+            }
+            const existingLinked = erp.expenses.find(
+              (e) =>
+                e.payrollRunId === cleanPayrollRunId &&
+                e.status !== 'Rejected' &&
+                e.status !== 'Reversed'
+            );
+            if (existingLinked || linkedRun.expenseVoucherNo) {
+              throw new HttpValidationError(
+                `Payroll run ${cleanPayrollRunId} is already linked to Salary Expense ${existingLinked?.voucherNo || linkedRun.expenseVoucherNo}.`,
+                409
+              );
+            }
+          }
           const now = new Date().toISOString();
-          const expId = erp.nextNumericId('expense');
+          let expId = erp.nextNumericId('expense');
+          const expDateStr = sanitizeText(String(expenseDate || now.slice(0, 10))).slice(0, 10);
+          let voucherNo = `EXP-${now.slice(0, 10).replace(/-/g, '')}-${String(expId).padStart(3, '0')}`;
+          while (erp.expenses.some((e) => e.voucherNo === voucherNo)) {
+            expId = erp.nextNumericId('expense');
+            voucherNo = `EXP-${now.slice(0, 10).replace(/-/g, '')}-${String(expId).padStart(3, '0')}`;
+          }
           const canApprove = securityStore.hasPermission(actor, 'expenses', 'APPROVE');
           const wantsPending = requireApproval === true || requestedStatus === 'Pending';
           const resolvedStatus: 'Approved' | 'Pending' =
             canApprove && !wantsPending ? 'Approved' : 'Pending';
           const exp = {
             id: expId,
-            voucherNo: `EXP-${now.slice(0, 10).replace(/-/g, '')}-${String(expId).padStart(3, '0')}`,
+            voucherNo,
             category: sanitizeText(String(category)),
             description: sanitizeText(String(description)),
             counterCode: sanitizeText(String(counterCode || 'COUNTER-2')),
             amount: amt,
-            expenseDate: sanitizeText(String(expenseDate || now.slice(0, 10))).slice(0, 10),
+            expenseDate: expDateStr,
+            paymentMode: resolvedPaymentMode,
+            ...(cleanPayrollRunId ? { payrollRunId: cleanPayrollRunId } : {}),
             recordedBy: actor.userId,
             ...(cleanExpExtRef ? { clientTxnRef: cleanExpExtRef } : {}),
             status: resolvedStatus,
@@ -9719,35 +9760,47 @@ export function registerErpRoutes(
                 422
               );
             }
+            if (linkedRun) {
+              linkedRun.expenseVoucherNo = exp.voucherNo;
+            }
+          }
+          const atomicEntries: Parameters<typeof commitRecordRevisionsAtomic>[0]['entries'] = [
+            {
+              collection: 'expenses',
+              docId: exp.voucherNo,
+              record: exp as unknown as Record<string, unknown>,
+              requireExpectedIfExisting: false,
+              ...(cleanExpExtRef
+                ? {
+                    uniqueRefs: [
+                      {
+                        namespace: 'expense_ext_ref',
+                        key: cleanExpExtRef,
+                        message: `Duplicate expense reference (${cleanExpExtRef}) already committed in Cloud Firestore.`,
+                      },
+                    ],
+                  }
+                : {}),
+            },
+          ];
+          if (linkedRun && exp.status === 'Approved') {
+            atomicEntries.push({
+              collection: 'payrollRuns',
+              docId: linkedRun.runId,
+              record: linkedRun as unknown as Record<string, unknown>,
+              requireExpectedIfExisting: false,
+            });
           }
           await commitRecordRevisionsAtomic({
             req,
             actorUserId: actor.userId,
-            entries: [
-              {
-                collection: 'expenses',
-                docId: exp.voucherNo,
-                record: exp as unknown as Record<string, unknown>,
-                requireExpectedIfExisting: false,
-                ...(cleanExpExtRef
-                  ? {
-                      uniqueRefs: [
-                        {
-                          namespace: 'expense_ext_ref',
-                          key: cleanExpExtRef,
-                          message: `Duplicate expense reference (${cleanExpExtRef}) already committed in Cloud Firestore.`,
-                        },
-                      ],
-                    }
-                  : {}),
-              },
-            ],
+            entries: atomicEntries,
           });
           erp.addActivity({
             actorUserId: actor.userId,
             actorRole: actor.role,
             action: 'CREATE_EXPENSE',
-            newValue: `${exp.voucherNo} · ₹${amt} (${exp.status})`,
+            newValue: `${exp.voucherNo} · ₹${amt} (${exp.status})${cleanPayrollRunId ? ` · Payroll ${cleanPayrollRunId}` : ''}`,
             ipAddress: getIp(req),
           });
           securityStore.addSecurityLog({
@@ -9797,6 +9850,7 @@ export function registerErpRoutes(
       exp.approvedAt = now;
       exp.updatedAt = now;
 
+      let linkedRun: (NonNullable<typeof financeStore>['payrollRuns'])[number] | null = null;
       if (financeStore) {
         try {
           financeStore.syncErpExpenseToGl(exp.voucherNo, actor.userId);
@@ -9806,19 +9860,34 @@ export function registerErpRoutes(
             422
           );
         }
+        if (exp.payrollRunId) {
+          linkedRun = financeStore.payrollRuns.find((r) => r.runId === exp.payrollRunId) ?? null;
+          if (linkedRun) {
+            linkedRun.expenseVoucherNo = exp.voucherNo;
+          }
+        }
       }
 
+      const approveEntries: Parameters<typeof commitRecordRevisionsAtomic>[0]['entries'] = [
+        {
+          collection: 'expenses',
+          docId: exp.voucherNo,
+          record: exp as unknown as Record<string, unknown>,
+          requireExpectedIfExisting: false,
+        },
+      ];
+      if (linkedRun) {
+        approveEntries.push({
+          collection: 'payrollRuns',
+          docId: linkedRun.runId,
+          record: linkedRun as unknown as Record<string, unknown>,
+          requireExpectedIfExisting: false,
+        });
+      }
       await commitRecordRevisionsAtomic({
         req,
         actorUserId: actor.userId,
-        entries: [
-          {
-            collection: 'expenses',
-            docId: exp.voucherNo,
-            record: exp as unknown as Record<string, unknown>,
-            requireExpectedIfExisting: false,
-          },
-        ],
+        entries: approveEntries,
       });
 
       erp.addActivity({
@@ -10058,6 +10127,14 @@ export function registerErpRoutes(
           );
         }
       }
+      let linkedRunToUnlink: (NonNullable<typeof financeStore>['payrollRuns'])[number] | null = null;
+      if (financeStore && exp.payrollRunId) {
+        const lr = financeStore.payrollRuns.find((r) => r.runId === exp.payrollRunId);
+        if (lr && lr.expenseVoucherNo === exp.voucherNo) {
+          delete lr.expenseVoucherNo;
+          linkedRunToUnlink = lr;
+        }
+      }
       exp.status = 'Reversed';
       exp.reversedBy = actor.userId;
       exp.reversedAt = now;
@@ -10065,17 +10142,26 @@ export function registerErpRoutes(
       if (reversalVoucherNo) exp.reversalVoucherNo = reversalVoucherNo;
       exp.updatedAt = now;
 
+      const reverseEntries: Parameters<typeof commitRecordRevisionsAtomic>[0]['entries'] = [
+        {
+          collection: 'expenses',
+          docId: exp.voucherNo,
+          record: exp as unknown as Record<string, unknown>,
+          requireExpectedIfExisting: false,
+        },
+      ];
+      if (linkedRunToUnlink) {
+        reverseEntries.push({
+          collection: 'payrollRuns',
+          docId: linkedRunToUnlink.runId,
+          record: linkedRunToUnlink as unknown as Record<string, unknown>,
+          requireExpectedIfExisting: false,
+        });
+      }
       await commitRecordRevisionsAtomic({
         req,
         actorUserId: actor.userId,
-        entries: [
-          {
-            collection: 'expenses',
-            docId: exp.voucherNo,
-            record: exp as unknown as Record<string, unknown>,
-            requireExpectedIfExisting: false,
-          },
-        ],
+        entries: reverseEntries,
       });
 
       erp.addActivity({

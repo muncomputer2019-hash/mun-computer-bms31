@@ -1385,9 +1385,19 @@ export function registerFinanceRoutes(
     if (!securityStore.hasPermission(actor, 'finance_engine', 'FINANCIAL')) {
       return fail(res, 'Forbidden: finance_engine.FINANCIAL permission required.', 403);
     }
-    const monthCode = String(req.body?.monthCode || new Date().toISOString().slice(0, 7));
+    const monthCode = sanitizeText(
+      String(req.body?.monthCode || new Date(Date.now() + 19800000).toISOString().slice(0, 7))
+    ).trim();
+    const paymentMode: 'Bank' | 'Cash' =
+      req.body?.paymentMode === 'Cash' ? 'Cash' : 'Bank';
+    const rawRunDate = String(req.body?.runDate || '').trim();
+    const runDate = /^\d{4}-\d{2}-\d{2}$/.test(rawRunDate)
+      ? rawRunDate
+      : new Date(Date.now() + 19800000).toISOString().slice(0, 10);
 
     const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
+    const prevExpensesLen = finance.erpStore.expenses.length;
+    let createdExpenseVoucherNo = '';
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -1420,9 +1430,18 @@ export function registerFinanceRoutes(
             return { empId: e.empId, fullName: e.fullName, gross, deductions, netPay };
           });
 
+          const creditAccountCode = paymentMode === 'Cash' ? '1001' : '1010';
           const lines: JournalLineInput[] = [
             { accountCode: '6010', debitAmount: grossTotal, creditAmount: 0, description: `Monthly Payroll Gross (${monthCode})` },
-            { accountCode: '1010', debitAmount: 0, creditAmount: netPayableTotal, description: `Net Salary Bank Disbursement (${monthCode})` },
+            {
+              accountCode: creditAccountCode,
+              debitAmount: 0,
+              creditAmount: netPayableTotal,
+              description:
+                paymentMode === 'Cash'
+                  ? `Net Salary Shop Cash Disbursement · COUNTER-2 (${monthCode})`
+                  : `Net Salary Bank Disbursement (${monthCode})`,
+            },
           ];
           if (totalDeductions > 0) {
             lines.push({ accountCode: '2120', debitAmount: 0, creditAmount: totalDeductions, description: `PF & TDS Statutory Payroll Deductions (${monthCode})` });
@@ -1432,54 +1451,100 @@ export function registerFinanceRoutes(
             idempotencyKey: `payroll-run:${monthCode}`,
             entityCode: 'ENT-MAIN',
             costCenter: 'HR_PAYROLL',
-            voucherDate: new Date().toISOString().slice(0, 10),
+            voucherDate: runDate,
             voucherType: 'Payroll',
             referenceType: 'PAYROLL_RUN',
             referenceId: monthCode,
-            narration: `Payroll Run ${monthCode} for ${activeEmps.length} staff`,
+            narration: `Payroll Run ${monthCode} (${paymentMode}) for ${activeEmps.length} staff`,
             createdBy: actor.userId,
             approvedBy: actor.userId,
             lines,
           });
 
+          const runId = finance.nextCode('PAY');
+          const nowIso = new Date().toISOString();
+          let createdSalaryExpense: (typeof finance.erpStore.expenses)[number] | null = null;
+          if (paymentMode === 'Cash' && netPayableTotal > 0) {
+            let expId = finance.erpStore.nextNumericId('expense');
+            let voucherNo = `EXP-${runDate.replace(/-/g, '')}-${String(expId).padStart(3, '0')}`;
+            while (finance.erpStore.expenses.some((e) => e.voucherNo === voucherNo)) {
+              expId = finance.erpStore.nextNumericId('expense');
+              voucherNo = `EXP-${runDate.replace(/-/g, '')}-${String(expId).padStart(3, '0')}`;
+            }
+            createdSalaryExpense = {
+              id: expId,
+              voucherNo,
+              category: 'Employee Salary',
+              description: `Payroll ${monthCode} (${runId}) · ${activeEmps.length} staff`,
+              counterCode: 'COUNTER-2',
+              amount: netPayableTotal,
+              expenseDate: runDate,
+              paymentMode: 'Cash',
+              payrollRunId: runId,
+              glVoucherNo: v.voucherNo,
+              recordedBy: actor.userId,
+              status: 'Approved',
+              approvedBy: actor.userId,
+              approvedAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            };
+            createdExpenseVoucherNo = voucherNo;
+            finance.erpStore.expenses.unshift(createdSalaryExpense);
+          }
+
           const run = {
-            runId: finance.nextCode('PAY'),
+            runId,
             monthCode,
-            runDate: new Date().toISOString().slice(0, 10),
+            runDate,
             employeeCount: activeEmps.length,
             grossTotal,
             totalDeductions,
             netPayableTotal,
             voucherNo: v.voucherNo,
+            paymentMode,
+            ...(createdSalaryExpense ? { expenseVoucherNo: createdSalaryExpense.voucherNo } : {}),
             status: 'Paid' as const,
             processedBy: actor.userId,
             slips,
           };
           finance.payrollRuns.unshift(run);
+          finance.recomputeCounterBalances();
+
+          const atomicEntries: Parameters<typeof commitRecordRevisionsAtomic>[0]['entries'] = [
+            {
+              collection: 'financeVouchers',
+              docId: v.voucherNo,
+              record: v as unknown as Record<string, unknown>,
+              requireExpectedIfExisting: false,
+              uniqueRefs: [
+                {
+                  namespace: 'payroll_month',
+                  key: monthCode,
+                  message: `Payroll run for ${monthCode} already committed in Cloud Firestore.`,
+                },
+              ],
+            },
+            {
+              collection: 'payrollRuns',
+              docId: run.runId,
+              record: run as unknown as Record<string, unknown>,
+              requireExpectedIfExisting: false,
+            },
+          ];
+          if (createdSalaryExpense) {
+            atomicEntries.push({
+              collection: 'expenses',
+              docId: createdSalaryExpense.voucherNo,
+              record: createdSalaryExpense as unknown as Record<string, unknown>,
+              requireExpectedIfExisting: false,
+            });
+          }
+
           await commitRecordRevisionsAtomic({
             req,
             actorUserId: actor.userId,
-            entries: [
-              {
-                collection: 'financeVouchers',
-                docId: v.voucherNo,
-                record: v as unknown as Record<string, unknown>,
-                requireExpectedIfExisting: false,
-                uniqueRefs: [
-                  {
-                    namespace: 'payroll_month',
-                    key: monthCode,
-                    message: `Payroll run for ${monthCode} already committed in Cloud Firestore.`,
-                  },
-                ],
-              },
-              {
-                collection: 'payrollRuns',
-                docId: run.runId,
-                record: run as unknown as Record<string, unknown>,
-                requireExpectedIfExisting: false,
-              },
-            ],
+            entries: atomicEntries,
           });
           finance.saveEncryptedSnapshotToDisk();
           return { run, voucherNo: v.voucherNo };
@@ -1488,10 +1553,22 @@ export function registerFinanceRoutes(
       if (duplicate) {
         return ok(res, result.run, `Payroll ${result.run.runId} already posted (idempotent replay).`, 200);
       }
-      return ok(res, result.run, `Payroll ${result.run.runId} posted (${result.voucherNo}).`, 201);
+      return ok(
+        res,
+        result.run,
+        result.run.expenseVoucherNo
+          ? `Payroll ${result.run.runId} posted (${result.voucherNo}) & linked Salary Expense ${result.run.expenseVoucherNo}.`
+          : `Payroll ${result.run.runId} posted (${result.voucherNo}).`,
+        201
+      );
     } catch (err) {
       if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
         finance.hydrateSnapshot(finSnap);
+        if (finance.erpStore.expenses.length > prevExpensesLen && createdExpenseVoucherNo) {
+          finance.erpStore.expenses = finance.erpStore.expenses.filter(
+            (e) => e.voucherNo !== createdExpenseVoucherNo
+          );
+        }
       }
       if (err instanceof FirestorePersistenceError) {
         return fail(res, err.message, err.statusCode);

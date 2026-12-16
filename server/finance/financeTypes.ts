@@ -290,6 +290,8 @@ export interface PayrollRunRecord {
   totalDeductions: number;
   netPayableTotal: number;
   voucherNo: string;
+  paymentMode?: 'Cash' | 'Bank';
+  expenseVoucherNo?: string;
   status: 'Posted' | 'Paid';
   processedBy: string;
   slips: Array<{

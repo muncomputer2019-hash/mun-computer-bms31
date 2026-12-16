@@ -333,8 +333,12 @@ export class FinanceStore {
     const existingRev = this.vouchers.find((v) => v.idempotencyKey === revKey);
     if (existingRev) return existingRev;
 
+    const exp = this.erpStore.expenses.find((e) => e.voucherNo === voucherNo);
     const orig = this.vouchers.find(
-      (v) => v.idempotencyKey === `erp-expense:${voucherNo}` && v.status === 'Posted'
+      (v) =>
+        (v.idempotencyKey === `erp-expense:${voucherNo}` ||
+          (exp?.glVoucherNo && v.voucherNo === exp.glVoucherNo)) &&
+        v.status === 'Posted'
     );
     if (!orig) return null;
 
@@ -640,7 +644,12 @@ export class FinanceStore {
     const exp = this.erpStore.expenses.find((e) => e.voucherNo === voucherNo);
     if (!exp || exp.status !== 'Approved') return null;
 
-    const cashAcc = '1001';
+    if (exp.glVoucherNo) {
+      const existingGl = this.vouchers.find((v) => v.voucherNo === exp.glVoucherNo && v.status === 'Posted');
+      if (existingGl) return existingGl;
+    }
+
+    const cashAcc = exp.paymentMode === 'Bank' ? '1010' : '1001';
     const expenseAcc = exp.category.toLowerCase().includes('salary')
       ? '6010'
       : exp.category.toLowerCase().includes('rent') || exp.category.toLowerCase().includes('util')
@@ -676,10 +685,11 @@ export class FinanceStore {
           accountCode: cashAcc,
           debitAmount: 0,
           creditAmount: exp.amount,
-          description: `Paid from ${exp.counterCode}`,
+          description: exp.paymentMode === 'Bank' ? `Paid via Bank (${exp.counterCode})` : `Paid from ${exp.counterCode}`,
         },
       ],
     });
+    exp.glVoucherNo = voucher.voucherNo;
     this.recomputeCounterBalances();
     return voucher;
   }

@@ -48,6 +48,7 @@ export const PayrollEmployeesPage: React.FC<PayrollEmployeesPageProps> = ({
   const [savingAttEmpId, setSavingAttEmpId] = useState<string | null>(null);
   const [runningPayroll, setRunningPayroll] = useState(false);
   const [monthCode, setMonthCode] = useState(() => getTodayIsoIST().slice(0, 7));
+  const [payrollPaymentMode, setPayrollPaymentMode] = useState<'Bank' | 'Cash'>('Bank');
   const [attendanceDate, setAttendanceDate] = useState(() => getTodayIsoIST());
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [selectedSlipRun, setSelectedSlipRun] = useState<any | null>(null);
@@ -315,7 +316,7 @@ export const PayrollEmployeesPage: React.FC<PayrollEmployeesPageProps> = ({
     try {
       let runDoc: PayrollRunDoc | null = null;
       try {
-        const res: any = await financeApi.runPayroll(monthCode);
+        const res: any = await financeApi.runPayroll(monthCode, payrollPaymentMode, getTodayIsoIST());
         runDoc = res.data;
       } catch (apiErr) {
         const activeEmps = employees.filter((e) => e.status === 'Active');
@@ -339,6 +340,7 @@ export const PayrollEmployeesPage: React.FC<PayrollEmployeesPageProps> = ({
           runId: `PAY_${monthCode.replace('-', '')}_${Date.now().toString().slice(-4)}`,
           monthCode,
           voucherNo: `JV_PAY_${Date.now().toString().slice(-5)}`,
+          paymentMode: payrollPaymentMode,
           employeeCount: activeEmps.length,
           grossTotal: totalGross,
           totalDeductions: totalPf + totalTds,
@@ -359,7 +361,9 @@ export const PayrollEmployeesPage: React.FC<PayrollEmployeesPageProps> = ({
       onShowToast(
         'success',
         'Payroll Posted & Saved to Cloud',
-        `Run ${saved.runId} posted via voucher ${saved.voucherNo}.`
+        saved.expenseVoucherNo
+          ? `Run ${saved.runId} posted (${saved.voucherNo}) & linked Salary Expense ${saved.expenseVoucherNo} on Shop Cash.`
+          : `Run ${saved.runId} posted via voucher ${saved.voucherNo}.`
       );
       void loadData();
     } catch (err) {
@@ -416,6 +420,15 @@ export const PayrollEmployeesPage: React.FC<PayrollEmployeesPageProps> = ({
                 onChange={(e) => setMonthCode(e.target.value)}
                 className="h-9 px-2.5 text-xs bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
               />
+              <select
+                value={payrollPaymentMode}
+                onChange={(e) => setPayrollPaymentMode(e.target.value === 'Cash' ? 'Cash' : 'Bank')}
+                aria-label="Payroll disbursement mode"
+                className="h-9 px-2.5 text-xs bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              >
+                <option value="Bank">Pay via Bank (GL 1010)</option>
+                <option value="Cash">Pay via Shop Cash (COUNTER-2)</option>
+              </select>
               <Button size="sm" variant="outline" loading={runningPayroll} onClick={handleRunPayroll} icon={<Banknote className="h-3.5 w-3.5" />}>
                 Run &amp; Post Payroll
               </Button>
@@ -592,10 +605,12 @@ export const PayrollEmployeesPage: React.FC<PayrollEmployeesPageProps> = ({
                     <div>
                       <div className="font-mono font-bold">
                         {run.runId} · Month {run.monthCode} · GL Voucher {run.voucherNo}
+                        {run.paymentMode ? ` · ${run.paymentMode === 'Cash' ? 'Shop Cash (COUNTER-2)' : 'Bank'}` : ''}
                       </div>
                       <div className="text-neutral-500 mt-0.5">
                         {run.employeeCount} employees · Gross {formatCurrency(run.grossTotal)} · Statutory Deductions{' '}
                         {formatCurrency(run.totalDeductions)}
+                        {run.expenseVoucherNo ? ` · Salary Expense: ${run.expenseVoucherNo}` : ''}
                       </div>
                     </div>
                     <div className="flex items-center gap-3">

@@ -1539,10 +1539,24 @@ export function registerPhase03Routes(
         normalizeDateYmd(b.closingDate).localeCompare(normalizeDateYmd(a.closingDate))
       );
 
-    const previousApprovedClosing =
-      priorApprovedClosings.length > 0
-        ? round2Cash(priorApprovedClosings[0].actualCashCount)
+    const priorRec = priorApprovedClosings[0] || null;
+    const previousApprovedClosing = priorRec
+      ? round2Cash(priorRec.actualCashCount)
+      : null;
+    const previousApprovedAccountBalance =
+      counterCode === 'COUNTER-1' && priorRec
+        ? round2Cash(Number(priorRec.accountBalance ?? 0))
         : null;
+    const previousApprovedCashInHand = priorRec
+      ? round2Cash(
+          priorRec.cashInHand !== undefined
+            ? Number(priorRec.cashInHand)
+            : priorRec.denominationBreakdown
+              ? computeDenominationTotal(priorRec.denominationBreakdown)
+              : Number(priorRec.actualCashCount ?? 0)
+        )
+      : null;
+    const previousApprovedDenomination = priorRec?.denominationBreakdown ?? null;
 
     const openingCash = openingRecord
       ? round2Cash(openingRecord.actualCashCount)
@@ -1590,13 +1604,22 @@ export function registerPhase03Routes(
           .reduce((s, i) => s + Number(i.amount || 0), 0)
       );
 
+      const approvedShopCashExpenses = (erpStore?.expenses ?? []).filter(
+        (e) =>
+          e.status === 'Approved' &&
+          normalizeCashCounter(e.counterCode) === 'COUNTER-2' &&
+          (!e.paymentMode || e.paymentMode === 'Cash') &&
+          normalizeDateYmd(e.expenseDate) === dateYmd
+      );
       const cashExpenses = round2Cash(
-        (erpStore?.expenses ?? [])
+        approvedShopCashExpenses.reduce((s, e) => s + Number(e.amount || 0), 0)
+      );
+      const salaryExpenses = round2Cash(
+        approvedShopCashExpenses
           .filter(
             (e) =>
-              e.status === 'Approved' &&
-              normalizeCashCounter(e.counterCode) === 'COUNTER-2' &&
-              normalizeDateYmd(e.expenseDate) === dateYmd
+              String(e.category || '').toLowerCase().includes('salary') ||
+              Boolean(e.payrollRunId)
           )
           .reduce((s, e) => s + Number(e.amount || 0), 0)
       );
@@ -1655,6 +1678,9 @@ export function registerPhase03Routes(
         counterCode,
         date: dateYmd,
         previousApprovedClosing,
+        previousApprovedAccountBalance: null,
+        previousApprovedCashInHand,
+        previousApprovedDenomination,
         openingRecord,
         closingRecord,
         openingSaved: Boolean(openingRecord),
@@ -1665,6 +1691,7 @@ export function registerPhase03Routes(
           cashPayments,
           cashIncome,
           cashExpenses,
+          salaryExpenses,
           cashRefunds,
           cashTransfersNet,
           cashIn,
@@ -1673,45 +1700,48 @@ export function registerPhase03Routes(
       };
     }
 
-    // COUNTER-1 (Kiosk Banking / PNB CSP)
-    const cspRows = (extraDeps?.financeStore?.pnbCspLedger ?? []).filter(
-      (entry) => normalizeDateYmd(entry.txnDate) === dateYmd
+    // COUNTER-1 (Kiosk Banking / PNB CSP): Account Balance + Cash in Hand comparison model
+    const openingAccountBalance = openingRecord
+      ? round2Cash(Number(openingRecord.accountBalance ?? 0))
+      : previousApprovedAccountBalance ?? 0;
+    const openingCashInHand = openingRecord
+      ? round2Cash(
+          openingRecord.cashInHand !== undefined
+            ? Number(openingRecord.cashInHand)
+            : openingRecord.denominationBreakdown
+              ? computeDenominationTotal(openingRecord.denominationBreakdown)
+              : Number(openingRecord.actualCashCount ?? 0)
+        )
+      : previousApprovedCashInHand ?? 0;
+    const kioskCommission = round2Cash(
+      (extraDeps?.financeStore?.pnbCspLedger ?? [])
+        .filter((entry) => normalizeDateYmd(entry.txnDate) === dateYmd)
+        .reduce((s, entry) => s + Number(entry.commissionIncome || 0), 0)
     );
-    let deposits = 0;
-    let settlements = 0;
-    let dmt = 0;
-    let withdrawals = 0;
-    let aeps = 0;
-    for (const entry of cspRows) {
-      const amt = Number(entry.principalAmount || 0);
-      if (entry.txnType === 'Customer Deposit') deposits += amt;
-      else if (entry.txnType === 'Bank Settlement Transfer') settlements += amt;
-      else if (entry.txnType === 'Money Transfer (DMT)') dmt += amt;
-      else if (entry.txnType === 'Customer Withdrawal') withdrawals += amt;
-      else if (entry.txnType === 'AEPS Cash Out') aeps += amt;
-    }
-    const cashIn = round2Cash(deposits + settlements + dmt);
-    const cashOut = round2Cash(withdrawals + aeps);
-    const expectedClosing = round2Cash(openingCash + cashIn - cashOut);
+    const expectedClosing = openingRecord
+      ? round2Cash(openingRecord.actualCashCount)
+      : previousApprovedClosing ?? 0;
 
     return {
       counterCode,
       date: dateYmd,
       previousApprovedClosing,
+      previousApprovedAccountBalance,
+      previousApprovedCashInHand,
+      previousApprovedDenomination,
       openingRecord,
       closingRecord,
       openingSaved: Boolean(openingRecord),
       closingSaved: Boolean(closingRecord),
       openingCash,
+      openingAccountBalance,
+      openingCashInHand,
+      kioskCommissionRef: kioskCommission,
       expectedClosing,
       breakdown: {
-        deposits: round2Cash(deposits),
-        settlements: round2Cash(settlements),
-        dmt: round2Cash(dmt),
-        withdrawals: round2Cash(withdrawals),
-        aeps: round2Cash(aeps),
-        cashIn,
-        cashOut,
+        kioskCommission,
+        cashIn: 0,
+        cashOut: 0,
       },
     };
   };
@@ -1748,6 +1778,26 @@ export function registerPhase03Routes(
     const shopClosing = shop.closingRecord ? round2Cash(shop.closingRecord.actualCashCount) : 0;
     const kioskOpening = kiosk.openingRecord ? round2Cash(kiosk.openingRecord.actualCashCount) : 0;
     const kioskClosing = kiosk.closingRecord ? round2Cash(kiosk.closingRecord.actualCashCount) : 0;
+    const kioskOpeningAccountBalance = kiosk.openingRecord
+      ? round2Cash(Number(kiosk.openingRecord.accountBalance ?? 0))
+      : 0;
+    const kioskOpeningCashInHand = kiosk.openingRecord
+      ? round2Cash(
+          kiosk.openingRecord.cashInHand !== undefined
+            ? Number(kiosk.openingRecord.cashInHand)
+            : Number(kiosk.openingRecord.actualCashCount ?? 0)
+        )
+      : 0;
+    const kioskClosingAccountBalance = kiosk.closingRecord
+      ? round2Cash(Number(kiosk.closingRecord.accountBalance ?? 0))
+      : 0;
+    const kioskClosingCashInHand = kiosk.closingRecord
+      ? round2Cash(
+          kiosk.closingRecord.cashInHand !== undefined
+            ? Number(kiosk.closingRecord.cashInHand)
+            : Number(kiosk.closingRecord.actualCashCount ?? 0)
+        )
+      : 0;
     const grandOpeningTotal = round2Cash(shopOpening + kioskOpening);
     const grandClosingTotal = round2Cash(shopClosing + kioskClosing);
     const grandTotal = round2Cash(
@@ -1766,6 +1816,10 @@ export function registerPhase03Routes(
         shopClosing,
         kioskOpening,
         kioskClosing,
+        kioskOpeningAccountBalance,
+        kioskOpeningCashInHand,
+        kioskClosingAccountBalance,
+        kioskClosingCashInHand,
         grandOpeningTotal,
         grandClosingTotal,
         grandTotal,
@@ -1782,6 +1836,8 @@ export function registerPhase03Routes(
       entryType,
       counterCode,
       closingDate,
+      accountBalance,
+      cashInHand,
       denominationBreakdown,
       openingCash,
       cashReceived,
@@ -1828,11 +1884,36 @@ export function registerPhase03Routes(
         );
       }
 
-      const actual = normalizedDenom
-        ? computeDenominationTotal(normalizedDenom)
-        : round2Cash(Number(actualCashCount));
-      if (Number.isNaN(actual) || actual < 0) {
-        return apiFail(res, 'Counted cash amount must be a valid non-negative number.', 422);
+      let parsedAccountBalance: number | undefined;
+      let parsedCashInHand: number | undefined;
+      let actual: number;
+
+      if (targetCounter === 'COUNTER-1') {
+        parsedAccountBalance =
+          accountBalance !== undefined && accountBalance !== null && accountBalance !== ''
+            ? round2Cash(Number(accountBalance))
+            : 0;
+        if (Number.isNaN(parsedAccountBalance) || parsedAccountBalance < 0) {
+          return apiFail(res, 'Kiosk Account Balance must be a valid non-negative number.', 422);
+        }
+        parsedCashInHand = normalizedDenom
+          ? computeDenominationTotal(normalizedDenom)
+          : cashInHand !== undefined && cashInHand !== null && cashInHand !== ''
+            ? round2Cash(Number(cashInHand))
+            : accountBalance === undefined && actualCashCount !== undefined
+              ? round2Cash(Number(actualCashCount))
+              : 0;
+        if (Number.isNaN(parsedCashInHand) || parsedCashInHand < 0) {
+          return apiFail(res, 'Cash in Hand must be a valid non-negative number.', 422);
+        }
+        actual = round2Cash(parsedAccountBalance + parsedCashInHand);
+      } else {
+        actual = normalizedDenom
+          ? computeDenominationTotal(normalizedDenom)
+          : round2Cash(Number(actualCashCount));
+        if (Number.isNaN(actual) || actual < 0) {
+          return apiFail(res, 'Counted cash amount must be a valid non-negative number.', 422);
+        }
       }
 
       const expected =
@@ -1884,6 +1965,12 @@ export function registerPhase03Routes(
               counterCode: targetCounter,
               closingDate: normDate,
               entryType: entryType as 'OPENING' | 'CLOSING',
+              ...(targetCounter === 'COUNTER-1'
+                ? {
+                    accountBalance: parsedAccountBalance ?? 0,
+                    cashInHand: parsedCashInHand ?? 0,
+                  }
+                : {}),
               ...(normalizedDenom ? { denominationBreakdown: normalizedDenom } : {}),
               openingCash: openVal,
               cashReceived: inVal,
@@ -1891,7 +1978,13 @@ export function registerPhase03Routes(
               expectedCash: expected,
               actualCashCount: actual,
               cashDifference: diff,
-              differenceReason: cleanReason || (diff === 0 ? 'Balanced' : 'No prior closing'),
+              differenceReason:
+                cleanReason ||
+                (diff === 0
+                  ? targetCounter === 'COUNTER-1' && entryType === 'CLOSING'
+                    ? 'Matched'
+                    : 'Balanced'
+                  : 'No prior closing'),
               submittedBy: actor.userId,
               approvedBy: approvalStatus === 'Pending Admin Approval' ? null : actor.userId,
               approvalStatus,
@@ -2099,7 +2192,14 @@ export function registerPhase03Routes(
     const record = p3.dailyCashClosings.find((c) => c.closingCode === req.params.code);
     if (!record) return apiFail(res, 'Cash counting record not found.', 404);
 
-    const { denominationBreakdown, actualCashCount, editReason, differenceReason } = req.body ?? {};
+    const {
+      accountBalance,
+      cashInHand,
+      denominationBreakdown,
+      actualCashCount,
+      editReason,
+      differenceReason,
+    } = req.body ?? {};
     const cleanEditReason = sanitizeText(String(editReason || ''));
     if (cleanEditReason.length < 3) {
       return apiFail(
@@ -2110,19 +2210,52 @@ export function registerPhase03Routes(
       );
     }
 
+    const targetCounter = normalizeCashCounter(record.counterCode);
+    const normDate = normalizeDateYmd(record.closingDate);
     const normalizedDenom =
       denominationBreakdown && typeof denominationBreakdown === 'object'
         ? normalizeDenominations(denominationBreakdown)
         : undefined;
-    const nextActual = normalizedDenom
-      ? computeDenominationTotal(normalizedDenom)
-      : round2Cash(Number(actualCashCount ?? record.actualCashCount));
-    if (Number.isNaN(nextActual) || nextActual < 0) {
-      return apiFail(res, 'Counted cash amount must be a valid non-negative number.', 422);
+
+    let nextAccountBal: number | undefined;
+    let nextCashInHand: number | undefined;
+    let nextActual: number;
+
+    if (targetCounter === 'COUNTER-1') {
+      nextAccountBal =
+        accountBalance !== undefined && accountBalance !== null && accountBalance !== ''
+          ? round2Cash(Number(accountBalance))
+          : round2Cash(Number(record.accountBalance ?? 0));
+      if (Number.isNaN(nextAccountBal) || nextAccountBal < 0) {
+        return apiFail(res, 'Kiosk Account Balance must be a valid non-negative number.', 422);
+      }
+      nextCashInHand = normalizedDenom
+        ? computeDenominationTotal(normalizedDenom)
+        : cashInHand !== undefined && cashInHand !== null && cashInHand !== ''
+          ? round2Cash(Number(cashInHand))
+          : accountBalance === undefined && actualCashCount !== undefined
+            ? round2Cash(Math.max(0, Number(actualCashCount) - nextAccountBal))
+            : round2Cash(
+                Number(
+                  record.cashInHand ??
+                    (record.denominationBreakdown
+                      ? computeDenominationTotal(record.denominationBreakdown)
+                      : record.actualCashCount)
+                )
+              );
+      if (Number.isNaN(nextCashInHand) || nextCashInHand < 0) {
+        return apiFail(res, 'Cash in Hand must be a valid non-negative number.', 422);
+      }
+      nextActual = round2Cash(nextAccountBal + nextCashInHand);
+    } else {
+      nextActual = normalizedDenom
+        ? computeDenominationTotal(normalizedDenom)
+        : round2Cash(Number(actualCashCount ?? record.actualCashCount));
+      if (Number.isNaN(nextActual) || nextActual < 0) {
+        return apiFail(res, 'Counted cash amount must be a valid non-negative number.', 422);
+      }
     }
 
-    const targetCounter = normalizeCashCounter(record.counterCode);
-    const normDate = normalizeDateYmd(record.closingDate);
     const statusInfo = computeCounterCashStatus(targetCounter, normDate);
 
     const prevSnap = structuredClone(p3.dailyCashClosings);
@@ -2130,6 +2263,10 @@ export function registerPhase03Routes(
       const now = new Date().toISOString();
       const prevActual = record.actualCashCount;
       if (normalizedDenom) record.denominationBreakdown = normalizedDenom;
+      if (targetCounter === 'COUNTER-1') {
+        record.accountBalance = nextAccountBal ?? 0;
+        record.cashInHand = nextCashInHand ?? 0;
+      }
       record.actualCashCount = nextActual;
 
       if (record.entryType === 'OPENING') {
@@ -2157,7 +2294,8 @@ export function registerPhase03Routes(
       if (typeof differenceReason === 'string' && differenceReason.trim()) {
         record.differenceReason = sanitizeText(differenceReason);
       } else if (record.cashDifference === 0) {
-        record.differenceReason = 'Balanced';
+        record.differenceReason =
+          targetCounter === 'COUNTER-1' && record.entryType !== 'OPENING' ? 'Matched' : 'Balanced';
       } else {
         record.differenceReason = cleanEditReason;
       }
@@ -2191,6 +2329,9 @@ export function registerPhase03Routes(
           );
           siblingClosing.approvalStatus =
             siblingClosing.cashDifference !== 0 ? 'Pending Admin Approval' : 'Approved';
+          siblingClosing.isLocked = siblingClosing.cashDifference === 0;
+          siblingClosing.approvedBy =
+            siblingClosing.cashDifference !== 0 ? null : actor.userId;
           siblingClosing.correctionAudit.push({
             action: 'RECOMPUTED_FROM_OPENING_EDIT',
             actor: actor.userId,

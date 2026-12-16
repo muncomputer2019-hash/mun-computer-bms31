@@ -105,6 +105,9 @@ export interface PayrollRunDoc {
   runId: string;
   monthCode: string;
   voucherNo: string;
+  paymentMode?: 'Cash' | 'Bank';
+  expenseVoucherNo?: string;
+  runDate?: string;
   employeeCount: number;
   grossTotal: number;
   totalDeductions: number;
@@ -114,7 +117,7 @@ export interface PayrollRunDoc {
   totalTds?: number;
   totalNet?: number;
   slips: any[];
-  status: 'POSTED' | 'DRAFT' | 'REVERSED';
+  status: 'POSTED' | 'DRAFT' | 'REVERSED' | 'Paid' | 'Posted';
   postedBy?: string;
   createdAt?: string;
 }
@@ -494,6 +497,11 @@ export function mapFirestoreExpenseDoc(
     counterCode: String(data.counterCode || 'COUNTER-2'),
     amount: Number(data.amount ?? 0),
     expenseDate: String(data.expenseDate || timestampToIso(data.createdAt).slice(0, 10)),
+    ...(data.paymentMode === 'Cash' || data.paymentMode === 'Bank'
+      ? { paymentMode: data.paymentMode }
+      : {}),
+    ...(typeof data.payrollRunId === 'string' ? { payrollRunId: data.payrollRunId } : {}),
+    ...(typeof data.glVoucherNo === 'string' ? { glVoucherNo: data.glVoucherNo } : {}),
     recordedBy: String(data.recordedBy || ''),
     status,
     approvedBy: typeof data.approvedBy === 'string' ? data.approvedBy : null,
@@ -645,6 +653,8 @@ export function mapFirestoreDailyCashDoc(
     ...(data.entryType === 'OPENING' || data.entryType === 'CLOSING'
       ? { entryType: data.entryType }
       : {}),
+    ...(typeof data.accountBalance === 'number' ? { accountBalance: data.accountBalance } : {}),
+    ...(typeof data.cashInHand === 'number' ? { cashInHand: data.cashInHand } : {}),
     ...(data.denominationBreakdown && typeof data.denominationBreakdown === 'object'
       ? {
           denominationBreakdown:
@@ -900,6 +910,11 @@ export function mapFirestorePayrollRunDoc(
     runId,
     monthCode: String(data.monthCode || ''),
     voucherNo: String(data.voucherNo || ''),
+    ...(data.paymentMode === 'Cash' || data.paymentMode === 'Bank'
+      ? { paymentMode: data.paymentMode }
+      : {}),
+    ...(typeof data.expenseVoucherNo === 'string' ? { expenseVoucherNo: data.expenseVoucherNo } : {}),
+    ...(typeof data.runDate === 'string' ? { runDate: data.runDate } : {}),
     employeeCount: Number(data.employeeCount ?? 0),
     grossTotal: totalGross,
     totalDeductions,
@@ -910,7 +925,7 @@ export function mapFirestorePayrollRunDoc(
     totalNet,
     slips: Array.isArray(data.slips) ? data.slips : [],
     status: (data.status as PayrollRunDoc['status']) || 'POSTED',
-    postedBy: String(data.postedBy || ''),
+    postedBy: String(data.postedBy || data.processedBy || ''),
     createdAt: timestampToIso(data.createdAt),
   };
 }

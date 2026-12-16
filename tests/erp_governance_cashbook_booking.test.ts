@@ -465,7 +465,7 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
     assert.equal(ledgerAfterRev.body.data.kpis.totalExpenses, 0);
 
     // =========================================================================
-    // STEP 3: Cashbook 4-Section Daily Cash Counting, Guards & DMT Cash-In Formula
+    // STEP 3: Cashbook Dual-Group Daily Cash Counting, Employee Salary & Kiosk Check
     // =========================================================================
     assert.equal(formatAmountInWordsINR(2500.5), 'Rupees Two Thousand Five Hundred and Fifty Paise Only');
 
@@ -493,7 +493,106 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
     );
     assert.equal(expCashApprove.status, 200);
 
-    // Record Kiosk (COUNTER-1) DMT cash-in = ₹1,000 + AEPS Cash Out = ₹300 for today
+    // Create an employee & run Cash Payroll (₹100) -> auto-creates Approved 'Employee Salary' cash expense on COUNTER-2
+    const empRes = await apiReq(
+      baseUrl,
+      'POST',
+      '/api/v1/employees',
+      {
+        fullName: 'Ramesh Mondal',
+        designation: 'Operator',
+        department: 'Operations',
+        mobile: '9876543201',
+        basicSalary: 100,
+      },
+      adminCookies
+    );
+    assert.equal(empRes.status, 201);
+
+    const cashPayrollRes = await apiReq(
+      baseUrl,
+      'POST',
+      '/api/finance/payroll/run',
+      {
+        monthCode: '2026-12',
+        paymentMode: 'Cash',
+        runDate: todayIst,
+      },
+      adminCookies
+    );
+    assert.equal(cashPayrollRes.status, 201);
+    assert.equal(cashPayrollRes.body.data.paymentMode, 'Cash');
+    assert.ok(cashPayrollRes.body.data.expenseVoucherNo);
+    const cashPayrollNet = Number(cashPayrollRes.body.data.netPayableTotal);
+    assert.ok(cashPayrollNet > 0);
+    const linkedCashSalaryExp = erpStore.expenses.find(
+      (e) => e.voucherNo === cashPayrollRes.body.data.expenseVoucherNo
+    );
+    assert.ok(linkedCashSalaryExp);
+    assert.equal(linkedCashSalaryExp.category, 'Employee Salary');
+    assert.equal(linkedCashSalaryExp.status, 'Approved');
+    assert.equal(linkedCashSalaryExp.counterCode, 'COUNTER-2');
+    assert.equal(linkedCashSalaryExp.paymentMode, 'Cash');
+    assert.equal(linkedCashSalaryExp.payrollRunId, cashPayrollRes.body.data.runId);
+    assert.equal(linkedCashSalaryExp.amount, cashPayrollNet);
+    assert.ok(linkedCashSalaryExp.glVoucherNo);
+    const payrollGlVoucher = financeStore.vouchers.find(
+      (v) => v.voucherNo === linkedCashSalaryExp.glVoucherNo
+    );
+    assert.ok(payrollGlVoucher);
+    assert.ok(
+      payrollGlVoucher.lines.some(
+        (l) => l.accountCode === '1001' && l.creditAmount === cashPayrollNet
+      )
+    );
+
+    // Bank Payroll run + manually linked Bank Salary expense must NOT reduce COUNTER-2 Shop Cash
+    const bankPayrollRes = await apiReq(
+      baseUrl,
+      'POST',
+      '/api/finance/payroll/run',
+      {
+        monthCode: '2026-11',
+        paymentMode: 'Bank',
+        runDate: todayIst,
+      },
+      adminCookies
+    );
+    assert.equal(bankPayrollRes.status, 201);
+    const bankSalaryExpRes = await apiReq(
+      baseUrl,
+      'POST',
+      '/api/erp/expenses',
+      {
+        category: 'Employee Salary',
+        description: 'Bank salary reconciliation entry',
+        counterCode: 'COUNTER-2',
+        amount: 100,
+        expenseDate: todayIst,
+        paymentMode: 'Bank',
+        payrollRunId: bankPayrollRes.body.data.runId,
+      },
+      adminCookies
+    );
+    assert.equal(bankSalaryExpRes.status, 201);
+    const dupPayrollLinkRes = await apiReq(
+      baseUrl,
+      'POST',
+      '/api/erp/expenses',
+      {
+        category: 'Employee Salary',
+        description: 'Duplicate link attempt',
+        counterCode: 'COUNTER-2',
+        amount: 100,
+        expenseDate: todayIst,
+        paymentMode: 'Bank',
+        payrollRunId: bankPayrollRes.body.data.runId,
+      },
+      adminCookies
+    );
+    assert.equal(dupPayrollLinkRes.status, 409);
+
+    // Record Kiosk (COUNTER-1) DMT & AEPS entries -> commission reference only (10 + 5 = ₹15)
     const dmtRes = await apiReq(
       baseUrl,
       'POST',
@@ -539,7 +638,7 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
     );
     assert.equal(closingWithoutOpeningRes.status, 422);
 
-    // Save COUNTER-2 (Shop) Opening = ₹500 via denominations (1 x ₹500)
+    // Save COUNTER-2 (Shop) Opening = ₹60,000 via denominations (120 x ₹500)
     const openShopRes = await apiReq(
       baseUrl,
       'POST',
@@ -548,12 +647,12 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
         entryType: 'OPENING',
         counterCode: 'COUNTER-2',
         closingDate: todayIst,
-        denominationBreakdown: { n500: 1 },
+        denominationBreakdown: { n500: 120 },
       },
       adminCookies
     );
     assert.equal(openShopRes.status, 201);
-    assert.equal(openShopRes.body.data.actualCashCount, 500);
+    assert.equal(openShopRes.body.data.actualCashCount, 60000);
     assert.equal(openShopRes.body.data.approvalStatus, 'Locked');
 
     // Duplicate Opening blocked (409)
@@ -565,7 +664,7 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
         entryType: 'OPENING',
         counterCode: 'COUNTER-2',
         closingDate: todayIst,
-        denominationBreakdown: { n500: 1 },
+        denominationBreakdown: { n500: 120 },
       },
       adminCookies
     );
@@ -576,7 +675,7 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
       baseUrl,
       'PUT',
       `/api/daily-cash/${openShopRes.body.data.closingCode}`,
-      { actualCashCount: 600, editReason: 'Attempt' },
+      { actualCashCount: 60100, editReason: 'Attempt' },
       staffCookies
     );
     assert.equal(staffEditOpen.status, 403);
@@ -585,7 +684,7 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
       baseUrl,
       'PUT',
       `/api/daily-cash/${openShopRes.body.data.closingCode}`,
-      { actualCashCount: 600, editReason: '' },
+      { actualCashCount: 60100, editReason: '' },
       managerCookies
     );
     assert.equal(mgrEditOpenMissingReason.status, 422);
@@ -594,14 +693,13 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
       baseUrl,
       'PUT',
       `/api/daily-cash/${openShopRes.body.data.closingCode}`,
-      { actualCashCount: 600, editReason: 'Added ₹100 coin float to shop drawer' },
+      { actualCashCount: 60100, editReason: 'Added ₹100 coin float to shop drawer' },
       managerCookies
     );
     assert.equal(mgrEditOpenOk.status, 200);
-    assert.equal(mgrEditOpenOk.body.data.actualCashCount, 600);
+    assert.equal(mgrEditOpenOk.body.data.actualCashCount, 60100);
 
-    // Check /api/daily-cash/status Expected Closing for COUNTER-2 & COUNTER-1
-    // Opening COUNTER-1 (Kiosk) = ₹2,000
+    // Group B: Opening COUNTER-1 (Kiosk) = Account Balance ₹10,000 + Cash in Hand ₹2,000 (4 x ₹500) = ₹12,000
     const openKioskRes = await apiReq(
       baseUrl,
       'POST',
@@ -610,11 +708,15 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
         entryType: 'OPENING',
         counterCode: 'COUNTER-1',
         closingDate: todayIst,
+        accountBalance: 10000,
         denominationBreakdown: { n500: 4 },
       },
       adminCookies
     );
     assert.equal(openKioskRes.status, 201);
+    assert.equal(openKioskRes.body.data.accountBalance, 10000);
+    assert.equal(openKioskRes.body.data.cashInHand, 2000);
+    assert.equal(openKioskRes.body.data.actualCashCount, 12000);
 
     const statusRes = await apiReq(
       baseUrl,
@@ -626,19 +728,27 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
     assert.equal(statusRes.status, 200);
 
     const shopStatus = statusRes.body.data.counters['COUNTER-2'];
-    // COUNTER-2 Opening (600) + Cash Income today (250 + 120) - Approved Cash Expense today (20) = 950
-    assert.equal(shopStatus.openingCash, 600);
-    assert.equal(shopStatus.breakdown.cashExpenses, 20);
-    assert.equal(shopStatus.expectedClosing, 950);
+    const expectedShopCashExpenses = 20 + cashPayrollNet;
+    const expectedShopClosing = 60100 + 250 + 120 - expectedShopCashExpenses;
+    // COUNTER-2 Opening (60100) + Cash Income today (250 + 120) - Approved Cash Expense today (20 tea + cashPayrollNet)
+    assert.equal(shopStatus.openingCash, 60100);
+    assert.equal(shopStatus.breakdown.cashExpenses, expectedShopCashExpenses);
+    assert.equal(shopStatus.breakdown.salaryExpenses, cashPayrollNet);
+    assert.equal(shopStatus.expectedClosing, expectedShopClosing);
 
     const kioskStatus = statusRes.body.data.counters['COUNTER-1'];
-    // COUNTER-1 Opening (2000) + DMT (1000) - AEPS Cash Out (300) = 2700
-    assert.equal(kioskStatus.openingCash, 2000);
-    assert.equal(kioskStatus.breakdown.dmt, 1000);
-    assert.equal(kioskStatus.breakdown.aeps, 300);
-    assert.equal(kioskStatus.expectedClosing, 2700);
+    // COUNTER-1 uses Opening Total = Account Balance (10000) + Cash in Hand (2000) = 12000; Commission (15) is reference-only
+    assert.equal(kioskStatus.openingAccountBalance, 10000);
+    assert.equal(kioskStatus.openingCashInHand, 2000);
+    assert.equal(kioskStatus.openingCash, 12000);
+    assert.equal(kioskStatus.expectedClosing, 12000);
+    assert.equal(kioskStatus.kioskCommissionRef, 15);
+    assert.equal(kioskStatus.breakdown.kioskCommission, 15);
+    assert.equal(statusRes.body.data.grandSummary.kioskOpeningAccountBalance, 10000);
+    assert.equal(statusRes.body.data.grandSummary.kioskOpeningCashInHand, 2000);
+    assert.equal(statusRes.body.data.grandSummary.grandOpeningTotal, 72100);
 
-    // Balanced Closing auto-approves
+    // Balanced Shop Closing auto-approves
     const closeShopRes = await apiReq(
       baseUrl,
       'POST',
@@ -647,14 +757,14 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
         entryType: 'CLOSING',
         counterCode: 'COUNTER-2',
         closingDate: todayIst,
-        actualCashCount: 950,
+        actualCashCount: expectedShopClosing,
       },
       adminCookies
     );
     assert.equal(closeShopRes.status, 201);
     assert.equal(closeShopRes.body.data.approvalStatus, 'Approved');
 
-    // Variance Closing requires reason & becomes 'Pending Admin Approval'
+    // Group B Variance Closing (Account Balance 9950 + Cash in Hand 2000 = 11950; Diff = -50) requires reason & becomes Pending Admin Approval
     const closeKioskNoReason = await apiReq(
       baseUrl,
       'POST',
@@ -663,7 +773,8 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
         entryType: 'CLOSING',
         counterCode: 'COUNTER-1',
         closingDate: todayIst,
-        actualCashCount: 2650,
+        accountBalance: 9950,
+        denominationBreakdown: { n500: 4 },
       },
       adminCookies
     );
@@ -677,12 +788,16 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
         entryType: 'CLOSING',
         counterCode: 'COUNTER-1',
         closingDate: todayIst,
-        actualCashCount: 2650,
-        differenceReason: '₹50 coin tray discrepancy under check',
+        accountBalance: 9950,
+        denominationBreakdown: { n500: 4 },
+        differenceReason: '₹50 portal adjustment pending settlement',
       },
       adminCookies
     );
     assert.equal(closeKioskVar.status, 201);
+    assert.equal(closeKioskVar.body.data.accountBalance, 9950);
+    assert.equal(closeKioskVar.body.data.cashInHand, 2000);
+    assert.equal(closeKioskVar.body.data.actualCashCount, 11950);
     assert.equal(closeKioskVar.body.data.approvalStatus, 'Pending Admin Approval');
     assert.equal(closeKioskVar.body.data.cashDifference, -50);
 
@@ -697,6 +812,57 @@ test('Steps 2, 3, 4 End-to-End: Income GL + Rollback, Expense Governance + Pagin
     assert.equal(approveKioskVar.status, 200);
     assert.equal(approveKioskVar.body.data.approvalStatus, 'Approved');
     assert.ok(phase03Store.dailyCashClosings.find((c) => c.closingCode === closeKioskVar.body.data.closingCode)?.isLocked);
+
+    // Verify next-day separate prefill & Matched Closing on tomorrowIst
+    const tomorrowIst = new Date(Date.parse(`${todayIst}T00:00:00Z`) + 86400000)
+      .toISOString()
+      .slice(0, 10);
+    const tomorrowStatusRes = await apiReq(
+      baseUrl,
+      'GET',
+      `/api/daily-cash/status?date=${tomorrowIst}`,
+      undefined,
+      adminCookies
+    );
+    assert.equal(tomorrowStatusRes.status, 200);
+    const tomorrowKiosk = tomorrowStatusRes.body.data.counters['COUNTER-1'];
+    assert.equal(tomorrowKiosk.previousApprovedAccountBalance, 9950);
+    assert.equal(tomorrowKiosk.previousApprovedCashInHand, 2000);
+    assert.equal(tomorrowKiosk.previousApprovedDenomination.n500, 4);
+    assert.equal(tomorrowKiosk.previousApprovedClosing, 11950);
+
+    const openKioskTomorrow = await apiReq(
+      baseUrl,
+      'POST',
+      '/api/daily-cash',
+      {
+        entryType: 'OPENING',
+        counterCode: 'COUNTER-1',
+        closingDate: tomorrowIst,
+        accountBalance: 9950,
+        denominationBreakdown: { n500: 4 },
+      },
+      adminCookies
+    );
+    assert.equal(openKioskTomorrow.status, 201);
+
+    const closeKioskMatched = await apiReq(
+      baseUrl,
+      'POST',
+      '/api/daily-cash',
+      {
+        entryType: 'CLOSING',
+        counterCode: 'COUNTER-1',
+        closingDate: tomorrowIst,
+        accountBalance: 9950,
+        denominationBreakdown: { n500: 4 },
+      },
+      adminCookies
+    );
+    assert.equal(closeKioskMatched.status, 201);
+    assert.equal(closeKioskMatched.body.data.cashDifference, 0);
+    assert.equal(closeKioskMatched.body.data.differenceReason, 'Matched');
+    assert.equal(closeKioskMatched.body.data.approvalStatus, 'Approved');
 
     // =========================================================================
     // STEP 4: Canonical Catalog Count Parity & Booking Fee Live Sync (CMO Complaint -> ₹50.00)

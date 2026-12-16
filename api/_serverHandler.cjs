@@ -60190,7 +60190,13 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     ).sort(
       (a, b) => normalizeDateYmd(b.closingDate).localeCompare(normalizeDateYmd(a.closingDate))
     );
-    const previousApprovedClosing = priorApprovedClosings.length > 0 ? round2Cash(priorApprovedClosings[0].actualCashCount) : null;
+    const priorRec = priorApprovedClosings[0] || null;
+    const previousApprovedClosing = priorRec ? round2Cash(priorRec.actualCashCount) : null;
+    const previousApprovedAccountBalance = counterCode === "COUNTER-1" && priorRec ? round2Cash(Number(priorRec.accountBalance ?? 0)) : null;
+    const previousApprovedCashInHand = priorRec ? round2Cash(
+      priorRec.cashInHand !== void 0 ? Number(priorRec.cashInHand) : priorRec.denominationBreakdown ? computeDenominationTotal(priorRec.denominationBreakdown) : Number(priorRec.actualCashCount ?? 0)
+    ) : null;
+    const previousApprovedDenomination = priorRec?.denominationBreakdown ?? null;
     const openingCash = openingRecord ? round2Cash(openingRecord.actualCashCount) : previousApprovedClosing ?? 0;
     if (counterCode === "COUNTER-2") {
       const paymentById = new Map((erpStore?.payments ?? []).map((p) => [p.transactionId, p]));
@@ -60210,9 +60216,15 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
           (i) => i.status !== "Pending" && i.paymentMethod === "Cash" && normalizeCashCounter(i.counterCode) === "COUNTER-2" && normalizeDateYmd(i.incomeDate) === dateYmd
         ).reduce((s2, i) => s2 + Number(i.amount || 0), 0)
       );
+      const approvedShopCashExpenses = (erpStore?.expenses ?? []).filter(
+        (e) => e.status === "Approved" && normalizeCashCounter(e.counterCode) === "COUNTER-2" && (!e.paymentMode || e.paymentMode === "Cash") && normalizeDateYmd(e.expenseDate) === dateYmd
+      );
       const cashExpenses = round2Cash(
-        (erpStore?.expenses ?? []).filter(
-          (e) => e.status === "Approved" && normalizeCashCounter(e.counterCode) === "COUNTER-2" && normalizeDateYmd(e.expenseDate) === dateYmd
+        approvedShopCashExpenses.reduce((s2, e) => s2 + Number(e.amount || 0), 0)
+      );
+      const salaryExpenses = round2Cash(
+        approvedShopCashExpenses.filter(
+          (e) => String(e.category || "").toLowerCase().includes("salary") || Boolean(e.payrollRunId)
         ).reduce((s2, e) => s2 + Number(e.amount || 0), 0)
       );
       const directCashRefunds = (erpStore?.refunds ?? []).filter(
@@ -60238,10 +60250,10 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
         }
       }
       cashTransfersNet = round2Cash(cashTransfersNet);
-      const cashIn2 = round2Cash(
+      const cashIn = round2Cash(
         cashPayments + cashIncome + Math.max(0, cashTransfersNet)
       );
-      const cashOut2 = round2Cash(
+      const cashOut = round2Cash(
         cashExpenses + cashRefunds + Math.max(0, -cashTransfersNet)
       );
       const expectedClosing2 = round2Cash(
@@ -60251,6 +60263,9 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
         counterCode,
         date: dateYmd,
         previousApprovedClosing,
+        previousApprovedAccountBalance: null,
+        previousApprovedCashInHand,
+        previousApprovedDenomination,
         openingRecord,
         closingRecord,
         openingSaved: Boolean(openingRecord),
@@ -60261,50 +60276,42 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
           cashPayments,
           cashIncome,
           cashExpenses,
+          salaryExpenses,
           cashRefunds,
           cashTransfersNet,
-          cashIn: cashIn2,
-          cashOut: cashOut2
+          cashIn,
+          cashOut
         }
       };
     }
-    const cspRows = (extraDeps?.financeStore?.pnbCspLedger ?? []).filter(
-      (entry) => normalizeDateYmd(entry.txnDate) === dateYmd
+    const openingAccountBalance = openingRecord ? round2Cash(Number(openingRecord.accountBalance ?? 0)) : previousApprovedAccountBalance ?? 0;
+    const openingCashInHand = openingRecord ? round2Cash(
+      openingRecord.cashInHand !== void 0 ? Number(openingRecord.cashInHand) : openingRecord.denominationBreakdown ? computeDenominationTotal(openingRecord.denominationBreakdown) : Number(openingRecord.actualCashCount ?? 0)
+    ) : previousApprovedCashInHand ?? 0;
+    const kioskCommission = round2Cash(
+      (extraDeps?.financeStore?.pnbCspLedger ?? []).filter((entry) => normalizeDateYmd(entry.txnDate) === dateYmd).reduce((s2, entry) => s2 + Number(entry.commissionIncome || 0), 0)
     );
-    let deposits = 0;
-    let settlements = 0;
-    let dmt = 0;
-    let withdrawals = 0;
-    let aeps = 0;
-    for (const entry of cspRows) {
-      const amt = Number(entry.principalAmount || 0);
-      if (entry.txnType === "Customer Deposit") deposits += amt;
-      else if (entry.txnType === "Bank Settlement Transfer") settlements += amt;
-      else if (entry.txnType === "Money Transfer (DMT)") dmt += amt;
-      else if (entry.txnType === "Customer Withdrawal") withdrawals += amt;
-      else if (entry.txnType === "AEPS Cash Out") aeps += amt;
-    }
-    const cashIn = round2Cash(deposits + settlements + dmt);
-    const cashOut = round2Cash(withdrawals + aeps);
-    const expectedClosing = round2Cash(openingCash + cashIn - cashOut);
+    const expectedClosing = openingRecord ? round2Cash(openingRecord.actualCashCount) : previousApprovedClosing ?? 0;
     return {
       counterCode,
       date: dateYmd,
       previousApprovedClosing,
+      previousApprovedAccountBalance,
+      previousApprovedCashInHand,
+      previousApprovedDenomination,
       openingRecord,
       closingRecord,
       openingSaved: Boolean(openingRecord),
       closingSaved: Boolean(closingRecord),
       openingCash,
+      openingAccountBalance,
+      openingCashInHand,
+      kioskCommissionRef: kioskCommission,
       expectedClosing,
       breakdown: {
-        deposits: round2Cash(deposits),
-        settlements: round2Cash(settlements),
-        dmt: round2Cash(dmt),
-        withdrawals: round2Cash(withdrawals),
-        aeps: round2Cash(aeps),
-        cashIn,
-        cashOut
+        kioskCommission,
+        cashIn: 0,
+        cashOut: 0
       }
     };
   };
@@ -60333,6 +60340,14 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     const shopClosing = shop.closingRecord ? round2Cash(shop.closingRecord.actualCashCount) : 0;
     const kioskOpening = kiosk.openingRecord ? round2Cash(kiosk.openingRecord.actualCashCount) : 0;
     const kioskClosing = kiosk.closingRecord ? round2Cash(kiosk.closingRecord.actualCashCount) : 0;
+    const kioskOpeningAccountBalance = kiosk.openingRecord ? round2Cash(Number(kiosk.openingRecord.accountBalance ?? 0)) : 0;
+    const kioskOpeningCashInHand = kiosk.openingRecord ? round2Cash(
+      kiosk.openingRecord.cashInHand !== void 0 ? Number(kiosk.openingRecord.cashInHand) : Number(kiosk.openingRecord.actualCashCount ?? 0)
+    ) : 0;
+    const kioskClosingAccountBalance = kiosk.closingRecord ? round2Cash(Number(kiosk.closingRecord.accountBalance ?? 0)) : 0;
+    const kioskClosingCashInHand = kiosk.closingRecord ? round2Cash(
+      kiosk.closingRecord.cashInHand !== void 0 ? Number(kiosk.closingRecord.cashInHand) : Number(kiosk.closingRecord.actualCashCount ?? 0)
+    ) : 0;
     const grandOpeningTotal = round2Cash(shopOpening + kioskOpening);
     const grandClosingTotal = round2Cash(shopClosing + kioskClosing);
     const grandTotal = round2Cash(
@@ -60349,6 +60364,10 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
         shopClosing,
         kioskOpening,
         kioskClosing,
+        kioskOpeningAccountBalance,
+        kioskOpeningCashInHand,
+        kioskClosingAccountBalance,
+        kioskClosingCashInHand,
         grandOpeningTotal,
         grandClosingTotal,
         grandTotal
@@ -60364,6 +60383,8 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       entryType,
       counterCode,
       closingDate,
+      accountBalance,
+      cashInHand,
       denominationBreakdown,
       openingCash,
       cashReceived,
@@ -60395,9 +60416,24 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
           422
         );
       }
-      const actual2 = normalizedDenom ? computeDenominationTotal(normalizedDenom) : round2Cash(Number(actualCashCount));
-      if (Number.isNaN(actual2) || actual2 < 0) {
-        return apiFail(res, "Counted cash amount must be a valid non-negative number.", 422);
+      let parsedAccountBalance;
+      let parsedCashInHand;
+      let actual2;
+      if (targetCounter === "COUNTER-1") {
+        parsedAccountBalance = accountBalance !== void 0 && accountBalance !== null && accountBalance !== "" ? round2Cash(Number(accountBalance)) : 0;
+        if (Number.isNaN(parsedAccountBalance) || parsedAccountBalance < 0) {
+          return apiFail(res, "Kiosk Account Balance must be a valid non-negative number.", 422);
+        }
+        parsedCashInHand = normalizedDenom ? computeDenominationTotal(normalizedDenom) : cashInHand !== void 0 && cashInHand !== null && cashInHand !== "" ? round2Cash(Number(cashInHand)) : accountBalance === void 0 && actualCashCount !== void 0 ? round2Cash(Number(actualCashCount)) : 0;
+        if (Number.isNaN(parsedCashInHand) || parsedCashInHand < 0) {
+          return apiFail(res, "Cash in Hand must be a valid non-negative number.", 422);
+        }
+        actual2 = round2Cash(parsedAccountBalance + parsedCashInHand);
+      } else {
+        actual2 = normalizedDenom ? computeDenominationTotal(normalizedDenom) : round2Cash(Number(actualCashCount));
+        if (Number.isNaN(actual2) || actual2 < 0) {
+          return apiFail(res, "Counted cash amount must be a valid non-negative number.", 422);
+        }
       }
       const expected2 = entryType === "OPENING" ? statusInfo.previousApprovedClosing !== null ? round2Cash(statusInfo.previousApprovedClosing) : actual2 : statusInfo.expectedClosing;
       const diff2 = round2Cash(actual2 - expected2);
@@ -60431,6 +60467,10 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
               counterCode: targetCounter,
               closingDate: normDate,
               entryType,
+              ...targetCounter === "COUNTER-1" ? {
+                accountBalance: parsedAccountBalance ?? 0,
+                cashInHand: parsedCashInHand ?? 0
+              } : {},
               ...normalizedDenom ? { denominationBreakdown: normalizedDenom } : {},
               openingCash: openVal,
               cashReceived: inVal,
@@ -60438,7 +60478,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
               expectedCash: expected2,
               actualCashCount: actual2,
               cashDifference: diff2,
-              differenceReason: cleanReason || (diff2 === 0 ? "Balanced" : "No prior closing"),
+              differenceReason: cleanReason || (diff2 === 0 ? targetCounter === "COUNTER-1" && entryType === "CLOSING" ? "Matched" : "Balanced" : "No prior closing"),
               submittedBy: actor.userId,
               approvedBy: approvalStatus === "Pending Admin Approval" ? null : actor.userId,
               approvalStatus,
@@ -60602,7 +60642,14 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     }
     const record = p3.dailyCashClosings.find((c) => c.closingCode === req.params.code);
     if (!record) return apiFail(res, "Cash counting record not found.", 404);
-    const { denominationBreakdown, actualCashCount, editReason, differenceReason } = req.body ?? {};
+    const {
+      accountBalance,
+      cashInHand,
+      denominationBreakdown,
+      actualCashCount,
+      editReason,
+      differenceReason
+    } = req.body ?? {};
     const cleanEditReason = sanitizeText(String(editReason || ""));
     if (cleanEditReason.length < 3) {
       return apiFail(
@@ -60612,19 +60659,42 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
         { editReason: ["Provide an audit reason for modifying this locked cash record."] }
       );
     }
-    const normalizedDenom = denominationBreakdown && typeof denominationBreakdown === "object" ? normalizeDenominations(denominationBreakdown) : void 0;
-    const nextActual = normalizedDenom ? computeDenominationTotal(normalizedDenom) : round2Cash(Number(actualCashCount ?? record.actualCashCount));
-    if (Number.isNaN(nextActual) || nextActual < 0) {
-      return apiFail(res, "Counted cash amount must be a valid non-negative number.", 422);
-    }
     const targetCounter = normalizeCashCounter(record.counterCode);
     const normDate = normalizeDateYmd(record.closingDate);
+    const normalizedDenom = denominationBreakdown && typeof denominationBreakdown === "object" ? normalizeDenominations(denominationBreakdown) : void 0;
+    let nextAccountBal;
+    let nextCashInHand;
+    let nextActual;
+    if (targetCounter === "COUNTER-1") {
+      nextAccountBal = accountBalance !== void 0 && accountBalance !== null && accountBalance !== "" ? round2Cash(Number(accountBalance)) : round2Cash(Number(record.accountBalance ?? 0));
+      if (Number.isNaN(nextAccountBal) || nextAccountBal < 0) {
+        return apiFail(res, "Kiosk Account Balance must be a valid non-negative number.", 422);
+      }
+      nextCashInHand = normalizedDenom ? computeDenominationTotal(normalizedDenom) : cashInHand !== void 0 && cashInHand !== null && cashInHand !== "" ? round2Cash(Number(cashInHand)) : accountBalance === void 0 && actualCashCount !== void 0 ? round2Cash(Math.max(0, Number(actualCashCount) - nextAccountBal)) : round2Cash(
+        Number(
+          record.cashInHand ?? (record.denominationBreakdown ? computeDenominationTotal(record.denominationBreakdown) : record.actualCashCount)
+        )
+      );
+      if (Number.isNaN(nextCashInHand) || nextCashInHand < 0) {
+        return apiFail(res, "Cash in Hand must be a valid non-negative number.", 422);
+      }
+      nextActual = round2Cash(nextAccountBal + nextCashInHand);
+    } else {
+      nextActual = normalizedDenom ? computeDenominationTotal(normalizedDenom) : round2Cash(Number(actualCashCount ?? record.actualCashCount));
+      if (Number.isNaN(nextActual) || nextActual < 0) {
+        return apiFail(res, "Counted cash amount must be a valid non-negative number.", 422);
+      }
+    }
     const statusInfo = computeCounterCashStatus(targetCounter, normDate);
     const prevSnap = structuredClone(p3.dailyCashClosings);
     try {
       const now = (/* @__PURE__ */ new Date()).toISOString();
       const prevActual = record.actualCashCount;
       if (normalizedDenom) record.denominationBreakdown = normalizedDenom;
+      if (targetCounter === "COUNTER-1") {
+        record.accountBalance = nextAccountBal ?? 0;
+        record.cashInHand = nextCashInHand ?? 0;
+      }
       record.actualCashCount = nextActual;
       if (record.entryType === "OPENING") {
         record.openingCash = nextActual;
@@ -60646,7 +60716,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       if (typeof differenceReason === "string" && differenceReason.trim()) {
         record.differenceReason = sanitizeText(differenceReason);
       } else if (record.cashDifference === 0) {
-        record.differenceReason = "Balanced";
+        record.differenceReason = targetCounter === "COUNTER-1" && record.entryType !== "OPENING" ? "Matched" : "Balanced";
       } else {
         record.differenceReason = cleanEditReason;
       }
@@ -60672,6 +60742,8 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
             siblingClosing.actualCashCount - siblingClosing.expectedCash
           );
           siblingClosing.approvalStatus = siblingClosing.cashDifference !== 0 ? "Pending Admin Approval" : "Approved";
+          siblingClosing.isLocked = siblingClosing.cashDifference === 0;
+          siblingClosing.approvedBy = siblingClosing.cashDifference !== 0 ? null : actor.userId;
           siblingClosing.correctionAudit.push({
             action: "RECOMPUTED_FROM_OPENING_EDIT",
             actor: actor.userId,
@@ -71180,12 +71252,26 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   app.post("/api/erp/expenses", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "expenses", "ADD");
     if (!actor) return;
-    const { category, description, counterCode, amount, expenseDate, clientTxnRef, externalRef, requireApproval, status: requestedStatus } = req.body ?? {};
+    const {
+      category,
+      description,
+      counterCode,
+      amount,
+      expenseDate,
+      paymentMode,
+      payrollRunId,
+      clientTxnRef,
+      externalRef,
+      requireApproval,
+      status: requestedStatus
+    } = req.body ?? {};
     const amt = round23(Number(amount));
     if (!category || !description || !Number.isFinite(amt) || amt <= 0) {
       return fail(res, "Category, description, and positive amount are required.", 422);
     }
     const cleanExpExtRef = sanitizeText(String(clientTxnRef ?? externalRef ?? "")).trim().slice(0, 120);
+    const cleanPayrollRunId = sanitizeText(String(payrollRunId ?? "")).trim().slice(0, 80);
+    const resolvedPaymentMode = paymentMode === "Bank" ? "Bank" : "Cash";
     const prevExpensesLen = erp.expenses.length;
     const prevFinSnap = financeStore ? fastCloneSnapshotValue(financeStore.exportSnapshot()) : null;
     let createdVoucherNo = "";
@@ -71208,19 +71294,43 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
               );
             }
           }
+          let linkedRun = null;
+          if (cleanPayrollRunId && financeStore) {
+            linkedRun = financeStore.payrollRuns.find((r) => r.runId === cleanPayrollRunId) ?? null;
+            if (!linkedRun) {
+              throw new HttpValidationError(`Payroll run ${cleanPayrollRunId} not found.`, 404);
+            }
+            const existingLinked = erp.expenses.find(
+              (e) => e.payrollRunId === cleanPayrollRunId && e.status !== "Rejected" && e.status !== "Reversed"
+            );
+            if (existingLinked || linkedRun.expenseVoucherNo) {
+              throw new HttpValidationError(
+                `Payroll run ${cleanPayrollRunId} is already linked to Salary Expense ${existingLinked?.voucherNo || linkedRun.expenseVoucherNo}.`,
+                409
+              );
+            }
+          }
           const now = (/* @__PURE__ */ new Date()).toISOString();
-          const expId = erp.nextNumericId("expense");
+          let expId = erp.nextNumericId("expense");
+          const expDateStr = sanitizeText(String(expenseDate || now.slice(0, 10))).slice(0, 10);
+          let voucherNo = `EXP-${now.slice(0, 10).replace(/-/g, "")}-${String(expId).padStart(3, "0")}`;
+          while (erp.expenses.some((e) => e.voucherNo === voucherNo)) {
+            expId = erp.nextNumericId("expense");
+            voucherNo = `EXP-${now.slice(0, 10).replace(/-/g, "")}-${String(expId).padStart(3, "0")}`;
+          }
           const canApprove = securityStore.hasPermission(actor, "expenses", "APPROVE");
           const wantsPending = requireApproval === true || requestedStatus === "Pending";
           const resolvedStatus = canApprove && !wantsPending ? "Approved" : "Pending";
           const exp = {
             id: expId,
-            voucherNo: `EXP-${now.slice(0, 10).replace(/-/g, "")}-${String(expId).padStart(3, "0")}`,
+            voucherNo,
             category: sanitizeText(String(category)),
             description: sanitizeText(String(description)),
             counterCode: sanitizeText(String(counterCode || "COUNTER-2")),
             amount: amt,
-            expenseDate: sanitizeText(String(expenseDate || now.slice(0, 10))).slice(0, 10),
+            expenseDate: expDateStr,
+            paymentMode: resolvedPaymentMode,
+            ...cleanPayrollRunId ? { payrollRunId: cleanPayrollRunId } : {},
             recordedBy: actor.userId,
             ...cleanExpExtRef ? { clientTxnRef: cleanExpExtRef } : {},
             status: resolvedStatus,
@@ -71240,33 +71350,45 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
                 422
               );
             }
+            if (linkedRun) {
+              linkedRun.expenseVoucherNo = exp.voucherNo;
+            }
+          }
+          const atomicEntries = [
+            {
+              collection: "expenses",
+              docId: exp.voucherNo,
+              record: exp,
+              requireExpectedIfExisting: false,
+              ...cleanExpExtRef ? {
+                uniqueRefs: [
+                  {
+                    namespace: "expense_ext_ref",
+                    key: cleanExpExtRef,
+                    message: `Duplicate expense reference (${cleanExpExtRef}) already committed in Cloud Firestore.`
+                  }
+                ]
+              } : {}
+            }
+          ];
+          if (linkedRun && exp.status === "Approved") {
+            atomicEntries.push({
+              collection: "payrollRuns",
+              docId: linkedRun.runId,
+              record: linkedRun,
+              requireExpectedIfExisting: false
+            });
           }
           await commitRecordRevisionsAtomic({
             req,
             actorUserId: actor.userId,
-            entries: [
-              {
-                collection: "expenses",
-                docId: exp.voucherNo,
-                record: exp,
-                requireExpectedIfExisting: false,
-                ...cleanExpExtRef ? {
-                  uniqueRefs: [
-                    {
-                      namespace: "expense_ext_ref",
-                      key: cleanExpExtRef,
-                      message: `Duplicate expense reference (${cleanExpExtRef}) already committed in Cloud Firestore.`
-                    }
-                  ]
-                } : {}
-              }
-            ]
+            entries: atomicEntries
           });
           erp.addActivity({
             actorUserId: actor.userId,
             actorRole: actor.role,
             action: "CREATE_EXPENSE",
-            newValue: `${exp.voucherNo} \xB7 \u20B9${amt} (${exp.status})`,
+            newValue: `${exp.voucherNo} \xB7 \u20B9${amt} (${exp.status})${cleanPayrollRunId ? ` \xB7 Payroll ${cleanPayrollRunId}` : ""}`,
             ipAddress: getClientIp(req)
           });
           securityStore.addSecurityLog({
@@ -71313,6 +71435,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       exp.approvedBy = actor.userId;
       exp.approvedAt = now;
       exp.updatedAt = now;
+      let linkedRun = null;
       if (financeStore) {
         try {
           financeStore.syncErpExpenseToGl(exp.voucherNo, actor.userId);
@@ -71322,18 +71445,33 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             422
           );
         }
+        if (exp.payrollRunId) {
+          linkedRun = financeStore.payrollRuns.find((r) => r.runId === exp.payrollRunId) ?? null;
+          if (linkedRun) {
+            linkedRun.expenseVoucherNo = exp.voucherNo;
+          }
+        }
+      }
+      const approveEntries = [
+        {
+          collection: "expenses",
+          docId: exp.voucherNo,
+          record: exp,
+          requireExpectedIfExisting: false
+        }
+      ];
+      if (linkedRun) {
+        approveEntries.push({
+          collection: "payrollRuns",
+          docId: linkedRun.runId,
+          record: linkedRun,
+          requireExpectedIfExisting: false
+        });
       }
       await commitRecordRevisionsAtomic({
         req,
         actorUserId: actor.userId,
-        entries: [
-          {
-            collection: "expenses",
-            docId: exp.voucherNo,
-            record: exp,
-            requireExpectedIfExisting: false
-          }
-        ]
+        entries: approveEntries
       });
       erp.addActivity({
         actorUserId: actor.userId,
@@ -71557,23 +71695,40 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           );
         }
       }
+      let linkedRunToUnlink = null;
+      if (financeStore && exp.payrollRunId) {
+        const lr = financeStore.payrollRuns.find((r) => r.runId === exp.payrollRunId);
+        if (lr && lr.expenseVoucherNo === exp.voucherNo) {
+          delete lr.expenseVoucherNo;
+          linkedRunToUnlink = lr;
+        }
+      }
       exp.status = "Reversed";
       exp.reversedBy = actor.userId;
       exp.reversedAt = now;
       exp.reversalReason = reason;
       if (reversalVoucherNo) exp.reversalVoucherNo = reversalVoucherNo;
       exp.updatedAt = now;
+      const reverseEntries = [
+        {
+          collection: "expenses",
+          docId: exp.voucherNo,
+          record: exp,
+          requireExpectedIfExisting: false
+        }
+      ];
+      if (linkedRunToUnlink) {
+        reverseEntries.push({
+          collection: "payrollRuns",
+          docId: linkedRunToUnlink.runId,
+          record: linkedRunToUnlink,
+          requireExpectedIfExisting: false
+        });
+      }
       await commitRecordRevisionsAtomic({
         req,
         actorUserId: actor.userId,
-        entries: [
-          {
-            collection: "expenses",
-            docId: exp.voucherNo,
-            record: exp,
-            requireExpectedIfExisting: false
-          }
-        ]
+        entries: reverseEntries
       });
       erp.addActivity({
         actorUserId: actor.userId,
@@ -82766,8 +82921,9 @@ var FinanceStore = class {
     const revKey = `erp-expense-reversal:${voucherNo}`;
     const existingRev = this.vouchers.find((v) => v.idempotencyKey === revKey);
     if (existingRev) return existingRev;
+    const exp = this.erpStore.expenses.find((e) => e.voucherNo === voucherNo);
     const orig = this.vouchers.find(
-      (v) => v.idempotencyKey === `erp-expense:${voucherNo}` && v.status === "Posted"
+      (v) => (v.idempotencyKey === `erp-expense:${voucherNo}` || exp?.glVoucherNo && v.voucherNo === exp.glVoucherNo) && v.status === "Posted"
     );
     if (!orig) return null;
     const reversalLines = orig.lines.map((l) => ({
@@ -83017,7 +83173,11 @@ var FinanceStore = class {
   syncErpExpenseToGl(voucherNo, actorUserId) {
     const exp = this.erpStore.expenses.find((e) => e.voucherNo === voucherNo);
     if (!exp || exp.status !== "Approved") return null;
-    const cashAcc = "1001";
+    if (exp.glVoucherNo) {
+      const existingGl = this.vouchers.find((v) => v.voucherNo === exp.glVoucherNo && v.status === "Posted");
+      if (existingGl) return existingGl;
+    }
+    const cashAcc = exp.paymentMode === "Bank" ? "1010" : "1001";
     const expenseAcc = exp.category.toLowerCase().includes("salary") ? "6010" : exp.category.toLowerCase().includes("rent") || exp.category.toLowerCase().includes("util") ? "6020" : "6030";
     const rawExpDate = String(exp.expenseDate || "").trim();
     const voucherDate = /^\d{4}-\d{2}-\d{2}$/.test(rawExpDate.slice(0, 10)) ? rawExpDate.slice(0, 10) : /^\d{2}\/\d{2}\/\d{4}$/.test(rawExpDate) ? `${rawExpDate.slice(6, 10)}-${rawExpDate.slice(3, 5)}-${rawExpDate.slice(0, 2)}` : (exp.createdAt || (/* @__PURE__ */ new Date()).toISOString()).slice(0, 10);
@@ -83043,10 +83203,11 @@ var FinanceStore = class {
           accountCode: cashAcc,
           debitAmount: 0,
           creditAmount: exp.amount,
-          description: `Paid from ${exp.counterCode}`
+          description: exp.paymentMode === "Bank" ? `Paid via Bank (${exp.counterCode})` : `Paid from ${exp.counterCode}`
         }
       ]
     });
+    exp.glVoucherNo = voucher.voucherNo;
     this.recomputeCounterBalances();
     return voucher;
   }
@@ -84925,8 +85086,15 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     if (!securityStore.hasPermission(actor, "finance_engine", "FINANCIAL")) {
       return fail4(res, "Forbidden: finance_engine.FINANCIAL permission required.", 403);
     }
-    const monthCode = String(req.body?.monthCode || (/* @__PURE__ */ new Date()).toISOString().slice(0, 7));
+    const monthCode = sanitizeText(
+      String(req.body?.monthCode || new Date(Date.now() + 198e5).toISOString().slice(0, 7))
+    ).trim();
+    const paymentMode = req.body?.paymentMode === "Cash" ? "Cash" : "Bank";
+    const rawRunDate = String(req.body?.runDate || "").trim();
+    const runDate = /^\d{4}-\d{2}-\d{2}$/.test(rawRunDate) ? rawRunDate : new Date(Date.now() + 198e5).toISOString().slice(0, 10);
     const finSnap = fastCloneSnapshotValue(finance.exportSnapshot());
+    const prevExpensesLen = finance.erpStore.expenses.length;
+    let createdExpenseVoucherNo = "";
     try {
       const { duplicate, result } = await executeIdempotentMutation({
         req,
@@ -84958,9 +85126,15 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
             netPayableTotal = round2(netPayableTotal + netPay);
             return { empId: e.empId, fullName: e.fullName, gross, deductions, netPay };
           });
+          const creditAccountCode = paymentMode === "Cash" ? "1001" : "1010";
           const lines = [
             { accountCode: "6010", debitAmount: grossTotal, creditAmount: 0, description: `Monthly Payroll Gross (${monthCode})` },
-            { accountCode: "1010", debitAmount: 0, creditAmount: netPayableTotal, description: `Net Salary Bank Disbursement (${monthCode})` }
+            {
+              accountCode: creditAccountCode,
+              debitAmount: 0,
+              creditAmount: netPayableTotal,
+              description: paymentMode === "Cash" ? `Net Salary Shop Cash Disbursement \xB7 COUNTER-2 (${monthCode})` : `Net Salary Bank Disbursement (${monthCode})`
+            }
           ];
           if (totalDeductions > 0) {
             lines.push({ accountCode: "2120", debitAmount: 0, creditAmount: totalDeductions, description: `PF & TDS Statutory Payroll Deductions (${monthCode})` });
@@ -84969,53 +85143,96 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
             idempotencyKey: `payroll-run:${monthCode}`,
             entityCode: "ENT-MAIN",
             costCenter: "HR_PAYROLL",
-            voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            voucherDate: runDate,
             voucherType: "Payroll",
             referenceType: "PAYROLL_RUN",
             referenceId: monthCode,
-            narration: `Payroll Run ${monthCode} for ${activeEmps.length} staff`,
+            narration: `Payroll Run ${monthCode} (${paymentMode}) for ${activeEmps.length} staff`,
             createdBy: actor.userId,
             approvedBy: actor.userId,
             lines
           });
+          const runId = finance.nextCode("PAY");
+          const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+          let createdSalaryExpense = null;
+          if (paymentMode === "Cash" && netPayableTotal > 0) {
+            let expId = finance.erpStore.nextNumericId("expense");
+            let voucherNo = `EXP-${runDate.replace(/-/g, "")}-${String(expId).padStart(3, "0")}`;
+            while (finance.erpStore.expenses.some((e) => e.voucherNo === voucherNo)) {
+              expId = finance.erpStore.nextNumericId("expense");
+              voucherNo = `EXP-${runDate.replace(/-/g, "")}-${String(expId).padStart(3, "0")}`;
+            }
+            createdSalaryExpense = {
+              id: expId,
+              voucherNo,
+              category: "Employee Salary",
+              description: `Payroll ${monthCode} (${runId}) \xB7 ${activeEmps.length} staff`,
+              counterCode: "COUNTER-2",
+              amount: netPayableTotal,
+              expenseDate: runDate,
+              paymentMode: "Cash",
+              payrollRunId: runId,
+              glVoucherNo: v.voucherNo,
+              recordedBy: actor.userId,
+              status: "Approved",
+              approvedBy: actor.userId,
+              approvedAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso
+            };
+            createdExpenseVoucherNo = voucherNo;
+            finance.erpStore.expenses.unshift(createdSalaryExpense);
+          }
           const run = {
-            runId: finance.nextCode("PAY"),
+            runId,
             monthCode,
-            runDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            runDate,
             employeeCount: activeEmps.length,
             grossTotal,
             totalDeductions,
             netPayableTotal,
             voucherNo: v.voucherNo,
+            paymentMode,
+            ...createdSalaryExpense ? { expenseVoucherNo: createdSalaryExpense.voucherNo } : {},
             status: "Paid",
             processedBy: actor.userId,
             slips
           };
           finance.payrollRuns.unshift(run);
+          finance.recomputeCounterBalances();
+          const atomicEntries = [
+            {
+              collection: "financeVouchers",
+              docId: v.voucherNo,
+              record: v,
+              requireExpectedIfExisting: false,
+              uniqueRefs: [
+                {
+                  namespace: "payroll_month",
+                  key: monthCode,
+                  message: `Payroll run for ${monthCode} already committed in Cloud Firestore.`
+                }
+              ]
+            },
+            {
+              collection: "payrollRuns",
+              docId: run.runId,
+              record: run,
+              requireExpectedIfExisting: false
+            }
+          ];
+          if (createdSalaryExpense) {
+            atomicEntries.push({
+              collection: "expenses",
+              docId: createdSalaryExpense.voucherNo,
+              record: createdSalaryExpense,
+              requireExpectedIfExisting: false
+            });
+          }
           await commitRecordRevisionsAtomic({
             req,
             actorUserId: actor.userId,
-            entries: [
-              {
-                collection: "financeVouchers",
-                docId: v.voucherNo,
-                record: v,
-                requireExpectedIfExisting: false,
-                uniqueRefs: [
-                  {
-                    namespace: "payroll_month",
-                    key: monthCode,
-                    message: `Payroll run for ${monthCode} already committed in Cloud Firestore.`
-                  }
-                ]
-              },
-              {
-                collection: "payrollRuns",
-                docId: run.runId,
-                record: run,
-                requireExpectedIfExisting: false
-              }
-            ]
+            entries: atomicEntries
           });
           finance.saveEncryptedSnapshotToDisk();
           return { run, voucherNo: v.voucherNo };
@@ -85024,10 +85241,20 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
       if (duplicate) {
         return ok4(res, result.run, `Payroll ${result.run.runId} already posted (idempotent replay).`, 200);
       }
-      return ok4(res, result.run, `Payroll ${result.run.runId} posted (${result.voucherNo}).`, 201);
+      return ok4(
+        res,
+        result.run,
+        result.run.expenseVoucherNo ? `Payroll ${result.run.runId} posted (${result.voucherNo}) & linked Salary Expense ${result.run.expenseVoucherNo}.` : `Payroll ${result.run.runId} posted (${result.voucherNo}).`,
+        201
+      );
     } catch (err) {
       if (!hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
         finance.hydrateSnapshot(finSnap);
+        if (finance.erpStore.expenses.length > prevExpensesLen && createdExpenseVoucherNo) {
+          finance.erpStore.expenses = finance.erpStore.expenses.filter(
+            (e) => e.voucherNo !== createdExpenseVoucherNo
+          );
+        }
       }
       if (err instanceof FirestorePersistenceError) {
         return fail4(res, err.message, err.statusCode);

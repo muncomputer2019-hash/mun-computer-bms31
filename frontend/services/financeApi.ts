@@ -213,8 +213,11 @@ export const financeApi = {
       body: JSON.stringify(payload),
     }),
 
-  runPayroll: (monthCode: string) =>
-    securityRequest('/api/finance/payroll/run', { method: 'POST', body: JSON.stringify({ monthCode }) }),
+  runPayroll: (monthCode: string, paymentMode: 'Bank' | 'Cash' = 'Bank', runDate?: string) =>
+    securityRequest('/api/finance/payroll/run', {
+      method: 'POST',
+      body: JSON.stringify({ monthCode, paymentMode, ...(runDate ? { runDate } : {}) }),
+    }),
 
   getProducts: () => securityRequest<{ products: any[]; movements: any[] }>('/api/v1/products'),
 

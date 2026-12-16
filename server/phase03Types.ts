@@ -248,6 +248,8 @@ export interface DailyCashClosingRecord {
   counterCode: string;
   closingDate: string;
   entryType?: 'OPENING' | 'CLOSING';
+  accountBalance?: number;
+  cashInHand?: number;
   denominationBreakdown?: CashDenominationBreakdown;
   openingCash: number;
   cashReceived: number;
