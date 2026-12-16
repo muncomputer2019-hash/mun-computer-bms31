@@ -3830,6 +3830,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
                   )?.fields ?? []
                 )
                   .filter((f) => f.enabled !== false)
+                  .sort((a, b) => (a.displayOrder ?? 0) - (b.displayOrder ?? 0))
                   .map((field) => {
                     const span = resolveFieldColSpan(field);
                     return (

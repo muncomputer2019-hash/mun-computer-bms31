@@ -529,5 +529,191 @@ test('Farmer ID Card Creation auto-fill populates available customer data as rea
     }),
     true
   );
+
+  // Service-first flow: user types land details + Service Request Notes BEFORE selecting customer -> must preserve them
+  const serviceFirstPrefilled = computeFormDataForSelection({
+    fields,
+    customer: null,
+    prevFormData: {},
+    isServiceChange: true,
+    isCustomerChange: false,
+    manuallyEditedKeys: new Set(),
+    serviceId: FARMER_ID_SERVICE_ID,
+  });
+  const afterTyping = {
+    ...serviceFirstPrefilled,
+    mouza: 'Kalna',
+    jlNo: '12',
+    khatian: '550',
+    dagDetails: 'Dag 77',
+    service_notes: 'Urgent seasonal card request',
+  };
+  const afterPickingCustomer = computeFormDataForSelection({
+    fields,
+    customer: fullCustomer,
+    prevFormData: afterTyping,
+    isServiceChange: false,
+    isCustomerChange: true,
+    manuallyEditedKeys: new Set(['mouza', 'jlNo', 'khatian', 'dagDetails', 'service_notes']),
+    serviceId: FARMER_ID_SERVICE_ID,
+  });
+  assert.equal(afterPickingCustomer.applicant_name, 'Ramesh Mondal');
+  assert.equal(afterPickingCustomer.father_or_husband_name, 'Haripada Mondal');
+  assert.equal(afterPickingCustomer.applicant_mobile, '9831011223');
+  assert.equal(afterPickingCustomer.aadhaar_number, 'XXXX-XXXX-9012');
+  assert.equal(afterPickingCustomer.village_mouza_block, 'Memari, Memari I');
+  assert.equal(afterPickingCustomer.mouza, 'Kalna');
+  assert.equal(afterPickingCustomer.jlNo, '12');
+  assert.equal(afterPickingCustomer.khatian, '550');
+  assert.equal(afterPickingCustomer.dagDetails, 'Dag 77');
+  assert.equal(afterPickingCustomer.service_notes, 'Urgent seasonal card request');
 });
+
+test('Hydrating legacy Firestore/disk snapshot upgrades Farmer ID Card Creation to exact 10 fields and preserves masked Aadhaar fallback', () => {
+  const sec = new SecurityStore();
+  const p3 = new Phase03Store();
+  const erpStore = new ErpStore(sec, p3);
+  const seedSnap = erpStore.exportSnapshot();
+  const legacyFarmerSvc = structuredClone(
+    seedSnap.services.find((s) => s.serviceId === FARMER_ID_SERVICE_ID)!
+  );
+  legacyFarmerSvc.serviceCharge = 240;
+  legacyFarmerSvc.totalCustomerCharge = 240;
+  legacyFarmerSvc.customerCharge = 240;
+  legacyFarmerSvc.serviceInstructions = OLD_AGRICULTURE_INSTRUCTIONS;
+  legacyFarmerSvc.currentFormVersion = 1;
+  legacyFarmerSvc.formVersions = [
+    {
+      versionNo: 1,
+      publishedAt: '2026-11-16T09:00:00.000Z',
+      publishedBy: 'MC2627110001',
+      status: 'published',
+      fields: [
+        { fieldKey: 'applicant_name', label: 'Applicant Full Name', fieldType: 'short_text', required: true, displayOrder: 1, enabled: true },
+        { fieldKey: 'applicant_mobile', label: 'Mobile Number', fieldType: 'mobile', required: true, displayOrder: 2, enabled: true },
+        { fieldKey: 'village_mouza_block', label: 'Village / Mouza / Block', fieldType: 'address', required: true, displayOrder: 3, enabled: true },
+        { fieldKey: 'land_khatian_dag', label: 'Land Record / Khatian / Dag Details', fieldType: 'long_text', required: true, displayOrder: 4, enabled: true },
+        { fieldKey: 'bank_account_ifsc', label: 'Bank Account & IFSC Details', fieldType: 'short_text', required: false, displayOrder: 5, enabled: true },
+        { fieldKey: 'service_notes', label: 'Service Request Notes / Details', fieldType: 'long_text', required: false, displayOrder: 6, enabled: true },
+      ],
+    },
+  ];
+
+  // Hydrate into a fresh store without calling syncCatalog675 separately
+  const hydratedStore = new ErpStore(new SecurityStore(), new Phase03Store());
+  hydratedStore.hydrateSnapshot({
+    services: [legacyFarmerSvc],
+    customers: [
+      {
+        id: 501,
+        customerId: 'MCC-2026-27-000501',
+        fullName: 'Sujit Ghosh',
+        fatherOrHusbandName: 'Bimal Ghosh',
+        dob: '1985-01-10',
+        gender: 'Male',
+        mobile: '9830112233',
+        whatsapp: '9830112233',
+        email: '',
+        aadhaarMasked: 'XXXX-XXXX-4321',
+        village: 'Bhatar',
+        blockMunicipality: 'Bhatar',
+        postOffice: '',
+        policeStation: '',
+        district: 'Purba Bardhaman',
+        pinCode: '713125',
+        presentAddress: 'Bhatar',
+        permanentAddress: 'Bhatar',
+        sameAsPresent: true,
+        segment: 'Regular',
+        crmTag: 'Active',
+        status: 'Active',
+        verificationStatus: 'Mobile Verified',
+        mobileOtpVerifiedAt: null,
+        consents: [],
+        consentHistory: [],
+        contactHistory: [],
+        notesAndFollowUps: [],
+        deletedAt: null,
+        createdBy: 'SYSTEM',
+        createdAt: '2026-12-01T10:00:00.000Z',
+        updatedAt: '2026-12-01T10:00:00.000Z',
+      } as any,
+      {
+        id: 502,
+        customerId: 'MCC-2026-27-000502',
+        fullName: 'Arup Sen',
+        fatherOrHusbandName: '',
+        dob: '',
+        gender: 'Male',
+        mobile: '9830112244',
+        whatsapp: '',
+        email: '',
+        aadhaarMasked: 'Not Provided',
+        village: '',
+        postOffice: '',
+        policeStation: '',
+        district: 'Purba Bardhaman',
+        pinCode: '',
+        presentAddress: '',
+        permanentAddress: '',
+        sameAsPresent: true,
+        segment: 'Regular',
+        crmTag: '',
+        status: 'Active',
+        verificationStatus: '',
+        mobileOtpVerifiedAt: null,
+        consents: [],
+        consentHistory: [],
+        contactHistory: [],
+        notesAndFollowUps: [],
+        deletedAt: null,
+        createdBy: 'SYSTEM',
+        createdAt: '2026-12-01T10:00:00.000Z',
+        updatedAt: '2026-12-01T10:00:00.000Z',
+      } as any,
+    ],
+  });
+
+  const upgradedSvc = hydratedStore.services.find((s) => s.serviceId === FARMER_ID_SERVICE_ID);
+  assert.ok(upgradedSvc);
+  assert.equal(upgradedSvc.totalCustomerCharge, 240);
+  assert.equal(upgradedSvc.currentFormVersion, 2);
+  assert.equal(upgradedSvc.formVersions[0].status, 'archived');
+  const activeV2 = upgradedSvc.formVersions.find((v) => v.versionNo === 2)!;
+  assert.deepEqual(
+    activeV2.fields.map((f) => [f.fieldKey, f.label]),
+    [
+      ['applicant_name', 'Farmer Name'],
+      ['father_or_husband_name', 'Father / Husband Name'],
+      ['applicant_mobile', 'Mobile Number'],
+      ['aadhaar_number', 'Aadhaar Number (Masked)'],
+      ['village_mouza_block', 'Village / Block'],
+      ['mouza', 'Mouza'],
+      ['jlNo', 'J.L. No'],
+      ['khatian', 'Khatian'],
+      ['dagDetails', 'Dag Details'],
+      ['service_notes', 'Service Request Notes / Details'],
+    ]
+  );
+  assert.ok(
+    upgradedSvc.requiredDocuments.some((d) => d.docKey === 'bank_passbook_copy' && d.required === false)
+  );
+
+  // Re-hydrating the already-canonical service is idempotent (does not bump version to v3)
+  hydratedStore.hydrateSnapshot({ services: [structuredClone(upgradedSvc)] });
+  const rehydratedSvc = hydratedStore.services.find((s) => s.serviceId === FARMER_ID_SERVICE_ID)!;
+  assert.equal(rehydratedSvc.currentFormVersion, 2);
+
+  // Public customer sanitizer keeps masked Aadhaar when only aadhaarMasked is stored, ignores "Not Provided"
+  const pubWithAadhaar = hydratedStore.sanitizePublicCustomer(
+    hydratedStore.customers.find((c) => c.customerId === 'MCC-2026-27-000501')!
+  );
+  assert.equal(pubWithAadhaar.aadhaarMasked, 'XXXX-XXXX-4321');
+
+  const pubSentinel = hydratedStore.sanitizePublicCustomer(
+    hydratedStore.customers.find((c) => c.customerId === 'MCC-2026-27-000502')!
+  );
+  assert.equal(pubSentinel.aadhaarMasked, undefined);
+});
+
 

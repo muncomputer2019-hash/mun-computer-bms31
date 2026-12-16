@@ -9,6 +9,7 @@ import {
 } from '../../modules/types';
 import {
   FARMER_ID_AUTO_FILL_KEYS,
+  FARMER_ID_SERVICE_ID,
   isFarmerIdFieldReadOnly,
   isFarmerIdService,
   normalizeCustomerMaskedAadhaar,
@@ -180,6 +181,9 @@ export function computeFormDataForSelection(params: {
     }
 
     if (isCustomerChange) {
+      if (farmerIdMode && f.fieldKey === 'service_notes') {
+        continue;
+      }
       if (customer && customerAutoVal !== undefined) {
         next[f.fieldKey] = customerAutoVal;
       } else if (!customer && farmerIdMode && FARMER_ID_AUTO_FILL_KEYS.has(f.fieldKey)) {
@@ -932,7 +936,11 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
     }
     const nextServiceKey = selectedServicesList.map((item) => item.service.serviceId).join('|');
     const nextCustomerId = selectedCustomer?.customerId || '';
-    const activeServiceId = primaryService?.serviceId || null;
+    const activeServiceId = selectedServicesList.some((item) =>
+      isFarmerIdService(item.service.serviceId)
+    )
+      ? FARMER_ID_SERVICE_ID
+      : primaryService?.serviceId || null;
     const isInitialServicePick = lastServiceKeyRef.current === '' && nextServiceKey !== '';
     const isServiceChanged = lastServiceKeyRef.current !== nextServiceKey;
     const isCustomerChange = lastCustomerIdRef.current !== nextCustomerId;
@@ -945,6 +953,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
       for (const f of activeFormFields) {
         if (
           selectedCustomer &&
+          (!isFarmerIdService(activeServiceId) || FARMER_ID_AUTO_FILL_KEYS.has(f.fieldKey)) &&
           resolveAutoPopulatedFieldValue(f, selectedCustomer, { serviceId: activeServiceId }) !== undefined
         ) {
           manuallyEditedKeysRef.current.delete(f.fieldKey);
@@ -1781,8 +1790,13 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
               {activeFormFields.map((field) => {
                 const span = resolveFieldColSpan(field);
                 const errText = fieldErrors[field.fieldKey];
+                const farmerIdActiveServiceId = selectedServicesList.some((item) =>
+                  isFarmerIdService(item.service.serviceId)
+                )
+                  ? FARMER_ID_SERVICE_ID
+                  : primaryService?.serviceId;
                 const isReadOnly = isFarmerIdFieldReadOnly({
-                  serviceId: primaryService?.serviceId,
+                  serviceId: farmerIdActiveServiceId,
                   fieldKey: field.fieldKey,
                   customer: selectedCustomer,
                 });

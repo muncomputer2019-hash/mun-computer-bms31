@@ -60,6 +60,10 @@ import {
   normalizeServiceName,
 } from '../shared/serviceDedupe.js';
 import {
+  FARMER_ID_SERVICE_ID,
+  normalizeCustomerMaskedAadhaar,
+} from '../shared/farmerFormHelpers.js';
+import {
   buildInitialPvcCardTypeNameMap,
   normalizePvcCardTypeName,
 } from '../shared/cscCatalogSeed.js';
@@ -881,7 +885,12 @@ export class ErpStore {
       mergedFromCustomerIds: Array.isArray(base.mergedFromCustomerIds) ? base.mergedFromCustomerIds : [],
       isArchived: Boolean(base.isArchived || base.deletedAt),
       aadhaarEncrypted: undefined,
-      aadhaarMasked: base.aadhaarLast4 ? `XXXX-XXXX-${base.aadhaarLast4}` : undefined,
+      aadhaarMasked: base.aadhaarLast4
+        ? `XXXX-XXXX-${base.aadhaarLast4}`
+        : normalizeCustomerMaskedAadhaar(
+            (base as unknown as { aadhaarMasked?: unknown }).aadhaarMasked,
+            (base as unknown as { aadhaar?: unknown }).aadhaar
+          ) || undefined,
       aadhaarUnmasked:
         includeUnmaskedAadhaar && base.aadhaarLast4 ? `XXXX-XXXX-${base.aadhaarLast4} (Protected Vault)` : undefined,
     };
@@ -1152,6 +1161,9 @@ export class ErpStore {
           !this.deletedServiceCodes.has(s.serviceCode)
       );
       this.backfillPvcServiceMappings();
+      if (!exact) {
+        this.standardizeHydratedCat22Services('SYSTEM');
+      }
     }
     if (Array.isArray(snapshot.referenceFields)) {
       this.referenceFields = snapshot.referenceFields;
@@ -2148,6 +2160,19 @@ export class ErpStore {
     this.syncSequencesFromCollections();
   }
 
+  private standardizeHydratedCat22Services(actorUserId = 'SYSTEM'): void {
+    const now = new Date().toISOString();
+    for (const def of CATALOG_SERVICES_675) {
+      if (def.categoryCode !== AGRICULTURE_CATEGORY_CODE) continue;
+      const existing = this.services.find(
+        (s) => !s.deletedAt && (s.serviceId === def.serviceId || s.serviceCode === def.serviceCode)
+      );
+      if (existing) {
+        this.standardizePersistedCat22Service(existing, def, actorUserId, now);
+      }
+    }
+  }
+
   private standardizePersistedCat22Service(
     svc: ErpService,
     def: SeedServiceDef,
@@ -2164,11 +2189,18 @@ export class ErpStore {
       changed = true;
     }
 
-    if (!svc.serviceInstructions || svc.serviceInstructions === OLD_AGRICULTURE_INSTRUCTIONS) {
+    if (
+      !svc.serviceInstructions ||
+      svc.serviceInstructions === OLD_AGRICULTURE_INSTRUCTIONS ||
+      /bank\s*account\s*&\s*ifsc/i.test(svc.serviceInstructions)
+    ) {
       svc.serviceInstructions = AGRICULTURE_SERVICE_INSTRUCTIONS;
       changed = true;
     }
-    if (svc.termsAndConditions === OLD_AGRICULTURE_INSTRUCTIONS) {
+    if (
+      svc.termsAndConditions === OLD_AGRICULTURE_INSTRUCTIONS ||
+      (svc.termsAndConditions && /bank\s*account\s*&\s*ifsc/i.test(svc.termsAndConditions))
+    ) {
       svc.termsAndConditions = AGRICULTURE_SERVICE_INSTRUCTIONS;
       changed = true;
     }
@@ -2177,33 +2209,68 @@ export class ErpStore {
       svc.formVersions.find((v) => v.versionNo === svc.currentFormVersion) ??
       svc.formVersions[svc.formVersions.length - 1];
     const activeFields = activeVer?.fields ?? [];
-    const hasRemovedKey = activeFields.some(
-      (f) => f.fieldKey === 'land_khatian_dag' || f.fieldKey === 'bank_account_ifsc'
-    );
-    const missingSeparatedLand = ['mouza', 'jlNo', 'khatian', 'dagDetails'].some(
-      (k) => !activeFields.some((f) => f.fieldKey === k)
-    );
-    const hasOldVillageLabel = activeFields.some(
-      (f) => f.fieldKey === 'village_mouza_block' && f.label === 'Village / Mouza / Block'
-    );
 
-    if (hasRemovedKey || missingSeparatedLand || hasOldVillageLabel) {
-      for (const v of svc.formVersions) {
-        if (v.status === 'published') v.status = 'archived';
+    if (svc.serviceId === FARMER_ID_SERVICE_ID && Array.isArray(def.formFields) && def.formFields.length > 0) {
+      const canonicalFieldsMatch =
+        activeFields.length === def.formFields.length &&
+        def.formFields.every((target, idx) => {
+          const cur = activeFields[idx];
+          if (!cur) return false;
+          return (
+            cur.fieldKey === target.fieldKey &&
+            cur.label === target.label &&
+            cur.fieldType === target.fieldType &&
+            Boolean(cur.required) === Boolean(target.required) &&
+            (cur.displayOrder ?? idx + 1) === (target.displayOrder ?? idx + 1) &&
+            (cur.colSpan ?? 2) === (target.colSpan ?? 2) &&
+            (cur.enabled !== false) === (target.enabled !== false)
+          );
+        });
+
+      if (!canonicalFieldsMatch) {
+        for (const v of svc.formVersions) {
+          if (v.status === 'published') v.status = 'archived';
+        }
+        const nextVerNo = Math.max(0, ...svc.formVersions.map((v) => v.versionNo)) + 1;
+        svc.formVersions.push({
+          versionNo: nextVerNo,
+          publishedAt: now,
+          publishedBy: actorUserId,
+          status: 'published',
+          fields: def.formFields.map((f) => ({ ...f })),
+        });
+        svc.currentFormVersion = nextVerNo;
+        changed = true;
       }
-      const nextVerNo = Math.max(0, ...svc.formVersions.map((v) => v.versionNo)) + 1;
-      const standardizedFields = buildStandardizedCat22FormFields(activeFields, {
-        requireCoreLand: svc.serviceId === 'MCS-2026-27-000641',
-      }) as DynamicFormFieldDef[];
-      svc.formVersions.push({
-        versionNo: nextVerNo,
-        publishedAt: now,
-        publishedBy: actorUserId,
-        status: 'published',
-        fields: standardizedFields,
-      });
-      svc.currentFormVersion = nextVerNo;
-      changed = true;
+    } else {
+      const hasRemovedKey = activeFields.some(
+        (f) => f.fieldKey === 'land_khatian_dag' || f.fieldKey === 'bank_account_ifsc'
+      );
+      const missingSeparatedLand = ['mouza', 'jlNo', 'khatian', 'dagDetails'].some(
+        (k) => !activeFields.some((f) => f.fieldKey === k)
+      );
+      const hasOldVillageLabel = activeFields.some(
+        (f) => f.fieldKey === 'village_mouza_block' && f.label === 'Village / Mouza / Block'
+      );
+
+      if (hasRemovedKey || missingSeparatedLand || hasOldVillageLabel) {
+        for (const v of svc.formVersions) {
+          if (v.status === 'published') v.status = 'archived';
+        }
+        const nextVerNo = Math.max(0, ...svc.formVersions.map((v) => v.versionNo)) + 1;
+        const standardizedFields = buildStandardizedCat22FormFields(activeFields, {
+          requireCoreLand: false,
+        }) as DynamicFormFieldDef[];
+        svc.formVersions.push({
+          versionNo: nextVerNo,
+          publishedAt: now,
+          publishedBy: actorUserId,
+          status: 'published',
+          fields: standardizedFields,
+        });
+        svc.currentFormVersion = nextVerNo;
+        changed = true;
+      }
     }
 
     if (changed) {
