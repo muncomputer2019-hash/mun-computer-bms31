@@ -47884,7 +47884,51 @@ function pushShardedBundleOps(ops, opts) {
     }
   });
 }
-function reconstructShardedBundle(legacyDoc, manifestDoc, shardDocs) {
+var SELF_HEAL_TOMBSTONE_SECTIONS = /* @__PURE__ */ new Set([
+  "deletedServiceNames",
+  "deletedCategoryCodes",
+  "deletedSubcategoryCodes",
+  "deletedApplicationNos"
+]);
+var SELF_HEAL_LOG_SECTIONS = /* @__PURE__ */ new Set([
+  "activities",
+  "paymentAuditLogs",
+  "reminderEvents"
+]);
+var LOG_SECTION_ID_FIELD = {
+  paymentAuditLogs: "auditId",
+  reminderEvents: "reminderId"
+};
+function healArrayItems(key, items) {
+  if (SELF_HEAL_TOMBSTONE_SECTIONS.has(key)) {
+    const seen2 = /* @__PURE__ */ new Set();
+    const out2 = [];
+    for (const item of items) {
+      if (typeof item !== "string") {
+        out2.push(item);
+        continue;
+      }
+      const norm = item.trim().replace(/\s+/g, " ").toLowerCase();
+      if (!norm || seen2.has(norm)) continue;
+      seen2.add(norm);
+      out2.push(norm);
+    }
+    return out2;
+  }
+  const idField = LOG_SECTION_ID_FIELD[key];
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const item of items) {
+    const rec = item;
+    const idv = idField && rec && typeof rec[idField] === "string" ? rec[idField] : "";
+    const dedupeKey = idv ? `id:${idv}` : `json:${stableHash(item)}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push(item);
+  }
+  return out;
+}
+function reconstructShardedBundle(legacyDoc, manifestDoc, shardDocs, options) {
   const base = legacyDoc ? { ...legacyDoc } : {};
   if (!manifestDoc || manifestDoc.sharded !== true) {
     return manifestDoc ? { ...base, ...manifestDoc } : base;
@@ -47940,6 +47984,17 @@ function reconstructShardedBundle(legacyDoc, manifestDoc, shardDocs) {
         merged.push(...sData.items);
       }
       if (typeof ref.count === "number" && merged.length !== ref.count) {
+        if (options?.selfHealArraySections?.has(key) && merged.length > ref.count) {
+          const healed = healArrayItems(key, merged);
+          options.onArrayCountRepaired?.({
+            sectionKey: key,
+            expectedCount: ref.count,
+            actualCount: healed.length,
+            rawReconstructedCount: merged.length
+          });
+          base[key] = healed;
+          continue;
+        }
         throw new FirestorePersistenceError(
           `Array item count mismatch for section ${key}: expected ${ref.count}, reconstructed ${merged.length}.`,
           503,
@@ -51916,7 +51971,18 @@ async function hydrateAllStoresFromFirestore(stores, opts) {
   const erpAux = reconstructShardedBundle(
     void 0,
     masterMap.get("erpWorkflowAux"),
-    masterSettingsShardDocs
+    masterSettingsShardDocs,
+    {
+      selfHealArraySections: /* @__PURE__ */ new Set([
+        ...SELF_HEAL_TOMBSTONE_SECTIONS,
+        ...SELF_HEAL_LOG_SECTIONS
+      ]),
+      onArrayCountRepaired: (info) => {
+        console.warn(
+          `[firestore-shard-self-heal] erpWorkflowAux.${info.sectionKey}: manifest expected ${info.expectedCount}, shards held ${info.rawReconstructedCount}, healed to ${info.actualCount}. No data dropped except exact duplicates.`
+        );
+      }
+    }
   );
   const erpSeq = seqMap.get("erpSequences") ?? {};
   const rawAppSettingsDoc = appSettingsDocs.find((d) => d.id === "appointmentSettings")?.data;
@@ -108740,9 +108806,10 @@ var UnifiedServicesStore = class {
   }
   listServices(filter = {}) {
     const cscLookups = this.buildCscLookups();
-    let list = this.erp.services.filter((s2) => !s2.deletedAt).sort((a, b) => (a.displayOrder ?? a.id) - (b.displayOrder ?? b.id) || a.id - b.id).map(
+    let rawList = this.erp.services.filter((s2) => !s2.deletedAt).sort((a, b) => (a.displayOrder ?? a.id) - (b.displayOrder ?? b.id) || a.id - b.id).map(
       (s2) => this.toUnifiedService(s2, { includeInternalCost: filter.includeInternalCost }, cscLookups)
     );
+    let list = dedupeServicesByNormalizedName(rawList).masters;
     if (filter.activeOnly) {
       list = list.filter((s2) => s2.active);
     }

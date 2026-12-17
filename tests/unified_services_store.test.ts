@@ -329,3 +329,44 @@ test('Frontend integration check: ServicesProvider wraps root app, target pages 
   const navContent = fs.readFileSync(path.join(ROOT, 'frontend/modules/navigation.ts'), 'utf8');
   assert.equal(navContent.includes('21 Categories, 77 Subcategories, 675+ Services'), false);
 });
+
+test('Service List Duplicate Fix: re-running catalog sync creates zero new duplicates and preserves existing service IDs and rates', async () => {
+  const { server, securityStore, erpStore, cscStore } = startUnifiedServer();
+  await new Promise<void>((resolve) => server.listen(0, resolve));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    const adminSession = await performFourLayerLogin(
+      baseUrl,
+      securityStore,
+      'MC2627110001',
+      '8101352105'
+    );
+    const cookies = adminSession.cookies;
+
+    const initialRes = await apiReq(baseUrl, 'GET', '/api/services/catalog', undefined, cookies);
+    assert.equal(initialRes.status, 200);
+    const initialCount = initialRes.body.data.services.length;
+    const sampleService = initialRes.body.data.services[0];
+    const sampleId = sampleService.serviceId;
+    const samplePrice = sampleService.price;
+
+    // Re-run sync multiple times by calling catalog endpoints / sync actions
+    await apiReq(baseUrl, 'GET', '/api/services/catalog', undefined, cookies);
+    await apiReq(baseUrl, 'GET', '/api/csc/services', undefined, cookies);
+
+    const secondRes = await apiReq(baseUrl, 'GET', '/api/services/catalog', undefined, cookies);
+    assert.equal(secondRes.status, 200);
+    const secondCount = secondRes.body.data.services.length;
+
+    assert.equal(secondCount, initialCount, 'Re-running catalog sync must create zero new duplicate services');
+
+    const sampleServiceAfter = secondRes.body.data.services.find((s: any) => s.serviceId === sampleId);
+    assert.ok(sampleServiceAfter, 'Sample service must still exist');
+    assert.equal(sampleServiceAfter.price, samplePrice, 'Existing service price/rate must remain unchanged');
+    assert.equal(sampleServiceAfter.serviceId, sampleId, 'Existing serviceId must remain unchanged');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+

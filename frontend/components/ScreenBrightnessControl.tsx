@@ -27,7 +27,7 @@ export const ScreenBrightnessOverlay: React.FC = () => {
     <div
       aria-hidden="true"
       data-testid="mun-brightness-overlay"
-      className="mun-brightness-overlay no-print fixed inset-0 z-[9999] pointer-events-none select-none"
+      className="mun-brightness-overlay no-print fixed inset-0 z-[99999] pointer-events-none select-none transform-gpu"
     />
   );
 

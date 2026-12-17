@@ -43,6 +43,8 @@
   background-color: transparent;
   backdrop-filter: brightness(var(--mun-screen-brightness, 1));
   -webkit-backdrop-filter: brightness(var(--mun-screen-brightness, 1));
+  will-change: backdrop-filter;
+  transform: translateZ(0);
 }
 
 @page {
