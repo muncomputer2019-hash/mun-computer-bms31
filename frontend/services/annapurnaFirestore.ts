@@ -41,12 +41,18 @@ export interface AnnapurnaCustomerSearchItem {
   fullName: string;
   guardianName: string;
   mobile: string;
+  whatsapp: string;
+  panMasked: string;
+  aadhaarMasked: string;
   village: string;
   areaType?: 'Rural' | 'Urban';
   blockMunicipalityId?: string;
   blockMunicipality: string;
+  wardId: string;
+  wardNo: string;
   district: string;
   pinCode: string;
+  country: string;
   aadhaarLast4?: string;
   smsConsent: boolean;
   whatsappConsent: boolean;

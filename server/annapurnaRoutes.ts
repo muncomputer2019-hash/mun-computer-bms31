@@ -34,7 +34,7 @@ import {
 import { AnnapurnaCalendarEngine } from './annapurnaCalendar.js';
 import { AnnapurnaStore, getCurrentFinancialYearIst } from './annapurnaStore.js';
 import { getClientIp } from './clientIp.js';
-import { generateToken, maskAadhaar, sanitizeText, sha256 } from './crypto.js';
+import { decryptSensitiveField, generateToken, maskAadhaar, sanitizeText, sha256 } from './crypto.js';
 import { assertNoForbiddenSensitiveFields, CscStore } from './cscStore.js';
 import { ErpStore } from './erpStore.js';
 import { AppointmentRecord, AppointmentSettings, ErpCustomer } from './erpTypes.js';
@@ -165,19 +165,16 @@ function resolveVillageWardFromCustomer(c?: ErpCustomer): string {
   if (!c) return '';
   const extra = c as ErpCustomer & { ward?: string; wardNo?: string };
   const village = sanitizeText(String(c.village || '')).trim();
-  const ward = sanitizeText(String(extra.ward || extra.wardNo || '')).trim();
-  if (village && ward && !village.toLowerCase().includes(ward.toLowerCase())) {
-    return `${village}, ${ward}`;
-  }
   if (village) return village;
-  if (ward) return ward;
   const present = sanitizeText(String(c.presentAddress || '')).trim();
   if (present) {
     const firstPart = present.split(',')[0]?.trim() || '';
+    const ward = sanitizeText(String(extra.ward || extra.wardNo || '')).trim();
     if (
       firstPart &&
       firstPart.toLowerCase() !== String(c.district || '').trim().toLowerCase() &&
-      firstPart !== String(c.pinCode || '').trim()
+      firstPart !== String(c.pinCode || '').trim() &&
+      firstPart.toLowerCase() !== ward.toLowerCase()
     ) {
       return firstPart;
     }
@@ -192,7 +189,45 @@ function resolveCustomerAadhaarLast4(c?: ErpCustomer): string {
   if (direct.length === 4) return direct;
   const maskedRaw = String(extra.aadhaarMasked || extra.aadhaar || '').trim();
   const match = maskedRaw.match(/(\d{4})$/);
-  return match ? match[1] : '';
+  if (match) return match[1];
+  if (typeof c.aadhaarEncrypted === 'string' && c.aadhaarEncrypted.trim()) {
+    try {
+      const decDigits = decryptSensitiveField(c.aadhaarEncrypted).replace(/\D/g, '').slice(-4);
+      if (decDigits.length === 4) return decDigits;
+    } catch {
+      // Ignore if key unavailable for legacy ciphertexts
+    }
+  }
+  return '';
+}
+
+function formatSpaceMaskedAadhaar(last4?: string): string {
+  const digits = String(last4 || '').replace(/\D/g, '').slice(-4);
+  return digits.length === 4 ? `XXXX XXXX ${digits}` : '';
+}
+
+function maskPanNumber(raw?: unknown): string {
+  const clean = sanitizeText(String(raw ?? ''))
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9*]/g, '');
+  if (!clean) return '';
+  if (clean.length >= 7) {
+    return `${clean.slice(0, 5)}****${clean.slice(-1)}`;
+  }
+  if (clean.length >= 3) {
+    return `${clean[0]}${'*'.repeat(clean.length - 2)}${clean.slice(-1)}`;
+  }
+  return '****';
+}
+
+function resolveCustomerPanMasked(c?: ErpCustomer): string {
+  if (!c) return '';
+  const extra = c as ErpCustomer & { panMasked?: string };
+  const rawPan = extra.panNumber || extra.pan || '';
+  if (rawPan) return maskPanNumber(rawPan);
+  if (extra.panMasked) return maskPanNumber(extra.panMasked);
+  return '';
 }
 
 export function registerAnnapurnaRoutes(
@@ -280,6 +315,33 @@ export function registerAnnapurnaRoutes(
       blockMunicipality: c.blockMunicipality || fallbackName,
       areaType: c.areaType,
     });
+  };
+
+  const resolveCustomerWardInfo = (c?: ErpCustomer) => {
+    if (!c) return { wardId: '', wardNo: '' };
+    const extra = c as ErpCustomer & { ward?: string };
+    let wardId = sanitizeText(String(c.wardId || '')).trim();
+    let wardNo = sanitizeText(String(c.wardNo || extra.ward || '')).trim();
+    const wards = phase03Store?.wardMaster ?? [];
+    if (wardId && !wardNo) {
+      const matched = wards.find((w) => w.wardId === wardId);
+      if (matched) {
+        wardNo = String(matched.wardName || `Ward ${matched.wardNo}`).trim();
+      }
+    } else if (!wardId && wardNo && c.blockMunicipalityId) {
+      const cleanWardLower = wardNo.toLowerCase();
+      const matched = wards.find(
+        (w) =>
+          w.municipalityId === c.blockMunicipalityId &&
+          (String(w.wardNo).trim().toLowerCase() === cleanWardLower ||
+            String(w.wardName || '').trim().toLowerCase() === cleanWardLower ||
+            `ward ${String(w.wardNo).trim()}`.toLowerCase() === cleanWardLower)
+      );
+      if (matched) {
+        wardId = matched.wardId;
+      }
+    }
+    return { wardId, wardNo };
   };
 
   const computeCustomerDiff = (record: AnnapurnaCaseRecord) => {
@@ -569,12 +631,8 @@ export function registerAnnapurnaRoutes(
         const row = item as Record<string, unknown>;
         const scope = sanitizeText(String(row.scope ?? '')).trim().toUpperCase().slice(0, 40);
         const refNo = sanitizeText(String(row.refNo ?? '')).trim().slice(0, 80);
-        const consumerNo =
-          row.consumerNo !== undefined && row.consumerNo !== null
-            ? sanitizeText(String(row.consumerNo)).trim().slice(0, 80)
-            : '';
 
-        if (!scope && !refNo && !consumerNo) {
+        if (!scope && !refNo) {
           continue; // ignore fully empty row
         }
         if (refNo && !scope) {
@@ -585,16 +643,8 @@ export function registerAnnapurnaRoutes(
             message: `Portal / Dept Scope is required for Reference Number "${refNo}".`,
           };
         }
-        if (!refNo && !consumerNo) {
-          continue; // empty optional row with no refNo or consumerNo
-        }
-        if (!refNo && consumerNo) {
-          return {
-            ok: false,
-            status: 422,
-            code: 'PORTAL_REF_REQUIRED',
-            message: 'Reference Number is required when Consumer Number is entered.',
-          };
+        if (!refNo) {
+          continue; // empty optional row with no refNo
         }
         if (!isValidScope(scope)) {
           return {
@@ -628,7 +678,6 @@ export function registerAnnapurnaRoutes(
         result.push({
           scope,
           refNo,
-          ...(scope === 'WBSEDCL' && consumerNo ? { consumerNo } : {}),
         });
       }
       return { ok: true, portalReferences: result };
@@ -721,8 +770,7 @@ export function registerAnnapurnaRoutes(
             c.portalReferences.some(
               (pr) =>
                 String(pr.refNo || '').toLowerCase().includes(q) ||
-                String(pr.scope || '').toLowerCase().includes(q) ||
-                String(pr.consumerNo || '').toLowerCase().includes(q)
+                String(pr.scope || '').toLowerCase().includes(q)
             ))
       )
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
@@ -774,26 +822,37 @@ export function registerAnnapurnaRoutes(
           c.consents?.find((cn) => cn.category === 'WHATSAPP_CONSENT')?.granted
         );
         const mobile10 = String(c.mobile || c.whatsapp || '').replace(/\D/g, '').slice(-10);
+        const whatsapp10 = String(c.whatsapp || '').replace(/\D/g, '').slice(-10);
+        const aadhaarLast4 = resolveCustomerAadhaarLast4(c);
+        const aadhaarMasked = formatSpaceMaskedAadhaar(aadhaarLast4);
+        const panMasked = resolveCustomerPanMasked(c);
         const duplicateCases = findDuplicateCases({
           customerId: c.customerId,
           mobile: mobile10,
         });
         const resolvedBlock = resolveCustomerBlockFromMaster(c);
+        const resolvedWard = resolveCustomerWardInfo(c);
         return {
           customerId: c.customerId,
           customerDocId: c.customerId, // Firestore doc ID in erp_customers / customers
           fullName: c.fullName,
           guardianName: resolveGuardianNameFromCustomer(c),
           mobile: mobile10,
+          whatsapp: whatsapp10,
+          panMasked,
+          aadhaarMasked,
           village: resolveVillageWardFromCustomer(c),
           ...(resolvedBlock.areaType ? { areaType: resolvedBlock.areaType } : {}),
           ...(resolvedBlock.blockMunicipalityId
             ? { blockMunicipalityId: resolvedBlock.blockMunicipalityId }
             : {}),
           blockMunicipality: resolvedBlock.blockMunicipality,
+          wardId: resolvedWard.wardId,
+          wardNo: resolvedWard.wardNo,
           district: sanitizeText(String(c.district || '')).trim(),
           pinCode: String(c.pinCode || '').replace(/\D/g, '').slice(0, 6),
-          aadhaarLast4: resolveCustomerAadhaarLast4(c),
+          country: sanitizeText(String(c.country || '')).trim(),
+          aadhaarLast4,
           smsConsent,
           whatsappConsent,
           updatedAt: c.updatedAt,
@@ -1109,21 +1168,44 @@ export function registerAnnapurnaRoutes(
 
               const remarksText = body.remarks ? sanitizeText(String(body.remarks)).slice(0, 500) : '';
               const customerMasterBlock = resolveCustomerBlockFromMaster(linkedCustomer);
+              const customerWard = resolveCustomerWardInfo(linkedCustomer);
+              const customerAadhaarLast4 = resolveCustomerAadhaarLast4(linkedCustomer);
+              const customerAadhaarMasked = formatSpaceMaskedAadhaar(customerAadhaarLast4);
+              const customerPanMasked = resolveCustomerPanMasked(linkedCustomer);
+              const customerMobile10 = linkedCustomer
+                ? String(linkedCustomer.mobile || linkedCustomer.whatsapp || '').replace(/\D/g, '').slice(-10)
+                : '';
+              const customerWhatsapp10 = linkedCustomer
+                ? String(linkedCustomer.whatsapp || '').replace(/\D/g, '').slice(-10)
+                : '';
+              const customerCountry = linkedCustomer
+                ? sanitizeText(String(linkedCustomer.country || '')).trim()
+                : '';
               const snapshot = linkedCustomer
                 ? {
+                    temporaryApplicationId: allocatedId,
                     customerId: linkedCustomer.customerId,
                     customerDocId: linkedCustomer.customerId,
                     fullName: linkedCustomer.fullName,
                     fatherOrHusbandName: resolveGuardianNameFromCustomer(linkedCustomer),
-                    mobile: String(linkedCustomer.mobile || linkedCustomer.whatsapp || '').replace(/\D/g, '').slice(-10),
+                    mobile: customerMobile10,
+                    whatsapp: customerWhatsapp10,
+                    whatsappSameAsMobile: Boolean(
+                      customerWhatsapp10 && customerMobile10 && customerWhatsapp10 === customerMobile10
+                    ),
+                    aadhaarMasked: customerAadhaarMasked,
+                    panMasked: customerPanMasked,
                     village: resolveVillageWardFromCustomer(linkedCustomer),
                     ...(customerMasterBlock.areaType ? { areaType: customerMasterBlock.areaType } : {}),
                     ...(customerMasterBlock.blockMunicipalityId
                       ? { blockMunicipalityId: customerMasterBlock.blockMunicipalityId }
                       : {}),
                     blockMunicipality: customerMasterBlock.blockMunicipality,
+                    wardId: customerWard.wardId,
+                    wardNo: customerWard.wardNo,
                     district: sanitizeText(String(linkedCustomer.district || '')).trim(),
                     pinCode: String(linkedCustomer.pinCode || '').replace(/\D/g, '').slice(0, 6),
+                    country: customerCountry,
                     smsConsent: Boolean(
                       linkedCustomer.consents?.find((cn) => cn.category === 'SMS_CONSENT')?.granted
                     ),
@@ -1132,8 +1214,39 @@ export function registerAnnapurnaRoutes(
                     ),
                     customerUpdatedAt: linkedCustomer.updatedAt,
                     capturedAt: now,
+                    snapshotAt: now,
                   }
                 : undefined;
+
+              const caseWhatsappDigits =
+                typeof body.whatsapp === 'string'
+                  ? body.whatsapp.replace(/\D/g, '').slice(-10)
+                  : customerWhatsapp10;
+              const caseWhatsappSameAsMobile =
+                body.whatsappSameAsMobile !== undefined
+                  ? Boolean(body.whatsappSameAsMobile)
+                  : Boolean(
+                      caseWhatsappDigits &&
+                        mobileRaw.slice(-10) &&
+                        caseWhatsappDigits === mobileRaw.slice(-10)
+                    );
+              const casePanMasked = linkedCustomer
+                ? customerPanMasked || undefined
+                : body.panMasked
+                  ? maskPanNumber(body.panMasked) || undefined
+                  : undefined;
+              const caseWardId =
+                typeof body.wardId === 'string'
+                  ? sanitizeText(body.wardId).trim().slice(0, 80) || undefined
+                  : customerWard.wardId || undefined;
+              const caseWardNo =
+                typeof body.wardNo === 'string'
+                  ? sanitizeText(body.wardNo).trim().slice(0, 80) || undefined
+                  : customerWard.wardNo || undefined;
+              const caseCountry =
+                typeof body.country === 'string'
+                  ? sanitizeText(body.country).trim().slice(0, 80) || undefined
+                  : customerCountry || undefined;
 
               const smsConsentGranted =
                 body.smsConsentGranted !== undefined
@@ -1177,6 +1290,10 @@ export function registerAnnapurnaRoutes(
                 beneficiaryName,
                 guardianName: guardianName || (isCaseManagementMode ? '' : 'N/A'),
                 mobile,
+                ...(caseWhatsappDigits ? { whatsapp: caseWhatsappDigits } : {}),
+                ...(body.whatsappSameAsMobile !== undefined
+                  ? { whatsappSameAsMobile: caseWhatsappSameAsMobile }
+                  : {}),
                 altMobile: body.altMobile ? sanitizeText(String(body.altMobile)).slice(0, 20) : undefined,
                 customerId: linkedCustomer?.customerId || (body.customerId ? sanitizeText(String(body.customerId)) : undefined),
                 customerDocId: linkedCustomer?.customerId || (body.customerDocId ? sanitizeText(String(body.customerDocId)) : undefined),
@@ -1192,6 +1309,7 @@ export function registerAnnapurnaRoutes(
                 rationCardCategory,
                 aadhaarMasked: resolveAadhaarMasked(body),
                 aadhaarLast4: extractAadhaarLast4(body),
+                ...(casePanMasked ? { panMasked: casePanMasked } : {}),
                 familyMembersCount: Math.max(1, Math.min(30, Number(body.familyMembersCount || 1) || 1)),
                 headOfFamilyAge: body.headOfFamilyAge ? Math.max(1, Math.min(120, Number(body.headOfFamilyAge) || 60)) : undefined,
                 village: sanitizeText(String(body.village ?? resolveVillageWardFromCustomer(linkedCustomer))).slice(0, 120),
@@ -1231,8 +1349,11 @@ export function registerAnnapurnaRoutes(
                     blockMunicipality: customerMasterBlock.blockMunicipality,
                   };
                 })(),
+                ...(caseWardId ? { wardId: caseWardId } : {}),
+                ...(caseWardNo ? { wardNo: caseWardNo } : {}),
                 district: sanitizeText(String(body.district ?? linkedCustomer?.district ?? '')).slice(0, 120),
                 pinCode,
+                ...(caseCountry ? { country: caseCountry } : {}),
                 bankAccountMasked: body.bankAccountNumber ? maskBankAccount(String(body.bankAccountNumber)) : undefined,
                 ifscCode: body.ifscCode ? sanitizeText(String(body.ifscCode)).toUpperCase().slice(0, 16) : undefined,
                 schemeSubType:
@@ -1492,31 +1613,53 @@ export function registerAnnapurnaRoutes(
 
     target.beneficiaryName = live.fullName;
     if (nextGuardian) target.guardianName = nextGuardian;
-    target.mobile = String(live.mobile || live.whatsapp || '').replace(/\D/g, '').slice(-10) || target.mobile;
+    const syncedMobile = String(live.mobile || live.whatsapp || '').replace(/\D/g, '').slice(-10) || target.mobile;
+    const syncedWa = String(live.whatsapp || '').replace(/\D/g, '').slice(-10);
+    const syncedAadhaarLast4 = resolveCustomerAadhaarLast4(live);
+    const syncedAadhaarMasked = formatSpaceMaskedAadhaar(syncedAadhaarLast4);
+    const syncedPanMasked = resolveCustomerPanMasked(live);
+    const syncedWard = resolveCustomerWardInfo(live);
+    const syncedCountry = sanitizeText(String(live.country || '')).trim();
+
+    target.mobile = syncedMobile;
+    if (syncedWa) target.whatsapp = syncedWa;
     target.village = nextVillage || target.village;
     if (nextMasterBlock.areaType) target.areaType = nextMasterBlock.areaType;
     if (nextMasterBlock.blockMunicipalityId) {
       target.blockMunicipalityId = nextMasterBlock.blockMunicipalityId;
     }
     target.blockMunicipality = nextBlock || target.blockMunicipality;
+    if (syncedWard.wardId) target.wardId = syncedWard.wardId;
+    if (syncedWard.wardNo) target.wardNo = syncedWard.wardNo;
     target.district = live.district || target.district;
     target.pinCode = live.pinCode || target.pinCode;
+    if (syncedCountry) target.country = syncedCountry;
+    if (syncedPanMasked) target.panMasked = syncedPanMasked;
     target.customerSnapshot = {
+      temporaryApplicationId: target.temporaryApplicationId || target.caseId,
       customerId: live.customerId,
       customerDocId: live.customerId,
       fullName: live.fullName,
       fatherOrHusbandName: nextGuardian,
-      mobile: String(live.mobile || live.whatsapp || '').replace(/\D/g, '').slice(-10),
+      mobile: syncedMobile,
+      whatsapp: syncedWa,
+      whatsappSameAsMobile: Boolean(syncedWa && syncedMobile && syncedWa === syncedMobile),
+      aadhaarMasked: syncedAadhaarMasked,
+      panMasked: syncedPanMasked,
       village: nextVillage,
       ...(nextMasterBlock.areaType ? { areaType: nextMasterBlock.areaType } : {}),
       ...(nextMasterBlock.blockMunicipalityId
         ? { blockMunicipalityId: nextMasterBlock.blockMunicipalityId }
         : {}),
       blockMunicipality: nextBlock,
+      wardId: syncedWard.wardId,
+      wardNo: syncedWard.wardNo,
       district: live.district || '',
       pinCode: live.pinCode || '',
+      country: syncedCountry,
       customerUpdatedAt: live.updatedAt,
       capturedAt: now,
+      snapshotAt: now,
     };
     target.updatedAt = now;
 
@@ -2218,6 +2361,21 @@ export function registerAnnapurnaRoutes(
       const p = body.pinCode.replace(/\D/g, '').slice(0, 6);
       if (p && !/^\d{6}$/.test(p)) return fail(res, 'PIN Code must be 6 digits.', 422);
       target.pinCode = p;
+    }
+    if (typeof body.whatsapp === 'string') {
+      target.whatsapp = body.whatsapp.replace(/\D/g, '').slice(-10);
+    }
+    if (body.whatsappSameAsMobile !== undefined) {
+      target.whatsappSameAsMobile = Boolean(body.whatsappSameAsMobile);
+    }
+    if (typeof body.wardId === 'string') {
+      target.wardId = sanitizeText(body.wardId).trim().slice(0, 80) || undefined;
+    }
+    if (typeof body.wardNo === 'string') {
+      target.wardNo = sanitizeText(body.wardNo).trim().slice(0, 80) || undefined;
+    }
+    if (typeof body.country === 'string') {
+      target.country = sanitizeText(body.country).trim().slice(0, 80) || undefined;
     }
     if (Array.isArray(body.portalReferences)) {
       const portalValidation = validatePortalReferencesInput(body.portalReferences, {

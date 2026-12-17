@@ -670,10 +670,16 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
               <div>
                 <span className="text-neutral-500">Address Snapshot:</span>{' '}
                 <span className="font-medium">
-                  {[caseItem.village, resolvedCaseBlock.blockMunicipality, caseItem.district]
+                  {[
+                    caseItem.village,
+                    caseItem.wardNo,
+                    resolvedCaseBlock.blockMunicipality,
+                    caseItem.district,
+                  ]
                     .filter(Boolean)
                     .join(', ')}
                   {caseItem.pinCode ? ` — ${caseItem.pinCode}` : ''}
+                  {caseItem.country ? `, ${caseItem.country}` : ''}
                 </span>
               </div>
               {canViewFamily && (
@@ -681,6 +687,15 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
                   <span className="text-neutral-500">Guardian / Head of Family:</span>{' '}
                   <span className="font-medium">
                     {caseItem.guardianName || '—'} / HOF: {caseItem.headOfFamilyName || '—'}
+                  </span>
+                </div>
+              )}
+              {(caseItem.whatsapp || caseItem.panMasked) && (
+                <div>
+                  <span className="text-neutral-500">WhatsApp / PAN (Masked):</span>{' '}
+                  <span className="font-mono font-medium">
+                    {caseItem.whatsapp || '—'}
+                    {caseItem.panMasked ? ` · PAN: ${caseItem.panMasked}` : ''}
                   </span>
                 </div>
               )}
@@ -696,11 +711,6 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
                         <span>
                           {pr.scope}: {pr.refNo}
                         </span>
-                        {pr.consumerNo && (
-                          <span className="text-[10px] font-normal text-neutral-500">
-                            (Cons: {pr.consumerNo})
-                          </span>
-                        )}
                       </span>
                     ))}
                   </span>

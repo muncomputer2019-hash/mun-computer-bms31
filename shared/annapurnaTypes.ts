@@ -229,21 +229,30 @@ export interface AnnapurnaRemarksHistoryEntry {
 }
 
 export interface AnnapurnaCustomerSnapshot {
+  temporaryApplicationId?: string;
   customerId: string;
   customerDocId: string;
   fullName: string;
   fatherOrHusbandName: string;
   mobile: string;
+  whatsapp?: string;
+  whatsappSameAsMobile?: boolean;
+  aadhaarMasked?: string;
+  panMasked?: string;
   village: string;
   areaType?: 'Rural' | 'Urban';
   blockMunicipalityId?: string;
   blockMunicipality: string;
+  wardId?: string;
+  wardNo?: string;
   district: string;
   pinCode: string;
+  country?: string;
   smsConsent?: boolean;
   whatsappConsent?: boolean;
   customerUpdatedAt?: string;
   capturedAt: string;
+  snapshotAt?: string;
 }
 
 export type AnnapurnaReferenceStatus =
@@ -414,7 +423,6 @@ export interface AnnapurnaPermissionMatrix {
 export interface AnnapurnaPortalReference {
   scope: string;
   refNo: string;
-  consumerNo?: string;
 }
 
 export interface AnnapurnaModuleSettings {
@@ -438,6 +446,8 @@ export interface AnnapurnaCaseRecord {
   beneficiaryName: string;
   guardianName: string;
   mobile: string;
+  whatsapp?: string;
+  whatsappSameAsMobile?: boolean;
   altMobile?: string;
   customerId?: string;
   customerDocId?: string;
@@ -450,14 +460,18 @@ export interface AnnapurnaCaseRecord {
   rationCardCategory: RationCardCategory;
   aadhaarMasked?: string;
   aadhaarLast4?: string;
+  panMasked?: string;
   familyMembersCount: number;
   headOfFamilyAge?: number;
   village: string;
   areaType?: 'Rural' | 'Urban';
   blockMunicipalityId?: string;
   blockMunicipality: string;
+  wardId?: string;
+  wardNo?: string;
   district: string;
   pinCode: string;
+  country?: string;
   bankAccountMasked?: string;
   ifscCode?: string;
   schemeSubType?: 'Annapurna Anna Yojana' | 'Antyodaya Senior Support' | 'State Food Subsidy Assistance';

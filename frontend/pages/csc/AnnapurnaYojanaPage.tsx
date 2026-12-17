@@ -50,8 +50,11 @@ import { formatDateIST, formatINR, getCurrentFyLabelIST, getTodayIsoIST } from '
 import {
   BlockAreaType,
   getBlockMunicipalityDropdownOptions,
+  getWardDropdownOptions,
+  parseWardNumberValue,
   resolveBlockMunicipalityDisplay,
   useBlockMunicipalityMaster,
+  useWardMaster,
 } from '../../services/blockMunicipalityApi';
 
 interface AnnapurnaYojanaPageProps {
@@ -118,17 +121,25 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
   const [searchingCustomers, setSearchingCustomers] = useState(false);
   const [selectedCustomer, setSelectedCustomer] = useState<AnnapurnaCustomerSearchItem | null>(null);
 
-  // 17 Case Form Fields
+  // Case Form Fields
   const { records: blockMasterRecords } = useBlockMunicipalityMaster();
+  const { wards: wardMasterRecords } = useWardMaster();
   const [beneficiaryName, setBeneficiaryName] = useState('');
   const [guardianName, setGuardianName] = useState('');
   const [mobile, setMobile] = useState('');
+  const [whatsapp, setWhatsapp] = useState('');
+  const [whatsappSameAsMobile, setWhatsappSameAsMobile] = useState(false);
+  const [aadhaarMaskedView, setAadhaarMaskedView] = useState('');
+  const [panMaskedView, setPanMaskedView] = useState('');
   const [village, setVillage] = useState('');
   const [areaType, setAreaType] = useState<'' | BlockAreaType>('');
   const [blockMunicipalityId, setBlockMunicipalityId] = useState('');
   const [blockMunicipality, setBlockMunicipality] = useState('');
+  const [wardId, setWardId] = useState('');
+  const [wardNo, setWardNo] = useState('');
   const [district, setDistrict] = useState('');
   const [pinCode, setPinCode] = useState('');
+  const [country, setCountry] = useState('');
   const [headOfFamilyName, setHeadOfFamilyName] = useState('');
   const [rationCardNumber, setRationCardNumber] = useState('');
   const [rationCardCategory, setRationCardCategory] = useState<CaseManagementRationCategory>('PHH');
@@ -138,7 +149,7 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
   const [portalClaimRefNo, setPortalClaimRefNo] = useState('');
   const [portalClaimDepartmentCode, setPortalClaimDepartmentCode] = useState('CITIZEN_PORTAL');
   const [portalReferences, setPortalReferences] = useState<AnnapurnaPortalReference[]>([
-    { scope: 'CITIZEN_PORTAL', refNo: '', consumerNo: '' },
+    { scope: 'CITIZEN_PORTAL', refNo: '' },
   ]);
   const [initialStatus, setInitialStatus] = useState('New Application');
   const [followUpIntervalDays, setFollowUpIntervalDays] = useState<number | null>(null);
@@ -279,20 +290,52 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
     setSelectedCustomer(c);
     setBeneficiaryName(c.fullName || '');
     setGuardianName(c.guardianName || '');
-    setMobile(c.mobile || '');
+    const mob10 = String(c.mobile || '').replace(/\D/g, '').slice(-10);
+    setMobile(mob10);
+    const wa10 = String(c.whatsapp || '').replace(/\D/g, '').slice(-10);
+    setWhatsapp(wa10);
+    setWhatsappSameAsMobile(Boolean(wa10 && mob10 && wa10 === mob10));
+    const last4 = String(c.aadhaarLast4 || '').replace(/\D/g, '').slice(-4);
+    setAadhaarLast4(last4);
+    setAadhaarMaskedView(c.aadhaarMasked || (last4 ? `XXXX XXXX ${last4}` : ''));
+    setPanMaskedView(c.panMasked || '');
     setVillage(c.village || '');
     const resolvedBlock = resolveBlockMunicipalityDisplay(blockMasterRecords, c);
     setAreaType(resolvedBlock.areaType || '');
     if (resolvedBlock.masterStatus === 'Inactive') {
       setBlockMunicipalityId('');
       setBlockMunicipality('');
+      setWardId('');
+      setWardNo(c.wardNo || '');
     } else {
-      setBlockMunicipalityId(resolvedBlock.blockMunicipalityId || '');
+      const mId = resolvedBlock.blockMunicipalityId || '';
+      setBlockMunicipalityId(mId);
       setBlockMunicipality(resolvedBlock.blockMunicipality || c.blockMunicipality || '');
+      if (resolvedBlock.areaType === 'Urban' && mId) {
+        const wardOpts = getWardDropdownOptions(wardMasterRecords, mId, {
+          wardId: c.wardId,
+          wardNo: c.wardNo,
+        });
+        const cNum = parseWardNumberValue(c.wardNo);
+        const matchedWard =
+          wardOpts.find((opt) => c.wardId && opt.wardId === c.wardId) ||
+          wardOpts.find(
+            (opt) =>
+              c.wardNo &&
+              (opt.storedValue.toLowerCase() === c.wardNo.trim().toLowerCase() ||
+                opt.wardNo === c.wardNo.trim() ||
+                (cNum !== null && parseWardNumberValue(opt.wardNo) === cNum))
+          );
+        setWardId(matchedWard?.wardId || c.wardId || '');
+        setWardNo(matchedWard?.storedValue || c.wardNo || '');
+      } else {
+        setWardId(c.wardId || '');
+        setWardNo(c.wardNo || '');
+      }
     }
     setDistrict(c.district || '');
     setPinCode(c.pinCode || '');
-    setAadhaarLast4(String(c.aadhaarLast4 || '').replace(/\D/g, '').slice(-4));
+    setCountry(c.country || '');
     setSmsConsentGranted(Boolean(c.smsConsent));
     setWhatsappConsentGranted(Boolean(c.whatsappConsent));
     setDuplicateOverride(false);
@@ -305,12 +348,19 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
     setBeneficiaryName('');
     setGuardianName('');
     setMobile('');
+    setWhatsapp('');
+    setWhatsappSameAsMobile(false);
+    setAadhaarMaskedView('');
+    setPanMaskedView('');
     setVillage('');
     setAreaType('');
     setBlockMunicipalityId('');
     setBlockMunicipality('');
+    setWardId('');
+    setWardNo('');
     setDistrict('');
     setPinCode('');
+    setCountry('');
     setHeadOfFamilyName('');
     setRationCardNumber('');
     setRationCardCategory('PHH');
@@ -327,7 +377,7 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
     );
     setPortalClaimRefNo('');
     setPortalClaimDepartmentCode('CITIZEN_PORTAL');
-    setPortalReferences([{ scope: 'CITIZEN_PORTAL', refNo: '', consumerNo: '' }]);
+    setPortalReferences([{ scope: 'CITIZEN_PORTAL', refNo: '' }]);
     setFollowUpIntervalDays(null);
     setFollowUpCustomDaysInput('');
     setFollowUpManualDateInput('');
@@ -486,14 +536,9 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
     for (const row of portalReferences) {
       const scope = String(row.scope || '').trim().toUpperCase();
       const refNo = String(row.refNo || '').trim();
-      const consumerNo = String(row.consumerNo || '').trim();
-      if (!scope && !refNo && !consumerNo) continue;
+      if (!scope && !refNo) continue;
       if (refNo && !scope) {
         onShowToast('error', 'Portal Scope Required', `Select a Portal / Dept Scope for Reference "${refNo}".`);
-        return;
-      }
-      if (!refNo && consumerNo) {
-        onShowToast('error', 'Reference No Required', 'Enter a Reference No when WBSEDCL Consumer Number is provided.');
         return;
       }
       if (!refNo) continue;
@@ -506,7 +551,6 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
       cleanedPortalRefs.push({
         scope,
         refNo,
-        ...(scope === 'WBSEDCL' && consumerNo ? { consumerNo } : {}),
       });
     }
 
@@ -522,6 +566,7 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
 
     const latestPortalRow =
       cleanedPortalRefs.length > 0 ? cleanedPortalRefs[cleanedPortalRefs.length - 1] : undefined;
+    const effectiveWhatsapp = (whatsappSameAsMobile ? mobile : whatsapp).replace(/\D/g, '').slice(-10);
 
     setSavingCreate(true);
     try {
@@ -532,12 +577,17 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
         beneficiaryName,
         guardianName,
         mobile,
+        whatsapp: effectiveWhatsapp || undefined,
+        whatsappSameAsMobile,
         village,
         areaType: areaType || undefined,
         blockMunicipalityId: blockMunicipalityId || undefined,
         blockMunicipality: blockMunicipality || undefined,
+        wardId: wardId || undefined,
+        wardNo: wardNo || undefined,
         district,
         pinCode,
+        country: country || undefined,
         headOfFamilyName,
         rationCardNumber: settings.rationCardMode === 'HIDDEN' ? '' : rationCardNumber,
         rationCardCategory,
@@ -614,8 +664,7 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
           c.portalReferences.some(
             (pr) =>
               String(pr.refNo || '').toLowerCase().includes(q) ||
-              String(pr.scope || '').toLowerCase().includes(q) ||
-              String(pr.consumerNo || '').toLowerCase().includes(q)
+              String(pr.scope || '').toLowerCase().includes(q)
           ))
       );
     });
@@ -986,11 +1035,6 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-[11px] font-semibold text-neutral-900 dark:text-neutral-100"
                                 >
                                   <span>{pr.scope}: {pr.refNo}</span>
-                                  {pr.consumerNo && (
-                                    <span className="text-[10px] font-normal text-neutral-500">
-                                      ({pr.consumerNo})
-                                    </span>
-                                  )}
                                 </span>
                               ))}
                             </div>
@@ -1128,7 +1172,11 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                   </span>
                   <button
                     type="button"
-                    onClick={() => setSelectedCustomer(null)}
+                    onClick={() => {
+                      setSelectedCustomer(null);
+                      setAadhaarMaskedView('');
+                      setPanMaskedView('');
+                    }}
                     className="text-[11px] px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
                   >
                     Clear
@@ -1283,206 +1331,353 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
             </div>
           )}
 
-          {/* 17-Field Case Form */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            <div>
-              <label className="block font-medium mb-1">1. Temporary Application ID</label>
-              <input
-                readOnly
-                value="Auto-generated FY Atomic ID (ANN-YYYY-YY-######)"
-                className="w-full h-9 px-2.5 font-mono text-[11px] bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-md text-neutral-500"
-              />
+          {/* A. Beneficiary Information (CRM Auto-fill) */}
+          <div className="p-3.5 rounded-md bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-3">
+            <div className="font-semibold text-neutral-950 dark:text-white">
+              A. Beneficiary Information
             </div>
-            <div>
-              <label className="block font-medium mb-1">2. Linked Customer ID *</label>
-              <input
-                readOnly
-                value={selectedCustomer?.customerId || 'Select Customer above'}
-                className="w-full h-9 px-2.5 font-mono bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              />
-            </div>
-            <div>
-              <label className="block font-medium mb-1">3. Beneficiary Name *</label>
-              <input
-                required
-                value={beneficiaryName}
-                onChange={(e) => setBeneficiaryName(e.target.value)}
-                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              />
-            </div>
-            <div>
-              <label className="block font-medium mb-1">4. Father / Spouse / Guardian</label>
-              <input
-                value={guardianName}
-                onChange={(e) => setGuardianName(e.target.value)}
-                placeholder="Editable if missing on Customer"
-                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              />
-            </div>
-            <div>
-              <label className="block font-medium mb-1">5. Mobile Number (10 digits) *</label>
-              <MobileNumberInput
-                required
-                value={mobile}
-                onChange={(val) => setMobile(val)}
-                aria-label="Beneficiary Mobile Number"
-              />
-            </div>
-            <div>
-              <label className="block font-medium mb-1">6. Village / Ward</label>
-              <input
-                value={village}
-                onChange={(e) => setVillage(e.target.value)}
-                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              />
-            </div>
-            <div>
-              <label className="block font-medium mb-1">7a. Area Type</label>
-              <select
-                aria-label="Annapurna Area Type"
-                value={areaType}
-                onChange={(e) => {
-                  const nextArea = e.target.value as '' | BlockAreaType;
-                  setAreaType(nextArea);
-                  setBlockMunicipalityId('');
-                  setBlockMunicipality('');
-                }}
-                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              >
-                <option value="">Select Area Type</option>
-                <option value="Rural">Rural (Block)</option>
-                <option value="Urban">Urban (Municipality)</option>
-              </select>
-            </div>
-            <div>
-              <label className="block font-medium mb-1">7b. Block / Municipality</label>
-              {(() => {
-                const blockOptions = getBlockMunicipalityDropdownOptions(
-                  blockMasterRecords,
-                  areaType,
-                  null
-                );
-                const selectedOptId =
-                  blockOptions.find((opt) => opt.id === blockMunicipalityId)?.id ||
-                  blockOptions.find(
-                    (opt) =>
-                      blockMunicipality &&
-                      opt.name.toLowerCase() === blockMunicipality.trim().toLowerCase()
-                  )?.id ||
-                  '';
-                const selectedCustResolved = selectedCustomer
-                  ? resolveBlockMunicipalityDisplay(blockMasterRecords, selectedCustomer)
-                  : null;
-                return (
-                  <>
-                    <select
-                      aria-label="Annapurna Block / Municipality"
-                      disabled={!areaType}
-                      value={selectedOptId}
-                      onChange={(e) => {
-                        const chosen = blockOptions.find((opt) => opt.id === e.target.value);
-                        setBlockMunicipalityId(chosen?.id || '');
-                        setBlockMunicipality(chosen?.name || '');
-                      }}
-                      className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md disabled:opacity-60"
-                    >
-                      <option value="">
-                        {areaType ? 'Select Block / Municipality' : 'Select Area Type first'}
-                      </option>
-                      {blockOptions.map((opt) => (
-                        <option key={opt.id} value={opt.id}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                    {selectedCustResolved?.masterStatus === 'Inactive' && !blockMunicipalityId && (
-                      <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-400">
-                        Customer&apos;s linked block ({selectedCustResolved.blockMunicipality}) is inactive — select an Active block above.
-                      </p>
-                    )}
-                  </>
-                );
-              })()}
-            </div>
-            <div>
-              <label className="block font-medium mb-1">8. District</label>
-              <input
-                value={district}
-                onChange={(e) => setDistrict(e.target.value)}
-                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              />
-            </div>
-            <div>
-              <label className="block font-medium mb-1">9. PIN Code (6 digits)</label>
-              <input
-                maxLength={6}
-                value={pinCode}
-                onChange={(e) => setPinCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                placeholder="6-digit PIN"
-                className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              />
-            </div>
-            <div>
-              <label className="block font-medium mb-1">10. Head of Family Name</label>
-              <input
-                value={headOfFamilyName}
-                onChange={(e) => setHeadOfFamilyName(e.target.value)}
-                placeholder="Case-specific Head of Family"
-                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              />
-            </div>
-            {settings.rationCardMode !== 'HIDDEN' && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
               <div>
-                <label className="block font-medium mb-1">
-                  11. Ration Card Number {settings.rationCardMode === 'MANDATORY' ? '*' : '(Optional)'}
-                </label>
+                <label className="block font-medium mb-1">Temporary Application ID</label>
                 <input
-                  required={settings.rationCardMode === 'MANDATORY'}
-                  value={rationCardNumber}
-                  onChange={(e) => setRationCardNumber(e.target.value.toUpperCase())}
-                  placeholder="Ration Card Number"
-                  className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                  readOnly
+                  value="Auto-generated FY Atomic ID (ANN-YYYY-YY-######)"
+                  className="w-full h-9 px-2.5 font-mono text-[11px] bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-md text-neutral-500"
                 />
               </div>
-            )}
-            <div>
-              <label className="block font-medium mb-1">12. Ration Card Category *</label>
-              <select
-                aria-label="Ration Card Category"
-                value={rationCardCategory}
-                onChange={(e) => setRationCardCategory(e.target.value as CaseManagementRationCategory)}
-                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              >
-                {CASE_MANAGEMENT_RATION_CATEGORIES.map((cat) => (
-                  <option key={cat} value={cat}>
-                    {CASE_MANAGEMENT_RATION_CATEGORY_LABELS[cat]}
-                  </option>
-                ))}
-              </select>
+              <div>
+                <label className="block font-medium mb-1">Linked Customer ID *</label>
+                <input
+                  readOnly
+                  value={selectedCustomer?.customerId || 'Select Customer above'}
+                  className="w-full h-9 px-2.5 font-mono bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Full Name *</label>
+                <input
+                  required
+                  value={beneficiaryName}
+                  onChange={(e) => setBeneficiaryName(e.target.value)}
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Father / Husband Name</label>
+                <input
+                  value={guardianName}
+                  onChange={(e) => setGuardianName(e.target.value)}
+                  placeholder="Editable if missing on Customer"
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Mobile *</label>
+                <MobileNumberInput
+                  required
+                  value={mobile}
+                  onChange={(val) => {
+                    setMobile(val);
+                    if (whatsappSameAsMobile) {
+                      setWhatsapp(val);
+                    }
+                  }}
+                  aria-label="Beneficiary Mobile Number"
+                />
+              </div>
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block font-medium">WhatsApp Number</label>
+                  <label className="inline-flex items-center gap-1 text-[11px] font-normal cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={whatsappSameAsMobile}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setWhatsappSameAsMobile(checked);
+                        if (checked) {
+                          setWhatsapp(mobile);
+                        }
+                      }}
+                    />
+                    <span>Same as Mobile Number</span>
+                  </label>
+                </div>
+                <MobileNumberInput
+                  value={whatsappSameAsMobile ? mobile : whatsapp}
+                  onChange={(val) => setWhatsapp(val)}
+                  disabled={whatsappSameAsMobile}
+                  aria-label="Beneficiary WhatsApp Number"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Aadhaar (Masked)</label>
+                <input
+                  readOnly
+                  aria-label="Aadhaar Masked"
+                  value={aadhaarMaskedView}
+                  placeholder="Not stored on CRM"
+                  className="w-full h-9 px-2.5 font-mono bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-md text-neutral-700 dark:text-neutral-200"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">PAN (Masked)</label>
+                <input
+                  readOnly
+                  aria-label="PAN Masked"
+                  value={panMaskedView}
+                  placeholder="Not stored on CRM"
+                  className="w-full h-9 px-2.5 font-mono bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-md text-neutral-700 dark:text-neutral-200"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Village / Locality</label>
+                <input
+                  value={village}
+                  onChange={(e) => setVillage(e.target.value)}
+                  placeholder="Editable for this case"
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Area Type</label>
+                <select
+                  aria-label="Annapurna Area Type"
+                  value={areaType}
+                  onChange={(e) => {
+                    const nextArea = e.target.value as '' | BlockAreaType;
+                    setAreaType(nextArea);
+                    setBlockMunicipalityId('');
+                    setBlockMunicipality('');
+                    setWardId('');
+                    setWardNo('');
+                  }}
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                >
+                  <option value="">Select Area Type</option>
+                  <option value="Rural">Rural Block</option>
+                  <option value="Urban">Urban Municipality</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Block / Municipality</label>
+                {(() => {
+                  const blockOptions = getBlockMunicipalityDropdownOptions(
+                    blockMasterRecords,
+                    areaType,
+                    null
+                  );
+                  const selectedOptId =
+                    blockOptions.find((opt) => opt.id === blockMunicipalityId)?.id ||
+                    blockOptions.find(
+                      (opt) =>
+                        blockMunicipality &&
+                        opt.name.toLowerCase() === blockMunicipality.trim().toLowerCase()
+                    )?.id ||
+                    '';
+                  const selectedCustResolved = selectedCustomer
+                    ? resolveBlockMunicipalityDisplay(blockMasterRecords, selectedCustomer)
+                    : null;
+                  return (
+                    <>
+                      <select
+                        aria-label="Annapurna Block / Municipality"
+                        disabled={!areaType}
+                        value={selectedOptId}
+                        onChange={(e) => {
+                          const chosen = blockOptions.find((opt) => opt.id === e.target.value);
+                          setBlockMunicipalityId(chosen?.id || '');
+                          setBlockMunicipality(chosen?.name || '');
+                          setWardId('');
+                          setWardNo('');
+                        }}
+                        className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md disabled:opacity-60"
+                      >
+                        <option value="">
+                          {areaType ? 'Select Block / Municipality' : 'Select Area Type first'}
+                        </option>
+                        {blockOptions.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      {selectedCustResolved?.masterStatus === 'Inactive' && !blockMunicipalityId && (
+                        <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-400">
+                          Customer&apos;s linked block ({selectedCustResolved.blockMunicipality}) is inactive — select an Active block above.
+                        </p>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Ward</label>
+                {(() => {
+                  const hasActiveUrbanWards =
+                    areaType === 'Urban' &&
+                    Boolean(blockMunicipalityId) &&
+                    wardMasterRecords.some(
+                      (w) => w.municipalityId === blockMunicipalityId && w.status === 'Active'
+                    );
+                  if (hasActiveUrbanWards) {
+                    const wardOptions = getWardDropdownOptions(
+                      wardMasterRecords,
+                      blockMunicipalityId,
+                      { wardId, wardNo }
+                    );
+                    const wardNum = parseWardNumberValue(wardNo);
+                    const selectedWardVal =
+                      wardOptions.find((opt) => wardId && opt.wardId === wardId)?.wardId ||
+                      wardOptions.find(
+                        (opt) =>
+                          wardNo &&
+                          (opt.storedValue.toLowerCase() === wardNo.trim().toLowerCase() ||
+                            opt.wardNo === wardNo.trim() ||
+                            (wardNum !== null && parseWardNumberValue(opt.wardNo) === wardNum))
+                      )?.wardId ||
+                      '';
+                    return (
+                      <select
+                        aria-label="Annapurna Ward"
+                        value={selectedWardVal}
+                        onChange={(e) => {
+                          const chosen = wardOptions.find((opt) => opt.wardId === e.target.value);
+                          setWardId(chosen && !chosen.isLegacyUnmatched ? chosen.wardId : '');
+                          setWardNo(chosen?.storedValue || '');
+                        }}
+                        className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                      >
+                        <option value="">Select Ward</option>
+                        {wardOptions.map((opt) => (
+                          <option key={opt.wardId} value={opt.wardId}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    );
+                  }
+                  return (
+                    <input
+                      aria-label="Annapurna Ward"
+                      value={wardNo}
+                      onChange={(e) => {
+                        setWardNo(e.target.value);
+                        setWardId('');
+                      }}
+                      placeholder="Ward (editable for this case)"
+                      className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                    />
+                  );
+                })()}
+              </div>
+              <div>
+                <label className="block font-medium mb-1">District</label>
+                <input
+                  value={district}
+                  onChange={(e) => setDistrict(e.target.value)}
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">PIN Code (6 digits)</label>
+                <input
+                  maxLength={6}
+                  value={pinCode}
+                  onChange={(e) => setPinCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="6-digit PIN"
+                  className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Country / Region</label>
+                <input
+                  value={country}
+                  onChange={(e) => setCountry(e.target.value)}
+                  placeholder="Country / Region"
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
             </div>
-            <div>
-              <label className="block font-medium mb-1">13. CSC Service Charge (₹ Optional)</label>
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                value={serviceCharge}
-                onChange={(e) => setServiceCharge(e.target.value)}
-                placeholder="Blank (no default)"
-                className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              />
+          </div>
+
+          {/* B. Service Charges */}
+          <div className="p-3.5 rounded-md bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-3">
+            <div className="font-semibold text-neutral-950 dark:text-white">
+              B. Service Charges
             </div>
-            <div>
-              <label className="block font-medium mb-1">14. Government Fee (₹ Optional)</label>
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                value={govtFee}
-                onChange={(e) => setGovtFee(e.target.value)}
-                placeholder="Blank or 0"
-                className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-medium mb-1">CSC Service Charge (₹ Optional)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={serviceCharge}
+                  onChange={(e) => setServiceCharge(e.target.value)}
+                  placeholder="Blank (no default)"
+                  className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Government Fee (₹ Optional)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={govtFee}
+                  onChange={(e) => setGovtFee(e.target.value)}
+                  placeholder="Blank or 0"
+                  className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* C. Ration Card */}
+          <div className="p-3.5 rounded-md bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-3">
+            <div className="font-semibold text-neutral-950 dark:text-white">
+              C. Ration Card
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block font-medium mb-1">Ration Card Category *</label>
+                <select
+                  aria-label="Ration Card Category"
+                  value={rationCardCategory}
+                  onChange={(e) => setRationCardCategory(e.target.value as CaseManagementRationCategory)}
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                >
+                  {CASE_MANAGEMENT_RATION_CATEGORIES.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {CASE_MANAGEMENT_RATION_CATEGORY_LABELS[cat]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {settings.rationCardMode !== 'HIDDEN' && (
+                <div>
+                  <label className="block font-medium mb-1">
+                    Ration Card Number {settings.rationCardMode === 'MANDATORY' ? '*' : '(Optional)'}
+                  </label>
+                  <input
+                    required={settings.rationCardMode === 'MANDATORY'}
+                    value={rationCardNumber}
+                    onChange={(e) => setRationCardNumber(e.target.value.toUpperCase())}
+                    placeholder="Ration Card Number"
+                    className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                  />
+                </div>
+              )}
+              <div>
+                <label className="block font-medium mb-1">Head of Family Name</label>
+                <input
+                  value={headOfFamilyName}
+                  onChange={(e) => setHeadOfFamilyName(e.target.value)}
+                  placeholder="Case-specific Head of Family"
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
             </div>
           </div>
 
@@ -1514,7 +1709,6 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                               ? {
                                   ...item,
                                   scope: nextScope,
-                                  consumerNo: nextScope === 'WBSEDCL' ? item.consumerNo || '' : '',
                                 }
                               : item
                           );
@@ -1545,31 +1739,12 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                         className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
                       />
                     </div>
-                    {row.scope === 'WBSEDCL' && (
-                      <div className="sm:w-48 shrink-0">
-                        <input
-                          aria-label={`Consumer Number ${idx === 0 ? 'Primary' : idx + 1}`}
-                          value={row.consumerNo || ''}
-                          onChange={(e) => {
-                            const nextCons = e.target.value;
-                            const nextRows = portalReferences.map((item, i) =>
-                              i === idx ? { ...item, consumerNo: nextCons } : item
-                            );
-                            syncPortalReferencesState(nextRows);
-                          }}
-                          placeholder="Consumer Number (Optional)"
-                          className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-                        />
-                      </div>
-                    )}
                     <button
                       type="button"
                       aria-label={`Remove Reference Row ${idx + 1}`}
                       onClick={() => {
                         if (portalReferences.length === 1) {
-                          syncPortalReferencesState([
-                            { scope: 'CITIZEN_PORTAL', refNo: '', consumerNo: '' },
-                          ]);
+                          syncPortalReferencesState([{ scope: 'CITIZEN_PORTAL', refNo: '' }]);
                         } else {
                           syncPortalReferencesState(portalReferences.filter((_, i) => i !== idx));
                         }
@@ -1589,7 +1764,7 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                 onClick={() =>
                   syncPortalReferencesState([
                     ...portalReferences,
-                    { scope: 'CITIZEN_PORTAL', refNo: '', consumerNo: '' },
+                    { scope: 'CITIZEN_PORTAL', refNo: '' },
                   ])
                 }
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 font-medium text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"

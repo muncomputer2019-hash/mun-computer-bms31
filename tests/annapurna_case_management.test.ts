@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
 import { AddressInfo } from 'node:net';
+import path from 'node:path';
 import test from 'node:test';
 import { AnnapurnaCalendarEngine } from '../server/annapurnaCalendar.js';
 import { AnnapurnaStore, getCurrentFinancialYearIst } from '../server/annapurnaStore.js';
 import { createApp } from '../server/app.js';
+import { encryptSensitiveField } from '../server/crypto.js';
 import { CscStore } from '../server/cscStore.js';
 import { ErpStore } from '../server/erpStore.js';
 import { FinanceStore } from '../server/finance/financeStore.js';
@@ -621,7 +624,7 @@ test('Annapurna Case Management E2E: Customer link & sync prompt, Financial/Rati
   }
 });
 
-test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References repeater, consumerNo, duplicate checks, follow-up quick/custom/manual/holiday shift, and legacy cases', async () => {
+test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References repeater, duplicate checks, follow-up quick/custom/manual/holiday shift, and legacy cases', async () => {
   const env = buildTestEnvironment();
   // Seed legacy saved settings WITHOUT WBSEDCL and WITHOUT wbsedclDepartmentMigrated
   env.annapurnaStore.hydrateSnapshot({
@@ -647,6 +650,9 @@ test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References rep
         paidAmount: 0,
         portalClaimRefNo: 'LEGACY-REF-099',
         portalClaimDepartmentCode: 'CMO',
+        portalReferences: [
+          { scope: 'WBSEDCL', refNo: 'LEGACY-WBS-99', consumerNo: 'LEGACY-CON-99' } as any,
+        ],
         status: 'New Application',
         trancheHistory: [],
         documentsChecklist: [],
@@ -753,6 +759,7 @@ test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References rep
     assert.equal(legacyListRes.body.data.length, 1);
     assert.equal(legacyListRes.body.data[0].caseId, 'ANN-2025-26-000099');
     assert.equal(legacyListRes.body.data[0].portalClaimRefNo, 'LEGACY-REF-099');
+    assert.equal(legacyListRes.body.data[0].portalReferences?.[0]?.consumerNo, 'LEGACY-CON-99');
 
     // Create customer for new case tests
     const custRes = await apiJson(
@@ -819,7 +826,7 @@ test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References rep
     );
     assert.equal(sameSubmissionDupRes.status, 409);
 
-    // 5. Save repeater with empty row ignored, WBSEDCL consumerNo saved, legacy field copied from LATEST valid row,
+    // 5. Save repeater with empty row ignored, legacy field copied from LATEST valid row,
     //    and follow-up via quick button + holiday/Sunday shift
     const quickButtonDays = 14;
     const previewQuick = await apiJson(
@@ -844,7 +851,7 @@ test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References rep
         portalReferences: [
           { scope: '', refNo: '' },
           { scope: 'cmo', refNo: ' CMO-1234 ' },
-          { scope: 'wbsedcl', refNo: ' WBS-5678 ', consumerNo: ' CON-900123 ' },
+          { scope: 'wbsedcl', refNo: ' WBS-5678 ' },
         ],
         followUpIntervalDays: quickButtonDays,
       },
@@ -857,7 +864,6 @@ test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References rep
     assert.deepEqual(case1.portalReferences[1], {
       scope: 'WBSEDCL',
       refNo: 'WBS-5678',
-      consumerNo: 'CON-900123',
     });
     // Legacy copy = LATEST valid row
     assert.equal(case1.portalClaimRefNo, 'WBS-5678');
@@ -1037,6 +1043,286 @@ test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References rep
     assert.ok(fupQueueRes.body.data.upcoming.some((f: any) => f.caseId === case1.caseId));
     assert.ok(fupQueueRes.body.data.upcoming.some((f: any) => f.caseId === case2.caseId));
     assert.ok(fupQueueRes.body.data.upcoming.some((f: any) => f.caseId === case3.caseId));
+  } finally {
+    await new Promise<void>((r) => env.server.close(() => r()));
+  }
+});
+
+test('Annapurna CRM Auto-Fill, Masked Aadhaar/PAN Security, Ward/Country, Immutable Customer Snapshot & No consumerNo', async () => {
+  const env = buildTestEnvironment();
+  await new Promise<void>((r) => env.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${(env.server.address() as AddressInfo).port}`;
+
+  try {
+    const admin = await performFourLayerLogin(
+      baseUrl,
+      env.securityStore,
+      'MC2627110001',
+      process.env.ADMIN_DEFAULT_PASSWORD || '8101352105'
+    );
+    const staffAcc = await createTestUser(baseUrl, admin.cookies, {
+      role: 'STAFF',
+      fullName: 'CRM Autofill Staff',
+      password: 'StaffAutofill#2026',
+    });
+    const staff = await performFourLayerLogin(
+      baseUrl,
+      env.securityStore,
+      staffAcc.userId,
+      'StaffAutofill#2026'
+    );
+
+    // Verify Urban municipality and active Ward in Ward Master (never invented)
+    const urbanBlock = env.phase03Store.blockMunicipalityMaster.find((b) => b.areaType === 'Urban');
+    assert.ok(urbanBlock, 'Expected an Urban municipality in block master');
+    const createdWard = env.phase03Store.wardMaster.find(
+      (w) => w.municipalityId === urbanBlock!.id && w.status === 'Active'
+    );
+    assert.ok(createdWard, 'Expected an Active ward seeded for Domkal Municipality in Ward Master');
+    const expectedWardNo = createdWard!.wardName || `Ward ${createdWard!.wardNo}`;
+
+    const rawAadhaar = '987654321234';
+    const rawPan = 'ABCDE1234F';
+
+    // Customer 1: Full CRM fields including whatsapp, PAN, aadhaarEncrypted (without cached aadhaarLast4), Ward, Country
+    const cust1Res = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/erp/customers',
+      {
+        fullName: 'Nadia Begum',
+        fatherOrHusbandName: 'Rashid Mondal',
+        mobile: '9830112233',
+        whatsapp: '9830998877',
+        panNumber: rawPan,
+        aadhaarNumber: rawAadhaar,
+        village: 'Ward 7 Station Road',
+        areaType: 'Urban',
+        blockMunicipalityId: urbanBlock!.id,
+        blockMunicipality: urbanBlock!.name,
+        wardId: createdWard!.wardId,
+        wardNo: expectedWardNo,
+        district: 'Murshidabad',
+        pinCode: '742406',
+        country: 'India',
+      },
+      staff.cookies
+    );
+    assert.equal(cust1Res.status, 201);
+    const customer1Id = cust1Res.body.data.customerId as string;
+
+    // Force-clear cached aadhaarLast4 on stored CRM record to verify server decrypts aadhaarEncrypted safely without leaking it
+    const crmRecord1 = env.erpStore.customers.find((c) => c.customerId === customer1Id)!;
+    assert.ok(crmRecord1);
+    crmRecord1.aadhaarEncrypted = encryptSensitiveField(rawAadhaar);
+    crmRecord1.aadhaarLast4 = '';
+
+    // Customer 2: Sparse CRM record with missing optional values (stay empty & editable)
+    const cust2Res = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/erp/customers',
+      {
+        fullName: 'Bilas Das',
+        fatherOrHusbandName: 'Subal Das',
+        mobile: '9830554433',
+        village: 'Kharibona',
+        district: 'Murshidabad',
+        pinCode: '742406',
+      },
+      staff.cookies
+    );
+    assert.equal(cust2Res.status, 201);
+    const customer2Id = cust2Res.body.data.customerId as string;
+    const crmRecord2 = env.erpStore.customers.find((c) => c.customerId === customer2Id)!;
+    crmRecord2.whatsapp = '';
+    crmRecord2.country = '';
+    crmRecord2.wardNo = '';
+
+    // 1. Search endpoint returns all required auto-fill fields & NEVER returns aadhaarEncrypted, raw Aadhaar, or raw PAN
+    const searchRes = await apiJson(
+      baseUrl,
+      'GET',
+      `/api/annapurna/customers/search?q=${encodeURIComponent(customer1Id)}`,
+      undefined,
+      staff.cookies
+    );
+    assert.equal(searchRes.status, 200);
+    assert.equal(searchRes.body.data.length, 1);
+    const item1 = searchRes.body.data[0];
+    assert.equal(item1.customerId, customer1Id);
+    assert.equal(item1.whatsapp, '9830998877');
+    assert.equal(item1.panMasked, 'ABCDE****F');
+    assert.equal(item1.aadhaarMasked, 'XXXX XXXX 1234');
+    assert.equal(item1.aadhaarLast4, '1234');
+    assert.equal(item1.country, 'India');
+    assert.equal(item1.areaType, 'Urban');
+    assert.equal(item1.blockMunicipalityId, urbanBlock!.id);
+    assert.equal(item1.blockMunicipality, urbanBlock!.name);
+    assert.equal(item1.wardId, createdWard!.wardId);
+    assert.equal(item1.wardNo, expectedWardNo);
+    assert.equal('aadhaarEncrypted' in item1, false);
+    assert.equal('panNumber' in item1, false);
+
+    const searchJson = JSON.stringify(searchRes.body);
+    assert.equal(searchJson.includes(rawAadhaar), false);
+    assert.equal(searchJson.includes(rawPan), false);
+    assert.equal(searchJson.includes('aadhaarEncrypted'), false);
+
+    const search2Res = await apiJson(
+      baseUrl,
+      'GET',
+      `/api/annapurna/customers/search?q=${encodeURIComponent(customer2Id)}`,
+      undefined,
+      staff.cookies
+    );
+    assert.equal(search2Res.status, 200);
+    const item2 = search2Res.body.data[0];
+    assert.equal(item2.whatsapp, '');
+    assert.equal(item2.panMasked, '');
+    assert.equal(item2.aadhaarMasked, '');
+    assert.equal(item2.country, '');
+    assert.equal(item2.wardNo, '');
+
+    // 2. Create Annapurna case with case-only edits (same-as-mobile whatsapp, modified village/ward/country)
+    const createCaseRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: customer1Id,
+        beneficiaryName: 'Nadia Begum',
+        guardianName: 'Rashid Mondal',
+        mobile: '9830112233',
+        whatsapp: '9830112233',
+        whatsappSameAsMobile: true,
+        village: 'Case-Only Village Override',
+        areaType: 'Urban',
+        blockMunicipalityId: urbanBlock!.id,
+        blockMunicipality: urbanBlock!.name,
+        wardId: createdWard!.wardId,
+        wardNo: expectedWardNo,
+        district: 'Murshidabad',
+        pinCode: '742406',
+        country: 'India (Case Override)',
+        serviceCharge: 120,
+        govtFee: 0,
+        rationCardCategory: 'AAY',
+        rationCardNumber: 'AAY-778899',
+        aadhaarLast4: '1234',
+      },
+      staff.cookies
+    );
+    assert.equal(createCaseRes.status, 201);
+    const createdCase = createCaseRes.body.data;
+    assert.ok(createdCase.customerSnapshot);
+    assert.equal(createdCase.customerSnapshot.temporaryApplicationId, createdCase.caseId);
+    assert.equal(createdCase.customerSnapshot.customerId, customer1Id);
+    assert.equal(createdCase.customerSnapshot.whatsapp, '9830998877');
+    assert.equal(createdCase.customerSnapshot.aadhaarMasked, 'XXXX XXXX 1234');
+    assert.equal(createdCase.customerSnapshot.panMasked, 'ABCDE****F');
+    assert.equal(createdCase.customerSnapshot.country, 'India');
+    assert.equal(createdCase.customerSnapshot.wardId, createdWard!.wardId);
+    assert.equal(createdCase.customerSnapshot.wardNo, expectedWardNo);
+    assert.ok(createdCase.customerSnapshot.snapshotAt);
+
+    // Case-level edited values stayed on case only and did NOT mutate CRM customer
+    assert.equal(createdCase.village, 'Case-Only Village Override');
+    assert.equal(createdCase.country, 'India (Case Override)');
+    assert.equal(createdCase.whatsapp, '9830112233');
+    assert.equal(createdCase.whatsappSameAsMobile, true);
+    assert.equal(crmRecord1.village, 'Ward 7 Station Road');
+    assert.equal(crmRecord1.country, 'India');
+    assert.equal(crmRecord1.whatsapp, '9830998877');
+
+    // Case API response never exposes full Aadhaar, full PAN, or aadhaarEncrypted
+    const createCaseJson = JSON.stringify(createCaseRes.body);
+    assert.equal(createCaseJson.includes(rawAadhaar), false);
+    assert.equal(createCaseJson.includes(rawPan), false);
+    assert.equal(createCaseJson.includes('aadhaarEncrypted'), false);
+
+    // 3. Editing the case never writes back to CRM customer and never mutates snapshot
+    const patchCaseRes = await apiJson(
+      baseUrl,
+      'PATCH',
+      `/api/annapurna/cases/${createdCase.caseId}`,
+      {
+        village: 'Updated Case Village Only',
+        wardNo: 'Ward 09 Case Edit',
+        country: 'West Bengal Case Edit',
+      },
+      staff.cookies
+    );
+    assert.equal(patchCaseRes.status, 200);
+    assert.equal(patchCaseRes.body.data.village, 'Updated Case Village Only');
+    assert.equal(patchCaseRes.body.data.wardNo, 'Ward 09 Case Edit');
+    assert.equal(crmRecord1.village, 'Ward 7 Station Road');
+    assert.equal(crmRecord1.wardNo, expectedWardNo);
+    assert.equal(crmRecord1.country, 'India');
+    assert.equal(patchCaseRes.body.data.customerSnapshot.village, 'Ward 7 Station Road');
+
+    // 4. Subsequent CRM customer update must NOT alter existing case customerSnapshot
+    const crmPatchRes = await apiJson(
+      baseUrl,
+      'PUT',
+      `/api/erp/customers/${customer1Id}`,
+      {
+        fullName: 'Nadia Begum CRM Renamed',
+        whatsapp: '9830000001',
+        village: 'CRM New Address 2027',
+        country: 'Bangladesh',
+      },
+      admin.cookies
+    );
+    assert.equal(crmPatchRes.status, 200);
+
+    const refetchCaseRes = await apiJson(
+      baseUrl,
+      'GET',
+      `/api/annapurna/cases?q=${encodeURIComponent(createdCase.caseId)}`,
+      undefined,
+      staff.cookies
+    );
+    assert.equal(refetchCaseRes.status, 200);
+    const refetched = refetchCaseRes.body.data.find((c: any) => c.caseId === createdCase.caseId);
+    assert.ok(refetched);
+    assert.equal(refetched.customerSnapshot.fullName, 'Nadia Begum');
+    assert.equal(refetched.customerSnapshot.whatsapp, '9830998877');
+    assert.equal(refetched.customerSnapshot.village, 'Ward 7 Station Road');
+    assert.equal(refetched.customerSnapshot.country, 'India');
+    assert.equal(refetched.customerSnapshot.panMasked, 'ABCDE****F');
+    const refetchJson = JSON.stringify(refetchCaseRes.body);
+    assert.equal(refetchJson.includes(rawAadhaar), false);
+    assert.equal(refetchJson.includes(rawPan), false);
+    assert.equal(refetchJson.includes('aadhaarEncrypted'), false);
+
+    // 5. Verify UI layout order, same-as-mobile, Urban Ward Master logic, and complete absence of consumerNo from UI & types
+    const pageSrc = fs.readFileSync(
+      path.join(process.cwd(), 'frontend/pages/csc/AnnapurnaYojanaPage.tsx'),
+      'utf8'
+    );
+    const dossierSrc = fs.readFileSync(
+      path.join(process.cwd(), 'frontend/components/annapurna/AnnapurnaCaseDossierModal.tsx'),
+      'utf8'
+    );
+    const typesSrc = fs.readFileSync(path.join(process.cwd(), 'shared/annapurnaTypes.ts'), 'utf8');
+
+    assert.equal(pageSrc.includes('consumerNo'), false);
+    assert.equal(pageSrc.includes('Consumer Number'), false);
+    assert.equal(dossierSrc.includes('consumerNo'), false);
+    assert.equal(dossierSrc.includes('Consumer Number'), false);
+    assert.equal(typesSrc.includes('consumerNo'), false);
+
+    assert.ok(pageSrc.includes('Same as Mobile Number'));
+    assert.ok(pageSrc.includes('useWardMaster'));
+    const idxA = pageSrc.indexOf('A. Beneficiary Information');
+    const idxB = pageSrc.indexOf('B. Service Charges');
+    const idxC = pageSrc.indexOf('C. Ration Card');
+    const idxCat = pageSrc.indexOf('Ration Card Category *');
+    const idxRcNum = pageSrc.indexOf('Ration Card Number');
+    assert.ok(idxA > 0 && idxB > idxA && idxC > idxB);
+    assert.ok(idxCat > idxC && idxRcNum > idxCat);
   } finally {
     await new Promise<void>((r) => env.server.close(() => r()));
   }
