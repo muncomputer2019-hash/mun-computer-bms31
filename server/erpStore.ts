@@ -313,11 +313,46 @@ export function createDefaultRewardCampaignSettings(actor = 'MC2627110001'): Rew
   };
 }
 
+export interface WbsedclChargeSlab {
+  slabId: string;
+  fromAmount: number;
+  toAmount: number;
+  charge: number;
+  status: 'active' | 'inactive';
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface WbsedclTransactionRecord {
+  transactionId: string;
+  receiptNo: string;
+  customerId: string;
+  installmentId: string;
+  billAmount: number;
+  serviceCharge: number;
+  receiptCharge: number;
+  amount: number;
+  slabId: string;
+  slabVersion: number;
+  paymentMethod: string;
+  verificationStatus: string;
+  serviceId: string;
+  serviceName: string;
+  customerName: string;
+  recordedBy: string;
+  createdAt: string;
+  idempotencyKey?: string;
+}
+
 export class ErpStore {
   public customers: ErpCustomer[] = [];
   public serviceCategories: ServiceCategory[] = [];
   public serviceSubcategories: ServiceSubcategory[] = [];
   public services: ErpService[] = [];
+  public wbsedclChargeSlabs: WbsedclChargeSlab[] = [];
+  public wbsedclTransactions: WbsedclTransactionRecord[] = [];
   public referenceFields: ReferenceFieldDefinition[] = [];
   public applications: ErpApplication[] = [];
   public documents: ApplicationDocumentRecord[] = [];
@@ -2277,5 +2312,35 @@ export class ErpStore {
       svc.updatedBy = actorUserId;
       svc.updatedAt = now;
     }
+  }
+
+  public ensureWbsedclSlabsSeeded(): void {
+    if (this.wbsedclChargeSlabs.length === 0) {
+      const now = new Date().toISOString();
+      this.wbsedclChargeSlabs = [
+        { slabId: 'SLAB-1', fromAmount: 0, toAmount: 1000, charge: 10, status: 'active', version: 1, createdAt: now, updatedAt: now, updatedBy: 'SYSTEM' },
+        { slabId: 'SLAB-2', fromAmount: 1001, toAmount: 2000, charge: 20, status: 'active', version: 1, createdAt: now, updatedAt: now, updatedBy: 'SYSTEM' },
+        { slabId: 'SLAB-3', fromAmount: 2001, toAmount: 3499, charge: 30, status: 'active', version: 1, createdAt: now, updatedAt: now, updatedBy: 'SYSTEM' },
+        { slabId: 'SLAB-4', fromAmount: 3500, toAmount: 10000, charge: 40, status: 'active', version: 1, createdAt: now, updatedAt: now, updatedBy: 'SYSTEM' },
+      ];
+    }
+  }
+
+  public computeWbsedclCharge(billAmount: number): { serviceCharge: number; slabId: string; slabVersion: number } {
+    this.ensureWbsedclSlabsSeeded();
+    const activeSlabs = this.wbsedclChargeSlabs.filter((s) => s.status === 'active').sort((a, b) => a.fromAmount - b.fromAmount);
+    const matched = activeSlabs.find((s) => billAmount >= s.fromAmount && billAmount <= s.toAmount);
+    if (matched) {
+      return { serviceCharge: matched.charge, slabId: matched.slabId, slabVersion: matched.version };
+    }
+    const lastSlab = activeSlabs[activeSlabs.length - 1];
+    if (lastSlab && billAmount > lastSlab.toAmount) {
+      const extra = billAmount - lastSlab.toAmount;
+      const extraSteps = Math.ceil(extra / 1000);
+      const charge = lastSlab.charge + extraSteps * 10;
+      return { serviceCharge: charge, slabId: lastSlab.slabId, slabVersion: lastSlab.version };
+    }
+    const charge = Math.max(10, Math.ceil(billAmount / 1000) * 10);
+    return { serviceCharge: charge, slabId: 'DEFAULT', slabVersion: 1 };
   }
 }
