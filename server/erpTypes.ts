@@ -123,6 +123,8 @@ export interface ErpCustomer {
   areaType?: 'Rural' | 'Urban';
   blockMunicipalityId?: string;
   blockMunicipality?: string;
+  wardId?: string;
+  wardNo?: string;
   district: string;
   country?: string;
   pinCode: string;

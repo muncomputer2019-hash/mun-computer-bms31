@@ -38865,6 +38865,8 @@ var ErpStore = class {
     this.serviceCategories = [];
     this.serviceSubcategories = [];
     this.services = [];
+    this.wbsedclChargeSlabs = [];
+    this.wbsedclTransactions = [];
     this.referenceFields = [];
     this.applications = [];
     this.documents = [];
@@ -40490,6 +40492,34 @@ var ErpStore = class {
       svc.updatedBy = actorUserId;
       svc.updatedAt = now;
     }
+  }
+  ensureWbsedclSlabsSeeded() {
+    if (this.wbsedclChargeSlabs.length === 0) {
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      this.wbsedclChargeSlabs = [
+        { slabId: "SLAB-1", fromAmount: 0, toAmount: 1e3, charge: 10, status: "active", version: 1, createdAt: now, updatedAt: now, updatedBy: "SYSTEM" },
+        { slabId: "SLAB-2", fromAmount: 1001, toAmount: 2e3, charge: 20, status: "active", version: 1, createdAt: now, updatedAt: now, updatedBy: "SYSTEM" },
+        { slabId: "SLAB-3", fromAmount: 2001, toAmount: 3499, charge: 30, status: "active", version: 1, createdAt: now, updatedAt: now, updatedBy: "SYSTEM" },
+        { slabId: "SLAB-4", fromAmount: 3500, toAmount: 1e4, charge: 40, status: "active", version: 1, createdAt: now, updatedAt: now, updatedBy: "SYSTEM" }
+      ];
+    }
+  }
+  computeWbsedclCharge(billAmount) {
+    this.ensureWbsedclSlabsSeeded();
+    const activeSlabs = this.wbsedclChargeSlabs.filter((s2) => s2.status === "active").sort((a, b) => a.fromAmount - b.fromAmount);
+    const matched = activeSlabs.find((s2) => billAmount >= s2.fromAmount && billAmount <= s2.toAmount);
+    if (matched) {
+      return { serviceCharge: matched.charge, slabId: matched.slabId, slabVersion: matched.version };
+    }
+    const lastSlab = activeSlabs[activeSlabs.length - 1];
+    if (lastSlab && billAmount > lastSlab.toAmount) {
+      const extra = billAmount - lastSlab.toAmount;
+      const extraSteps = Math.ceil(extra / 1e3);
+      const charge2 = lastSlab.charge + extraSteps * 10;
+      return { serviceCharge: charge2, slabId: lastSlab.slabId, slabVersion: lastSlab.version };
+    }
+    const charge = Math.max(10, Math.ceil(billAmount / 1e3) * 10);
+    return { serviceCharge: charge, slabId: "DEFAULT", slabVersion: 1 };
   }
 };
 
@@ -58143,6 +58173,21 @@ function resolveBlockMunicipalityDisplay(records, input) {
     masterStatus: void 0
   };
 }
+function formatWardLabel(wardNo, wardName) {
+  const numStr = String(wardNo).trim();
+  const cleanNo = numStr.toLowerCase().startsWith("ward") ? numStr : `Ward ${numStr}`;
+  const cleanName = sanitizeBlockMunicipalityName(wardName);
+  if (cleanName && cleanName.toLowerCase() !== cleanNo.toLowerCase()) {
+    return `${cleanNo} - ${cleanName}`;
+  }
+  return cleanNo;
+}
+function parseWardNumberValue(value) {
+  const num = Number(value);
+  if (Number.isFinite(num)) return Math.trunc(num);
+  const match = /(\d+)/.exec(String(value ?? ""));
+  return match ? Number(match[1]) : 0;
+}
 
 // server/phase03Store.ts
 var DocumentSequenceGenerator = class {
@@ -58718,11 +58763,14 @@ var Phase03Store = class {
     this.blockMunicipalityMasterSeeded = true;
     this.blockMunicipalityAuditLogs = [];
     this.blockMunicipalityNextSeq = BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ;
+    this.wardMaster = [];
+    this.wardMasterSeeded = false;
     this.nextHistoryId = 2;
     this.nextProposalNum = 1;
     this.nextRateId = 4;
     this.nextBackupId = 1;
     this.nextClosingId = 1;
+    this._domkalAuditLogged = false;
     this.docSequence.seed("RECEIPT", "MCR", "2026-27", 0);
     this.docSequence.seed("INVOICE", "MCI", "2026-27", 0);
     this.docSequence.seed("APPLICATION", "MCA", "2026-27", 0);
@@ -58732,6 +58780,47 @@ var Phase03Store = class {
     this.docSequence.seed("REFUND", "MCRF", "2026-27", 0);
     this.docSequence.seed("APPOINTMENT", "MAP", "2026-27", 0);
     this.docSequence.seed("PAYMENT_CORRECTION", "MCPC", "2026-27", 0);
+    this.ensureDomkalWardsSeeded();
+  }
+  ensureDomkalWardsSeeded() {
+    const bm0005 = this.blockMunicipalityMaster.find((r) => r.id === "BM-0005");
+    if (!bm0005) return;
+    const existingWards = this.wardMaster.filter((w) => w.municipalityId === "BM-0005");
+    const existingNos = new Set(
+      existingWards.map((w) => String(w.wardNo).trim().toLowerCase())
+    );
+    let addedCount = 0;
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    for (let i = 1; i <= 21; i++) {
+      const numStr = String(i);
+      const numPad = String(i).padStart(2, "0");
+      if (!existingNos.has(numStr) && !existingNos.has(numPad) && !existingNos.has(`ward ${i}`)) {
+        const wardId = `WARD-BM0005-${numPad}`;
+        this.wardMaster.push({
+          wardId,
+          municipalityId: "BM-0005",
+          wardNo: i,
+          wardName: `Ward ${i}`,
+          status: "Active",
+          createdAt: now,
+          updatedAt: now,
+          updatedBy: "OWNER_APPROVED_SEED"
+        });
+        addedCount++;
+      }
+    }
+    this.wardMasterSeeded = true;
+    if (addedCount > 0 && !this._domkalAuditLogged) {
+      this._domkalAuditLogged = true;
+      this.blockMunicipalityAuditLogs.unshift({
+        id: `BM-AUDIT-${Date.now()}-${Math.floor(Math.random() * 1e3)}`,
+        action: "DOMKAL_WARD_SEED",
+        recordId: "BM-0005",
+        details: `Owner-approved automatic seed: verified/added ${addedCount} wards (1 to 21) for Domkal Municipality (BM-0005).`,
+        actorId: "OWNER_APPROVED_SEED",
+        timestamp: now
+      });
+    }
   }
   addHistory(entry) {
     const rec = {
@@ -58919,6 +59008,8 @@ var Phase03Store = class {
       customerPrivacy: this.customerPrivacy,
       blockMunicipalityMaster: this.blockMunicipalityMaster,
       blockMunicipalityMasterSeeded: this.blockMunicipalityMasterSeeded,
+      wardMaster: this.wardMaster,
+      wardMasterSeeded: this.wardMasterSeeded,
       blockMunicipalityNextSeq: this.blockMunicipalityNextSeq
     });
     const encryptedPayload = encryptSensitiveField(snapshot);
@@ -58979,6 +59070,8 @@ var Phase03Store = class {
       lastSuccessfulBackupAt: this.lastSuccessfulBackupAt,
       blockMunicipalityMaster: this.blockMunicipalityMaster,
       blockMunicipalityMasterSeeded: this.blockMunicipalityMasterSeeded,
+      wardMaster: this.wardMaster,
+      wardMasterSeeded: this.wardMasterSeeded,
       blockMunicipalityAuditLogs: this.blockMunicipalityAuditLogs,
       blockMunicipalityNextSeq: this.blockMunicipalityNextSeq,
       nextHistoryId: this.nextHistoryId,
@@ -59076,6 +59169,12 @@ var Phase03Store = class {
     }
     if (Array.isArray(snapshot.blockMunicipalityAuditLogs)) {
       this.blockMunicipalityAuditLogs = snapshot.blockMunicipalityAuditLogs.map((a) => ({ ...a }));
+    }
+    if (Array.isArray(snapshot.wardMaster)) {
+      this.wardMaster = snapshot.wardMaster.map((item) => ({ ...item }));
+      this.wardMasterSeeded = true;
+    } else {
+      this.ensureDomkalWardsSeeded();
     }
     const maxItemSeq = this.blockMunicipalityMaster.reduce(
       (max, item) => Math.max(max, parseBlockMunicipalitySeq(item.id) + 1),
@@ -62378,6 +62477,184 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
         { id: target.id, name: target.name, deleted: true },
         `Block / Municipality "${target.name}" permanently deleted.`
       );
+    }
+  );
+  app.get("/api/master-settings/wards", requireAuth, (req, res) => {
+    p3.ensureDomkalWardsSeeded();
+    const municipalityId = String(req.query.municipalityId ?? "").trim();
+    const list = municipalityId ? p3.wardMaster.filter((w) => w.municipalityId === municipalityId) : p3.wardMaster;
+    return apiOk(res, list);
+  });
+  app.post(
+    "/api/master-settings/block-municipalities/:municipalityId/wards/seed-domkal",
+    requireAuth,
+    requireStrictAdminRole,
+    (req, res) => {
+      p3.ensureDomkalWardsSeeded();
+      const domkalWards = p3.wardMaster.filter((w) => w.municipalityId === "BM-0005");
+      persistSecurityState?.();
+      extraDeps?.onPersistRuntime?.();
+      return apiOk(res, { count: domkalWards.length, wards: domkalWards }, "Domkal Municipality wards (1-21) verified and seeded successfully.");
+    }
+  );
+  app.post(
+    "/api/master-settings/block-municipalities/:municipalityId/wards",
+    requireAuth,
+    requireStrictAdminRole,
+    (req, res) => {
+      const actor = req.authUser;
+      const municipalityId = req.params.municipalityId;
+      const mRecord = p3.blockMunicipalityMaster.find((m) => m.id === municipalityId);
+      if (!mRecord) {
+        return apiFail(res, "Block / Municipality record not found.", 404);
+      }
+      const wardNoInput = req.body?.wardNo;
+      const wardNameInput = sanitizeText(req.body?.wardName ?? "");
+      const numVal = parseWardNumberValue(wardNoInput);
+      if (!numVal || numVal <= 0) {
+        return apiFail(res, "Valid ward number is required.", 422);
+      }
+      const existing = p3.wardMaster.find(
+        (w) => w.municipalityId === municipalityId && parseWardNumberValue(w.wardNo) === numVal
+      );
+      if (existing) {
+        return apiFail(res, `Ward ${numVal} already exists in this Municipality.`, 422);
+      }
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const wardId = `WARD-${municipalityId}-${String(numVal).padStart(2, "0")}-${Date.now().toString().slice(-4)}`;
+      const newWard = {
+        wardId,
+        municipalityId,
+        wardNo: numVal,
+        wardName: wardNameInput || `Ward ${numVal}`,
+        status: "Active",
+        createdAt: now,
+        updatedAt: now,
+        updatedBy: actor.userId
+      };
+      p3.wardMaster.push(newWard);
+      p3.wardMasterSeeded = true;
+      p3.blockMunicipalityAuditLogs.unshift({
+        id: `BM-AUDIT-${Date.now()}-${Math.floor(Math.random() * 1e3)}`,
+        action: "WARD_ADD",
+        recordId: wardId,
+        details: `Added Ward ${numVal} to Municipality ${municipalityId} (${mRecord.name})`,
+        actorId: actor.userId,
+        timestamp: now
+      });
+      p3.addHistory({
+        settingModule: "Block / Municipality Master",
+        settingName: `Ward ${numVal} (${mRecord.name})`,
+        oldValue: "None",
+        newValue: `Created Ward ${numVal} (${wardId})`,
+        changeReason: "Admin added new ward",
+        changedBy: actor.userId,
+        approvedBy: actor.userId
+      });
+      persistSecurityState?.();
+      extraDeps?.onPersistRuntime?.();
+      return apiOk(res, newWard, `Ward ${numVal} created successfully.`);
+    }
+  );
+  app.post(
+    "/api/master-settings/block-municipalities/:municipalityId/wards/range",
+    requireAuth,
+    requireStrictAdminRole,
+    (req, res) => {
+      const actor = req.authUser;
+      const municipalityId = req.params.municipalityId;
+      const mRecord = p3.blockMunicipalityMaster.find((m) => m.id === municipalityId);
+      if (!mRecord) {
+        return apiFail(res, "Block / Municipality record not found.", 404);
+      }
+      const fromVal = Number(req.body?.from);
+      const toVal = Number(req.body?.to);
+      if (!Number.isFinite(fromVal) || !Number.isFinite(toVal) || fromVal <= 0 || toVal < fromVal || toVal - fromVal > 200) {
+        return apiFail(res, "Invalid ward range (max 200 wards per batch).", 422);
+      }
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      let addedCount = 0;
+      const createdList = [];
+      for (let i = fromVal; i <= toVal; i++) {
+        const exists = p3.wardMaster.some(
+          (w) => w.municipalityId === municipalityId && parseWardNumberValue(w.wardNo) === i
+        );
+        if (!exists) {
+          const wardId = `WARD-${municipalityId}-${String(i).padStart(2, "0")}-${Date.now().toString().slice(-4)}`;
+          const rec = {
+            wardId,
+            municipalityId,
+            wardNo: i,
+            wardName: `Ward ${i}`,
+            status: "Active",
+            createdAt: now,
+            updatedAt: now,
+            updatedBy: actor.userId
+          };
+          p3.wardMaster.push(rec);
+          createdList.push(rec);
+          addedCount++;
+        }
+      }
+      p3.wardMasterSeeded = true;
+      if (addedCount > 0) {
+        p3.blockMunicipalityAuditLogs.unshift({
+          id: `BM-AUDIT-${Date.now()}-${Math.floor(Math.random() * 1e3)}`,
+          action: "WARD_RANGE_ADD",
+          recordId: municipalityId,
+          details: `Added ward range ${fromVal} to ${toVal} for ${municipalityId} (${mRecord.name}), added ${addedCount} wards.`,
+          actorId: actor.userId,
+          timestamp: now
+        });
+      }
+      persistSecurityState?.();
+      extraDeps?.onPersistRuntime?.();
+      return apiOk(res, { addedCount, createdList }, `Added ${addedCount} wards (range ${fromVal}-${toVal}).`);
+    }
+  );
+  app.put(
+    "/api/master-settings/wards/:wardId",
+    requireAuth,
+    requireStrictAdminRole,
+    (req, res) => {
+      const actor = req.authUser;
+      const wardId = req.params.wardId;
+      const ward = p3.wardMaster.find((w) => w.wardId === wardId);
+      if (!ward) {
+        return apiFail(res, "Ward not found.", 404);
+      }
+      const { wardName, status } = req.body || {};
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const oldSummary = `Ward ${ward.wardNo} (${ward.status})`;
+      if (status === "Inactive" && ward.status === "Active") {
+        const customers = erpStore?.customers ?? [];
+        const isUsed = customers.some(
+          (c) => c.wardId === ward.wardId || String(c.wardNo).trim() === String(ward.wardNo).trim() && c.blockMunicipalityId === ward.municipalityId
+        );
+        if (isUsed) {
+          return apiFail(res, `Cannot deactivate Ward ${ward.wardNo} because it is referenced by existing customer records.`, 422);
+        }
+      }
+      if (wardName !== void 0) {
+        ward.wardName = sanitizeText(wardName);
+      }
+      if (status === "Active" || status === "Inactive") {
+        ward.status = status;
+      }
+      ward.updatedAt = now;
+      ward.updatedBy = actor.userId;
+      const newSummary = `Ward ${ward.wardNo} (${ward.status})`;
+      p3.blockMunicipalityAuditLogs.unshift({
+        id: `BM-AUDIT-${Date.now()}-${Math.floor(Math.random() * 1e3)}`,
+        action: "WARD_EDIT",
+        recordId: ward.wardId,
+        details: `Updated Ward ${ward.wardNo}: ${oldSummary} -> ${newSummary}`,
+        actorId: actor.userId,
+        timestamp: now
+      });
+      persistSecurityState?.();
+      extraDeps?.onPersistRuntime?.();
+      return apiOk(res, ward, `Ward ${ward.wardNo} updated successfully.`);
     }
   );
 }
@@ -66331,6 +66608,25 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         resolvedBlockName = requestedBlockName;
       }
     }
+    const requestedWardId = String(b.wardId ?? "").trim();
+    const requestedWardNo = String(b.wardNo ?? "").trim();
+    let resolvedWardId;
+    let resolvedWardNo;
+    if (resolvedBlockId && (requestedWardId || requestedWardNo)) {
+      const matchedWard = p3.wardMaster.find(
+        (w) => w.municipalityId === resolvedBlockId && (w.wardId === requestedWardId || String(w.wardNo).trim() === requestedWardNo)
+      );
+      if (matchedWard) {
+        if (matchedWard.status !== "Active") {
+          errors.ward = [`Selected Ward ${matchedWard.wardNo} is inactive.`];
+        } else {
+          resolvedWardId = matchedWard.wardId;
+          resolvedWardNo = formatWardLabel(matchedWard.wardNo, matchedWard.wardName);
+        }
+      } else if (requestedWardNo) {
+        resolvedWardNo = requestedWardNo;
+      }
+    }
     if (Object.keys(errors).length > 0) {
       return fail(res, "Customer validation failed.", 422, errors, "VALIDATION_FAILED");
     }
@@ -66512,6 +66808,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             ...resolvedAreaType ? { areaType: resolvedAreaType } : {},
             ...resolvedBlockId ? { blockMunicipalityId: resolvedBlockId } : {},
             ...resolvedBlockName ? { blockMunicipality: resolvedBlockName } : {},
+            ...resolvedWardId ? { wardId: resolvedWardId } : {},
+            ...resolvedWardNo ? { wardNo: resolvedWardNo } : {},
             district: sanitizeText(String(b.district ?? "Murshidabad")),
             country: sanitizeText(String(b.country ?? "India")) || "India",
             pinCode: rawPin,
@@ -66757,6 +67055,37 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         nextAreaType = requestedArea || void 0;
       }
     }
+    const hasWardEditInput = b.wardId !== void 0 || b.wardNo !== void 0;
+    let nextWardId = customer.wardId;
+    let nextWardNo = customer.wardNo;
+    if (hasBlockEditInput || hasWardEditInput) {
+      const targetMId = nextBlockId;
+      const reqWardId = String(b.wardId ?? "").trim();
+      const reqWardNo = String(b.wardNo ?? "").trim();
+      if (!targetMId || !reqWardId && !reqWardNo) {
+        nextWardId = void 0;
+        nextWardNo = void 0;
+      } else {
+        const matchedWard = p3.wardMaster.find(
+          (w) => w.municipalityId === targetMId && (w.wardId === reqWardId || String(w.wardNo).trim() === reqWardNo)
+        );
+        if (matchedWard) {
+          const isKeepingExisting = customer.wardId === matchedWard.wardId || String(customer.wardNo ?? "").trim() === String(matchedWard.wardNo).trim();
+          if (matchedWard.status !== "Active" && !isKeepingExisting) {
+            errors.ward = [`Selected Ward ${matchedWard.wardNo} is inactive.`];
+          } else {
+            nextWardId = matchedWard.wardId;
+            nextWardNo = formatWardLabel(matchedWard.wardNo, matchedWard.wardName);
+          }
+        } else if (reqWardNo) {
+          nextWardNo = reqWardNo;
+          nextWardId = void 0;
+        } else {
+          nextWardId = void 0;
+          nextWardNo = void 0;
+        }
+      }
+    }
     if (Object.keys(errors).length > 0) {
       return fail(res, "Customer validation failed.", 422, errors);
     }
@@ -66806,10 +67135,12 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       if (typeof b.village === "string" && b.village.trim()) customer.village = sanitizeText(b.village);
       if (typeof b.postOffice === "string") customer.postOffice = sanitizeText(b.postOffice);
       if (typeof b.policeStation === "string") customer.policeStation = sanitizeText(b.policeStation);
-      if (hasBlockEditInput) {
+      if (hasBlockEditInput || hasWardEditInput) {
         customer.areaType = nextAreaType;
         customer.blockMunicipalityId = nextBlockId;
         customer.blockMunicipality = nextBlockName;
+        customer.wardId = nextWardId;
+        customer.wardNo = nextWardNo;
       }
       if (typeof b.district === "string") customer.district = sanitizeText(b.district);
       if (typeof b.country === "string") customer.country = sanitizeText(b.country) || "India";
@@ -75720,6 +76051,215 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     res.setHeader("Cache-Control", "private, no-store, max-age=0");
     return res.status(200).send(found.buffer);
   }));
+}
+
+// server/wbsedclRoutes.ts
+function registerWbsedclRoutes(app, erpStore, requireAuth) {
+  const requireAdmin = (req, res, next) => {
+    const user = req.authUser;
+    if (!user || user.role !== "ADMIN" && user.role !== "Admin" && user.role !== "Master Admin" && !user.isMasterAdmin) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied: Admin role required for WBSEDCL slab management.",
+        data: null
+      });
+    }
+    next();
+  };
+  app.get("/api/wbsedcl/slabs", requireAuth, (_req, res) => {
+    erpStore.ensureWbsedclSlabsSeeded();
+    return res.json({
+      success: true,
+      message: "OK",
+      data: erpStore.wbsedclChargeSlabs
+    });
+  });
+  app.post("/api/wbsedcl/slabs", requireAuth, requireAdmin, (req, res) => {
+    erpStore.ensureWbsedclSlabsSeeded();
+    const { fromAmount, toAmount, charge } = req.body || {};
+    const from = Number(fromAmount);
+    const to = Number(toAmount);
+    const chg = Number(charge);
+    if (!Number.isFinite(from) || !Number.isFinite(to) || !Number.isFinite(chg) || from < 0 || to < from || chg < 0) {
+      return res.status(422).json({
+        success: false,
+        message: "Invalid slab amounts or charge values.",
+        data: null
+      });
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const nextNum = erpStore.wbsedclChargeSlabs.length + 1;
+    const newSlab = {
+      slabId: `SLAB-${nextNum}-${Date.now().toString().slice(-4)}`,
+      fromAmount: from,
+      toAmount: to,
+      charge: chg,
+      status: "active",
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
+      updatedBy: req.authUser?.userId || "ADMIN"
+    };
+    erpStore.wbsedclChargeSlabs.push(newSlab);
+    erpStore.addActivity({
+      actorUserId: req.authUser?.userId || "ADMIN",
+      actorRole: req.authUser?.role || "ADMIN",
+      action: "WBSEDCL_SLAB_ADD",
+      reason: `Added WBSEDCL slab ${newSlab.slabId} (${from}-${to} -> \u20B9${chg})`,
+      ipAddress: req.ip || "127.0.0.1"
+    });
+    return res.status(201).json({
+      success: true,
+      message: "WBSEDCL slab created successfully.",
+      data: newSlab
+    });
+  });
+  app.put("/api/wbsedcl/slabs/:slabId", requireAuth, requireAdmin, (req, res) => {
+    erpStore.ensureWbsedclSlabsSeeded();
+    const { slabId } = req.params;
+    const slab = erpStore.wbsedclChargeSlabs.find((s2) => s2.slabId === slabId);
+    if (!slab) {
+      return res.status(404).json({ success: false, message: "Slab not found.", data: null });
+    }
+    const { fromAmount, toAmount, charge, status } = req.body || {};
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    if (fromAmount !== void 0) slab.fromAmount = Number(fromAmount);
+    if (toAmount !== void 0) slab.toAmount = Number(toAmount);
+    if (charge !== void 0) slab.charge = Number(charge);
+    if (status === "active" || status === "inactive") slab.status = status;
+    slab.version += 1;
+    slab.updatedAt = now;
+    slab.updatedBy = req.authUser?.userId || "ADMIN";
+    erpStore.addActivity({
+      actorUserId: req.authUser?.userId || "ADMIN",
+      actorRole: req.authUser?.role || "ADMIN",
+      action: "WBSEDCL_SLAB_EDIT",
+      reason: `Edited WBSEDCL slab ${slab.slabId} (v${slab.version})`,
+      ipAddress: req.ip || "127.0.0.1"
+    });
+    return res.json({
+      success: true,
+      message: "WBSEDCL slab updated successfully.",
+      data: slab
+    });
+  });
+  app.patch("/api/wbsedcl/slabs/:slabId/disable", requireAuth, requireAdmin, (req, res) => {
+    erpStore.ensureWbsedclSlabsSeeded();
+    const { slabId } = req.params;
+    const slab = erpStore.wbsedclChargeSlabs.find((s2) => s2.slabId === slabId);
+    if (!slab) {
+      return res.status(404).json({ success: false, message: "Slab not found.", data: null });
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    slab.status = "inactive";
+    slab.version += 1;
+    slab.updatedAt = now;
+    slab.updatedBy = req.authUser?.userId || "ADMIN";
+    erpStore.addActivity({
+      actorUserId: req.authUser?.userId || "ADMIN",
+      actorRole: req.authUser?.role || "ADMIN",
+      action: "WBSEDCL_SLAB_DISABLE",
+      reason: `Disabled WBSEDCL slab ${slab.slabId}`,
+      ipAddress: req.ip || "127.0.0.1"
+    });
+    return res.json({
+      success: true,
+      message: "WBSEDCL slab disabled successfully.",
+      data: slab
+    });
+  });
+  app.post("/api/wbsedcl/pay", requireAuth, (req, res) => {
+    erpStore.ensureWbsedclSlabsSeeded();
+    const { customerId, installmentId, billAmount, paymentMethod, idempotencyKey } = req.body || {};
+    const cleanCustId = String(customerId ?? "").trim();
+    const cleanInstId = String(installmentId ?? "").trim();
+    const bill = Number(billAmount);
+    if (!cleanCustId) {
+      return res.status(422).json({ success: false, message: "Customer ID is required and cannot be empty.", data: null });
+    }
+    if (!cleanInstId) {
+      return res.status(422).json({ success: false, message: "Installment ID is required and cannot be empty.", data: null });
+    }
+    if (!Number.isFinite(bill) || bill < 0) {
+      return res.status(422).json({ success: false, message: "Valid bill amount >= 0 is required.", data: null });
+    }
+    const cleanKey = String(idempotencyKey ?? "").trim();
+    if (cleanKey) {
+      const existing = erpStore.wbsedclTransactions.find((t) => t.idempotencyKey === cleanKey);
+      if (existing) {
+        return res.json({
+          success: true,
+          message: "Idempotent replay: transaction already processed.",
+          data: existing
+        });
+      }
+    }
+    const nowMs = Date.now();
+    const recentDup = erpStore.wbsedclTransactions.find(
+      (t) => t.customerId === cleanCustId && t.installmentId === cleanInstId && t.billAmount === bill && nowMs - new Date(t.createdAt).getTime() < 1e4
+    );
+    if (recentDup) {
+      return res.json({
+        success: true,
+        message: "Duplicate submit prevented.",
+        data: recentDup
+      });
+    }
+    const { serviceCharge, slabId, slabVersion } = erpStore.computeWbsedclCharge(bill);
+    const receiptCharge = 5;
+    const totalAmount = round2(bill + serviceCharge + receiptCharge);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const nextNum = erpStore.payments.length + 1;
+    const transactionId = `TXN-WBSEDCL-${Date.now()}-${nextNum}`;
+    const receiptNo = `MCR-2026-27-${String(nextNum).padStart(6, "0")}`;
+    const txRecord = {
+      transactionId,
+      receiptNo,
+      customerId: cleanCustId,
+      installmentId: cleanInstId,
+      billAmount: round2(bill),
+      serviceCharge: round2(serviceCharge),
+      receiptCharge: round2(receiptCharge),
+      amount: totalAmount,
+      slabId,
+      slabVersion,
+      paymentMethod: paymentMethod === "UPI" || paymentMethod === "Card" || paymentMethod === "Bank Transfer" ? paymentMethod : "Cash",
+      verificationStatus: "Confirmed",
+      serviceId: "WBSEDCL-BILL",
+      serviceName: "WBSEDCL Bill Payment",
+      customerName: `Customer ${cleanCustId}`,
+      recordedBy: req.authUser?.userId || "SYSTEM",
+      createdAt: now,
+      idempotencyKey: cleanKey || void 0
+    };
+    erpStore.wbsedclTransactions.unshift(txRecord);
+    const paymentRecord = {
+      id: erpStore.payments.length + 1,
+      transactionId,
+      receiptNo,
+      applicationNo: `WBSEDCL-${cleanInstId}`,
+      customerId: cleanCustId,
+      customerName: `Customer ${cleanCustId}`,
+      serviceId: "WBSEDCL-BILL",
+      serviceName: "WBSEDCL Bill Payment",
+      counterCode: "COUNTER-1",
+      collectedBy: req.authUser?.userId || "SYSTEM",
+      paymentType: "Full",
+      paymentMethod: txRecord.paymentMethod,
+      amount: totalAmount,
+      verificationStatus: "Confirmed",
+      verifiedBy: req.authUser?.userId || "SYSTEM",
+      verifiedAt: now,
+      recordedAt: now,
+      notes: `WBSEDCL Bill Payment \xB7 Customer ID: ${cleanCustId} \xB7 Installment ID: ${cleanInstId} \xB7 Bill: \u20B9${bill} + Svc: \u20B9${serviceCharge} + Rcpt: \u20B9${receiptCharge}`
+    };
+    erpStore.payments.unshift(paymentRecord);
+    return res.status(201).json({
+      success: true,
+      message: "WBSEDCL bill payment processed successfully.",
+      data: txRecord
+    });
+  });
 }
 
 // server/paymentRecoveryRoutes.ts
@@ -113429,6 +113969,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     onPersistRuntime: () => persistRuntimeState()
   });
   registerErpRoutes(app, store, phase03Store, erpStore, requireAuth, financeStore, cscStore);
+  registerWbsedclRoutes(app, erpStore, requireAuth);
   registerPaymentRecoveryRoutes(app, store, erpStore, requireAuth);
   registerRewardsRoutes(
     app,

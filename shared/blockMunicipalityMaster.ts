@@ -24,21 +24,28 @@ export type BlockMunicipalityAuditAction =
   | 'RENAME'
   | 'DEACTIVATE'
   | 'ACTIVATE'
-  | 'DELETE';
+  | 'DELETE'
+  | 'WARD_ADD'
+  | 'WARD_RANGE_ADD'
+  | 'WARD_EDIT'
+  | 'DOMKAL_WARD_SEED';
 
 export interface BlockMunicipalityAuditEntry {
   id: string;
   action: BlockMunicipalityAuditAction;
-  recordId: string;
-  recordName: string;
-  areaType: BlockAreaType;
-  actorUserId: string;
-  actorName: string;
-  actorRole: string;
-  oldValue: string;
-  newValue: string;
-  timestampIso: string;
-  timestampIst: string;
+  recordId?: string;
+  recordName?: string;
+  areaType?: BlockAreaType;
+  actorUserId?: string;
+  actorName?: string;
+  actorRole?: string;
+  oldValue?: string;
+  newValue?: string;
+  details?: string;
+  actorId?: string;
+  timestamp?: string;
+  timestampIso?: string;
+  timestampIst?: string;
 }
 
 export interface BlockMunicipalityDropdownOption {
@@ -342,3 +349,98 @@ export function getBlockMunicipalityDropdownOptions(
 
   return options;
 }
+
+export type WardStatus = 'Active' | 'Inactive';
+
+export interface WardRecord {
+  wardId: string;
+  municipalityId: string;
+  wardNo: number | string;
+  wardName?: string;
+  status: WardStatus;
+  createdAt: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface WardDropdownOption {
+  wardId: string;
+  wardNo: string | number;
+  wardName?: string;
+  label: string;
+  status: WardStatus;
+  isInactive: boolean;
+}
+
+export function formatWardLabel(wardNo: number | string, wardName?: string): string {
+  const numStr = String(wardNo).trim();
+  const cleanNo = numStr.toLowerCase().startsWith('ward') ? numStr : `Ward ${numStr}`;
+  const cleanName = sanitizeBlockMunicipalityName(wardName);
+  if (cleanName && cleanName.toLowerCase() !== cleanNo.toLowerCase()) {
+    return `${cleanNo} - ${cleanName}`;
+  }
+  return cleanNo;
+}
+
+export function parseWardNumberValue(value: unknown): number {
+  const num = Number(value);
+  if (Number.isFinite(num)) return Math.trunc(num);
+  const match = /(\d+)/.exec(String(value ?? ''));
+  return match ? Number(match[1]) : 0;
+}
+
+export function getWardDropdownOptions(
+  wards: ReadonlyArray<WardRecord>,
+  municipalityId: string,
+  currentSelection?: { wardId?: string | null; wardNo?: string | null } | null
+): WardDropdownOption[] {
+  const mId = String(municipalityId ?? '').trim();
+  if (!mId) return [];
+  const scopedActive = wards.filter(
+    (w) => w.municipalityId === mId && w.status === 'Active'
+  );
+  const sorted = [...scopedActive].sort(
+    (a, b) => parseWardNumberValue(a.wardNo) - parseWardNumberValue(b.wardNo)
+  );
+
+  const options: WardDropdownOption[] = sorted.map((w) => ({
+    wardId: w.wardId,
+    wardNo: w.wardNo,
+    wardName: w.wardName,
+    label: formatWardLabel(w.wardNo, w.wardName),
+    status: w.status,
+    isInactive: false,
+  }));
+
+  const curId = String(currentSelection?.wardId ?? '').trim();
+  const curNo = String(currentSelection?.wardNo ?? '').trim();
+  if (!curId && !curNo) return options;
+
+  const alreadyPresent = options.some(
+    (opt) =>
+      (curId && opt.wardId === curId) ||
+      (!curId && curNo && String(opt.wardNo) === curNo)
+  );
+  if (alreadyPresent) return options;
+
+  const matched = wards.find(
+    (w) =>
+      w.municipalityId === mId &&
+      (w.wardId === curId || String(w.wardNo) === curNo)
+  );
+  if (matched) {
+    const inactive = matched.status !== 'Active';
+    options.push({
+      wardId: matched.wardId,
+      wardNo: matched.wardNo,
+      wardName: matched.wardName,
+      label: inactive
+        ? `${formatWardLabel(matched.wardNo, matched.wardName)} (inactive)`
+        : formatWardLabel(matched.wardNo, matched.wardName),
+      status: matched.status,
+      isInactive: inactive,
+    });
+  }
+  return options;
+}
+

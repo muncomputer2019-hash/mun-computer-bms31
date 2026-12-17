@@ -22,6 +22,9 @@ import {
   BlockMunicipalityRecord,
   BlockMunicipalityUsageCounts,
   BlockMunicipalityWithUsage,
+  WardRecord,
+  parseWardNumberValue,
+  formatWardLabel,
   normalizeBlockAreaType,
   normalizeBlockNameKey,
   resolveBlockMunicipalityRecord,
@@ -3371,6 +3374,196 @@ export function registerPhase03Routes(
         { id: target.id, name: target.name, deleted: true },
         `Block / Municipality "${target.name}" permanently deleted.`
       );
+    }
+  );
+
+  // --- Ward Management Endpoints ---
+  app.get('/api/master-settings/wards', requireAuth, (req: AuthedRequest, res) => {
+    p3.ensureDomkalWardsSeeded();
+    const municipalityId = String(req.query.municipalityId ?? '').trim();
+    const list = municipalityId
+      ? p3.wardMaster.filter((w) => w.municipalityId === municipalityId)
+      : p3.wardMaster;
+    return apiOk(res, list);
+  });
+
+  app.post(
+    '/api/master-settings/block-municipalities/:municipalityId/wards/seed-domkal',
+    requireAuth,
+    requireStrictAdminRole,
+    (req: AuthedRequest, res) => {
+      p3.ensureDomkalWardsSeeded();
+      const domkalWards = p3.wardMaster.filter((w) => w.municipalityId === 'BM-0005');
+      persistSecurityState?.();
+      extraDeps?.onPersistRuntime?.();
+      return apiOk(res, { count: domkalWards.length, wards: domkalWards }, 'Domkal Municipality wards (1-21) verified and seeded successfully.');
+    }
+  );
+
+  app.post(
+    '/api/master-settings/block-municipalities/:municipalityId/wards',
+    requireAuth,
+    requireStrictAdminRole,
+    (req: AuthedRequest, res) => {
+      const actor = req.authUser!;
+      const municipalityId = req.params.municipalityId;
+      const mRecord = p3.blockMunicipalityMaster.find((m) => m.id === municipalityId);
+      if (!mRecord) {
+        return apiFail(res, 'Block / Municipality record not found.', 404);
+      }
+      const wardNoInput = req.body?.wardNo;
+      const wardNameInput = sanitizeText(req.body?.wardName ?? '');
+      const numVal = parseWardNumberValue(wardNoInput);
+      if (!numVal || numVal <= 0) {
+        return apiFail(res, 'Valid ward number is required.', 422);
+      }
+      const existing = p3.wardMaster.find(
+        (w) => w.municipalityId === municipalityId && parseWardNumberValue(w.wardNo) === numVal
+      );
+      if (existing) {
+        return apiFail(res, `Ward ${numVal} already exists in this Municipality.`, 422);
+      }
+      const now = new Date().toISOString();
+      const wardId = `WARD-${municipalityId}-${String(numVal).padStart(2, '0')}-${Date.now().toString().slice(-4)}`;
+      const newWard: WardRecord = {
+        wardId,
+        municipalityId,
+        wardNo: numVal,
+        wardName: wardNameInput || `Ward ${numVal}`,
+        status: 'Active',
+        createdAt: now,
+        updatedAt: now,
+        updatedBy: actor.userId,
+      };
+      p3.wardMaster.push(newWard);
+      p3.wardMasterSeeded = true;
+      p3.blockMunicipalityAuditLogs.unshift({
+        id: `BM-AUDIT-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        action: 'WARD_ADD',
+        recordId: wardId,
+        details: `Added Ward ${numVal} to Municipality ${municipalityId} (${mRecord.name})`,
+        actorId: actor.userId,
+        timestamp: now,
+      });
+      p3.addHistory({
+        settingModule: 'Block / Municipality Master',
+        settingName: `Ward ${numVal} (${mRecord.name})`,
+        oldValue: 'None',
+        newValue: `Created Ward ${numVal} (${wardId})`,
+        changeReason: 'Admin added new ward',
+        changedBy: actor.userId,
+        approvedBy: actor.userId,
+      });
+      persistSecurityState?.();
+      extraDeps?.onPersistRuntime?.();
+      return apiOk(res, newWard, `Ward ${numVal} created successfully.`);
+    }
+  );
+
+  app.post(
+    '/api/master-settings/block-municipalities/:municipalityId/wards/range',
+    requireAuth,
+    requireStrictAdminRole,
+    (req: AuthedRequest, res) => {
+      const actor = req.authUser!;
+      const municipalityId = req.params.municipalityId;
+      const mRecord = p3.blockMunicipalityMaster.find((m) => m.id === municipalityId);
+      if (!mRecord) {
+        return apiFail(res, 'Block / Municipality record not found.', 404);
+      }
+      const fromVal = Number(req.body?.from);
+      const toVal = Number(req.body?.to);
+      if (!Number.isFinite(fromVal) || !Number.isFinite(toVal) || fromVal <= 0 || toVal < fromVal || toVal - fromVal > 200) {
+        return apiFail(res, 'Invalid ward range (max 200 wards per batch).', 422);
+      }
+      const now = new Date().toISOString();
+      let addedCount = 0;
+      const createdList: WardRecord[] = [];
+      for (let i = fromVal; i <= toVal; i++) {
+        const exists = p3.wardMaster.some(
+          (w) => w.municipalityId === municipalityId && parseWardNumberValue(w.wardNo) === i
+        );
+        if (!exists) {
+          const wardId = `WARD-${municipalityId}-${String(i).padStart(2, '0')}-${Date.now().toString().slice(-4)}`;
+          const rec: WardRecord = {
+            wardId,
+            municipalityId,
+            wardNo: i,
+            wardName: `Ward ${i}`,
+            status: 'Active',
+            createdAt: now,
+            updatedAt: now,
+            updatedBy: actor.userId,
+          };
+          p3.wardMaster.push(rec);
+          createdList.push(rec);
+          addedCount++;
+        }
+      }
+      p3.wardMasterSeeded = true;
+      if (addedCount > 0) {
+        p3.blockMunicipalityAuditLogs.unshift({
+          id: `BM-AUDIT-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          action: 'WARD_RANGE_ADD',
+          recordId: municipalityId,
+          details: `Added ward range ${fromVal} to ${toVal} for ${municipalityId} (${mRecord.name}), added ${addedCount} wards.`,
+          actorId: actor.userId,
+          timestamp: now,
+        });
+      }
+      persistSecurityState?.();
+      extraDeps?.onPersistRuntime?.();
+      return apiOk(res, { addedCount, createdList }, `Added ${addedCount} wards (range ${fromVal}-${toVal}).`);
+    }
+  );
+
+  app.put(
+    '/api/master-settings/wards/:wardId',
+    requireAuth,
+    requireStrictAdminRole,
+    (req: AuthedRequest, res) => {
+      const actor = req.authUser!;
+      const wardId = req.params.wardId;
+      const ward = p3.wardMaster.find((w) => w.wardId === wardId);
+      if (!ward) {
+        return apiFail(res, 'Ward not found.', 404);
+      }
+      const { wardName, status } = req.body || {};
+      const now = new Date().toISOString();
+      const oldSummary = `Ward ${ward.wardNo} (${ward.status})`;
+
+      if (status === 'Inactive' && ward.status === 'Active') {
+        const customers = erpStore?.customers ?? [];
+        const isUsed = customers.some(
+          (c: any) => c.wardId === ward.wardId || (String(c.wardNo).trim() === String(ward.wardNo).trim() && c.blockMunicipalityId === ward.municipalityId)
+        );
+        if (isUsed) {
+          return apiFail(res, `Cannot deactivate Ward ${ward.wardNo} because it is referenced by existing customer records.`, 422);
+        }
+      }
+
+      if (wardName !== undefined) {
+        ward.wardName = sanitizeText(wardName);
+      }
+      if (status === 'Active' || status === 'Inactive') {
+        ward.status = status;
+      }
+      ward.updatedAt = now;
+      ward.updatedBy = actor.userId;
+
+      const newSummary = `Ward ${ward.wardNo} (${ward.status})`;
+      p3.blockMunicipalityAuditLogs.unshift({
+        id: `BM-AUDIT-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        action: 'WARD_EDIT',
+        recordId: ward.wardId,
+        details: `Updated Ward ${ward.wardNo}: ${oldSummary} -> ${newSummary}`,
+        actorId: actor.userId,
+        timestamp: now,
+      });
+
+      persistSecurityState?.();
+      extraDeps?.onPersistRuntime?.();
+      return apiOk(res, ward, `Ward ${ward.wardNo} updated successfully.`);
     }
   );
 }
