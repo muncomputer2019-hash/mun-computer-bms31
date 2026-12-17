@@ -34,9 +34,12 @@ import {
   annapurnaApi,
   AnnapurnaDayScheduleResponse,
   saveAnnapurnaCaseToFirestore,
+  subscribeAnnapurnaFollowUpSlotsLive,
 } from '../../services/annapurnaFirestore';
 import { extractFriendlyErrorMessage } from '../../services/firebase';
 import { formatDateIST, formatINR, getTodayIsoIST } from '../../services/formatters';
+import { API_SYNC_TOPICS, subscribeApiResource } from '../../services/realtimeApiSync';
+import { SecurityApiError } from '../../services/securityApi';
 import { UserProfile } from '../../modules/types';
 import {
   BlockAreaType,
@@ -253,17 +256,77 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
 
   useEffect(() => {
     if (!apptOpen) return;
-    setLoadingSlots(true);
-    annapurnaApi
-      .getSlots(apptDate)
-      .then((res) => {
-        setSlotsData(res.data);
-        setSelectedSlotTime('');
-      })
-      .catch((err) => {
-        onShowToast('error', 'Failed to load slots', extractFriendlyErrorMessage(err));
-      })
-      .finally(() => setLoadingSlots(false));
+    let active = true;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const refreshSlots = (isInitial: boolean) => {
+      if (isInitial) setLoadingSlots(true);
+      annapurnaApi
+        .getSlots(apptDate)
+        .then((res) => {
+          if (!active) return;
+          setSlotsData(res.data);
+          setSelectedSlotTime((prev) => {
+            if (!prev) return '';
+            const matched = (res.data.slots || []).find((s) => s.slotStartTime === prev);
+            const capacity = Math.max(
+              1,
+              Number(matched?.capacity ?? matched?.maxCustomersPerSlot ?? 1) || 1
+            );
+            const isAvail =
+              matched &&
+              !res.data.isClosed &&
+              res.data.isWorkingDay &&
+              !res.data.isPastDate &&
+              (res.data.remainingCapacity ?? 0) > 0 &&
+              matched.status === 'AVAILABLE' &&
+              !matched.isFull &&
+              !matched.isLocked &&
+              (matched.bookedCount ?? 0) < capacity;
+            if (!isAvail) {
+              onShowToast(
+                'info',
+                'Selected Slot Just Got Full',
+                'The slot you selected just reached capacity. Please choose another available slot.'
+              );
+              return '';
+            }
+            return prev;
+          });
+        })
+        .catch((err) => {
+          if (active && isInitial) {
+            onShowToast('error', 'Failed to load slots', extractFriendlyErrorMessage(err));
+          }
+        })
+        .finally(() => {
+          if (active && isInitial) setLoadingSlots(false);
+        });
+    };
+
+    setSelectedSlotTime('');
+    refreshSlots(true);
+
+    const triggerLive = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => refreshSlots(false), 150);
+    };
+
+    const unsubApi = subscribeApiResource<number>(
+      [API_SYNC_TOPICS.appointments, API_SYNC_TOPICS.annapurna, API_SYNC_TOPICS.masterSettings],
+      async () => Date.now(),
+      () => triggerLive(),
+      () => {},
+      { immediate: false, pollIntervalMs: 5_000 }
+    );
+    const unsubLive = subscribeAnnapurnaFollowUpSlotsLive(apptDate, triggerLive);
+
+    return () => {
+      active = false;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      unsubApi();
+      unsubLive();
+    };
   }, [apptOpen, apptDate, onShowToast]);
 
   const selectedRefDept = useMemo(
@@ -563,7 +626,22 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
         `${res.data.appointmentId} (Token ${res.data.tokenNumber}) · ${res.data.slotLabelDisplay}`
       );
     } catch (err) {
-      onShowToast('error', 'Booking Failed', extractFriendlyErrorMessage(err));
+      const slotConflictPayload =
+        err instanceof SecurityApiError &&
+        (err.status === 409 || err.code === 'SLOT_UNAVAILABLE') &&
+        err.data &&
+        typeof err.data === 'object'
+          ? (err.data as { slotsData?: AnnapurnaDayScheduleResponse })
+          : null;
+      if (slotConflictPayload?.slotsData) {
+        setSlotsData(slotConflictPayload.slotsData);
+        setSelectedSlotTime('');
+      }
+      onShowToast(
+        'error',
+        slotConflictPayload ? 'This Slot Just Got Full!' : 'Booking Failed',
+        extractFriendlyErrorMessage(err)
+      );
     } finally {
       setBookingAppt(false);
     }
@@ -1644,8 +1722,27 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-44 overflow-y-auto p-1">
                   {(slotsData.slots || []).map((sl) => {
-                    const available = sl.status === 'AVAILABLE';
+                    const capacity = Math.max(
+                      1,
+                      Number(sl.capacity ?? sl.maxCustomersPerSlot ?? 1) || 1
+                    );
+                    const available =
+                      !slotsData.isClosed &&
+                      slotsData.isWorkingDay &&
+                      !slotsData.isPastDate &&
+                      (slotsData.remainingCapacity ?? 0) > 0 &&
+                      sl.status === 'AVAILABLE' &&
+                      !sl.isFull &&
+                      !sl.isLocked &&
+                      (sl.bookedCount ?? 0) < capacity;
                     const chosen = selectedSlotTime === sl.slotStartTime;
+                    const statusLabel = available
+                      ? 'AVAILABLE'
+                      : sl.status === 'CLOSED'
+                        ? 'CLOSED'
+                        : sl.status === 'PAST'
+                          ? 'PAST'
+                          : 'FULL / BOOKED';
                     return (
                       <button
                         key={sl.slotStartTime}
@@ -1664,7 +1761,7 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
                           {formatTime12h(sl.slotStartTime)}
                         </div>
                         <div className="text-[10px] opacity-80">
-                          {sl.status} ({sl.bookedCount}/{sl.maxCustomersPerSlot})
+                          {statusLabel} ({sl.bookedCount}/{capacity})
                         </div>
                       </button>
                     );

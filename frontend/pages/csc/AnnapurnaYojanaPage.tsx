@@ -48,16 +48,19 @@ import {
   annapurnaApi,
   AnnapurnaCustomerSearchItem,
   AnnapurnaDayScheduleResponse,
+  AnnapurnaDaySlotInfo,
   AnnapurnaDuplicateCheckResult,
   AnnapurnaFollowUpsResponse,
   AnnapurnaSchedulerSnapshot,
   saveAnnapurnaCaseToFirestore,
   subscribeAnnapurnaCasesFromFirestore,
+  subscribeAnnapurnaFollowUpSlotsLive,
 } from '../../services/annapurnaFirestore';
 import { useCloudSync } from '../../services/cloudSync';
 import { extractFriendlyErrorMessage } from '../../services/firebase';
 import { formatDateIST, formatINR, getCurrentFyLabelIST, getTodayIsoIST } from '../../services/formatters';
 import { API_SYNC_TOPICS, subscribeApiResource } from '../../services/realtimeApiSync';
+import { SecurityApiError } from '../../services/securityApi';
 import {
   BlockAreaType,
   getBlockMunicipalityDropdownOptions,
@@ -73,6 +76,21 @@ interface AnnapurnaYojanaPageProps {
   autoOpenCreate?: boolean;
   onConsumeAutoOpenCreate?: () => void;
   onShowToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
+}
+
+function isAnnapurnaSlotSelectable(
+  slot: AnnapurnaDaySlotInfo | undefined,
+  dayData: AnnapurnaDayScheduleResponse | null | undefined
+): boolean {
+  if (!slot || !dayData) return false;
+  if (dayData.isClosed || !dayData.isWorkingDay || dayData.isPastDate) return false;
+  if ((dayData.remainingCapacity ?? 0) <= 0) return false;
+  const capacity = Math.max(1, Number(slot.capacity ?? slot.maxCustomersPerSlot ?? 1) || 1);
+  const booked = Math.max(0, Number(slot.bookedCount ?? 0) || 0);
+  if (slot.status !== 'AVAILABLE' || slot.isFull || slot.isLocked || booked >= capacity) {
+    return false;
+  }
+  return true;
 }
 
 function formatTime12hIST(iso?: string | null): string {
@@ -589,7 +607,7 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
           !nextData.isPastDate &&
           (nextData.remainingCapacity ?? 0) > 0;
         const availSlots = dayHasBookableWindow
-          ? (nextData.slots || []).filter((s) => s.status === 'AVAILABLE')
+          ? (nextData.slots || []).filter((s) => isAnnapurnaSlotSelectable(s, nextData))
           : [];
         const nextBestAuto = availSlots[0] || null;
         const currentSel = followUpSlotSelectionRef.current;
@@ -602,52 +620,57 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                 Boolean(prevSnap.resolvedAutoStartTime) &&
                 (prevSnap.resolvedAutoStartTime !== nextBestAuto.slotStartTime ||
                   prevSnap.resolvedAutoLabel !== nextBestAuto.label ||
-                  prevSnap.resolvedAutoMaxCap !== nextBestAuto.maxCustomersPerSlot ||
+                  prevSnap.resolvedAutoMaxCap !== (nextBestAuto.capacity ?? nextBestAuto.maxCustomersPerSlot) ||
                   prevSnap.date !== nextData.date);
               if (autoMoved) {
-                setFollowUpSlotAutoSyncNotice(
-                  `Slot timing/availability updated automatically (${nextBestAuto.label})`
-                );
+                const autoMsg = `Slot updated automatically to ${nextBestAuto.label} (previous slot became unavailable).`;
+                setFollowUpSlotAutoSyncNotice(autoMsg);
+                onShowToast('info', 'Slot Updated Automatically', autoMsg);
               }
             } else if (prevSnap.resolvedAutoStartTime) {
-              setFollowUpSlotAutoSyncNotice(
-                'No slot available on this date; case can still be saved as Pending Slot Allocation.'
-              );
+              const exhaustedMsg =
+                'All slots for this date just got full; case can still be saved as Pending Slot Allocation.';
+              setFollowUpSlotAutoSyncNotice(exhaustedMsg);
+              onShowToast('info', 'All Slots Full', exhaustedMsg);
             }
           } else if (currentSel) {
             const matchedManual = (nextData.slots || []).find(
               (s) => s.slotStartTime === currentSel
             );
-            const stillAvailable = dayHasBookableWindow && Boolean(matchedManual && matchedManual.status === 'AVAILABLE');
+            const stillAvailable = isAnnapurnaSlotSelectable(matchedManual, nextData);
             if (stillAvailable && matchedManual) {
+              const matchedCapacity = matchedManual.capacity ?? matchedManual.maxCustomersPerSlot;
               const changedDetails =
                 prevSnap.date === nextData.date &&
                 (prevSnap.manualLabel !== matchedManual.label ||
-                  prevSnap.manualMaxCap !== matchedManual.maxCustomersPerSlot);
+                  prevSnap.manualMaxCap !== matchedCapacity);
               if (changedDetails) {
-                setFollowUpSlotAutoSyncNotice(
-                  `Slot timing/availability updated automatically (${matchedManual.label})`
-                );
+                const detailMsg = `Slot timing/capacity updated automatically (${matchedManual.label})`;
+                setFollowUpSlotAutoSyncNotice(detailMsg);
+                onShowToast('info', 'Slot Timing Updated', detailMsg);
               }
               setFollowUpSlotManualAlert(null);
             } else {
-              // Never silently move a manually chosen slot
+              // Never silently submit a saturated or closed slot; clear selection and notify immediately.
               const oldLabel = prevSnap.manualLabel || currentSel;
               const reasonDetail =
                 prevSnap.date !== nextData.date
                   ? `date shifted to ${formatDateIST(nextData.date)}`
-                  : matchedManual?.status === 'BOOKED'
-                    ? 'Full'
+                  : matchedManual &&
+                      (matchedManual.status === 'BOOKED' ||
+                        matchedManual.isFull ||
+                        matchedManual.bookedCount >= (matchedManual.capacity ?? matchedManual.maxCustomersPerSlot))
+                    ? 'Full / Booked'
                     : matchedManual?.status === 'CLOSED'
                       ? 'Closed'
                       : matchedManual?.status === 'PAST'
                         ? 'Past'
                         : 'Removed / Schedule changed';
+              const alertMsg = `Selected slot (${oldLabel}) is now ${reasonDetail}. Selection cleared — please pick another available slot${nextBestAuto ? ` or click "Use next available slot" (${nextBestAuto.label})` : ''}.`;
               setFollowUpSlotSelection('');
               setFollowUpSlotAutoSyncNotice(null);
-              setFollowUpSlotManualAlert(
-                `Selected slot (${oldLabel}) is unavailable (${reasonDetail}). Please choose another slot or click "Use next available slot".`
-              );
+              setFollowUpSlotManualAlert(alertMsg);
+              onShowToast('info', 'Selected Slot Just Got Full', alertMsg);
             }
           }
         } else if (!opts?.isLiveSync) {
@@ -657,7 +680,7 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
             const matchedManual = (nextData.slots || []).find(
               (s) => s.slotStartTime === currentSel
             );
-            if (!dayHasBookableWindow || !matchedManual || matchedManual.status !== 'AVAILABLE') {
+            if (!isAnnapurnaSlotSelectable(matchedManual, nextData)) {
               setFollowUpSlotSelection('__AUTO__');
             }
           } else if (currentSel === '') {
@@ -671,7 +694,9 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
             : !opts?.isLiveSync &&
                 currentSel &&
                 currentSel !== '__AUTO__' &&
-                !(dayHasBookableWindow && (nextData.slots || []).some((s) => s.slotStartTime === currentSel && s.status === 'AVAILABLE'))
+                !(nextData.slots || []).some(
+                  (s) => s.slotStartTime === currentSel && isAnnapurnaSlotSelectable(s, nextData)
+                )
               ? '__AUTO__'
               : followUpSlotSelectionRef.current;
 
@@ -684,10 +709,10 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
           date: nextData.date,
           resolvedAutoStartTime: nextBestAuto?.slotStartTime || '',
           resolvedAutoLabel: nextBestAuto?.label || '',
-          resolvedAutoMaxCap: nextBestAuto?.maxCustomersPerSlot || 0,
+          resolvedAutoMaxCap: nextBestAuto?.capacity ?? nextBestAuto?.maxCustomersPerSlot ?? 0,
           manualStartTime: chosenManualSlot?.slotStartTime || '',
           manualLabel: chosenManualSlot?.label || '',
-          manualMaxCap: chosenManualSlot?.maxCustomersPerSlot || 0,
+          manualMaxCap: chosenManualSlot?.capacity ?? chosenManualSlot?.maxCustomersPerSlot ?? 0,
         };
       } catch {
         if (followUpSlotsReqIdRef.current !== slotReqId) return;
@@ -698,7 +723,7 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
         }
       }
     },
-    []
+    [onShowToast]
   );
 
   const runFollowUpPreview = useCallback(
@@ -734,40 +759,58 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
     [fetchSlotsForResolvedDate]
   );
 
-  // Live sync follow-up date + slot availability via existing subscribeApiResource pattern
+  // Live sync follow-up date + slot availability via real-time Firestore onSnapshot + SSE + fast polling
   useEffect(() => {
     if (!createOpen) return;
     if (followUpIntervalDays === null && !followUpManualDateInput) return;
     if (followUpPreviewError) return;
 
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-    const unsub = subscribeApiResource<number>(
+    const triggerLiveRefresh = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        void runFollowUpPreview({
+          ...(followUpIntervalDays !== null
+            ? { intervalDays: followUpIntervalDays }
+            : { manualDate: followUpManualDateInput }),
+          isLiveSync: true,
+        });
+      }, 150);
+    };
+
+    const unsubApiSync = subscribeApiResource<number>(
       [API_SYNC_TOPICS.appointments, API_SYNC_TOPICS.annapurna, API_SYNC_TOPICS.masterSettings],
       async () => Date.now(),
       () => {
-        if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => {
-          void runFollowUpPreview({
-            ...(followUpIntervalDays !== null
-              ? { intervalDays: followUpIntervalDays }
-              : { manualDate: followUpManualDateInput }),
-            isLiveSync: true,
-          });
-        }, 150);
+        triggerLiveRefresh();
       },
       () => {},
-      { immediate: false, pollIntervalMs: 15_000 }
+      { immediate: false, pollIntervalMs: 5_000 }
     );
+
+    const unsubFirestoreLive = nextFollowUpDate
+      ? subscribeAnnapurnaFollowUpSlotsLive(nextFollowUpDate, triggerLiveRefresh)
+      : () => {};
+
+    const handleWindowFocus = () => triggerLiveRefresh();
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleWindowFocus);
+    }
 
     return () => {
       if (debounceTimer) clearTimeout(debounceTimer);
-      unsub();
+      unsubApiSync();
+      unsubFirestoreLive();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleWindowFocus);
+      }
     };
   }, [
     createOpen,
     followUpIntervalDays,
     followUpManualDateInput,
     followUpPreviewError,
+    nextFollowUpDate,
     runFollowUpPreview,
   ]);
 
@@ -979,13 +1022,22 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
       return;
     }
 
+    if (nextFollowUpDate && followUpSlotSelection && followUpSlotSelection !== '__AUTO__' && followUpSlotsData) {
+      const selectedSlotInfo = (followUpSlotsData.slots || []).find(
+        (s) => s.slotStartTime === followUpSlotSelection
+      );
+      if (!isAnnapurnaSlotSelectable(selectedSlotInfo, followUpSlotsData)) {
+        const fullMsg = 'This slot just got full! Please pick another available slot.';
+        setFollowUpSlotSelection('');
+        setFollowUpSlotManualAlert(fullMsg);
+        onShowToast('error', 'Slot Full / Booked', fullMsg);
+        return;
+      }
+    }
+
     const followUpHasAvailableSlot = Boolean(
       followUpSlotsData &&
-        !followUpSlotsData.isClosed &&
-        followUpSlotsData.isWorkingDay &&
-        !followUpSlotsData.isPastDate &&
-        (followUpSlotsData.remainingCapacity ?? 0) > 0 &&
-        (followUpSlotsData.slots || []).some((s) => s.status === 'AVAILABLE')
+        (followUpSlotsData.slots || []).some((s) => isAnnapurnaSlotSelectable(s, followUpSlotsData))
     );
 
     if (
@@ -1088,6 +1140,32 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
         `${res.data.caseId} linked to ${selectedCustomer.customerId} and saved atomically.${slotToastSuffix}`
       );
     } catch (err) {
+      const slotConflictPayload =
+        err instanceof SecurityApiError &&
+        (err.status === 409 || err.code === 'SLOT_UNAVAILABLE') &&
+        err.data &&
+        typeof err.data === 'object'
+          ? (err.data as { slotsData?: AnnapurnaDayScheduleResponse })
+          : null;
+
+      if (slotConflictPayload) {
+        if (slotConflictPayload.slotsData) {
+          setFollowUpSlotsData(slotConflictPayload.slotsData);
+          setFollowUpSlotSyncedAt(new Date().toISOString());
+        }
+        const conflictMsg =
+          extractFriendlyErrorMessage(err) ||
+          'This slot just got full! Please pick another available slot.';
+        if (followUpSlotSelection && followUpSlotSelection !== '__AUTO__') {
+          setFollowUpSlotSelection('');
+        }
+        setFollowUpSlotAutoSyncNotice(null);
+        setFollowUpSlotManualAlert(conflictMsg);
+        onShowToast('error', 'This Slot Just Got Full!', conflictMsg);
+      } else {
+        onShowToast('error', 'Case Creation Failed', extractFriendlyErrorMessage(err));
+      }
+
       if (nextFollowUpDate) {
         void runFollowUpPreview({
           ...(followUpIntervalDays !== null
@@ -1096,7 +1174,6 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
           isLiveSync: true,
         });
       }
-      onShowToast('error', 'Case Creation Failed', extractFriendlyErrorMessage(err));
     } finally {
       setSavingCreate(false);
     }
@@ -2556,16 +2633,16 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                           (s) => s.slotStartTime === val
                         );
                         const firstAvail = (followUpSlotsData?.slots || []).find(
-                          (s) => s.status === 'AVAILABLE'
+                          (s) => isAnnapurnaSlotSelectable(s, followUpSlotsData)
                         );
                         prevFollowUpSlotSnapshotRef.current = {
                           date: followUpSlotsData?.date || nextFollowUpDate,
                           resolvedAutoStartTime: firstAvail?.slotStartTime || '',
                           resolvedAutoLabel: firstAvail?.label || '',
-                          resolvedAutoMaxCap: firstAvail?.maxCustomersPerSlot || 0,
+                          resolvedAutoMaxCap: firstAvail?.capacity ?? firstAvail?.maxCustomersPerSlot ?? 0,
                           manualStartTime: chosenSlot?.slotStartTime || '',
                           manualLabel: chosenSlot?.label || '',
-                          manualMaxCap: chosenSlot?.maxCustomersPerSlot || 0,
+                          manualMaxCap: chosenSlot?.capacity ?? chosenSlot?.maxCustomersPerSlot ?? 0,
                         };
                       }}
                       className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
@@ -2577,35 +2654,34 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                         </option>
                       )}
                       {(followUpSlotsData?.slots || []).map((slot) => {
-                        const suffix =
-                          slot.status === 'BOOKED'
-                            ? ' — Full'
-                            : slot.status === 'CLOSED'
-                              ? ' — Closed'
-                              : slot.status === 'PAST'
-                                ? ' — Past'
-                                : '';
+                        const slotCapacity = Math.max(
+                          1,
+                          Number(slot.capacity ?? slot.maxCustomersPerSlot ?? 1) || 1
+                        );
+                        const slotSelectable = isAnnapurnaSlotSelectable(slot, followUpSlotsData);
+                        const suffix = !slotSelectable
+                          ? slot.status === 'CLOSED'
+                            ? ' — Closed'
+                            : slot.status === 'PAST'
+                              ? ' — Past'
+                              : ' — Full / Booked'
+                          : '';
                         return (
                           <option
                             key={slot.slotStartTime}
                             value={slot.slotStartTime}
-                            disabled={slot.status !== 'AVAILABLE'}
+                            disabled={!slotSelectable}
                           >
-                            {slot.label} ({slot.bookedCount}/{slot.maxCustomersPerSlot}){suffix}
+                            {slot.label} ({slot.bookedCount}/{slotCapacity}){suffix}
                           </option>
                         );
                       })}
                     </select>
 
                     {(() => {
-                      const availList =
-                        followUpSlotsData &&
-                        !followUpSlotsData.isClosed &&
-                        followUpSlotsData.isWorkingDay &&
-                        !followUpSlotsData.isPastDate &&
-                        (followUpSlotsData.remainingCapacity ?? 0) > 0
-                          ? (followUpSlotsData.slots || []).filter((s) => s.status === 'AVAILABLE')
-                          : [];
+                      const availList = (followUpSlotsData?.slots || []).filter((s) =>
+                        isAnnapurnaSlotSelectable(s, followUpSlotsData)
+                      );
                       const firstAvail = availList[0] || null;
                       return (
                         <div className="space-y-1.5 text-[11px]">

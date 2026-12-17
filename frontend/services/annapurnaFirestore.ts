@@ -1,3 +1,10 @@
+import {
+  collection,
+  doc,
+  onSnapshot,
+  query,
+  where,
+} from 'firebase/firestore';
 import type {
   AnnapurnaCalendarSettings,
   AnnapurnaCaseAuditEntry,
@@ -20,6 +27,7 @@ import {
   reportModuleSyncError,
   reportModuleSyncState,
 } from './cloudSync';
+import { auth, db, isFirebaseConfigured } from './firebase';
 import {
   ListenerAccessOptions,
   resolveFirestoreListenerScope,
@@ -117,6 +125,7 @@ export interface AnnapurnaSchedulerSnapshot {
 
 export interface AnnapurnaDaySlotInfo {
   slotId?: string;
+  followUpSlotId?: string;
   slotStartTime: string;
   slotEndTime: string;
   slotStartTimeDisplay?: string;
@@ -125,10 +134,15 @@ export interface AnnapurnaDaySlotInfo {
   label: string;
   status: 'AVAILABLE' | 'BOOKED' | 'CLOSED' | 'PAST';
   bookedCount: number;
+  capacity?: number;
   maxCustomersPerSlot: number;
   remainingSlotCapacity: number;
   capacityRemainingForDay: number;
   dailyCapacity: number;
+  isFull?: boolean;
+  isLocked?: boolean;
+  bookedCaseIds?: string[];
+  bookedAppointmentIds?: string[];
   appointmentId?: string;
 }
 
@@ -258,6 +272,88 @@ export function subscribeAnnapurnaCasesFromFirestore(
       if (onError) onError(error);
     }
   );
+}
+
+/**
+ * Real-time Firestore listener for Annapurna follow-up slot occupancy on a specific working date.
+ * Supplements SSE + fast polling so cross-user bookings update immediately without page reload.
+ * Falls back cleanly to SSE/API sync when Firestore direct client rules reject direct reads.
+ */
+export function subscribeAnnapurnaFollowUpSlotsLive(
+  date: string,
+  onChanged: () => void
+): () => void {
+  const cleanDate = String(date || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) return () => {};
+  if (!isFirebaseConfigured() || !db || !auth?.currentUser) return () => {};
+
+  const unsubscribers: Array<() => void> = [];
+  const handleSnapshotErr = (err: unknown) => {
+    const code = String((err as { code?: string })?.code || '');
+    if (code === 'permission-denied' || code === 'unauthenticated') {
+      return;
+    }
+    reportModuleSyncError('annapurnaSlots', err);
+  };
+
+  try {
+    let slotCapInitialized = false;
+    unsubscribers.push(
+      onSnapshot(
+        doc(db, 'sequences', `annapurnaSlotCap_${cleanDate}`),
+        () => {
+          if (!slotCapInitialized) {
+            slotCapInitialized = true;
+            return;
+          }
+          onChanged();
+        },
+        handleSnapshotErr
+      )
+    );
+
+    let apptsInitialized = false;
+    unsubscribers.push(
+      onSnapshot(
+        query(collection(db, 'appointments'), where('appointmentDate', '==', cleanDate)),
+        () => {
+          if (!apptsInitialized) {
+            apptsInitialized = true;
+            return;
+          }
+          onChanged();
+        },
+        handleSnapshotErr
+      )
+    );
+
+    let casesInitialized = false;
+    unsubscribers.push(
+      onSnapshot(
+        query(collection(db, 'annapurnaCases'), where('followUpDate', '==', cleanDate)),
+        () => {
+          if (!casesInitialized) {
+            casesInitialized = true;
+            return;
+          }
+          onChanged();
+        },
+        handleSnapshotErr
+      )
+    );
+  } catch (err) {
+    handleSnapshotErr(err);
+  }
+
+  return () => {
+    for (const unsub of unsubscribers) {
+      try {
+        unsub();
+      } catch {
+        // ignore unsubscribe errors
+      }
+    }
+  };
 }
 
 export const annapurnaApi = {

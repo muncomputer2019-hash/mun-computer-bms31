@@ -7029,7 +7029,7 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
     return ['csc', 'erp', 'phase08'];
   }
   if (clean.startsWith('/api/annapurna/')) {
-    return ['annapurna', 'csc', 'erp', 'phase08'];
+    return ['annapurna', 'appointments', 'csc', 'erp', 'phase08'];
   }
   if (
     clean.startsWith('/api/finance/') ||
@@ -7097,13 +7097,54 @@ export function resolveSseTopicsForDomains(domains: RepoDomain[]): string[] {
         'reports',
         'phase08',
         'qa',
+        'mun:users-changed',
+        'mun:master-settings-changed',
+        'mun:services-changed',
+        'mun:customers-changed',
+        'mun:applications-changed',
+        'mun:appointments-changed',
+        'mun:rewards-changed',
+        'mun:csc-changed',
+        'mun:annapurna-changed',
+        'mun:finance-changed',
+        'mun:reports-changed',
       ];
     }
-    if (d === 'security') topics.add('users').add('security');
-    else if (d === 'phase03') topics.add('master-settings').add('services');
-    else if (d === 'erp') topics.add('erp').add('services').add('reports');
-    else if (d === 'csc') topics.add('csc').add('services').add('reports');
-    else topics.add(d);
+    if (d === 'security') topics.add('users').add('security').add('mun:users-changed');
+    else if (d === 'phase03') {
+      topics
+        .add('master-settings')
+        .add('services')
+        .add('mun:master-settings-changed')
+        .add('mun:services-changed');
+    } else if (d === 'erp') {
+      topics
+        .add('erp')
+        .add('services')
+        .add('reports')
+        .add('mun:customers-changed')
+        .add('mun:applications-changed')
+        .add('mun:services-changed')
+        .add('mun:reports-changed');
+    } else if (d === 'csc') {
+      topics
+        .add('csc')
+        .add('services')
+        .add('reports')
+        .add('mun:csc-changed')
+        .add('mun:services-changed')
+        .add('mun:reports-changed');
+    } else if (d === 'appointments') {
+      topics.add('appointments').add('mun:appointments-changed');
+    } else if (d === 'annapurna') {
+      topics.add('annapurna').add('mun:annapurna-changed');
+    } else if (d === 'finance') {
+      topics.add('finance').add('mun:finance-changed');
+    } else if (d === 'rewards') {
+      topics.add('rewards').add('mun:rewards-changed');
+    } else if (d === 'reports') {
+      topics.add('reports').add('mun:reports-changed');
+    } else topics.add(d);
   }
   return Array.from(topics);
 }
