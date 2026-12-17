@@ -108818,11 +108818,34 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
                 erpStore.appointmentSettings
               );
               const caseUnits = calculateCapacityUnits(caseDur, caseBaseSlot);
+              let effectiveDayAppointments = [...erpStore.appointments];
+              if (firestore) {
+                try {
+                  const fsApptSnap = await firestore.collection("appointments").where("appointmentDate", "==", effectiveDate).limit(300).get();
+                  const byId = new Map();
+                  for (const a of effectiveDayAppointments) {
+                    if (a && a.appointmentId && a.appointmentDate === effectiveDate) {
+                      byId.set(a.appointmentId, a);
+                    }
+                  }
+                  fsApptSnap.forEach((docSnap) => {
+                    const row = docSnap.data();
+                    if (row && row.appointmentId) {
+                      byId.set(row.appointmentId, row);
+                    }
+                  });
+                  effectiveDayAppointments = [
+                    ...effectiveDayAppointments.filter((a) => !a || a.appointmentDate !== effectiveDate),
+                    ...Array.from(byId.values())
+                  ];
+                } catch {
+                }
+              }
               const slotsInfo = AnnapurnaCalendarEngine.buildSlotsForDate({
                 dateStr: effectiveDate,
                 schedulerSettings: erpStore.appointmentSettings,
                 calendar: annapurnaStore.settings.calendar,
-                existingAppointments: erpStore.appointments,
+                existingAppointments: effectiveDayAppointments,
                 ignoreAdvanceWindow: canOverrideAdvance,
                 requiredDurationMinutes: caseDur,
                 requiredUnits: caseUnits
@@ -110680,7 +110703,108 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     });
     await persistAuxSettingsIfPossible();
     onPersistRuntime?.();
+    app.locals.emitServerEvent?.("mun:annapurna-changed", { method: "PATCH", path: "/api/annapurna/settings/statuses" });
+    app.locals.emitServerEvent?.("mun:master-settings-changed", { method: "PATCH", path: "/api/annapurna/settings/statuses" });
     return ok9(res, annapurnaStore.settings.statuses, "Statuses updated.");
+  });
+  app.post("/api/annapurna/settings/statuses", requireAuth, async (req, res) => {
+    const actor = req.authUser;
+    const canAddStatus = actor.role !== "CUSTOMER" && actor.role !== "AUDITOR" && (hasMatrixPermission(actor, "manageSettings") || hasMatrixPermission(actor, "createCase") || hasMatrixPermission(actor, "editCase") || canAccessAnnapurna(actor, "ADD"));
+    if (!canAddStatus) {
+      return fail9(res, "Forbidden: active Annapurna operator permission required to add application status.", 403);
+    }
+    const rawLabel = sanitizeText(String(req.body?.label || "")).replace(/\s+/g, " ").trim().slice(0, 60);
+    if (!rawLabel || rawLabel.length < 2) {
+      return fail9(res, "Application status label must be at least 2 characters.", 422);
+    }
+    const normalizedLower = rawLabel.toLowerCase();
+    const asciiCode = rawLabel.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 64);
+    const code = asciiCode || `CUSTOM_STATUS_${Date.now()}`;
+    const existingList = Array.isArray(annapurnaStore.settings.statuses) ? annapurnaStore.settings.statuses : [];
+    const existingMatch = existingList.find(
+      (s2) => String(s2.label || "").replace(/\s+/g, " ").trim().toLowerCase() === normalizedLower || Boolean(asciiCode && String(s2.code || "").trim().toUpperCase() === asciiCode)
+    );
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    if (existingMatch) {
+      if (existingMatch.active !== false && !existingMatch.archivedAt) {
+        return fail9(
+          res,
+          `Application status "${existingMatch.label}" already exists.`,
+          409,
+          "DUPLICATE_STATUS",
+          {
+            existingStatus: existingMatch,
+            statuses: annapurnaStore.settings.statuses
+          }
+        );
+      }
+      existingMatch.active = true;
+      existingMatch.archivedAt = null;
+      existingMatch.label = rawLabel;
+      existingMatch.updatedBy = actor.userId;
+      existingMatch.updatedAt = now;
+      annapurnaStore.settings.updatedAt = now;
+      annapurnaStore.settings.updatedBy = actor.userId;
+      annapurnaStore.appendAuditLog({
+        timestamp: now,
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: "STATUS_REACTIVATED",
+        note: `Reactivated custom application status "${rawLabel}"`
+      });
+      await persistAuxSettingsIfPossible();
+      onPersistRuntime?.();
+      app.locals.emitServerEvent?.("mun:annapurna-changed", { method: "POST", path: "/api/annapurna/settings/statuses" });
+      app.locals.emitServerEvent?.("mun:master-settings-changed", { method: "POST", path: "/api/annapurna/settings/statuses" });
+      return ok9(
+        res,
+        {
+          status: existingMatch,
+          statuses: annapurnaStore.settings.statuses
+        },
+        `Status "${existingMatch.label}" enabled.`
+      );
+    }
+    const nextOrder = existingList.reduce((max, s2) => Math.max(max, Number(s2.displayOrder) || 0), 0) + 1;
+    const newStatus = {
+      code,
+      label: rawLabel,
+      displayOrder: nextOrder,
+      isDefault: false,
+      isTerminal: false,
+      isRejected: false,
+      allowsReappeal: false,
+      requiresConfirmation: false,
+      requiresApprovalPermission: false,
+      active: true,
+      archivedAt: null,
+      createdBy: actor.userId,
+      updatedBy: actor.userId,
+      updatedAt: now
+    };
+    annapurnaStore.settings.statuses = [...existingList, newStatus].sort((a, b) => (Number(a.displayOrder) || 0) - (Number(b.displayOrder) || 0));
+    annapurnaStore.settings.updatedAt = now;
+    annapurnaStore.settings.updatedBy = actor.userId;
+    annapurnaStore.appendAuditLog({
+      timestamp: now,
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: "STATUS_ADDED",
+      note: `Added custom application status "${rawLabel}"`
+    });
+    await persistAuxSettingsIfPossible();
+    onPersistRuntime?.();
+    app.locals.emitServerEvent?.("mun:annapurna-changed", { method: "POST", path: "/api/annapurna/settings/statuses" });
+    app.locals.emitServerEvent?.("mun:master-settings-changed", { method: "POST", path: "/api/annapurna/settings/statuses" });
+    return ok9(
+      res,
+      {
+        status: newStatus,
+        statuses: annapurnaStore.settings.statuses
+      },
+      `Added custom status "${rawLabel}".`,
+      201
+    );
   });
   app.patch("/api/annapurna/settings/permissions", requireAuth, async (req, res) => {
     const actor = req.authUser;

@@ -389,6 +389,33 @@ export function subscribeAnnapurnaFollowUpSlotsLive(
   };
 }
 
+/**
+ * Real-time Firestore listener for Annapurna module settings (including custom statuses & calendar rules).
+ */
+export function subscribeAnnapurnaSettingsLive(onChanged: () => void): () => void {
+  if (!isFirebaseConfigured() || !db || !auth?.currentUser) return () => {};
+  let initialized = false;
+  try {
+    return onSnapshot(
+      doc(db, 'masterSettings', 'annapurnaSettings'),
+      () => {
+        if (!initialized) {
+          initialized = true;
+          return;
+        }
+        onChanged();
+      },
+      (err) => {
+        const code = String((err as { code?: string })?.code || '');
+        if (code === 'permission-denied' || code === 'unauthenticated') return;
+        reportModuleSyncError('annapurnaSettings', err);
+      }
+    );
+  } catch {
+    return () => {};
+  }
+}
+
 export const annapurnaApi = {
   getSummary: () =>
     securityRequest<{
@@ -635,11 +662,26 @@ export const annapurnaApi = {
       body: JSON.stringify({ departments }),
     }),
 
-  updateStatuses: (statuses: AnnapurnaStatusConfig[]) =>
-    securityRequest<AnnapurnaStatusConfig[]>('/api/annapurna/settings/statuses', {
+  updateStatuses: async (statuses: AnnapurnaStatusConfig[]) => {
+    const res = await securityRequest<AnnapurnaStatusConfig[]>('/api/annapurna/settings/statuses', {
       method: 'PATCH',
       body: JSON.stringify({ statuses }),
-    }),
+    });
+    emitApiSyncTopic([API_SYNC_TOPICS.annapurna, API_SYNC_TOPICS.masterSettings]);
+    return res;
+  },
+
+  addCustomStatus: async (label: string) => {
+    const res = await securityRequest<{
+      status: AnnapurnaStatusConfig;
+      statuses: AnnapurnaStatusConfig[];
+    }>('/api/annapurna/settings/statuses', {
+      method: 'POST',
+      body: JSON.stringify({ label }),
+    });
+    emitApiSyncTopic([API_SYNC_TOPICS.annapurna, API_SYNC_TOPICS.masterSettings]);
+    return res;
+  },
 
   updatePermissions: (permissionMatrix: Partial<AnnapurnaPermissionMatrix>) =>
     securityRequest<AnnapurnaPermissionMatrix>('/api/annapurna/settings/permissions', {

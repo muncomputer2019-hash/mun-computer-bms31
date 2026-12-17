@@ -25,6 +25,7 @@ import {
   AnnapurnaModuleSettings,
   AnnapurnaPortalReference,
   AnnapurnaRoleKey,
+  AnnapurnaStatusConfig,
   CASE_MANAGEMENT_RATION_CATEGORIES,
   CASE_MANAGEMENT_RATION_CATEGORY_LABELS,
   CaseManagementRationCategory,
@@ -57,6 +58,7 @@ import {
   saveAnnapurnaCaseToFirestore,
   subscribeAnnapurnaCasesFromFirestore,
   subscribeAnnapurnaFollowUpSlotsLive,
+  subscribeAnnapurnaSettingsLive,
 } from '../../services/annapurnaFirestore';
 import { useCloudSync } from '../../services/cloudSync';
 import { extractFriendlyErrorMessage } from '../../services/firebase';
@@ -109,6 +111,19 @@ function isAnnapurnaSlotSelectable(
     return false;
   }
   return true;
+}
+
+function resolveDefaultCreateStatus(statuses: AnnapurnaStatusConfig[]): string {
+  const active = (statuses || []).filter((s) => s.active && !s.archivedAt);
+  const underProcess = active.find(
+    (s) =>
+      s.label.replace(/\s+/g, ' ').trim().toLowerCase() === 'under process' ||
+      String(s.code || '').trim().toUpperCase() === 'UNDER_PROCESS'
+  );
+  if (underProcess) return underProcess.label;
+  const markedDefault = active.find((s) => s.isDefault);
+  if (markedDefault) return markedDefault.label;
+  return active[0]?.label || 'Under Process';
 }
 
 function formatTime12hIST(iso?: string | null): string {
@@ -198,7 +213,13 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
   const [portalReferences, setPortalReferences] = useState<AnnapurnaPortalReference[]>([
     { scope: 'CITIZEN_PORTAL', refNo: '' },
   ]);
-  const [initialStatus, setInitialStatus] = useState('New Application');
+  const [initialStatus, setInitialStatus] = useState('Under Process');
+  const [addStatusOpen, setAddStatusOpen] = useState(false);
+  const [newCustomStatusInput, setNewCustomStatusInput] = useState('');
+  const [savingCustomStatus, setSavingCustomStatus] = useState(false);
+  const [customStatusError, setCustomStatusError] = useState<string | null>(null);
+  const createOpenRef = React.useRef(createOpen);
+  createOpenRef.current = createOpen;
   const [followUpIntervalDays, setFollowUpIntervalDays] = useState<number | null>(null);
   const [followUpCustomDaysInput, setFollowUpCustomDaysInput] = useState('');
   const [followUpManualDateInput, setFollowUpManualDateInput] = useState('');
@@ -275,8 +296,9 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
       setBaseCases(casesRes.data || []);
       if (settingsRes.data?.settings) {
         setSettings(settingsRes.data.settings);
-        const defStatus = settingsRes.data.settings.statuses.find((s) => s.isDefault && s.active);
-        if (defStatus) setInitialStatus(defStatus.label);
+        if (!createOpenRef.current) {
+          setInitialStatus(resolveDefaultCreateStatus(settingsRes.data.settings.statuses));
+        }
       }
       setSchedulerSnapshot(settingsRes.data?.schedulerSnapshot || null);
       if (fupsRes?.data) {
@@ -302,6 +324,40 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
     );
     return () => unsub();
   }, [activeSessionUid, currentUser.role, currentUser.status]);
+
+  useEffect(() => {
+    if (!activeSessionUid) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const refreshSettingsLive = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        annapurnaApi
+          .getSettings()
+          .then((res) => {
+            if (res.data?.settings) {
+              setSettings(res.data.settings);
+            }
+            if (res.data?.schedulerSnapshot !== undefined) {
+              setSchedulerSnapshot(res.data.schedulerSnapshot || null);
+            }
+          })
+          .catch(() => {});
+      }, 150);
+    };
+    const unsubApi = subscribeApiResource<number>(
+      [API_SYNC_TOPICS.annapurna, API_SYNC_TOPICS.masterSettings],
+      async () => Date.now(),
+      refreshSettingsLive,
+      () => {},
+      { immediate: false, pollIntervalMs: 15_000 }
+    );
+    const unsubFs = subscribeAnnapurnaSettingsLive(refreshSettingsLive);
+    return () => {
+      if (timer) clearTimeout(timer);
+      unsubApi();
+      unsubFs();
+    };
+  }, [activeSessionUid]);
 
   useEffect(() => {
     if (activeTab !== 'audit' || !canViewAuditLogs) return;
@@ -459,13 +515,77 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
     setFollowUpSlotAutoSyncNotice(null);
     setFollowUpSlotManualAlert(null);
     setAdvanceBookingReason('');
+    setInitialStatus(resolveDefaultCreateStatus(settings.statuses));
+    setAddStatusOpen(false);
+    setNewCustomStatusInput('');
+    setCustomStatusError(null);
+    setSavingCustomStatus(false);
     setRemarks('');
     setSmsConsentGranted(false);
     setWhatsappConsentGranted(false);
     setDupCheck(null);
     setDuplicateOverride(false);
     setDuplicateOverrideReason('');
-  }, [settings.defaultGovtFee, settings.defaultServiceCharge]);
+  }, [settings.defaultGovtFee, settings.defaultServiceCharge, settings.statuses]);
+
+  const handleSaveCustomStatus = useCallback(async () => {
+    const trimmed = newCustomStatusInput.replace(/\s+/g, ' ').trim();
+    if (trimmed.length < 2) {
+      setCustomStatusError('Please enter at least 2 characters for the status label.');
+      return;
+    }
+    const codeCandidate = trimmed
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, '_')
+      .replace(/^_|_$/g, '');
+    const duplicate = (settings.statuses || []).find(
+      (s) =>
+        s.active &&
+        !s.archivedAt &&
+        (s.label.replace(/\s+/g, ' ').trim().toLowerCase() === trimmed.toLowerCase() ||
+          (Boolean(codeCandidate) && String(s.code || '').trim().toUpperCase() === codeCandidate))
+    );
+    if (duplicate) {
+      setInitialStatus(duplicate.label);
+      setNewCustomStatusInput('');
+      setCustomStatusError(null);
+      setAddStatusOpen(false);
+      onShowToast(
+        'info',
+        'Status Already Exists',
+        `"${duplicate.label}" is already configured and has been selected.`
+      );
+      return;
+    }
+    setSavingCustomStatus(true);
+    setCustomStatusError(null);
+    try {
+      const res = await annapurnaApi.addCustomStatus(trimmed);
+      const savedLabel = res.data?.status?.label || trimmed;
+      const updatedStatuses = res.data?.statuses;
+      if (Array.isArray(updatedStatuses)) {
+        setSettings((prev) => ({
+          ...prev,
+          statuses: updatedStatuses,
+          updatedAt: new Date().toISOString(),
+        }));
+      }
+      setInitialStatus(savedLabel);
+      setNewCustomStatusInput('');
+      setAddStatusOpen(false);
+      onShowToast(
+        'success',
+        'Custom Status Saved',
+        `"${savedLabel}" persisted to settings and selected for this case.`
+      );
+    } catch (err) {
+      const msg = extractFriendlyErrorMessage(err);
+      setCustomStatusError(msg);
+      onShowToast('error', 'Failed to Save Status', msg);
+    } finally {
+      setSavingCustomStatus(false);
+    }
+  }, [newCustomStatusInput, onShowToast, settings.statuses]);
 
   const handleOpenCreate = useCallback(() => {
     resetCreateForm();
@@ -1065,8 +1185,18 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
     );
     const canOverrideAdvance =
       followUpSlotsData?.canOverrideAdvanceBooking ?? hasLocalAdvanceBookingRole;
+    const followUpHasAvailableSlot = Boolean(
+      followUpSlotsData &&
+        (followUpSlotsData.slots || []).some((s) =>
+          isAnnapurnaSlotSelectable(s, followUpSlotsData, canOverrideAdvance)
+        )
+    );
     const effectiveSlotSelection =
-      isBeyondWindow && !canOverrideAdvance ? '__NONE__' : followUpSlotSelection;
+      isBeyondWindow && !canOverrideAdvance
+        ? '__NONE__'
+        : followUpSlotSelection === '__AUTO__' && followUpSlotsData && !followUpHasAvailableSlot
+          ? '__NONE__'
+          : followUpSlotSelection;
 
     if (nextFollowUpDate && effectiveSlotSelection === '') {
       onShowToast(
@@ -1095,13 +1225,6 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
         return;
       }
     }
-
-    const followUpHasAvailableSlot = Boolean(
-      followUpSlotsData &&
-        (followUpSlotsData.slots || []).some((s) =>
-          isAnnapurnaSlotSelectable(s, followUpSlotsData, canOverrideAdvance)
-        )
-    );
 
     if (
       nextFollowUpDate &&
@@ -2550,14 +2673,21 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
           </div>
 
           {/* SECTION 5: Application Status and Follow-up */}
-          <div className="p-3.5 rounded-md bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-3">
+          <div className="p-3.5 rounded-md bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-4">
             <div className="font-semibold text-neutral-950 dark:text-white">
               Application Status and Follow-up
             </div>
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-              <div>
-                <label className="block font-medium mb-1">19. Initial Application Status *</label>
+            <div className="space-y-4">
+              {/* Field 19: Full-width Initial Application Status + Inline Custom Status Bar */}
+              <div className="w-full space-y-2">
+                <label
+                  htmlFor="annapurna-initial-status-select"
+                  className="block font-medium text-neutral-900 dark:text-neutral-100"
+                >
+                  19. Initial Application Status *
+                </label>
                 <select
+                  id="annapurna-initial-status-select"
                   value={initialStatus}
                   onChange={(e) => setInitialStatus(e.target.value)}
                   className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
@@ -2567,11 +2697,86 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                       {s.label}
                     </option>
                   ))}
+                  {initialStatus &&
+                    !activeStatuses.some((s) => s.label === initialStatus) && (
+                      <option value={initialStatus}>{initialStatus}</option>
+                    )}
                 </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddStatusOpen((prev) => !prev);
+                    setCustomStatusError(null);
+                  }}
+                  className="w-full min-h-9 px-3 py-2 rounded-md border border-dashed border-blue-400 dark:border-blue-700 bg-white dark:bg-neutral-900 hover:bg-blue-50 dark:hover:bg-blue-950/30 text-blue-900 dark:text-blue-300 font-medium text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <span>+ Add Application Status</span>
+                </button>
+                {addStatusOpen && (
+                  <div className="w-full p-2.5 rounded-md border border-blue-200 dark:border-blue-800 bg-blue-50/60 dark:bg-blue-950/20 space-y-2">
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                      <input
+                        type="text"
+                        autoFocus
+                        maxLength={60}
+                        aria-label="New custom application status"
+                        value={newCustomStatusInput}
+                        onChange={(e) => {
+                          setNewCustomStatusInput(e.target.value);
+                          if (customStatusError) setCustomStatusError(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            void handleSaveCustomStatus();
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setAddStatusOpen(false);
+                            setCustomStatusError(null);
+                          }
+                        }}
+                        placeholder="Type custom status (e.g., Document Verification, Field Inquiry Pending, Approved / Forwarded)"
+                        className="w-full sm:flex-1 min-w-0 h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-700 rounded-md text-xs"
+                      />
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={savingCustomStatus || newCustomStatusInput.trim().length < 2}
+                          onClick={() => void handleSaveCustomStatus()}
+                          className="flex-1 sm:flex-initial h-9 px-3 rounded-md bg-blue-900 hover:bg-blue-800 disabled:opacity-50 text-white font-medium text-xs cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
+                        >
+                          {savingCustomStatus ? 'Saving...' : 'Save Status'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingCustomStatus}
+                          onClick={() => {
+                            setAddStatusOpen(false);
+                            setNewCustomStatusInput('');
+                            setCustomStatusError(null);
+                          }}
+                          className="h-9 px-3 rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-700 dark:text-neutral-200 font-medium text-xs cursor-pointer whitespace-nowrap"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                    {customStatusError && (
+                      <div className="text-[11px] font-medium text-red-700 dark:text-red-400">
+                        {customStatusError}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-              <div className="space-y-2">
+
+              {/* Field 20: Full-width Next Follow-up Date + Slot Booking */}
+              <div className="w-full space-y-2.5 pt-2 border-t border-neutral-200 dark:border-neutral-800">
                 <div className="flex items-center justify-between gap-2">
-                  <label className="block font-medium">20. Next Follow-up Date</label>
+                  <label className="block font-medium text-neutral-900 dark:text-neutral-100">
+                    20. Next Follow-up Date
+                  </label>
                   {(followUpIntervalDays !== null || nextFollowUpDate || followUpManualDateInput) && (
                     <button
                       type="button"
@@ -2659,7 +2864,7 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                 </p>
 
                 {nextFollowUpDate && !followUpPreviewError && (
-                  <div className="p-2.5 rounded-md bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 space-y-2">
+                  <div className="w-full p-3 rounded-md bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 space-y-3">
                     <div className="text-[11px] space-y-0.5 border-b border-neutral-100 dark:border-neutral-800 pb-2">
                       <div>
                         <span className="text-neutral-500">Requested Date:</span>{' '}
@@ -2719,6 +2924,14 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                         Boolean(followUpSlotsData?.isWorkingDay) &&
                         !followUpSlotsData?.isPastDate &&
                         (followUpSlotsData?.remainingCapacity ?? 0) > 0;
+                      const allSlotsUnavailable = isAdvanceLockedForUser || !canSelectAnySlot || !firstAvail;
+                      const isDayCapacityExhausted = Boolean(
+                        followUpSlotsData &&
+                          (followUpSlotsData.remainingCapacity ?? 1) <= 0 &&
+                          !followUpSlotsData.isClosed &&
+                          followUpSlotsData.isWorkingDay &&
+                          !followUpSlotsData.isPastDate
+                      );
 
                       const selectSlotOption = (val: string) => {
                         setFollowUpSlotSelection(val);
@@ -2736,12 +2949,129 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                         };
                       };
 
+                      const morningSlots = allSlots.filter((s) => {
+                        const sess = String(s.session || '').toUpperCase();
+                        return sess === 'MORNING' || (!sess && s.slotStartTime < '13:30');
+                      });
+                      const afternoonSlots = allSlots.filter((s) => {
+                        const sess = String(s.session || '').toUpperCase();
+                        return sess === 'AFTERNOON' || (!sess && s.slotStartTime >= '13:30');
+                      });
+                      const otherSlots = allSlots.filter(
+                        (s) => !morningSlots.includes(s) && !afternoonSlots.includes(s)
+                      );
+
+                      const slotSections = [
+                        ...(morningSlots.length > 0
+                          ? [{ key: 'MORNING', title: 'Morning Slots', subtitle: '09:30 AM – 01:00 PM', items: morningSlots }]
+                          : []),
+                        ...(afternoonSlots.length > 0
+                          ? [{ key: 'AFTERNOON', title: 'Afternoon Slots', subtitle: '02:00 PM – 04:00 PM', items: afternoonSlots }]
+                          : []),
+                        ...(otherSlots.length > 0
+                          ? [{ key: 'OTHER', title: 'Additional Slots', subtitle: 'Extended Schedule', items: otherSlots }]
+                          : []),
+                      ];
+
+                      const renderSlotBox = (slot: AnnapurnaDaySlotInfo) => {
+                        const slotCapacity = Math.max(
+                          1,
+                          Number(slot.capacity ?? slot.maxCustomersPerSlot ?? 1) || 1
+                        );
+                        const slotBookedCount = Math.max(0, Number(slot.bookedCount ?? 0) || 0);
+                        const isBookedOrFull =
+                          slot.status === 'BOOKED' ||
+                          Boolean(slot.isFull) ||
+                          slotBookedCount >= slotCapacity ||
+                          isDayCapacityExhausted;
+                        const displayBooked = isBookedOrFull
+                          ? Math.max(slotBookedCount, slotCapacity)
+                          : slotBookedCount;
+                        const isPastSlot = slot.status === 'PAST';
+                        const slotSelectable = isAnnapurnaSlotSelectable(
+                          slot,
+                          followUpSlotsData,
+                          canBookAdvance
+                        );
+                        const isSelected =
+                          slotSelectable && followUpSlotSelection === slot.slotStartTime;
+                        const timeRangeLabel =
+                          slot.label ||
+                          (slot.slotStartTimeDisplay && slot.slotEndTimeDisplay
+                            ? `${slot.slotStartTimeDisplay} - ${slot.slotEndTimeDisplay}`
+                            : slot.slotStartTime);
+
+                        let badgeText = `${slotBookedCount}/${slotCapacity} Open`;
+                        let badgeCls = isSelected
+                          ? 'bg-white/20 text-white'
+                          : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300';
+
+                        if (isBookedOrFull) {
+                          badgeText = `${displayBooked}/${slotCapacity} Full`;
+                          badgeCls =
+                            'bg-red-100 text-red-800 dark:bg-red-950/70 dark:text-red-300';
+                        } else if (isPastSlot) {
+                          badgeText = 'Past';
+                          badgeCls =
+                            'bg-neutral-200 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-400';
+                        } else if (isAdvanceLockedForUser) {
+                          badgeText = `Locked (>${advanceDaysLimit}d)`;
+                          badgeCls =
+                            'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300';
+                        } else if (!slotSelectable || slot.status === 'CLOSED') {
+                          badgeText = 'Closed';
+                          badgeCls =
+                            'bg-neutral-200 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-400';
+                        }
+
+                        return (
+                          <button
+                            key={slot.slotStartTime}
+                            type="button"
+                            role="radio"
+                            aria-checked={isSelected}
+                            disabled={!slotSelectable}
+                            onClick={() => selectSlotOption(slot.slotStartTime)}
+                            className={`w-full p-2.5 rounded-md border text-left transition-all flex flex-col justify-between gap-1.5 ${
+                              isSelected
+                                ? 'bg-blue-900 text-white border-blue-900 ring-2 ring-blue-500/35 shadow-sm cursor-pointer'
+                                : slotSelectable
+                                  ? 'bg-white dark:bg-neutral-950 border-neutral-200 dark:border-neutral-700 hover:border-blue-600 hover:bg-blue-50/40 dark:hover:bg-blue-950/25 cursor-pointer'
+                                  : isBookedOrFull
+                                    ? 'bg-red-50/80 dark:bg-red-950/25 border-red-200 dark:border-red-900/60 text-neutral-600 dark:text-neutral-400 cursor-not-allowed'
+                                    : 'bg-neutral-100 dark:bg-neutral-900/60 border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400 cursor-not-allowed'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-1.5">
+                              <span className="font-mono font-semibold text-[11px] leading-snug">
+                                {timeRangeLabel}
+                              </span>
+                              {isSelected ? (
+                                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-white" />
+                              ) : !slotSelectable ? (
+                                <Lock className="h-3 w-3 shrink-0 opacity-75" />
+                              ) : null}
+                            </div>
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="text-[10px] uppercase tracking-wide opacity-75">
+                                {String(slot.session || 'SLOT')}
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold whitespace-nowrap ${badgeCls}`}
+                              >
+                                {badgeText}
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      };
+
                       return (
                         <div
                           id="annapurna-followup-slot-grid"
                           role="radiogroup"
                           aria-label="Follow-up Slot Booking"
-                          className="space-y-2.5"
+                          className="space-y-3"
                         >
                           {isAdvanceLockedForUser && (
                             <div className="p-2.5 rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-[11px] flex items-start gap-2">
@@ -2751,30 +3081,32 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                                   Advance Booking Locked ({daysFromToday} days ahead &gt; {advanceDaysLimit}d limit)
                                 </div>
                                 <div>
-                                  Slots beyond {advanceDaysLimit} days need advance booking permission (Admin / Manager / Staff). Case will be saved as Pending Slot Allocation.
+                                  Slots beyond {advanceDaysLimit} days need advance booking permission (Admin / Manager / Staff). Use &ldquo;Pending Slot Allocation&rdquo; below or select another date.
                                 </div>
                               </div>
                             </div>
                           )}
 
                           {isBeyondAdvanceLimit && canBookAdvance && (
-                            <div className="p-2 rounded-md bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-blue-900 dark:text-blue-200 text-[11px] flex items-start gap-2">
+                            <div className="p-2.5 rounded-md bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-blue-900 dark:text-blue-200 text-[11px] flex items-start gap-2">
                               <ShieldCheck className="h-3.5 w-3.5 mt-0.5 shrink-0 text-blue-700 dark:text-blue-300" />
                               <div>
                                 <span className="font-semibold">
                                   Advance Booking Authorized ({currentUser.role} · {daysFromToday} days ahead):
                                 </span>{' '}
-                                You may book an open slot directly with advance-booking audit metadata, or save as Pending Slot Allocation.
+                                {firstAvail
+                                  ? 'You may book an open slot directly with advance-booking audit metadata, or save as Pending Slot Allocation.'
+                                  : 'All slots on this date are currently full — use "Pending Slot Allocation" or select another date.'}
                               </div>
                             </div>
                           )}
 
                           {/* Quick Box Options: Auto-Assign & Pending Slot Allocation */}
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                             <button
                               type="button"
                               role="radio"
-                              aria-checked={!isAdvanceLockedForUser && followUpSlotSelection === '__AUTO__'}
+                              aria-checked={!isAdvanceLockedForUser && followUpSlotSelection === '__AUTO__' && Boolean(firstAvail)}
                               disabled={
                                 isAdvanceLockedForUser ||
                                 (loadingFollowUpSlots && !followUpSlotsData) ||
@@ -2785,48 +3117,57 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                               className={`p-2.5 rounded-md border text-left transition-all flex items-start justify-between gap-2 ${
                                 !isAdvanceLockedForUser && followUpSlotSelection === '__AUTO__' && firstAvail
                                   ? 'bg-blue-900 text-white border-blue-900 ring-2 ring-blue-500/30 shadow-sm cursor-pointer'
-                                  : isAdvanceLockedForUser || !canSelectAnySlot || !firstAvail
-                                    ? 'bg-neutral-100 dark:bg-neutral-900/60 border-neutral-200 dark:border-neutral-800 text-neutral-400 cursor-not-allowed opacity-75'
+                                  : allSlotsUnavailable
+                                    ? 'bg-red-50/70 dark:bg-red-950/20 border-red-200 dark:border-red-900/50 text-neutral-600 dark:text-neutral-400 cursor-not-allowed'
                                     : 'bg-white dark:bg-neutral-950 border-neutral-200 dark:border-neutral-700 hover:border-blue-600 hover:bg-blue-50/40 dark:hover:bg-blue-950/20 cursor-pointer'
                               }`}
                             >
                               <div className="min-w-0">
                                 <div className="flex items-center gap-1.5 font-semibold text-[11px]">
                                   <Zap className="h-3.5 w-3.5 shrink-0" />
-                                  <span className="truncate">Auto-Assign Next Available</span>
+                                  <span>Auto-Assign Next Available</span>
                                 </div>
-                                <div className="font-mono text-[10px] mt-0.5 opacity-90 truncate">
+                                <div className="font-mono text-[10px] mt-0.5 opacity-90">
                                   {isAdvanceLockedForUser
-                                    ? `Locked (>${advanceDaysLimit}d rule)`
+                                    ? `0 Slots Open (>${advanceDaysLimit}d rule) · Use Pending Slot Allocation or select another date`
                                     : firstAvail
                                       ? `Next: ${firstAvail.label}`
-                                      : 'No open slot remaining'}
+                                      : 'All Slots Full · Use "Pending Slot Allocation" or select another date'}
                                 </div>
                               </div>
-                              <span
-                                className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold shrink-0 ${
-                                  !isAdvanceLockedForUser && followUpSlotSelection === '__AUTO__' && firstAvail
-                                    ? 'bg-white/20 text-white'
-                                    : firstAvail && !isAdvanceLockedForUser
-                                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
-                                      : 'bg-neutral-200 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-400'
-                                }`}
-                              >
-                                {isAdvanceLockedForUser
-                                  ? 'Locked'
-                                  : firstAvail
-                                    ? `${firstAvail.bookedCount}/${firstAvail.capacity ?? firstAvail.maxCustomersPerSlot} Open`
-                                    : 'Full'}
-                              </span>
+                              <div className="flex flex-col items-end gap-1 shrink-0">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold whitespace-nowrap ${
+                                    !isAdvanceLockedForUser && followUpSlotSelection === '__AUTO__' && firstAvail
+                                      ? 'bg-white/20 text-white'
+                                      : firstAvail && !isAdvanceLockedForUser
+                                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                                        : 'bg-red-100 text-red-800 dark:bg-red-950/70 dark:text-red-300'
+                                  }`}
+                                >
+                                  {isAdvanceLockedForUser
+                                    ? '0 Slots Open'
+                                    : firstAvail
+                                      ? `${availList.length} Open`
+                                      : '0 Slots Open'}
+                                </span>
+                                {allSlotsUnavailable && (
+                                  <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold whitespace-nowrap bg-neutral-200 text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300">
+                                    {isAdvanceLockedForUser ? 'Locked' : 'All Slots Full'}
+                                  </span>
+                                )}
+                              </div>
                             </button>
 
                             <button
                               type="button"
                               role="radio"
-                              aria-checked={isAdvanceLockedForUser || followUpSlotSelection === '__NONE__'}
+                              aria-checked={isAdvanceLockedForUser || followUpSlotSelection === '__NONE__' || allSlotsUnavailable}
                               onClick={() => selectSlotOption('__NONE__')}
                               className={`p-2.5 rounded-md border text-left transition-all flex items-start justify-between gap-2 cursor-pointer ${
-                                isAdvanceLockedForUser || followUpSlotSelection === '__NONE__'
+                                isAdvanceLockedForUser ||
+                                followUpSlotSelection === '__NONE__' ||
+                                (followUpSlotSelection === '__AUTO__' && allSlotsUnavailable)
                                   ? 'bg-amber-900 text-white border-amber-900 ring-2 ring-amber-500/30 shadow-sm'
                                   : 'bg-white dark:bg-neutral-950 border-neutral-200 dark:border-neutral-700 hover:border-amber-500 hover:bg-amber-50/40 dark:hover:bg-amber-950/20'
                               }`}
@@ -2834,113 +3175,64 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                               <div className="min-w-0">
                                 <div className="flex items-center gap-1.5 font-semibold text-[11px]">
                                   <Clock className="h-3.5 w-3.5 shrink-0" />
-                                  <span className="truncate">Pending Slot Allocation</span>
+                                  <span>Pending Slot Allocation</span>
                                 </div>
-                                <div className="text-[10px] mt-0.5 opacity-90 truncate">
-                                  Save date only; allocate slot later
+                                <div className="text-[10px] mt-0.5 opacity-90">
+                                  {allSlotsUnavailable
+                                    ? 'Recommended: Save follow-up date now & allocate slot later'
+                                    : 'Save date only; allocate slot later'}
                                 </div>
                               </div>
                               <span
-                                className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold shrink-0 ${
-                                  isAdvanceLockedForUser || followUpSlotSelection === '__NONE__'
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold shrink-0 whitespace-nowrap ${
+                                  isAdvanceLockedForUser ||
+                                  followUpSlotSelection === '__NONE__' ||
+                                  (followUpSlotSelection === '__AUTO__' && allSlotsUnavailable)
                                     ? 'bg-white/20 text-white'
                                     : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
                                 }`}
                               >
-                                {isAdvanceLockedForUser ? 'Required' : 'No Slot'}
+                                {allSlotsUnavailable ? 'Recommended' : 'No Slot'}
                               </span>
                             </button>
                           </div>
 
-                          {/* Responsive Box Type Grid for Individual Time Slots */}
-                          {allSlots.length > 0 && (
-                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-60 overflow-y-auto pr-0.5">
-                              {allSlots.map((slot) => {
-                                const slotCapacity = Math.max(
-                                  1,
-                                  Number(slot.capacity ?? slot.maxCustomersPerSlot ?? 1) || 1
-                                );
-                                const slotBookedCount = Math.max(0, Number(slot.bookedCount ?? 0) || 0);
-                                const isBookedOrFull =
-                                  slot.status === 'BOOKED' ||
-                                  Boolean(slot.isFull) ||
-                                  slotBookedCount >= slotCapacity;
-                                const isPastSlot = slot.status === 'PAST';
-                                const slotSelectable = isAnnapurnaSlotSelectable(
-                                  slot,
-                                  followUpSlotsData,
-                                  canBookAdvance
-                                );
-                                const isSelected =
-                                  slotSelectable && followUpSlotSelection === slot.slotStartTime;
-                                const timeRangeLabel =
-                                  slot.label ||
-                                  (slot.slotStartTimeDisplay && slot.slotEndTimeDisplay
-                                    ? `${slot.slotStartTimeDisplay} - ${slot.slotEndTimeDisplay}`
-                                    : slot.slotStartTime);
-
-                                let badgeText = `${slotBookedCount}/${slotCapacity} Open`;
-                                let badgeCls = isSelected
-                                  ? 'bg-white/20 text-white'
-                                  : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300';
-
-                                if (isBookedOrFull) {
-                                  badgeText = `${slotBookedCount}/${slotCapacity} Booked / Locked`;
-                                  badgeCls =
-                                    'bg-red-100 text-red-800 dark:bg-red-950/70 dark:text-red-300';
-                                } else if (isPastSlot) {
-                                  badgeText = 'Past';
-                                  badgeCls =
-                                    'bg-neutral-200 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-400';
-                                } else if (isAdvanceLockedForUser) {
-                                  badgeText = `${slotBookedCount}/${slotCapacity} Locked (>14d)`;
-                                  badgeCls =
-                                    'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300';
-                                } else if (!slotSelectable || slot.status === 'CLOSED') {
-                                  badgeText = 'Closed';
-                                  badgeCls =
-                                    'bg-neutral-200 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-400';
-                                }
-
+                          {/* Full-Width Morning & Afternoon Time Slot Grids */}
+                          {slotSections.length > 0 && (
+                            <div className="space-y-3 pt-1">
+                              {slotSections.map((section) => {
+                                const openInSection = section.items.filter((s) =>
+                                  isAnnapurnaSlotSelectable(s, followUpSlotsData, canBookAdvance)
+                                ).length;
                                 return (
-                                  <button
-                                    key={slot.slotStartTime}
-                                    type="button"
-                                    role="radio"
-                                    aria-checked={isSelected}
-                                    disabled={!slotSelectable}
-                                    onClick={() => selectSlotOption(slot.slotStartTime)}
-                                    className={`p-2 rounded-md border text-left transition-all flex flex-col justify-between gap-1.5 ${
-                                      isSelected
-                                        ? 'bg-blue-900 text-white border-blue-900 ring-2 ring-blue-500/35 shadow-sm cursor-pointer'
-                                        : slotSelectable
-                                          ? 'bg-white dark:bg-neutral-950 border-neutral-200 dark:border-neutral-700 hover:border-blue-600 hover:bg-blue-50/40 dark:hover:bg-blue-950/25 cursor-pointer'
-                                          : isBookedOrFull
-                                            ? 'bg-red-50/70 dark:bg-red-950/20 border-red-200 dark:border-red-900/50 text-neutral-500 dark:text-neutral-400 opacity-85 cursor-not-allowed'
-                                            : 'bg-neutral-100 dark:bg-neutral-900/60 border-neutral-200 dark:border-neutral-800 text-neutral-400 opacity-75 cursor-not-allowed'
-                                    }`}
-                                  >
-                                    <div className="flex items-start justify-between gap-1.5">
-                                      <span className="font-mono font-semibold text-[11px] leading-tight">
-                                        {timeRangeLabel}
-                                      </span>
-                                      {isSelected ? (
-                                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-white" />
-                                      ) : !slotSelectable ? (
-                                        <Lock className="h-3 w-3 shrink-0 opacity-70" />
-                                      ) : null}
-                                    </div>
-                                    <div className="flex items-center justify-between gap-1">
-                                      <span className="text-[9px] uppercase tracking-wide opacity-75">
-                                        {String(slot.session || 'SLOT')}
-                                      </span>
+                                  <div key={section.key} className="space-y-1.5">
+                                    <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                                      <div className="flex items-center gap-2">
+                                        <span className="text-[11px] font-semibold uppercase tracking-wide text-neutral-700 dark:text-neutral-300">
+                                          {section.title}
+                                        </span>
+                                        <span className="text-[10px] font-mono text-neutral-500">
+                                          ({section.subtitle})
+                                        </span>
+                                      </div>
                                       <span
-                                        className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold ${badgeCls}`}
+                                        className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold ${
+                                          openInSection > 0
+                                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
+                                            : 'bg-red-100 text-red-800 dark:bg-red-950/70 dark:text-red-300'
+                                        }`}
                                       >
-                                        {badgeText}
+                                        {openInSection > 0
+                                          ? `${openInSection}/${section.items.length} Open`
+                                          : isAdvanceLockedForUser
+                                            ? 'Locked (>14d)'
+                                            : 'All Slots Full'}
                                       </span>
                                     </div>
-                                  </button>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2">
+                                      {section.items.map(renderSlotBox)}
+                                    </div>
+                                  </div>
                                 );
                               })}
                             </div>
@@ -2971,8 +3263,8 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                             !loadingFollowUpSlots &&
                             !firstAvail &&
                             !isAdvanceLockedForUser && (
-                              <div className="p-2 rounded bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-[11px]">
-                                No slot available for {formatDateIST(nextFollowUpDate)}. The case can still be saved with Follow-up Date as Pending Slot Allocation.
+                              <div className="p-2.5 rounded bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-[11px]">
+                                All slots for {formatDateIST(nextFollowUpDate)} are full (0 Slots Open). Please use <span className="font-semibold">Pending Slot Allocation</span>, select another working date, or use an authorized capacity/advance override.
                               </div>
                             )}
 
