@@ -116,6 +116,14 @@ export function mapFirestoreCustomerDoc(
       typeof data.blockMunicipality === 'string' && data.blockMunicipality.trim()
         ? data.blockMunicipality.trim()
         : undefined,
+    wardId:
+      typeof data.wardId === 'string' && data.wardId.trim()
+        ? data.wardId.trim()
+        : undefined,
+    wardNo:
+      typeof data.wardNo === 'string' || typeof data.wardNo === 'number'
+        ? String(data.wardNo).trim() || undefined
+        : undefined,
     postOffice: String(data.postOffice || ''),
     policeStation: String(data.policeStation || ''),
     district: String(data.district || ''),

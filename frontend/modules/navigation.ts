@@ -128,6 +128,16 @@ export const SIDEBAR_NAV_ITEMS: NavItemConfig[] = [
     requiredPermission: 'receipts.VIEW',
   },
   {
+    id: 'wbsedcl-billing',
+    label: 'WBSEDCL Bill Payment',
+    group: 'Finance',
+    description: 'WBSEDCL electricity bill collection, charge slab lookup & Admin slab maintenance.',
+    phaseStatus: 'Phase 03 Active',
+    mysqlTables: ['transactions'],
+    apiEndpoints: ['GET /api/wbsedcl/slabs', 'POST /api/wbsedcl/slabs', 'PUT /api/wbsedcl/slabs/:slabId', 'PATCH /api/wbsedcl/slabs/:slabId/disable', 'POST /api/wbsedcl/pay'],
+    requiredPermission: 'transactions.VIEW',
+  },
+  {
     id: 'cashbook',
     label: 'Cashbook',
     group: 'Finance',

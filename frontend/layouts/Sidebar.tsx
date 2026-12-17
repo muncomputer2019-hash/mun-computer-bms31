@@ -50,6 +50,7 @@ import {
   UserSquare2,
   FolderTree,
   ListTree,
+  Zap,
 } from 'lucide-react';
 import { BrandLogo } from '../components/BrandLogo';
 import { BRAND } from '../assets/brand';
@@ -75,6 +76,7 @@ const ICON_MAP: Record<PageKey, React.ComponentType<{ className?: string }>> = {
   appointments: CalendarClock,
   transactions: ArrowLeftRight,
   'bills-receipts': Receipt,
+  'wbsedcl-billing': Zap,
   cashbook: BookOpen,
   expenses: Receipt,
   income: TrendingUp,

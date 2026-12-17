@@ -90,10 +90,12 @@ import {
   SettingsProposalsPanel,
 } from './GovernanceSecurityPanels';
 import { BlockMunicipalityMasterPanel } from './BlockMunicipalityMasterPanel';
+import { WardMasterPanel } from './WardMasterPanel';
 
 export type MasterSettingsSectionKey =
   | 'company-profile'
   | 'block-municipalities'
+  | 'ward-master'
   | 'service-rates'
   | 'localization'
   | 'global-config'
@@ -134,6 +136,7 @@ interface SectionMeta {
 const SECTIONS: SectionMeta[] = [
   { id: 'company-profile', label: 'Company Profile', category: 'Business & Rates', managerAllowed: false, icon: Building2 },
   { id: 'block-municipalities', label: 'Block / Municipality Master', category: 'Business & Rates', managerAllowed: false, icon: MapPin },
+  { id: 'ward-master', label: 'Ward Master', category: 'Business & Rates', managerAllowed: false, icon: MapPin },
   { id: 'service-rates', label: 'Service Rate Management', category: 'Business & Rates', managerAllowed: true, icon: BadgeIndianRupee },
   { id: 'localization', label: 'Language & Localization', category: 'Business & Rates', managerAllowed: true, icon: Globe },
   { id: 'global-config', label: 'Global Configuration & FY', category: 'Business & Rates', managerAllowed: false, icon: Settings2 },
@@ -184,6 +187,7 @@ export const MasterSettingsHub: React.FC<MasterSettingsHubProps> = ({
   const [activeSection, setActiveSection] = useState<MasterSettingsSectionKey>(
     isAdmin ? 'company-profile' : 'service-rates'
   );
+  const [wardMunicipalityFilter, setWardMunicipalityFilter] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('All');
   const [loading, setLoading] = useState(true);
@@ -597,6 +601,18 @@ export const MasterSettingsHub: React.FC<MasterSettingsHubProps> = ({
         return (
           <BlockMunicipalityMasterPanel
             isAdmin={isAdmin}
+            onManageWards={(mId) => {
+              setWardMunicipalityFilter(mId);
+              setActiveSection('ward-master');
+            }}
+            onShowToast={onShowToast}
+          />
+        );
+      case 'ward-master':
+        return (
+          <WardMasterPanel
+            isAdmin={isAdmin}
+            initialMunicipalityId={wardMunicipalityFilter}
             onShowToast={onShowToast}
           />
         );

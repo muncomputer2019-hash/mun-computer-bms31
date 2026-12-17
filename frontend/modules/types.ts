@@ -35,6 +35,7 @@ export type PageKey =
   | 'applications'
   | 'appointments'
   | 'bills-receipts'
+  | 'wbsedcl-billing'
   | 'transactions'
   | 'cashbook'
   | 'expenses'
@@ -841,6 +842,8 @@ export interface ErpCustomerItem {
   areaType?: 'Rural' | 'Urban';
   blockMunicipalityId?: string;
   blockMunicipality?: string;
+  wardId?: string;
+  wardNo?: string;
   postOffice: string;
   policeStation: string;
   district: string;

@@ -62499,12 +62499,132 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       );
     }
   );
+  const findWardCustomerReferences = (ward) => {
+    const customers = erpStore?.customers ?? [];
+    const targetNum = parseWardNumberValue(ward.wardNo);
+    const targetLabel = formatWardLabel(ward.wardNo, ward.wardName);
+    return customers.filter((c) => {
+      if (c.wardId && c.wardId === ward.wardId) return true;
+      if (c.blockMunicipalityId !== ward.municipalityId) return false;
+      const rawCustWard = String(c.wardNo ?? "").trim();
+      if (!rawCustWard) return false;
+      if (rawCustWard === String(ward.wardNo).trim() || rawCustWard === targetLabel) {
+        return true;
+      }
+      const custNum = parseWardNumberValue(rawCustWard);
+      return targetNum !== null && custNum !== null && custNum === targetNum;
+    });
+  };
+  const handleCreateWard = (req, res, explicitMunicipalityId) => {
+    const actor = req.authUser;
+    const municipalityId = String(
+      explicitMunicipalityId ?? req.body?.municipalityId ?? ""
+    ).trim();
+    if (!municipalityId) {
+      return apiFail(res, "Municipality selection is required.", 422, {
+        municipalityId: ["Municipality selection is required."]
+      });
+    }
+    const mRecord = p3.blockMunicipalityMaster.find((m) => m.id === municipalityId);
+    if (!mRecord) {
+      return apiFail(res, "Block / Municipality record not found.", 404);
+    }
+    const wardNoInput = req.body?.wardNo;
+    const rawWardName = req.body?.wardName;
+    const wardNameInput = sanitizeText(rawWardName ?? "").slice(0, 80);
+    const numVal = parseWardNumberValue(wardNoInput);
+    if (!numVal || numVal <= 0) {
+      return apiFail(res, "Valid positive ward number is required.", 422, {
+        wardNo: ["Valid positive ward number is required."]
+      });
+    }
+    if (rawWardName !== void 0 && !wardNameInput) {
+      return apiFail(res, "Ward name cannot be empty.", 422, {
+        wardName: ["Ward name is required."]
+      });
+    }
+    const existing = p3.wardMaster.find(
+      (w) => w.municipalityId === municipalityId && parseWardNumberValue(w.wardNo) === numVal
+    );
+    if (existing) {
+      return apiFail(res, `Ward ${numVal} already exists in ${mRecord.name}.`, 422, {
+        wardNo: [`Ward ${numVal} already exists in ${mRecord.name}.`]
+      });
+    }
+    const resolvedStatus = req.body?.status === "Inactive" ? "Inactive" : "Active";
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const resolvedWardName = wardNameInput || `Ward ${numVal}`;
+    const wardId = `WARD-${municipalityId}-${String(numVal).padStart(2, "0")}-${import_node_crypto10.default.randomUUID().slice(0, 6).toUpperCase()}`;
+    const newWard = {
+      wardId,
+      municipalityId,
+      wardNo: numVal,
+      wardName: resolvedWardName,
+      status: resolvedStatus,
+      createdAt: now,
+      updatedAt: now,
+      updatedBy: actor.userId
+    };
+    p3.wardMaster.push(newWard);
+    p3.wardMasterSeeded = true;
+    p3.addBlockMunicipalityAudit({
+      action: "WARD_ADD",
+      recordId: wardId,
+      recordName: `Ward ${numVal} \u2014 ${resolvedWardName}`,
+      areaType: mRecord.areaType,
+      actorUserId: actor.userId,
+      actorName: actor.fullName || actor.userId,
+      actorRole: actor.role,
+      oldValue: "None",
+      newValue: `Ward ${numVal} \u2014 ${resolvedWardName} (${resolvedStatus}) [${mRecord.name}]`,
+      details: `Added Ward ${numVal} (${resolvedWardName}) to ${mRecord.name} (${municipalityId})`
+    });
+    p3.addHistory({
+      settingModule: "Ward Master",
+      settingName: `Ward ${numVal} (${mRecord.name})`,
+      oldValue: "None",
+      newValue: `Created Ward ${numVal} \u2014 ${resolvedWardName} (${resolvedStatus})`,
+      changeReason: "Admin added new ward",
+      changedBy: actor.userId,
+      approvedBy: actor.userId
+    });
+    persistSecurityState?.();
+    extraDeps?.onPersistRuntime?.();
+    return apiOk(res, newWard, `Ward ${numVal} created successfully.`);
+  };
   app.get("/api/master-settings/wards", requireAuth, (req, res) => {
     p3.ensureDomkalWardsSeeded();
     const municipalityId = String(req.query.municipalityId ?? "").trim();
-    const list = municipalityId ? p3.wardMaster.filter((w) => w.municipalityId === municipalityId) : p3.wardMaster;
+    const statusFilter = String(req.query.status ?? "").trim();
+    let list = p3.wardMaster.slice();
+    if (municipalityId) {
+      list = list.filter((w) => w.municipalityId === municipalityId);
+    }
+    if (statusFilter === "Active" || statusFilter === "Inactive") {
+      list = list.filter((w) => w.status === statusFilter);
+    }
+    list.sort((a, b) => {
+      if (a.municipalityId !== b.municipalityId) {
+        return a.municipalityId.localeCompare(b.municipalityId);
+      }
+      const na = parseWardNumberValue(a.wardNo) ?? Number.MAX_SAFE_INTEGER;
+      const nb = parseWardNumberValue(b.wardNo) ?? Number.MAX_SAFE_INTEGER;
+      if (na !== nb) return na - nb;
+      return String(a.wardName ?? "").localeCompare(String(b.wardName ?? ""));
+    });
     return apiOk(res, list);
   });
+  app.get(
+    "/api/master-settings/wards/audit-logs",
+    requireAuth,
+    requireStrictAdminRole,
+    (_req, res) => {
+      const logs = p3.blockMunicipalityAuditLogs.filter(
+        (entry) => entry.action === "WARD_ADD" || entry.action === "WARD_RANGE_ADD" || entry.action === "WARD_EDIT" || entry.action === "DOMKAL_WARD_SEED"
+      );
+      return apiOk(res, logs);
+    }
+  );
   app.post(
     "/api/master-settings/block-municipalities/:municipalityId/wards/seed-domkal",
     requireAuth,
@@ -62514,67 +62634,24 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       const domkalWards = p3.wardMaster.filter((w) => w.municipalityId === "BM-0005");
       persistSecurityState?.();
       extraDeps?.onPersistRuntime?.();
-      return apiOk(res, { count: domkalWards.length, wards: domkalWards }, "Domkal Municipality wards (1-21) verified and seeded successfully.");
+      return apiOk(
+        res,
+        { count: domkalWards.length, wards: domkalWards },
+        "Domkal Municipality wards (1-21) verified and seeded successfully."
+      );
     }
+  );
+  app.post(
+    "/api/master-settings/wards",
+    requireAuth,
+    requireStrictAdminRole,
+    (req, res) => handleCreateWard(req, res)
   );
   app.post(
     "/api/master-settings/block-municipalities/:municipalityId/wards",
     requireAuth,
     requireStrictAdminRole,
-    (req, res) => {
-      const actor = req.authUser;
-      const municipalityId = req.params.municipalityId;
-      const mRecord = p3.blockMunicipalityMaster.find((m) => m.id === municipalityId);
-      if (!mRecord) {
-        return apiFail(res, "Block / Municipality record not found.", 404);
-      }
-      const wardNoInput = req.body?.wardNo;
-      const wardNameInput = sanitizeText(req.body?.wardName ?? "");
-      const numVal = parseWardNumberValue(wardNoInput);
-      if (!numVal || numVal <= 0) {
-        return apiFail(res, "Valid ward number is required.", 422);
-      }
-      const existing = p3.wardMaster.find(
-        (w) => w.municipalityId === municipalityId && parseWardNumberValue(w.wardNo) === numVal
-      );
-      if (existing) {
-        return apiFail(res, `Ward ${numVal} already exists in this Municipality.`, 422);
-      }
-      const now = (/* @__PURE__ */ new Date()).toISOString();
-      const wardId = `WARD-${municipalityId}-${String(numVal).padStart(2, "0")}-${Date.now().toString().slice(-4)}`;
-      const newWard = {
-        wardId,
-        municipalityId,
-        wardNo: numVal,
-        wardName: wardNameInput || `Ward ${numVal}`,
-        status: "Active",
-        createdAt: now,
-        updatedAt: now,
-        updatedBy: actor.userId
-      };
-      p3.wardMaster.push(newWard);
-      p3.wardMasterSeeded = true;
-      p3.blockMunicipalityAuditLogs.unshift({
-        id: `BM-AUDIT-${Date.now()}-${Math.floor(Math.random() * 1e3)}`,
-        action: "WARD_ADD",
-        recordId: wardId,
-        details: `Added Ward ${numVal} to Municipality ${municipalityId} (${mRecord.name})`,
-        actorId: actor.userId,
-        timestamp: now
-      });
-      p3.addHistory({
-        settingModule: "Block / Municipality Master",
-        settingName: `Ward ${numVal} (${mRecord.name})`,
-        oldValue: "None",
-        newValue: `Created Ward ${numVal} (${wardId})`,
-        changeReason: "Admin added new ward",
-        changedBy: actor.userId,
-        approvedBy: actor.userId
-      });
-      persistSecurityState?.();
-      extraDeps?.onPersistRuntime?.();
-      return apiOk(res, newWard, `Ward ${numVal} created successfully.`);
-    }
+    (req, res) => handleCreateWard(req, res, String(req.params.municipalityId ?? "").trim())
   );
   app.post(
     "/api/master-settings/block-municipalities/:municipalityId/wards/range",
@@ -62582,7 +62659,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     requireStrictAdminRole,
     (req, res) => {
       const actor = req.authUser;
-      const municipalityId = req.params.municipalityId;
+      const municipalityId = String(req.params.municipalityId ?? "").trim();
       const mRecord = p3.blockMunicipalityMaster.find((m) => m.id === municipalityId);
       if (!mRecord) {
         return apiFail(res, "Block / Municipality record not found.", 404);
@@ -62600,7 +62677,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
           (w) => w.municipalityId === municipalityId && parseWardNumberValue(w.wardNo) === i
         );
         if (!exists) {
-          const wardId = `WARD-${municipalityId}-${String(i).padStart(2, "0")}-${Date.now().toString().slice(-4)}`;
+          const wardId = `WARD-${municipalityId}-${String(i).padStart(2, "0")}-${import_node_crypto10.default.randomUUID().slice(0, 6).toUpperCase()}`;
           const rec = {
             wardId,
             municipalityId,
@@ -62618,13 +62695,17 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       }
       p3.wardMasterSeeded = true;
       if (addedCount > 0) {
-        p3.blockMunicipalityAuditLogs.unshift({
-          id: `BM-AUDIT-${Date.now()}-${Math.floor(Math.random() * 1e3)}`,
+        p3.addBlockMunicipalityAudit({
           action: "WARD_RANGE_ADD",
           recordId: municipalityId,
-          details: `Added ward range ${fromVal} to ${toVal} for ${municipalityId} (${mRecord.name}), added ${addedCount} wards.`,
-          actorId: actor.userId,
-          timestamp: now
+          recordName: mRecord.name,
+          areaType: mRecord.areaType,
+          actorUserId: actor.userId,
+          actorName: actor.fullName || actor.userId,
+          actorRole: actor.role,
+          oldValue: "None",
+          newValue: `Added ${addedCount} wards (${fromVal}\u2013${toVal})`,
+          details: `Added ward range ${fromVal} to ${toVal} for ${municipalityId} (${mRecord.name}), added ${addedCount} wards.`
         });
       }
       persistSecurityState?.();
@@ -62638,43 +62719,165 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     requireStrictAdminRole,
     (req, res) => {
       const actor = req.authUser;
-      const wardId = req.params.wardId;
+      const wardId = String(req.params.wardId ?? "").trim();
       const ward = p3.wardMaster.find((w) => w.wardId === wardId);
       if (!ward) {
         return apiFail(res, "Ward not found.", 404);
       }
-      const { wardName, status } = req.body || {};
-      const now = (/* @__PURE__ */ new Date()).toISOString();
-      const oldSummary = `Ward ${ward.wardNo} (${ward.status})`;
-      if (status === "Inactive" && ward.status === "Active") {
-        const customers = erpStore?.customers ?? [];
-        const isUsed = customers.some(
-          (c) => c.wardId === ward.wardId || String(c.wardNo).trim() === String(ward.wardNo).trim() && c.blockMunicipalityId === ward.municipalityId
+      const { wardNo, wardName, municipalityId, status } = req.body || {};
+      const nextMunicipalityId = municipalityId !== void 0 ? String(municipalityId ?? "").trim() : ward.municipalityId;
+      const targetMRecord = p3.blockMunicipalityMaster.find((m) => m.id === nextMunicipalityId);
+      if (!targetMRecord) {
+        return apiFail(res, "Selected Municipality record not found.", 404, {
+          municipalityId: ["Selected Municipality record not found."]
+        });
+      }
+      const nextWardNo = wardNo !== void 0 ? parseWardNumberValue(wardNo) : parseWardNumberValue(ward.wardNo);
+      if (!nextWardNo || nextWardNo <= 0) {
+        return apiFail(res, "Valid positive ward number is required.", 422, {
+          wardNo: ["Valid positive ward number is required."]
+        });
+      }
+      const nextWardName = wardName !== void 0 ? sanitizeText(wardName).slice(0, 80) : ward.wardName;
+      if (wardName !== void 0 && !nextWardName) {
+        return apiFail(res, "Ward name is required.", 422, {
+          wardName: ["Ward name is required."]
+        });
+      }
+      if (status !== void 0 && status !== "Active" && status !== "Inactive") {
+        return apiFail(res, "Status must be Active or Inactive.", 422, {
+          status: ["Status must be Active or Inactive."]
+        });
+      }
+      const nextStatus = status === "Active" || status === "Inactive" ? status : ward.status;
+      const duplicate = p3.wardMaster.find(
+        (w) => w.wardId !== ward.wardId && w.municipalityId === nextMunicipalityId && parseWardNumberValue(w.wardNo) === nextWardNo
+      );
+      if (duplicate) {
+        return apiFail(
+          res,
+          `Ward ${nextWardNo} already exists in ${targetMRecord.name}.`,
+          422,
+          { wardNo: [`Ward ${nextWardNo} already exists in ${targetMRecord.name}.`] }
         );
-        if (isUsed) {
-          return apiFail(res, `Cannot deactivate Ward ${ward.wardNo} because it is referenced by existing customer records.`, 422);
-        }
       }
-      if (wardName !== void 0) {
-        ward.wardName = sanitizeText(wardName);
+      const referencingCustomers = findWardCustomerReferences(ward);
+      if (nextStatus === "Inactive" && ward.status === "Active" && referencingCustomers.length > 0) {
+        return apiFail(
+          res,
+          `Cannot deactivate Ward ${ward.wardNo} because it is referenced by ${referencingCustomers.length} existing customer record(s).`,
+          422
+        );
       }
-      if (status === "Active" || status === "Inactive") {
-        ward.status = status;
+      if (nextMunicipalityId !== ward.municipalityId && referencingCustomers.length > 0) {
+        return apiFail(
+          res,
+          `Cannot reassign Ward ${ward.wardNo} to another municipality because it is referenced by ${referencingCustomers.length} existing customer record(s).`,
+          422,
+          {
+            municipalityId: [
+              "Cannot change municipality for a ward already linked to customers."
+            ]
+          }
+        );
       }
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const prevMName = p3.blockMunicipalityMaster.find((m) => m.id === ward.municipalityId)?.name ?? ward.municipalityId;
+      const oldSummary = `Ward ${ward.wardNo} \u2014 ${ward.wardName} (${ward.status}) [${prevMName}]`;
+      const prevWardNoVal = parseWardNumberValue(ward.wardNo);
+      const prevWardNameVal = ward.wardName;
+      ward.municipalityId = nextMunicipalityId;
+      ward.wardNo = nextWardNo;
+      ward.wardName = nextWardName;
+      ward.status = nextStatus;
       ward.updatedAt = now;
       ward.updatedBy = actor.userId;
-      const newSummary = `Ward ${ward.wardNo} (${ward.status})`;
-      p3.blockMunicipalityAuditLogs.unshift({
-        id: `BM-AUDIT-${Date.now()}-${Math.floor(Math.random() * 1e3)}`,
+      if (prevWardNoVal !== nextWardNo || prevWardNameVal !== nextWardName) {
+        const nextLabel = formatWardLabel(nextWardNo, nextWardName);
+        for (const cust of referencingCustomers) {
+          cust.wardId = ward.wardId;
+          cust.wardNo = nextLabel;
+        }
+      }
+      const newSummary = `Ward ${ward.wardNo} \u2014 ${ward.wardName} (${ward.status}) [${targetMRecord.name}]`;
+      p3.addBlockMunicipalityAudit({
         action: "WARD_EDIT",
         recordId: ward.wardId,
-        details: `Updated Ward ${ward.wardNo}: ${oldSummary} -> ${newSummary}`,
-        actorId: actor.userId,
-        timestamp: now
+        recordName: `Ward ${ward.wardNo} \u2014 ${ward.wardName}`,
+        areaType: targetMRecord.areaType,
+        actorUserId: actor.userId,
+        actorName: actor.fullName || actor.userId,
+        actorRole: actor.role,
+        oldValue: oldSummary,
+        newValue: newSummary,
+        details: `Updated Ward ${ward.wardNo}: ${oldSummary} -> ${newSummary}`
+      });
+      p3.addHistory({
+        settingModule: "Ward Master",
+        settingName: `Ward ${ward.wardNo} (${targetMRecord.name})`,
+        oldValue: oldSummary,
+        newValue: newSummary,
+        changeReason: "Admin updated ward master record",
+        changedBy: actor.userId,
+        approvedBy: actor.userId
       });
       persistSecurityState?.();
       extraDeps?.onPersistRuntime?.();
       return apiOk(res, ward, `Ward ${ward.wardNo} updated successfully.`);
+    }
+  );
+  app.patch(
+    "/api/master-settings/wards/:wardId/status",
+    requireAuth,
+    requireStrictAdminRole,
+    (req, res) => {
+      const actor = req.authUser;
+      const wardId = String(req.params.wardId ?? "").trim();
+      const ward = p3.wardMaster.find((w) => w.wardId === wardId);
+      if (!ward) {
+        return apiFail(res, "Ward not found.", 404);
+      }
+      const nextStatus = req.body?.status === "Active" || req.body?.status === "Inactive" ? req.body.status : ward.status === "Active" ? "Inactive" : "Active";
+      const referencingCustomers = findWardCustomerReferences(ward);
+      if (nextStatus === "Inactive" && ward.status === "Active" && referencingCustomers.length > 0) {
+        return apiFail(
+          res,
+          `Cannot deactivate Ward ${ward.wardNo} because it is referenced by ${referencingCustomers.length} existing customer record(s).`,
+          422
+        );
+      }
+      const prevStatus = ward.status;
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      ward.status = nextStatus;
+      ward.updatedAt = now;
+      ward.updatedBy = actor.userId;
+      const mRecord = p3.blockMunicipalityMaster.find((m) => m.id === ward.municipalityId);
+      if (prevStatus !== nextStatus) {
+        p3.addBlockMunicipalityAudit({
+          action: "WARD_EDIT",
+          recordId: ward.wardId,
+          recordName: `Ward ${ward.wardNo} \u2014 ${ward.wardName}`,
+          areaType: mRecord?.areaType ?? "Urban",
+          actorUserId: actor.userId,
+          actorName: actor.fullName || actor.userId,
+          actorRole: actor.role,
+          oldValue: `Ward ${ward.wardNo} (${prevStatus})`,
+          newValue: `Ward ${ward.wardNo} (${nextStatus})`,
+          details: `Changed Ward ${ward.wardNo} status from ${prevStatus} to ${nextStatus}`
+        });
+        p3.addHistory({
+          settingModule: "Ward Master",
+          settingName: `Ward ${ward.wardNo} (${mRecord?.name ?? ward.municipalityId})`,
+          oldValue: prevStatus,
+          newValue: nextStatus,
+          changeReason: `Admin ${nextStatus === "Active" ? "activated" : "deactivated"} ward`,
+          changedBy: actor.userId,
+          approvedBy: actor.userId
+        });
+      }
+      persistSecurityState?.();
+      extraDeps?.onPersistRuntime?.();
+      return apiOk(res, ward, `Ward ${ward.wardNo} marked ${nextStatus}.`);
     }
   );
 }
@@ -66634,9 +66837,27 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const requestedWardNo = String(b.wardNo ?? "").trim();
     let resolvedWardId;
     let resolvedWardNo;
-    if (resolvedBlockId && (requestedWardId || requestedWardNo)) {
+    if (requestedWardId && !requestedWardId.startsWith("__legacy__:")) {
+      if (!resolvedBlockId) {
+        if (!errors.blockMunicipality) {
+          errors.ward = ["Select a Municipality / Block before choosing a Ward."];
+        }
+      } else {
+        const matchedWard = p3.wardMaster.find(
+          (w) => w.municipalityId === resolvedBlockId && w.wardId === requestedWardId
+        );
+        if (!matchedWard) {
+          errors.ward = ["Selected Ward does not belong to the chosen Municipality."];
+        } else if (matchedWard.status !== "Active") {
+          errors.ward = [`Selected Ward ${matchedWard.wardNo} is inactive.`];
+        } else {
+          resolvedWardId = matchedWard.wardId;
+          resolvedWardNo = formatWardLabel(matchedWard.wardNo, matchedWard.wardName);
+        }
+      }
+    } else if (resolvedBlockId && requestedWardNo) {
       const matchedWard = p3.wardMaster.find(
-        (w) => w.municipalityId === resolvedBlockId && (w.wardId === requestedWardId || String(w.wardNo).trim() === requestedWardNo)
+        (w) => w.municipalityId === resolvedBlockId && String(w.wardNo).trim() === requestedWardNo
       );
       if (matchedWard) {
         if (matchedWard.status !== "Active") {
@@ -66645,9 +66866,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           resolvedWardId = matchedWard.wardId;
           resolvedWardNo = formatWardLabel(matchedWard.wardNo, matchedWard.wardName);
         }
-      } else if (requestedWardNo) {
+      } else {
         resolvedWardNo = requestedWardNo;
       }
+    } else if (requestedWardNo) {
+      resolvedWardNo = requestedWardNo;
     }
     if (Object.keys(errors).length > 0) {
       return fail(res, "Customer validation failed.", 422, errors, "VALIDATION_FAILED");
@@ -67087,12 +67310,27 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       if (!targetMId || !reqWardId && !reqWardNo) {
         nextWardId = void 0;
         nextWardNo = void 0;
+      } else if (reqWardId && !reqWardId.startsWith("__legacy__:")) {
+        const matchedWard = p3.wardMaster.find(
+          (w) => w.municipalityId === targetMId && w.wardId === reqWardId
+        );
+        if (!matchedWard) {
+          errors.ward = ["Selected Ward does not belong to the chosen Municipality."];
+        } else {
+          const isKeepingExisting = customer.wardId === matchedWard.wardId || customer.blockMunicipalityId === targetMId && (String(customer.wardNo ?? "").trim() === String(matchedWard.wardNo).trim() || formatWardLabel(matchedWard.wardNo, matchedWard.wardName) === String(customer.wardNo ?? "").trim());
+          if (matchedWard.status !== "Active" && !isKeepingExisting) {
+            errors.ward = [`Selected Ward ${matchedWard.wardNo} is inactive.`];
+          } else {
+            nextWardId = matchedWard.wardId;
+            nextWardNo = formatWardLabel(matchedWard.wardNo, matchedWard.wardName);
+          }
+        }
       } else {
         const matchedWard = p3.wardMaster.find(
-          (w) => w.municipalityId === targetMId && (w.wardId === reqWardId || String(w.wardNo).trim() === reqWardNo)
+          (w) => w.municipalityId === targetMId && String(w.wardNo).trim() === reqWardNo
         );
         if (matchedWard) {
-          const isKeepingExisting = customer.wardId === matchedWard.wardId || String(customer.wardNo ?? "").trim() === String(matchedWard.wardNo).trim();
+          const isKeepingExisting = customer.wardId === matchedWard.wardId || String(customer.wardNo ?? "").trim() === String(matchedWard.wardNo).trim() || formatWardLabel(matchedWard.wardNo, matchedWard.wardName) === String(customer.wardNo ?? "").trim();
           if (matchedWard.status !== "Active" && !isKeepingExisting) {
             errors.ward = [`Selected Ward ${matchedWard.wardNo} is inactive.`];
           } else {
@@ -76079,7 +76317,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
 function registerWbsedclRoutes(app, erpStore, requireAuth) {
   const requireAdmin = (req, res, next) => {
     const user = req.authUser;
-    if (!user || user.role !== "Master Admin" && user.role !== "Admin") {
+    if (!user || user.role !== "ADMIN" && user.role !== "Master Admin" && user.role !== "Admin") {
       return res.status(403).json({
         success: false,
         message: "Access denied: Admin role required for WBSEDCL slab management.",
@@ -76147,9 +76385,26 @@ function registerWbsedclRoutes(app, erpStore, requireAuth) {
     }
     const { fromAmount, toAmount, charge, status } = req.body || {};
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    if (fromAmount !== void 0) slab.fromAmount = Number(fromAmount);
-    if (toAmount !== void 0) slab.toAmount = Number(toAmount);
-    if (charge !== void 0) slab.charge = Number(charge);
+    const nextFrom = fromAmount !== void 0 ? Number(fromAmount) : slab.fromAmount;
+    const nextTo = toAmount !== void 0 ? Number(toAmount) : slab.toAmount;
+    const nextCharge = charge !== void 0 ? Number(charge) : slab.charge;
+    if (!Number.isFinite(nextFrom) || !Number.isFinite(nextTo) || !Number.isFinite(nextCharge) || nextFrom < 0 || nextTo < nextFrom || nextCharge < 0) {
+      return res.status(422).json({
+        success: false,
+        message: "Invalid slab amounts or charge values.",
+        data: null
+      });
+    }
+    if (status !== void 0 && status !== "active" && status !== "inactive") {
+      return res.status(422).json({
+        success: false,
+        message: "Slab status must be active or inactive.",
+        data: null
+      });
+    }
+    slab.fromAmount = nextFrom;
+    slab.toAmount = nextTo;
+    slab.charge = nextCharge;
     if (status === "active" || status === "inactive") slab.status = status;
     slab.version += 1;
     slab.updatedAt = now;
@@ -76199,19 +76454,20 @@ function registerWbsedclRoutes(app, erpStore, requireAuth) {
   app.post("/api/wbsedcl/pay", requireAuth, (req, res) => {
     erpStore.ensureWbsedclSlabsSeeded();
     const { customerId, installmentId, billAmount, paymentMethod, idempotencyKey } = req.body || {};
-    const cleanCustId = String(customerId ?? "").trim();
-    const cleanInstId = String(installmentId ?? "").trim();
+    const cleanCustId = sanitizeText(String(customerId ?? ""));
+    const cleanInstId = sanitizeText(String(installmentId ?? ""));
     const bill = Number(billAmount);
+    const roundedBill = Number.isFinite(bill) ? round2(bill) : NaN;
     if (!cleanCustId) {
       return res.status(422).json({ success: false, message: "Customer ID is required and cannot be empty.", data: null });
     }
     if (!cleanInstId) {
       return res.status(422).json({ success: false, message: "Installment ID is required and cannot be empty.", data: null });
     }
-    if (!Number.isFinite(bill) || bill < 0) {
+    if (!Number.isFinite(roundedBill) || roundedBill < 0) {
       return res.status(422).json({ success: false, message: "Valid bill amount >= 0 is required.", data: null });
     }
-    const cleanKey = String(idempotencyKey ?? "").trim();
+    const cleanKey = sanitizeText(String(idempotencyKey ?? ""));
     if (cleanKey) {
       const existing = erpStore.wbsedclTransactions.find((t) => t.idempotencyKey === cleanKey);
       if (existing) {
@@ -76224,7 +76480,7 @@ function registerWbsedclRoutes(app, erpStore, requireAuth) {
     }
     const nowMs = Date.now();
     const recentDup = erpStore.wbsedclTransactions.find(
-      (t) => t.customerId === cleanCustId && t.installmentId === cleanInstId && t.billAmount === bill && nowMs - new Date(t.createdAt).getTime() < 1e4
+      (t) => t.customerId === cleanCustId && t.installmentId === cleanInstId && t.billAmount === roundedBill && nowMs - new Date(t.createdAt).getTime() < 1e4
     );
     if (recentDup) {
       return res.json({
@@ -76233,19 +76489,26 @@ function registerWbsedclRoutes(app, erpStore, requireAuth) {
         data: recentDup
       });
     }
-    const { serviceCharge, slabId, slabVersion } = erpStore.computeWbsedclCharge(bill);
+    const { serviceCharge, slabId, slabVersion } = erpStore.computeWbsedclCharge(roundedBill);
     const receiptCharge = 5;
-    const totalAmount = round2(bill + serviceCharge + receiptCharge);
+    const totalAmount = round2(roundedBill + serviceCharge + receiptCharge);
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    const nextNum = erpStore.payments.length + 1;
-    const transactionId = `TXN-WBSEDCL-${Date.now()}-${nextNum}`;
-    const receiptNo = `MCR-2026-27-${String(nextNum).padStart(6, "0")}`;
+    const existingReceiptNos = new Set(erpStore.payments.map((p) => p.receiptNo));
+    let seqNum = erpStore.payments.reduce((max, p) => Math.max(max, Number(p.id) || 0), 0) + 1;
+    let receiptNo = `MCR-2026-27-${String(seqNum).padStart(6, "0")}`;
+    while (existingReceiptNos.has(receiptNo)) {
+      seqNum += 1;
+      receiptNo = `MCR-2026-27-${String(seqNum).padStart(6, "0")}`;
+    }
+    const transactionId = `TXN-WBSEDCL-${Date.now()}-${seqNum}`;
+    const matchedCustomer = erpStore.customers.find((c) => c.customerId === cleanCustId);
+    const resolvedCustomerName = matchedCustomer?.fullName || `Customer ${cleanCustId}`;
     const txRecord = {
       transactionId,
       receiptNo,
       customerId: cleanCustId,
       installmentId: cleanInstId,
-      billAmount: round2(bill),
+      billAmount: roundedBill,
       serviceCharge: round2(serviceCharge),
       receiptCharge: round2(receiptCharge),
       amount: totalAmount,
@@ -76255,19 +76518,19 @@ function registerWbsedclRoutes(app, erpStore, requireAuth) {
       verificationStatus: "Confirmed",
       serviceId: "WBSEDCL-BILL",
       serviceName: "WBSEDCL Bill Payment",
-      customerName: `Customer ${cleanCustId}`,
+      customerName: resolvedCustomerName,
       recordedBy: req.authUser?.userId || "SYSTEM",
       createdAt: now,
       idempotencyKey: cleanKey || void 0
     };
     erpStore.wbsedclTransactions.unshift(txRecord);
     const paymentRecord = {
-      id: erpStore.payments.length + 1,
+      id: seqNum,
       transactionId,
       receiptNo,
       applicationNo: `WBSEDCL-${cleanInstId}`,
       customerId: cleanCustId,
-      customerName: `Customer ${cleanCustId}`,
+      customerName: resolvedCustomerName,
       serviceId: "WBSEDCL-BILL",
       serviceName: "WBSEDCL Bill Payment",
       counterCode: "COUNTER-1",
@@ -76279,7 +76542,7 @@ function registerWbsedclRoutes(app, erpStore, requireAuth) {
       verifiedBy: req.authUser?.userId || "SYSTEM",
       verifiedAt: now,
       recordedAt: now,
-      notes: `WBSEDCL Bill Payment \xB7 Customer ID: ${cleanCustId} \xB7 Installment ID: ${cleanInstId} \xB7 Bill: \u20B9${bill} + Svc: \u20B9${serviceCharge} + Rcpt: \u20B9${receiptCharge}`
+      notes: `WBSEDCL Bill Payment \xB7 Customer ID: ${cleanCustId} \xB7 Installment ID: ${cleanInstId} \xB7 Bill: \u20B9${roundedBill} + Svc: \u20B9${serviceCharge} + Rcpt: \u20B9${receiptCharge}`
     };
     erpStore.payments.unshift(paymentRecord);
     return res.status(201).json({

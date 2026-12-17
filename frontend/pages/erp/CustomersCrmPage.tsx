@@ -38,8 +38,11 @@ import { erpApi } from '../../services/erpApi';
 import {
   BlockAreaType,
   getBlockMunicipalityDropdownOptions,
+  getWardDropdownOptions,
+  parseWardNumberValue,
   resolveBlockMunicipalityDisplay,
   useBlockMunicipalityMaster,
+  useWardMaster,
 } from '../../services/blockMunicipalityApi';
 import { Button } from '../../components/Button';
 import { Modal } from '../../components/Modal';
@@ -166,6 +169,7 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     loadCachedCustomerTombstones()
   );
   const { records: blockMasterRecords } = useBlockMunicipalityMaster();
+  const { wards: wardMasterRecords } = useWardMaster();
   const cloudSync = useCloudSync();
   const activeFirebaseUid =
     cloudSync.sessionUserId ||
@@ -235,6 +239,8 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     areaType: '' as '' | BlockAreaType,
     blockMunicipalityId: '',
     blockMunicipality: '',
+    wardId: '',
+    wardNo: '',
     postOffice: '',
     policeStation: '',
     district: 'Murshidabad',
@@ -332,6 +338,8 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     areaType: '' as '' | BlockAreaType,
     blockMunicipalityId: '',
     blockMunicipality: '',
+    wardId: '',
+    wardNo: '',
     district: 'Murshidabad',
     country: 'India',
     pinCode: '',
@@ -875,6 +883,8 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
       areaType: '',
       blockMunicipalityId: '',
       blockMunicipality: '',
+      wardId: '',
+      wardNo: '',
       postOffice: '',
       policeStation: '',
       district: 'Murshidabad',
@@ -1306,6 +1316,8 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
         areaType: form.areaType || undefined,
         blockMunicipalityId: form.blockMunicipalityId || undefined,
         blockMunicipality: form.blockMunicipality || undefined,
+        wardId: form.wardId || undefined,
+        wardNo: form.wardNo || undefined,
         district: form.district.trim() || 'Murshidabad',
         country: form.country.trim() || 'India',
         pinCode: cleanPin,
@@ -1524,6 +1536,8 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
       areaType: resolvedBlock.areaType || '',
       blockMunicipalityId: resolvedBlock.blockMunicipalityId || '',
       blockMunicipality: resolvedBlock.blockMunicipality || '',
+      wardId: c.wardId || '',
+      wardNo: c.wardNo || '',
       district: c.district || 'Murshidabad',
       country: c.country || 'India',
       pinCode: c.pinCode || '',
@@ -1625,6 +1639,11 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
             : undefined,
         blockMunicipalityId: editForm.blockMunicipalityId || '',
         blockMunicipality: editForm.blockMunicipality || '',
+        wardId:
+          editForm.wardId && !editForm.wardId.startsWith('__legacy__:')
+            ? editForm.wardId
+            : '',
+        wardNo: editForm.wardNo || '',
         district: editForm.district.trim(),
         country: editForm.country.trim() || 'India',
         pinCode: editForm.pinCode.trim(),
@@ -3384,6 +3403,8 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                       areaType: nextArea,
                       blockMunicipalityId: '',
                       blockMunicipality: '',
+                      wardId: '',
+                      wardNo: '',
                     }));
                   }}
                   className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950"
@@ -3413,6 +3434,8 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                           ...prev,
                           blockMunicipalityId: chosen?.id || '',
                           blockMunicipality: chosen?.name || '',
+                          wardId: '',
+                          wardNo: '',
                         }));
                       }}
                       className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950 disabled:opacity-60"
@@ -3422,6 +3445,46 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                       </option>
                       {blockOptions.map((opt) => (
                         <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  );
+                })()}
+              </div>
+
+              <div>
+                <label className="block font-medium mb-1">Ward</label>
+                {(() => {
+                  const wardOptions = getWardDropdownOptions(
+                    wardMasterRecords,
+                    form.blockMunicipalityId,
+                    null
+                  );
+                  return (
+                    <select
+                      aria-label="Registration Ward"
+                      disabled={!form.blockMunicipalityId || wardOptions.length === 0}
+                      value={form.wardId}
+                      onChange={(e) => {
+                        const chosen = wardOptions.find((opt) => opt.wardId === e.target.value);
+                        setForm((prev) => ({
+                          ...prev,
+                          wardId: chosen?.wardId || '',
+                          wardNo: chosen?.storedValue || '',
+                        }));
+                      }}
+                      className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950 disabled:opacity-60"
+                    >
+                      <option value="">
+                        {!form.blockMunicipalityId
+                          ? 'Select Block / Municipality first'
+                          : wardOptions.length === 0
+                            ? 'No wards available for selected municipality'
+                            : 'Select Ward (Optional)'}
+                      </option>
+                      {wardOptions.map((opt) => (
+                        <option key={opt.wardId} value={opt.wardId}>
                           {opt.label}
                         </option>
                       ))}
@@ -3834,6 +3897,12 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                           ? `${resolvedBlock.blockMunicipality || '—'} (${resolvedBlock.areaType})`
                           : resolvedBlock.blockMunicipality;
                       })()}
+                    </span>
+                  </div>
+                  <div>
+                    Ward:{' '}
+                    <span className="font-medium">
+                      {profileData.customer.wardNo || '—'}
                     </span>
                   </div>
                   <div>
@@ -4880,6 +4949,8 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                     areaType: nextArea,
                     blockMunicipalityId: '',
                     blockMunicipality: '',
+                    wardId: '',
+                    wardNo: '',
                   }));
                 }}
                 className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950"
@@ -4920,6 +4991,8 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                         areaType: chosen?.areaType || prev.areaType,
                         blockMunicipalityId: chosen && !chosen.isLegacyUnmatched ? chosen.id : '',
                         blockMunicipality: chosen?.name || '',
+                        wardId: '',
+                        wardNo: '',
                       }));
                     }}
                     className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950 disabled:opacity-60"
@@ -4929,6 +5002,60 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                     </option>
                     {editBlockOptions.map((opt) => (
                       <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                );
+              })()}
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Ward</label>
+              {(() => {
+                const editWardOptions = getWardDropdownOptions(
+                  wardMasterRecords,
+                  editForm.blockMunicipalityId,
+                  {
+                    wardId: editForm.wardId,
+                    wardNo: editForm.wardNo,
+                  }
+                );
+                const editWardNum = parseWardNumberValue(editForm.wardNo);
+                const selectedWardValue =
+                  editWardOptions.find((opt) => opt.wardId === editForm.wardId)?.wardId ||
+                  editWardOptions.find(
+                    (opt) =>
+                      editForm.wardNo &&
+                      (opt.storedValue.toLowerCase() === editForm.wardNo.trim().toLowerCase() ||
+                        opt.wardNo === editForm.wardNo.trim() ||
+                        (editWardNum !== null &&
+                          parseWardNumberValue(opt.wardNo) === editWardNum))
+                  )?.wardId ||
+                  '';
+                return (
+                  <select
+                    aria-label="Edit Ward"
+                    disabled={!editForm.blockMunicipalityId || editWardOptions.length === 0}
+                    value={selectedWardValue}
+                    onChange={(e) => {
+                      const chosen = editWardOptions.find((opt) => opt.wardId === e.target.value);
+                      setEditForm((prev) => ({
+                        ...prev,
+                        wardId: chosen && !chosen.isLegacyUnmatched ? chosen.wardId : '',
+                        wardNo: chosen?.storedValue || '',
+                      }));
+                    }}
+                    className="w-full h-9 px-3 border border-neutral-300 dark:border-neutral-700 rounded bg-white dark:bg-neutral-950 disabled:opacity-60"
+                  >
+                    <option value="">
+                      {!editForm.blockMunicipalityId
+                        ? 'Select Block / Municipality first'
+                        : editWardOptions.length === 0
+                          ? 'No wards available for selected municipality'
+                          : 'Select Ward (Optional)'}
+                    </option>
+                    {editWardOptions.map((opt) => (
+                      <option key={opt.wardId} value={opt.wardId}>
                         {opt.label}
                       </option>
                     ))}

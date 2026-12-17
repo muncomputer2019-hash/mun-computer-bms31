@@ -26,6 +26,7 @@ import {
 
 interface BlockMunicipalityMasterPanelProps {
   isAdmin: boolean;
+  onManageWards?: (municipalityId: string) => void;
   onShowToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
@@ -45,6 +46,7 @@ interface DeleteBlockedState {
 
 export const BlockMunicipalityMasterPanel: React.FC<BlockMunicipalityMasterPanelProps> = ({
   isAdmin,
+  onManageWards,
   onShowToast,
 }) => {
   const [records, setRecords] = useState<BlockMunicipalityWithUsage[]>([]);
@@ -571,6 +573,17 @@ export const BlockMunicipalityMasterPanel: React.FC<BlockMunicipalityMasterPanel
                       </td>
                       <td className="py-2.5 px-3 text-right">
                         <div className="inline-flex items-center justify-end gap-1.5">
+                          {onManageWards && rec.areaType === 'Urban' && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => onManageWards(rec.id)}
+                              disabled={isBusy}
+                              icon={<MapPin className="h-3 w-3" />}
+                            >
+                              Wards
+                            </Button>
+                          )}
                           <Button
                             size="sm"
                             variant="outline"

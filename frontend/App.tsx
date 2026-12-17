@@ -144,6 +144,9 @@ const ApplicationsWorkspacePage = lazy(() =>
 const BillsReceiptsPage = lazy(() =>
   import('./pages/erp/BillsReceiptsPage').then((m) => ({ default: m.BillsReceiptsPage }))
 );
+const WbsedclBillingPage = lazy(() =>
+  import('./pages/erp/WbsedclBillingPage').then((m) => ({ default: m.WbsedclBillingPage }))
+);
 const FinancialLedgerPage = lazy(() =>
   import('./pages/erp/FinancialLedgerPage').then((m) => ({ default: m.FinancialLedgerPage }))
 );
@@ -2139,6 +2142,8 @@ export function MunComputerApp() {
             onShowToast={showToast}
           />
         );
+      case 'wbsedcl-billing':
+        return <WbsedclBillingPage currentUser={user} onShowToast={showToast} />;
       case 'transactions':
       case 'cashbook':
       case 'expenses':
