@@ -111,6 +111,7 @@ export interface AnnapurnaSchedulerSnapshot {
 }
 
 export interface AnnapurnaDaySlotInfo {
+  slotId?: string;
   slotStartTime: string;
   slotEndTime: string;
   slotStartTimeDisplay?: string;
@@ -573,10 +574,13 @@ export const annapurnaApi = {
       body: JSON.stringify(payload),
     }),
 
-  getSlots: (date: string) =>
-    securityRequest<AnnapurnaDayScheduleResponse>(
-      `/api/annapurna/slots?date=${encodeURIComponent(date)}`
-    ),
+  getSlots: (date: string, opts?: { context?: 'followup' }) => {
+    const qs = new URLSearchParams({ date });
+    if (opts?.context) qs.set('context', opts.context);
+    return securityRequest<AnnapurnaDayScheduleResponse>(
+      `/api/annapurna/slots?${qs.toString()}`
+    );
+  },
 
   bookAppointmentForCase: (
     caseId: string,

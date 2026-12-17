@@ -315,6 +315,9 @@ export interface AnnapurnaFollowUpTask {
   shiftReason?: string | null;
   status: AnnapurnaFollowUpStatus;
   notes: string;
+  followUpSlotId?: string | null;
+  followUpSlotLabel?: string | null;
+  slotAutoSyncedAt?: string | null;
   linkedAppointmentId?: string | null;
   completedBy?: string | null;
   completedAt?: string | null;
@@ -494,7 +497,12 @@ export interface AnnapurnaCaseRecord {
   portalClaimDepartmentCode?: string;
   portalReferences?: AnnapurnaPortalReference[];
   followUpIntervalDays?: number | null;
+  followUpDate?: string | null;
   nextFollowUpDate?: string | null;
+  followUpSlotId?: string | null;
+  followUpSlotLabel?: string | null;
+  followUpSlotMode?: 'NONE' | 'AUTO' | 'MANUAL';
+  slotAutoSyncedAt?: string | null;
   smsConsentGranted?: boolean;
   whatsappConsentGranted?: boolean;
   status: AnnapurnaCaseStatus;
