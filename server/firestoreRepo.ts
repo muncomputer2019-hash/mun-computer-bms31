@@ -646,10 +646,48 @@ export const SELF_HEAL_LOG_SECTIONS: ReadonlySet<string> = new Set([
   'reminderEvents',
 ]);
 
+/** Workflow & recovery array sections in erpWorkflowAux: healed when shards hold MORE items than the manifest. */
+export const SELF_HEAL_WORKFLOW_SECTIONS: ReadonlySet<string> = new Set([
+  'referenceFields',
+  'reassignmentRequests',
+  'followUps',
+  'notes',
+  'cancellationRequests',
+  'paymentCorrections',
+  'customerPromises',
+  'recoveryFollowUps',
+  'exportLogs',
+]);
+
+/** Phase 03 single-section history/audit sharded lists. */
+export const SELF_HEAL_PHASE03_LOG_SECTIONS: ReadonlySet<string> = new Set(['items']);
+
+/** Phase 08 append-only security/backup log sections in phase08CoreConfig. */
+export const SELF_HEAL_PHASE08_LOG_SECTIONS: ReadonlySet<string> = new Set([
+  'otpLogs',
+  'backupIntegrityLogs',
+  'dataRecoveryLogs',
+  'adminSecurityNotifications',
+]);
+
 const LOG_SECTION_ID_FIELD: Record<string, string> = {
   paymentAuditLogs: 'auditId',
   reminderEvents: 'reminderId',
+  recoveryFollowUps: 'followUpId',
+  customerPromises: 'promiseId',
+  paymentCorrections: 'correctionId',
+  referenceFields: 'fieldKey',
+  reassignmentRequests: 'requestCode',
+  cancellationRequests: 'requestCode',
 };
+
+function getHealRecordTimestamp(rec: Record<string, unknown> | null | undefined): string {
+  if (!rec) return '';
+  for (const field of ['updatedAt', 'reviewedAt', 'setAt', 'createdAt']) {
+    if (typeof rec[field] === 'string' && rec[field]) return String(rec[field]);
+  }
+  return '';
+}
 
 function healArrayItems(key: string, items: unknown[]): unknown[] {
   if (SELF_HEAL_TOMBSTONE_SECTIONS.has(key)) {
@@ -667,18 +705,31 @@ function healArrayItems(key: string, items: unknown[]): unknown[] {
     }
     return out;
   }
-  // Log sections: drop only exact duplicates. Records are keyed by their real id field when it is a
-  // string (auditId / reminderId); otherwise by full content, so two DISTINCT records that happen to
-  // share a numeric `id` are never silently dropped.
+  // Log & workflow sections: drop exact duplicates. Records are keyed by their real id field when it is a
+  // string (auditId / reminderId / followUpId / promiseId / correctionId / etc.), keeping the newest revision;
+  // otherwise keyed by full content hash so two DISTINCT records sharing a numeric `id` are never dropped.
   const idField = LOG_SECTION_ID_FIELD[key];
-  const seen = new Set<string>();
+  const indexByKey = new Map<string, number>();
   const out: unknown[] = [];
   for (const item of items) {
-    const rec = item as Record<string, unknown> | null;
+    const rec = item && typeof item === 'object' ? (item as Record<string, unknown>) : null;
     const idv = idField && rec && typeof rec[idField] === 'string' ? (rec[idField] as string) : '';
     const dedupeKey = idv ? `id:${idv}` : `json:${stableHash(item)}`;
-    if (seen.has(dedupeKey)) continue;
-    seen.add(dedupeKey);
+    const existingIdx = indexByKey.get(dedupeKey);
+    if (existingIdx !== undefined) {
+      if (idv && rec) {
+        const prevRec = out[existingIdx] as Record<string, unknown>;
+        const prevRev = Number(prevRec._rev ?? 0);
+        const nextRev = Number(rec._rev ?? 0);
+        const prevTime = getHealRecordTimestamp(prevRec);
+        const nextTime = getHealRecordTimestamp(rec);
+        if (nextRev > prevRev || (nextRev === prevRev && nextTime > prevTime)) {
+          out[existingIdx] = item;
+        }
+      }
+      continue;
+    }
+    indexByKey.set(dedupeKey, out.length);
     out.push(item);
   }
   return out;
@@ -5759,15 +5810,36 @@ export async function hydrateAllStoresFromFirestore(
     ...(masterMap.get('userUiPrefs')?.prefs
       ? { userUiPrefs: masterMap.get('userUiPrefs')!.prefs as never }
       : {}),
-    ...(Array.isArray(reconstructShardedBundle(undefined, masterMap.get('settingsHistory'), masterSettingsShardDocs).items)
-      ? { settingsHistory: reconstructShardedBundle(undefined, masterMap.get('settingsHistory'), masterSettingsShardDocs).items as never }
-      : {}),
-    ...(Array.isArray(reconstructShardedBundle(undefined, masterMap.get('blockMunicipalityAuditLogs'), masterSettingsShardDocs).items)
-      ? { blockMunicipalityAuditLogs: reconstructShardedBundle(undefined, masterMap.get('blockMunicipalityAuditLogs'), masterSettingsShardDocs).items as never }
-      : {}),
-    ...(Array.isArray(reconstructShardedBundle(undefined, masterMap.get('completedRateSnapshots'), masterSettingsShardDocs).items)
-      ? { completedRateSnapshots: reconstructShardedBundle(undefined, masterMap.get('completedRateSnapshots'), masterSettingsShardDocs).items as never }
-      : {}),
+    ...(() => {
+      const readPhase03List = (manifestId: string) => {
+        const res = reconstructShardedBundle(
+          undefined,
+          masterMap.get(manifestId),
+          masterSettingsShardDocs,
+          {
+            selfHealArraySections: SELF_HEAL_PHASE03_LOG_SECTIONS,
+            onArrayCountRepaired: (info) => {
+              console.warn(
+                `[firestore-shard-self-heal] ${manifestId}.${info.sectionKey}: manifest expected ${info.expectedCount}, shards held ${info.rawReconstructedCount}, healed to ${info.actualCount}.`
+              );
+            },
+          }
+        );
+        return Array.isArray(res.items) ? res.items : undefined;
+      };
+      const settingsHistory = readPhase03List('settingsHistory');
+      const blockMunicipalityAuditLogs = readPhase03List('blockMunicipalityAuditLogs');
+      const completedRateSnapshots = readPhase03List('completedRateSnapshots');
+      return {
+        ...(settingsHistory ? { settingsHistory: settingsHistory as never } : {}),
+        ...(blockMunicipalityAuditLogs
+          ? { blockMunicipalityAuditLogs: blockMunicipalityAuditLogs as never }
+          : {}),
+        ...(completedRateSnapshots
+          ? { completedRateSnapshots: completedRateSnapshots as never }
+          : {}),
+      };
+    })(),
     ...(Array.isArray(bmMasterDoc?.items)
       ? { blockMunicipalityMaster: bmMasterDoc!.items as never }
       : {}),
@@ -5817,6 +5889,7 @@ export async function hydrateAllStoresFromFirestore(
       selfHealArraySections: new Set<string>([
         ...SELF_HEAL_TOMBSTONE_SECTIONS,
         ...SELF_HEAL_LOG_SECTIONS,
+        ...SELF_HEAL_WORKFLOW_SECTIONS,
       ]),
       onArrayCountRepaired: (info) => {
         console.warn(
@@ -5966,13 +6039,33 @@ export async function hydrateAllStoresFromFirestore(
       ) => {
         const merged = new Map<string, Record<string, unknown>>();
         const list = Array.isArray(auxArr) ? auxArr : [];
+        const getTime = (r: Record<string, unknown>) => {
+          for (const f of timeFields) {
+            if (typeof r[f] === 'string' && r[f]) return String(r[f]);
+          }
+          return '';
+        };
+        const upsertNewest = (id: string, rec: Record<string, unknown>) => {
+          const prev = merged.get(id);
+          if (!prev) {
+            merged.set(id, rec);
+            return;
+          }
+          const prevRev = Number(prev._rev ?? 0);
+          const nextRev = Number(rec._rev ?? 0);
+          const prevUpd = getTime(prev);
+          const nextUpd = getTime(rec);
+          if (nextRev > prevRev || (nextRev === prevRev && nextUpd >= prevUpd)) {
+            merged.set(id, rec);
+          }
+        };
         for (const item of list) {
           if (!item || typeof item !== 'object') continue;
           const rec = item as Record<string, unknown>;
           const id = typeof rec[idField] === 'string' ? (rec[idField] as string) : '';
           const appNo = typeof rec.applicationNo === 'string' ? rec.applicationNo : '';
           if (!id || (appNo && deletedAppSet.has(appNo))) continue;
-          merged.set(id, rec);
+          upsertNewest(id, rec);
         }
         for (const d of masterSettingsDocs) {
           if (!d.id.startsWith(prefix)) continue;
@@ -5983,24 +6076,7 @@ export async function hydrateAllStoresFromFirestore(
               : d.id.slice(prefix.length);
           const appNo = typeof rec.applicationNo === 'string' ? rec.applicationNo : '';
           if (!id || (appNo && deletedAppSet.has(appNo))) continue;
-          const prev = merged.get(id);
-          if (!prev) {
-            merged.set(id, rec);
-            continue;
-          }
-          const prevRev = Number(prev._rev ?? 0);
-          const nextRev = Number(rec._rev ?? 0);
-          const getTime = (r: Record<string, unknown>) => {
-            for (const f of timeFields) {
-              if (typeof r[f] === 'string' && r[f]) return String(r[f]);
-            }
-            return '';
-          };
-          const prevUpd = getTime(prev);
-          const nextUpd = getTime(rec);
-          if (nextRev > prevRev || (nextRev === prevRev && nextUpd >= prevUpd)) {
-            merged.set(id, rec);
-          }
+          upsertNewest(id, rec);
         }
         return Array.from(merged.values()).sort((a, b) =>
           String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? ''))
@@ -6223,7 +6299,14 @@ export async function hydrateAllStoresFromFirestore(
   // Hydrate Phase 08 (sharded bundles + legacy single-doc fallback)
   const legacyP8Core = sysSecurityDocs.find((d) => d.id === 'phase08CoreConfig')?.data;
   const p8CoreManifest = sysSecurityConfigDocs.find((d) => d.id === 'phase08CoreConfig')?.data;
-  const p8Core = reconstructShardedBundle(legacyP8Core, p8CoreManifest, sysSecurityChunkDocs);
+  const p8Core = reconstructShardedBundle(legacyP8Core, p8CoreManifest, sysSecurityChunkDocs, {
+    selfHealArraySections: SELF_HEAL_PHASE08_LOG_SECTIONS,
+    onArrayCountRepaired: (info) => {
+      console.warn(
+        `[firestore-shard-self-heal] phase08CoreConfig.${info.sectionKey}: manifest expected ${info.expectedCount}, shards held ${info.rawReconstructedCount}, healed to ${info.actualCount}.`
+      );
+    },
+  });
   const p8ChunkMap = new Map<string, Record<string, unknown>>(
     p8BundleChunksDocs.map((d) => [sanitizeKey(d.id), d.data])
   );
