@@ -24,38 +24,27 @@ export type BlockMunicipalityAuditAction =
   | 'RENAME'
   | 'DEACTIVATE'
   | 'ACTIVATE'
-  | 'DELETE';
+  | 'DELETE'
+  | 'WARD_ADD'
+  | 'WARD_RANGE_ADD'
+  | 'WARD_EDIT';
 
 export interface BlockMunicipalityAuditEntry {
   id: string;
   action: BlockMunicipalityAuditAction;
   recordId: string;
-  recordName: string;
-  areaType: BlockAreaType;
-  actorUserId: string;
-  actorName: string;
-  actorRole: string;
-  oldValue: string;
-  newValue: string;
-  timestampIso: string;
-  timestampIst: string;
+  recordName?: string;
+  areaType?: BlockAreaType;
+  actorUserId?: string;
+  actorName?: string;
+  actorRole?: string;
+  oldValue?: string;
+  newValue?: string;
+  timestampIso?: string;
+  timestampIst?: string;
   timestamp?: string;
   actorId?: string;
   details?: string;
-}
-
-export type WardStatus = 'Active' | 'Inactive';
-
-export interface WardRecord {
-  wardId: string;
-  municipalityId: string;
-  wardNo: string | number;
-  wardName: string;
-  status: WardStatus;
-  createdAt?: string;
-  updatedAt?: string;
-  createdBy?: string;
-  updatedBy?: string;
 }
 
 export interface BlockMunicipalityDropdownOption {
@@ -360,7 +349,18 @@ export function getBlockMunicipalityDropdownOptions(
   return options;
 }
 
-export function parseWardNumberValue(value: unknown): number | null {
+export interface WardRecord {
+  wardId: string;
+  municipalityId: string;
+  wardNo: number | string;
+  wardName: string;
+  status: BlockMunicipalityStatus;
+  createdAt: string;
+  updatedAt: string;
+  updatedBy?: string;
+}
+
+export function parseWardNumberValue(value: number | string | null | undefined): number | null {
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) return null;
     const n = Math.trunc(value);
@@ -376,7 +376,10 @@ export function parseWardNumberValue(value: unknown): number | null {
   return Number.isFinite(num) && num > 0 ? Math.trunc(num) : null;
 }
 
-export function formatWardLabel(wardNo: unknown, wardName?: string | null): string {
+export function formatWardLabel(
+  wardNo: number | string | null | undefined,
+  wardName?: string | null
+): string {
   const num = parseWardNumberValue(wardNo);
   const base = num !== null ? `Ward ${num}` : String(wardNo ?? '').trim();
   const cleanName = String(wardName ?? '').trim();

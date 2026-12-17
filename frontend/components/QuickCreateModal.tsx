@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Modal } from './Modal';
 import { Button } from './Button';
 import {
@@ -8,6 +8,7 @@ import {
 import { extractFriendlyErrorMessage } from '../services/firebase';
 import { getTodayIsoIST } from '../services/formatters';
 import { sanitizeMobileInput, validateMobileNumber } from '../utils/customerValidation';
+import { clearFormDraft, loadFormDraft, saveFormDraft } from '../utils/formDraftStorage';
 
 export type QuickCreateMode = 'application' | 'customer';
 
@@ -61,12 +62,83 @@ export const QuickCreateModal: React.FC<QuickCreateModalProps> = ({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  const draftKey = `quick_create_${mode}`;
+  const [draftHydrated, setDraftHydrated] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const saved = loadFormDraft<{
+      fullName?: string;
+      phone?: string;
+      email?: string;
+      segment?: CustomerSegment;
+      customerId?: string;
+      serviceName?: string;
+      category?: string;
+      feeAmount?: string;
+      paidAmount?: string;
+      assignedTo?: string;
+      dueDate?: string;
+      notes?: string;
+    }>(draftKey);
+    if (saved) {
+      if (saved.fullName !== undefined) setFullName(saved.fullName);
+      if (saved.phone !== undefined) setPhone(saved.phone);
+      if (saved.email !== undefined) setEmail(saved.email);
+      if (saved.segment !== undefined) setSegment(saved.segment);
+      if (saved.customerId !== undefined) setCustomerId(saved.customerId);
+      if (saved.serviceName !== undefined) setServiceName(saved.serviceName);
+      if (saved.category !== undefined) setCategory(saved.category);
+      if (saved.feeAmount !== undefined) setFeeAmount(saved.feeAmount);
+      if (saved.paidAmount !== undefined) setPaidAmount(saved.paidAmount);
+      if (saved.assignedTo !== undefined) setAssignedTo(saved.assignedTo);
+      if (saved.dueDate !== undefined) setDueDate(saved.dueDate);
+      if (saved.notes !== undefined) setNotes(saved.notes);
+    }
+    setDraftHydrated(true);
+  }, [isOpen, draftKey]);
+
+  useEffect(() => {
+    if (!isOpen || !draftHydrated) return;
+    saveFormDraft(draftKey, {
+      fullName,
+      phone,
+      email,
+      segment,
+      customerId,
+      serviceName,
+      category,
+      feeAmount,
+      paidAmount,
+      assignedTo,
+      dueDate,
+      notes,
+    });
+  }, [
+    isOpen,
+    draftHydrated,
+    draftKey,
+    fullName,
+    phone,
+    email,
+    segment,
+    customerId,
+    serviceName,
+    category,
+    feeAmount,
+    paidAmount,
+    assignedTo,
+    dueDate,
+    notes,
+  ]);
+
   const selectedCustomerValid = useMemo(
     () => customers.some((c) => String(c.id) === customerId),
     [customers, customerId]
   );
 
   const resetForms = () => {
+    clearFormDraft(draftKey);
     setFullName('');
     setPhone('');
     setEmail('');
@@ -166,7 +238,7 @@ export const QuickCreateModal: React.FC<QuickCreateModalProps> = ({
       size="md"
       footer={
         <>
-          <Button variant="outline" size="sm" onClick={handleClose}>
+          <Button type="button" variant="outline" size="sm" onClick={handleClose}>
             Cancel
           </Button>
           <Button

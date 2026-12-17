@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
@@ -200,8 +200,15 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
   const activeSessionUid =
     cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
 
-  const loadFinance = useCallback(async () => {
-    setLoading(true);
+  const onShowToastRef = useRef(onShowToast);
+  onShowToastRef.current = onShowToast;
+  const hasLoadedFinanceRef = useRef(false);
+
+  const loadFinance = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = Boolean(options?.silent) || hasLoadedFinanceRef.current;
+    if (!silent) {
+      setLoading(true);
+    }
     try {
       const [res, incRes, appsRes, corrRes, empRes] = await Promise.all([
         erpApi.getFinanceLedger(),
@@ -210,6 +217,7 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
         erpApi.listPaymentCorrections().catch(() => ({ data: [] as PaymentCorrectionItem[] })),
         financeApi.getEmployees().catch(() => ({ data: { employees: [], payrollRuns: [] as PayrollRunDoc[] } })),
       ]);
+      hasLoadedFinanceRef.current = true;
       setBasePayments(res.data.payments);
       setBaseRefunds(res.data.refunds);
       setBaseExpenses(res.data.expenses);
@@ -222,16 +230,16 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
           : corrRes.data
       );
     } catch (err) {
-      onShowToast('error', 'Finance Load Failed', extractFriendlyErrorMessage(err));
+      onShowToastRef.current('error', 'Finance Load Failed', extractFriendlyErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [onShowToast]);
+  }, []);
 
   useEffect(() => {
-    void loadFinance();
+    void loadFinance({ silent: false });
     const handleRefresh = () => {
-      void loadFinance();
+      void loadFinance({ silent: true });
     };
     window.addEventListener('mun:applications-changed', handleRefresh);
     window.addEventListener('mun:payments-changed', handleRefresh);
@@ -249,7 +257,7 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
       uid: activeSessionUid,
     };
     const onSubError = (label: string) => (err: unknown) => {
-      onShowToast('error', `${label} Sync Error`, extractFriendlyErrorMessage(err));
+      onShowToastRef.current('error', `${label} Sync Error`, extractFriendlyErrorMessage(err));
     };
     const unsubPay = subscribePaymentsFromFirestore(setCloudPayments, onSubError('Payments'), accessOpts);
     const unsubRef = subscribeRefundsFromFirestore(setCloudRefunds, onSubError('Refunds'), accessOpts);
@@ -267,7 +275,7 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
       unsubInc();
       unsubApps();
     };
-  }, [activeSessionUid, currentUser.role, currentUser.status, onShowToast]);
+  }, [activeSessionUid, currentUser.role, currentUser.status]);
 
   const payments = useMemo(() => {
     const map = new Map<string, ErpPaymentItem>();

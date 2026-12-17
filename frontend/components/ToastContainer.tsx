@@ -42,6 +42,20 @@ export const ToastContainer: React.FC<ToastContainerProps> = ({
                   {toast.description}
                 </p>
               )}
+              {toast.action && (
+                <div className="mt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toast.action?.onClick();
+                      onDismiss(toast.id);
+                    }}
+                    className="inline-flex items-center px-2.5 py-1 rounded border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-800 text-xs font-medium text-neutral-900 dark:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-700 cursor-pointer"
+                  >
+                    {toast.action.label}
+                  </button>
+                </div>
+              )}
             </div>
             <button
               type="button"

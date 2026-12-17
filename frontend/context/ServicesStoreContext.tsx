@@ -255,6 +255,10 @@ export const ServicesStoreProvider: React.FC<{ children: React.ReactNode }> = ({
   const inFlightRef = useRef(false);
   const pendingRef = useRef(false);
   const debounceTimerRef = useRef<number | null>(null);
+  const hasServicesRef = useRef(false);
+  hasServicesRef.current = services.length > 0;
+  const lastCatalogSigRef = useRef<string>('');
+  const lastVisibilityRefreshAtRef = useRef<number>(0);
 
   const refresh = useCallback(async (options?: { silent?: boolean }) => {
     if (inFlightRef.current) {
@@ -262,8 +266,8 @@ export const ServicesStoreProvider: React.FC<{ children: React.ReactNode }> = ({
       return;
     }
     inFlightRef.current = true;
-    if (!options?.silent) {
-      setLoading((prev) => (services.length === 0 ? true : prev));
+    if (!options?.silent && !hasServicesRef.current) {
+      setLoading(true);
     }
     try {
       const [servicesPayload, statsPayload] = await Promise.all([
@@ -287,14 +291,34 @@ export const ServicesStoreProvider: React.FC<{ children: React.ReactNode }> = ({
         : [];
       const nextSvcs = Array.isArray(servicesPayload?.services) ? servicesPayload.services : [];
 
-      setCategories(nextCats);
-      setSubcategories(nextSubs);
-      setServices(nextSvcs);
-      setServerCatalogStats(
-        statsPayload?.catalogStats || servicesPayload?.stats || buildComputedStats(nextCats, nextSubs, nextSvcs)
-      );
+      const nextSig = `${nextCats.length}:${nextSubs.length}:${nextSvcs.length}:${nextSvcs
+        .map((s) => `${s.id}:${s.price ?? s.totalCustomerCharge ?? ''}:${s.active ? 1 : 0}:${s.updatedAt ?? ''}`)
+        .join('|')}`;
+
+      if (nextSig !== lastCatalogSigRef.current) {
+        lastCatalogSigRef.current = nextSig;
+        setCategories(nextCats);
+        setSubcategories(nextSubs);
+        setServices(nextSvcs);
+        setServerCatalogStats(
+          statsPayload?.catalogStats || servicesPayload?.stats || buildComputedStats(nextCats, nextSubs, nextSvcs)
+        );
+      }
       if (statsPayload?.orderStats) {
-        setOrderStats(statsPayload.orderStats);
+        const nextStats = statsPayload.orderStats;
+        setOrderStats((prev) =>
+          prev.orders === nextStats.orders &&
+          prev.sales === nextStats.sales &&
+          prev.collection === nextStats.collection &&
+          prev.due === nextStats.due &&
+          prev.todaysSales === nextStats.todaysSales &&
+          prev.monthlySales === nextStats.monthlySales &&
+          prev.pendingApplications === nextStats.pendingApplications &&
+          prev.processingApplications === nextStats.processingApplications &&
+          prev.completedApplications === nextStats.completedApplications
+            ? prev
+            : nextStats
+        );
       }
       setError(null);
       setLastSyncedAt(new Date().toISOString());
@@ -308,7 +332,7 @@ export const ServicesStoreProvider: React.FC<{ children: React.ReactNode }> = ({
         void refresh({ silent: true });
       }
     }
-  }, [services.length]);
+  }, []);
 
   const scheduleSilentRefresh = useCallback(() => {
     if (typeof window === 'undefined') return;
@@ -318,7 +342,7 @@ export const ServicesStoreProvider: React.FC<{ children: React.ReactNode }> = ({
     debounceTimerRef.current = window.setTimeout(() => {
       debounceTimerRef.current = null;
       void refresh({ silent: true });
-    }, 120);
+    }, 150);
   }, [refresh]);
 
   useEffect(() => {
@@ -369,6 +393,9 @@ export const ServicesStoreProvider: React.FC<{ children: React.ReactNode }> = ({
 
     const onVisibility = () => {
       if (typeof document !== 'undefined' && !document.hidden) {
+        const now = Date.now();
+        if (now - lastVisibilityRefreshAtRef.current < 20_000) return;
+        lastVisibilityRefreshAtRef.current = now;
         scheduleSilentRefresh();
       }
     };

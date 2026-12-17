@@ -56,6 +56,7 @@ import {
   upsertCachedCustomer,
   upsertCachedCustomers,
 } from '../../services/customerLocalCache';
+import { clearFormDraft, loadFormDraft, saveFormDraft } from '../../utils/formDraftStorage';
 
 export function buildCustomerServiceNotesSummary(customer: ErpCustomerItem): string {
   const parts: string[] = [];
@@ -497,8 +498,42 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
   onCancel,
   onShowToast,
 }) => {
-  const [workflowMode, setWorkflowMode] = useState<'CUSTOMER_FIRST' | 'SERVICE_FIRST'>(
-    initialServiceId && !initialCustomerId ? 'SERVICE_FIRST' : 'CUSTOMER_FIRST'
+  const wizardDraftKey = `app_create_wizard_${currentUser.userId || 'anon'}`;
+  type WizardDraftState = {
+    workflowMode?: 'CUSTOMER_FIRST' | 'SERVICE_FIRST';
+    selectedCustomerId?: string;
+    selectedServiceLines?: SelectedServiceLineDraft[];
+    formData?: Record<string, unknown>;
+    manuallyEditedKeys?: string[];
+    paymentAmountInput?: string;
+    paymentAmountTouched?: boolean;
+    lastNetPayable?: number;
+    discountType?: DiscountType;
+    discountInput?: string;
+    discountReason?: string;
+    paymentMethod?: 'Cash' | 'UPI' | 'Card';
+    upiReference?: string;
+    promisedPaymentDate?: string;
+    promiseQuickDays?: number | null;
+    customPromiseDaysInput?: string;
+    syncNextFollowUp?: boolean;
+    nextFollowUpDate?: string;
+    promiseNotes?: string;
+    selectedWholesaleShopId?: string;
+    duplicateOverrideReason?: string;
+    lastServiceKey?: string;
+    lastCustomerId?: string;
+  };
+  const initialDraftRef = useRef<WizardDraftState | null | undefined>(undefined);
+  if (initialDraftRef.current === undefined) {
+    initialDraftRef.current = loadFormDraft<WizardDraftState>(wizardDraftKey);
+  }
+  const restoredDraft = initialDraftRef.current;
+
+  const [workflowMode, setWorkflowMode] = useState<'CUSTOMER_FIRST' | 'SERVICE_FIRST'>(() =>
+    initialServiceId && !initialCustomerId
+      ? 'SERVICE_FIRST'
+      : restoredDraft?.workflowMode || 'CUSTOMER_FIRST'
   );
   const [customers, setCustomers] = useState<ErpCustomerItem[]>(() =>
     loadCachedCustomers().filter((c) => !c.deletedAt && !c.isArchived)
@@ -506,16 +541,27 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
   const [services, setServices] = useState<ErpServiceItem[]>([]);
   const [serviceRateByCode, setServiceRateByCode] = useState<Map<string, number>>(() => new Map());
   const serviceRateByCodeRef = useRef<Map<string, number>>(new Map());
-  const [selectedCustomerId, setSelectedCustomerId] = useState(initialCustomerId || '');
-  const [selectedServiceLines, setSelectedServiceLines] = useState<SelectedServiceLineDraft[]>(() => [
-    {
-      rowId: 'service-row-1',
-      serviceId: initialServiceId || '',
-      quantity: 1,
-      unitCharge: null,
-      manualRateEdited: false,
-    },
-  ]);
+  const [selectedCustomerId, setSelectedCustomerId] = useState(
+    () => initialCustomerId || restoredDraft?.selectedCustomerId || ''
+  );
+  const [selectedServiceLines, setSelectedServiceLines] = useState<SelectedServiceLineDraft[]>(() => {
+    if (
+      !initialServiceId &&
+      Array.isArray(restoredDraft?.selectedServiceLines) &&
+      restoredDraft.selectedServiceLines.length > 0
+    ) {
+      return restoredDraft.selectedServiceLines;
+    }
+    return [
+      {
+        rowId: 'service-row-1',
+        serviceId: initialServiceId || '',
+        quantity: 1,
+        unitCharge: null,
+        manualRateEdited: false,
+      },
+    ];
+  });
   const [customerSearch, setCustomerSearch] = useState('');
   const [serviceSearch, setServiceSearch] = useState('');
 
@@ -525,42 +571,78 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
   const [inlineCreating, setInlineCreating] = useState(false);
 
   // Dynamic form values
-  const [formData, setFormData] = useState<Record<string, unknown>>({});
+  const [formData, setFormData] = useState<Record<string, unknown>>(() =>
+    restoredDraft?.formData && typeof restoredDraft.formData === 'object' ? restoredDraft.formData : {}
+  );
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [duplicateWarning, setDuplicateWarning] = useState<
     Array<{ applicationNo: string; status: string }>
   >([]);
-  const [duplicateOverrideReason, setDuplicateOverrideReason] = useState('');
-  const [paymentAmountInput, setPaymentAmountInput] = useState<string>('0');
-  const [discountType, setDiscountType] = useState<DiscountType>('FLAT');
-  const [discountInput, setDiscountInput] = useState<string>('0');
-  const [discountReason, setDiscountReason] = useState<string>('');
-  const [paymentMethod, setPaymentMethod] = useState<'Cash' | 'UPI' | 'Card'>('Cash');
-  const [upiReference, setUpiReference] = useState('');
-  const [promisedPaymentDate, setPromisedPaymentDate] = useState<string>('');
-  const [promiseQuickDays, setPromiseQuickDays] = useState<number | null>(null);
-  const [customPromiseDaysInput, setCustomPromiseDaysInput] = useState<string>('');
-  const [syncNextFollowUp, setSyncNextFollowUp] = useState<boolean>(true);
-  const [nextFollowUpDate, setNextFollowUpDate] = useState<string>('');
-  const [promiseNotes, setPromiseNotes] = useState<string>('');
+  const [duplicateOverrideReason, setDuplicateOverrideReason] = useState(
+    () => restoredDraft?.duplicateOverrideReason || ''
+  );
+  const [paymentAmountInput, setPaymentAmountInput] = useState<string>(
+    () => restoredDraft?.paymentAmountInput ?? '0'
+  );
+  const [discountType, setDiscountType] = useState<DiscountType>(
+    () => restoredDraft?.discountType || 'FLAT'
+  );
+  const [discountInput, setDiscountInput] = useState<string>(
+    () => restoredDraft?.discountInput ?? '0'
+  );
+  const [discountReason, setDiscountReason] = useState<string>(
+    () => restoredDraft?.discountReason ?? ''
+  );
+  const [paymentMethod, setPaymentMethod] = useState<'Cash' | 'UPI' | 'Card'>(
+    () => restoredDraft?.paymentMethod || 'Cash'
+  );
+  const [upiReference, setUpiReference] = useState(() => restoredDraft?.upiReference || '');
+  const [promisedPaymentDate, setPromisedPaymentDate] = useState<string>(
+    () => restoredDraft?.promisedPaymentDate || ''
+  );
+  const [promiseQuickDays, setPromiseQuickDays] = useState<number | null>(
+    () => restoredDraft?.promiseQuickDays ?? null
+  );
+  const [customPromiseDaysInput, setCustomPromiseDaysInput] = useState<string>(
+    () => restoredDraft?.customPromiseDaysInput || ''
+  );
+  const [syncNextFollowUp, setSyncNextFollowUp] = useState<boolean>(
+    () => restoredDraft?.syncNextFollowUp ?? true
+  );
+  const [nextFollowUpDate, setNextFollowUpDate] = useState<string>(
+    () => restoredDraft?.nextFollowUpDate || ''
+  );
+  const [promiseNotes, setPromiseNotes] = useState<string>(() => restoredDraft?.promiseNotes || '');
   const [submitting, setSubmitting] = useState(false);
 
   // Server-authoritative PVC combined-quantity pricing & approved wholesale shop state
   const [approvedWholesaleShops, setApprovedWholesaleShops] = useState<WholesaleShop[]>([]);
-  const [selectedWholesaleShopId, setSelectedWholesaleShopId] = useState<string>('');
+  const [selectedWholesaleShopId, setSelectedWholesaleShopId] = useState<string>(
+    () => restoredDraft?.selectedWholesaleShopId || ''
+  );
   const [pvcQuoteData, setPvcQuoteData] = useState<PvcLinesQuoteResult | null>(null);
   const [pvcQuoteLoading, setPvcQuoteLoading] = useState(false);
   const [pvcQuoteError, setPvcQuoteError] = useState<string | null>(null);
   const pvcQuoteSeqRef = useRef<number>(0);
 
-  const lastServiceKeyRef = useRef<string>('');
-  const lastCustomerIdRef = useRef<string>('');
-  const lastNetPayableRef = useRef<number>(-1);
-  const paymentAmountTouchedRef = useRef<boolean>(false);
+  const lastServiceKeyRef = useRef<string>(
+    !initialServiceId ? restoredDraft?.lastServiceKey || '' : ''
+  );
+  const lastCustomerIdRef = useRef<string>(
+    !initialCustomerId ? restoredDraft?.lastCustomerId || '' : ''
+  );
+  const lastNetPayableRef = useRef<number>(restoredDraft?.lastNetPayable ?? -1);
+  const paymentAmountTouchedRef = useRef<boolean>(Boolean(restoredDraft?.paymentAmountTouched));
   const submitAttemptKeyRef = useRef<{ signature: string; key: string } | null>(null);
-  const manuallyEditedKeysRef = useRef<Set<string>>(new Set());
-  const nextRowSeqRef = useRef<number>(2);
+  const manuallyEditedKeysRef = useRef<Set<string>>(
+    new Set(Array.isArray(restoredDraft?.manuallyEditedKeys) ? restoredDraft.manuallyEditedKeys : [])
+  );
+  const nextRowSeqRef = useRef<number>(
+    Math.max(2, (restoredDraft?.selectedServiceLines?.length ?? 1) + 1)
+  );
   const rowSelectRefs = useRef<Record<string, HTMLSelectElement | null>>({});
+  const onShowToastRef = useRef(onShowToast);
+  onShowToastRef.current = onShowToast;
 
   const cloudSync = useCloudSync();
   const { maxDiscountPercent } = useCompanyBranding();
@@ -644,7 +726,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
         );
       })
       .catch((err) =>
-        onShowToast('error', 'Failed to load wizard data', extractFriendlyErrorMessage(err))
+        onShowToastRef.current('error', 'Failed to load wizard data', extractFriendlyErrorMessage(err))
       );
 
     cscApi
@@ -656,7 +738,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
         setApprovedWholesaleShops(filtered);
       })
       .catch(() => setApprovedWholesaleShops([]));
-  }, [onShowToast]);
+  }, []);
 
   const activeSessionUid =
     cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
@@ -1104,6 +1186,54 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
     lastCustomerIdRef.current = nextCustomerId;
   }, [selectedServicesList, activeFormFields, selectedCustomer, primaryService]);
 
+  useEffect(() => {
+    saveFormDraft(wizardDraftKey, {
+      workflowMode,
+      selectedCustomerId,
+      selectedServiceLines,
+      formData,
+      manuallyEditedKeys: Array.from(manuallyEditedKeysRef.current),
+      paymentAmountInput,
+      paymentAmountTouched: paymentAmountTouchedRef.current,
+      lastNetPayable: lastNetPayableRef.current,
+      discountType,
+      discountInput,
+      discountReason,
+      paymentMethod,
+      upiReference,
+      promisedPaymentDate,
+      promiseQuickDays,
+      customPromiseDaysInput,
+      syncNextFollowUp,
+      nextFollowUpDate,
+      promiseNotes,
+      selectedWholesaleShopId,
+      duplicateOverrideReason,
+      lastServiceKey: lastServiceKeyRef.current,
+      lastCustomerId: lastCustomerIdRef.current,
+    });
+  }, [
+    wizardDraftKey,
+    workflowMode,
+    selectedCustomerId,
+    selectedServiceLines,
+    formData,
+    paymentAmountInput,
+    discountType,
+    discountInput,
+    discountReason,
+    paymentMethod,
+    upiReference,
+    promisedPaymentDate,
+    promiseQuickDays,
+    customPromiseDaysInput,
+    syncNextFollowUp,
+    nextFollowUpDate,
+    promiseNotes,
+    selectedWholesaleShopId,
+    duplicateOverrideReason,
+  ]);
+
   // Check duplicate when customer & any selected service chosen (and refresh if apps are deleted/updated)
   useEffect(() => {
     const runDupCheck = () => {
@@ -1323,6 +1453,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
         await savePaymentToFirestore({ ...pay, applicationNo: savedApp.applicationNo }, savedApp);
       }
       await saveRuntimeSnapshotNow().catch(() => false);
+      clearFormDraft(wizardDraftKey);
       onShowToast('success', `Application ${savedApp.applicationNo} (${submitMode}) Saved to Cloud`);
       onCreated(savedApp);
     } catch (err) {
@@ -1521,7 +1652,16 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
     <div className="space-y-5 max-w-5xl">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <Button size="sm" variant="outline" onClick={onCancel} icon={<ArrowLeft className="h-3.5 w-3.5" />}>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              clearFormDraft(wizardDraftKey);
+              onCancel();
+            }}
+            icon={<ArrowLeft className="h-3.5 w-3.5" />}
+          >
             Back to Queue
           </Button>
           <div>

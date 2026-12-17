@@ -1,4 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  clearFormDraft,
+  loadFormDraft,
+  saveFormDraft,
+} from '../../utils/formDraftStorage';
 import {
   AlertTriangle,
   Archive,
@@ -214,7 +219,62 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
   const [archiveReason, setArchiveReason] = useState('');
   const [archiving, setArchiving] = useState(false);
 
+  const onShowToastRef = useRef(onShowToast);
   useEffect(() => {
+    onShowToastRef.current = onShowToast;
+  }, [onShowToast]);
+
+  const syncedCaseIdRef = useRef<string | null>(null);
+  const dirtyEditRef = useRef(false);
+  const lastApptKeyRef = useRef<string>('');
+  const caseDraftKey = `annapurna_dossier_${caseItem.caseId}`;
+
+  useEffect(() => {
+    const isNewCase = syncedCaseIdRef.current !== caseItem.caseId;
+    if (isNewCase) {
+      syncedCaseIdRef.current = caseItem.caseId;
+      dirtyEditRef.current = false;
+      const draft = loadFormDraft<{
+        editServiceCharge?: string;
+        editGovtFee?: string;
+        feeChangeReason?: string;
+        editGuardianName?: string;
+        editHeadOfFamily?: string;
+        editRationCardCategory?: RationCardCategory;
+        editPortalRefNo?: string;
+        editRemarks?: string;
+      }>(caseDraftKey);
+      if (draft) {
+        dirtyEditRef.current = true;
+        setEditServiceCharge(
+          draft.editServiceCharge ??
+            (caseItem.serviceCharge !== null && caseItem.serviceCharge !== undefined
+              ? String(caseItem.serviceCharge)
+              : '')
+        );
+        setEditGovtFee(
+          draft.editGovtFee ??
+            (caseItem.govtFee !== null && caseItem.govtFee !== undefined
+              ? String(caseItem.govtFee)
+              : '')
+        );
+        setFeeChangeReason(draft.feeChangeReason ?? '');
+        setEditGuardianName(draft.editGuardianName ?? (caseItem.guardianName || ''));
+        setEditHeadOfFamily(draft.editHeadOfFamily ?? (caseItem.headOfFamilyName || ''));
+        setEditRationCardCategory(draft.editRationCardCategory ?? (caseItem.rationCardCategory || 'PHH'));
+        setEditPortalRefNo(draft.editPortalRefNo ?? (caseItem.portalClaimRefNo || ''));
+        setEditRemarks(draft.editRemarks ?? (caseItem.remarks || ''));
+        setApptSmsConsent(Boolean(caseItem.smsConsentGranted));
+        setApptWaConsent(Boolean(caseItem.whatsappConsentGranted));
+        return;
+      }
+    } else if (dirtyEditRef.current) {
+      // Preserve in-progress user edits while background Firestore snapshots update case metadata
+      setApptSmsConsent(Boolean(caseItem.smsConsentGranted));
+      setApptWaConsent(Boolean(caseItem.whatsappConsentGranted));
+      return;
+    }
+
     setEditServiceCharge(
       caseItem.serviceCharge !== null && caseItem.serviceCharge !== undefined
         ? String(caseItem.serviceCharge)
@@ -232,7 +292,44 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
     setEditRemarks(caseItem.remarks || '');
     setApptSmsConsent(Boolean(caseItem.smsConsentGranted));
     setApptWaConsent(Boolean(caseItem.whatsappConsentGranted));
-  }, [caseItem]);
+  }, [caseItem, caseDraftKey]);
+
+  const persistDossierDraft = useCallback(
+    (overrides?: Partial<{
+      editServiceCharge: string;
+      editGovtFee: string;
+      feeChangeReason: string;
+      editGuardianName: string;
+      editHeadOfFamily: string;
+      editRationCardCategory: RationCardCategory;
+      editPortalRefNo: string;
+      editRemarks: string;
+    }>) => {
+      dirtyEditRef.current = true;
+      saveFormDraft(caseDraftKey, {
+        editServiceCharge,
+        editGovtFee,
+        feeChangeReason,
+        editGuardianName,
+        editHeadOfFamily,
+        editRationCardCategory,
+        editPortalRefNo,
+        editRemarks,
+        ...overrides,
+      });
+    },
+    [
+      caseDraftKey,
+      editServiceCharge,
+      editGovtFee,
+      feeChangeReason,
+      editGuardianName,
+      editHeadOfFamily,
+      editRationCardCategory,
+      editPortalRefNo,
+      editRemarks,
+    ]
+  );
 
   const loadAuxData = useCallback(async () => {
     setLoadingRefs(true);
@@ -284,7 +381,7 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
               !matched.isLocked &&
               (matched.bookedCount ?? 0) < capacity;
             if (!isAvail) {
-              onShowToast(
+              onShowToastRef.current(
                 'info',
                 'Selected Slot Just Got Full',
                 'The slot you selected just reached capacity. Please choose another available slot.'
@@ -296,7 +393,7 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
         })
         .catch((err) => {
           if (active && isInitial) {
-            onShowToast('error', 'Failed to load slots', extractFriendlyErrorMessage(err));
+            onShowToastRef.current('error', 'Failed to load slots', extractFriendlyErrorMessage(err));
           }
         })
         .finally(() => {
@@ -304,7 +401,11 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
         });
     };
 
-    setSelectedSlotTime('');
+    const nextApptKey = `${apptOpen}:${apptDate}`;
+    if (lastApptKeyRef.current !== nextApptKey) {
+      lastApptKeyRef.current = nextApptKey;
+      setSelectedSlotTime('');
+    }
     refreshSlots(true);
 
     const triggerLive = () => {
@@ -327,7 +428,7 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
       unsubApi();
       unsubLive();
     };
-  }, [apptOpen, apptDate, onShowToast]);
+  }, [apptOpen, apptDate]);
 
   const selectedRefDept = useMemo(
     () => activeDepts.find((d) => d.code === refDeptCode) || activeDepts[0],
@@ -400,6 +501,8 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
         remarks: editRemarks,
       });
       await saveAnnapurnaCaseToFirestore(res.data);
+      dirtyEditRef.current = false;
+      clearFormDraft(caseDraftKey);
       onCaseUpdated(res.data);
       setFeeChangeReason('');
       onShowToast('success', 'Case Details Updated', `${caseItem.caseId} saved with audit log.`);
@@ -924,7 +1027,11 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
                     <label className="block font-medium mb-1">Father / Spouse / Guardian</label>
                     <input
                       value={editGuardianName}
-                      onChange={(e) => setEditGuardianName(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setEditGuardianName(val);
+                        persistDossierDraft({ editGuardianName: val });
+                      }}
                       className="w-full h-8 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
                     />
                   </div>
@@ -932,7 +1039,11 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
                     <label className="block font-medium mb-1">Head of Family Name</label>
                     <input
                       value={editHeadOfFamily}
-                      onChange={(e) => setEditHeadOfFamily(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setEditHeadOfFamily(val);
+                        persistDossierDraft({ editHeadOfFamily: val });
+                      }}
                       className="w-full h-8 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
                     />
                   </div>
@@ -941,7 +1052,11 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
                     <select
                       aria-label="Edit Ration Card Category"
                       value={editRationCardCategory}
-                      onChange={(e) => setEditRationCardCategory(e.target.value as RationCardCategory)}
+                      onChange={(e) => {
+                        const val = e.target.value as RationCardCategory;
+                        setEditRationCardCategory(val);
+                        persistDossierDraft({ editRationCardCategory: val });
+                      }}
                       className="w-full h-8 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
                     >
                       {!CASE_MANAGEMENT_RATION_CATEGORIES.includes(
@@ -962,7 +1077,11 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
                     <label className="block font-medium mb-1">Citizen Portal Claim / Ref No</label>
                     <input
                       value={editPortalRefNo}
-                      onChange={(e) => setEditPortalRefNo(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setEditPortalRefNo(val);
+                        persistDossierDraft({ editPortalRefNo: val });
+                      }}
                       className="w-full h-8 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
                     />
                   </div>
@@ -973,7 +1092,11 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
                       min="0"
                       step="0.01"
                       value={editServiceCharge}
-                      onChange={(e) => setEditServiceCharge(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setEditServiceCharge(val);
+                        persistDossierDraft({ editServiceCharge: val });
+                      }}
                       placeholder="Optional"
                       className="w-full h-8 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
                     />
@@ -985,7 +1108,11 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
                       min="0"
                       step="0.01"
                       value={editGovtFee}
-                      onChange={(e) => setEditGovtFee(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setEditGovtFee(val);
+                        persistDossierDraft({ editGovtFee: val });
+                      }}
                       placeholder="Optional / 0"
                       className="w-full h-8 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
                     />
@@ -994,7 +1121,11 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
                     <label className="block font-medium mb-1">Fee Edit Reason (if changed)</label>
                     <input
                       value={feeChangeReason}
-                      onChange={(e) => setFeeChangeReason(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setFeeChangeReason(val);
+                        persistDossierDraft({ feeChangeReason: val });
+                      }}
                       placeholder="Audit note for fee change"
                       className="w-full h-8 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
                     />
@@ -1006,6 +1137,7 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
                       value={editAreaType}
                       onChange={(e) => {
                         const nextArea = e.target.value as '' | BlockAreaType;
+                        dirtyEditRef.current = true;
                         setEditAreaType(nextArea);
                         setEditBlockId('');
                         setEditBlockName('');
@@ -1040,6 +1172,7 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
                           value={selectedValue}
                           onChange={(e) => {
                             const chosen = caseBlockOptions.find((opt) => opt.id === e.target.value);
+                            dirtyEditRef.current = true;
                             if (chosen?.areaType) setEditAreaType(chosen.areaType);
                             setEditBlockId(chosen && !chosen.isLegacyUnmatched ? chosen.id : '');
                             setEditBlockName(chosen?.name || '');
@@ -1064,7 +1197,11 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
                     <label className="block font-medium mb-1">Remarks (History Tracked)</label>
                     <input
                       value={editRemarks}
-                      onChange={(e) => setEditRemarks(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setEditRemarks(val);
+                        persistDossierDraft({ editRemarks: val });
+                      }}
                       className="w-full h-8 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
                     />
                   </div>

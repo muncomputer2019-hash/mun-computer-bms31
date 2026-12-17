@@ -418,7 +418,6 @@ export interface AnnapurnaPermissionMatrix {
   viewFullRationCard: AnnapurnaRoleKey[];
   viewFamilyDetails: AnnapurnaRoleKey[];
   bookAppointment: AnnapurnaRoleKey[];
-  advanceBooking: AnnapurnaRoleKey[];
   viewAuditLogs: AnnapurnaRoleKey[];
 }
 
@@ -441,7 +440,6 @@ export interface AnnapurnaModuleSettings {
   wbsedclDepartmentMigrated?: boolean;
   wbsedclRemovedFromDefaults?: boolean;
   wcdSocialWelfareMerged?: boolean;
-  advanceBookingStaffMigrated?: boolean;
   statuses: AnnapurnaStatusConfig[];
   calendar: AnnapurnaCalendarSettings;
   permissionMatrix: AnnapurnaPermissionMatrix;
@@ -497,11 +495,11 @@ export interface AnnapurnaCaseRecord {
   portalReferences?: AnnapurnaPortalReference[];
   followUpIntervalDays?: number | null;
   nextFollowUpDate?: string | null;
-  followUpDate?: string | null;
   scheduledDate?: string | null;
-  followUpSlotStatus?: string;
+  followUpDate?: string | null;
+  followUpSlotStatus?: 'CONFIRMED' | 'PENDING_SLOT_ALLOCATION' | string | null;
   followUpAppointmentId?: string | null;
-  followUpSlotLabel?: string;
+  followUpSlotLabel?: string | null;
   smsConsentGranted?: boolean;
   whatsappConsentGranted?: boolean;
   status: AnnapurnaCaseStatus;
@@ -835,7 +833,6 @@ export function createDefaultAnnapurnaSettings(): AnnapurnaModuleSettings {
       viewFullRationCard: ['ADMIN', 'MANAGER'],
       viewFamilyDetails: ['ADMIN', 'MANAGER', 'STAFF'],
       bookAppointment: ['ADMIN', 'MANAGER', 'STAFF'],
-      advanceBooking: ['ADMIN', 'MANAGER', 'STAFF'],
       viewAuditLogs: ['ADMIN', 'MANAGER', 'AUDITOR'],
     },
     updatedAt: now,

@@ -1196,6 +1196,7 @@ export class Phase03Store {
       this.wardMaster = snapshot.wardMaster.map((w) => ({ ...w }));
       this.wardMasterSeeded = true;
     } else if (snapshot.wardMasterSeeded === true) {
+      this.wardMaster = [];
       this.wardMasterSeeded = true;
     }
   }

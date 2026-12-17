@@ -3,7 +3,6 @@ import {
   ApplicationRecord,
   CustomerRecord,
   DailyCashClosingRecord,
-  ErpApplicationItem,
   ErpDashboardSummary,
   ErpNotificationDispatchItem,
   LanguageCode,
@@ -11,7 +10,6 @@ import {
   NotificationItem,
   PageKey,
   ServiceRateItem,
-  SingleStepCompletionOptions,
   ThemeMode,
   ToastMessage,
   TransactionRecord,
@@ -44,7 +42,6 @@ import {
   markNotificationReadInFirestore,
   saveApplicationToFirestore,
   saveNotificationToFirestore,
-  savePaymentToFirestore,
   saveUserUiPrefsToFirestore,
   subscribeApplicationsFromFirestore,
   subscribeDailyCashFromFirestore,
@@ -90,9 +87,10 @@ import {
   observeRuntimeStatus,
   setRuntimeSyncSession,
 } from './services/runtimeSync';
-import { API_SYNC_TOPICS, emitApiSyncTopic, setActiveServerApiSession } from './services/realtimeApiSync';
+import { setActiveServerApiSession } from './services/realtimeApiSync';
 import { erpApi } from './services/erpApi';
-import { startAutoUpdater } from './services/autoUpdater';
+import { applyAppUpdateNow, startAutoUpdater } from './services/autoUpdater';
+import { clearAllFormDrafts } from './utils/formDraftStorage';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { BrandLogo } from './components/BrandLogo';
 import { LanguageProvider } from './i18n/translations';
@@ -370,39 +368,6 @@ function parsePublicAppointmentFromLocation(): PublicAppointmentRoute | null {
 
 const INACTIVITY_TIMEOUT_MS = 60 * 60 * 1000; // 60 minutes
 
-function mapErpApplicationToRecord(a: ErpApplicationItem): ApplicationRecord {
-  return {
-    id: a.id,
-    applicationNo: a.applicationNo,
-    customerId: 0,
-    customerCode: a.customerId,
-    customerName: a.customerSnapshot.fullName,
-    customerPhone: a.customerSnapshot.mobile,
-    serviceName: a.serviceSnapshot.name,
-    serviceCode: a.serviceSnapshot.serviceCode,
-    category: a.serviceSnapshot.categoryName,
-    feeAmount: a.financialSummary.serviceCharge,
-    paidAmount: a.financialSummary.totalPaid,
-    assignedTo: a.assignedStaffId || 'Unassigned',
-    counterCode: a.assignedCounterCode || undefined,
-    status:
-      a.status === 'Completed' || a.status === 'Approved'
-        ? 'Completed'
-        : a.status === 'On Hold' || a.status === 'Rejected' || a.status === 'Cancelled'
-          ? 'On Hold'
-          : a.status === 'Processing' || a.status === 'Under Review'
-            ? 'Processing'
-            : 'Pending',
-    liveStatus: a.status,
-    submittedAt: a.createdAt,
-    dueDate: a.expectedCompletionDate,
-    completedAt: a.actualCompletionDate,
-    updatedAt: a.updatedAt,
-    notes: `Status: ${a.status}`,
-    erpApplication: a,
-  };
-}
-
 export function MunComputerApp() {
   const [publicVerifyCustomerId, setPublicVerifyCustomerId] = useState<string | null>(() =>
     parseVerifyCustomerIdFromLocation()
@@ -436,7 +401,7 @@ export function MunComputerApp() {
       initialUser: cachedUser,
       readyForData: Boolean(cachedUser),
       authChecking: !cachedUser,
-      initialPage: 'dashboard' as PageKey,
+      initialPage: (cachedUser?.role === 'CUSTOMER' ? 'customer-portal' : 'dashboard') as PageKey,
       theme: (cachedPrefs.theme ?? 'light') as ThemeMode,
       language: (cachedPrefs.language ?? 'en') as LanguageCode,
     };
@@ -456,6 +421,12 @@ export function MunComputerApp() {
   const [loginSuccessBanner, setLoginSuccessBanner] = useState<string | null>(null);
   const signingOutRef = useRef(false);
   const authChannelRef = useRef<BroadcastChannel | null>(null);
+  const currentUserRef = useRef<UserProfile | null>(currentUser);
+  const activePageRef = useRef<PageKey>(activePage);
+  const lastSessionCheckAtRef = useRef<number>(0);
+  const loadedWorkspaceKeyRef = useRef<string | null>(null);
+  currentUserRef.current = currentUser;
+  activePageRef.current = activePage;
 
   // Phase 03 Theme, Localization & Master Configuration Workspace
   const [theme, setTheme] = useState<ThemeMode>(initialBootstrap.theme);
@@ -489,8 +460,6 @@ export function MunComputerApp() {
   });
   const lastWorkspaceLoadedAtRef = useRef<number>(0);
   const lastSyncSignaturesRef = useRef<Record<string, string>>({});
-  const completingAppLockRef = useRef<Set<string>>(new Set());
-  const completionIdempotencyKeysRef = useRef<Map<string, { payKey: string; statusKey: string }>>(new Map());
   const [appLaunchContext, setAppLaunchContext] = useState<{
     scope?: string;
     customerId?: string | null;
@@ -517,12 +486,23 @@ export function MunComputerApp() {
   }, []);
 
   const showToast = useCallback(
-    (type: ToastMessage['type'], title: string, description?: string) => {
+    (
+      type: ToastMessage['type'],
+      title: string,
+      description?: string,
+      action?: ToastMessage['action']
+    ) => {
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      setToasts((prev) => [...prev, { id, type, title, description }]);
-      setTimeout(() => {
-        dismissToast(id);
-      }, 4200);
+      setToasts((prev) => [...prev, { id, type, title, description, action }]);
+      if (!action) {
+        setTimeout(() => {
+          dismissToast(id);
+        }, 4200);
+      } else {
+        setTimeout(() => {
+          dismissToast(id);
+        }, 15000);
+      }
     },
     [dismissToast]
   );
@@ -534,13 +514,19 @@ export function MunComputerApp() {
     }
   }, [theme]);
 
-  // Automatic deployment update detector (polls /version.json & /api/version)
+  // Safe deployment update detector (never force-reloads mid-form; offers manual refresh action)
   useEffect(() => {
     return startAutoUpdater((info) => {
       showToast(
         'info',
-        `New Update v${info.nextVersion}`,
-        'Applying latest deployment automatically…'
+        `New Update Available (v${info.nextVersion})`,
+        'Save your current work and refresh when ready.',
+        {
+          label: 'Refresh Now',
+          onClick: () => {
+            void applyAppUpdateNow(info.nextBuildId);
+          },
+        }
       );
     });
   }, [showToast]);
@@ -563,6 +549,7 @@ export function MunComputerApp() {
     setSelectedApplication(null);
     fsSyncLoadedRef.current = { customers: false, apps: false, payments: false, notifications: false };
     lastWorkspaceLoadedAtRef.current = 0;
+    loadedWorkspaceKeyRef.current = null;
     lastSyncSignaturesRef.current = {};
   }, []);
 
@@ -572,7 +559,43 @@ export function MunComputerApp() {
     setCustomerCacheSession({ authenticated: false });
     setRuntimeSyncSession({ authenticated: false });
 
-    const hydrateSession = async () => {
+    const areUsersEquivalent = (a: UserProfile | null, b: UserProfile | null): boolean => {
+      if (a === b) return true;
+      if (!a || !b) return false;
+      if (
+        a.userId !== b.userId ||
+        a.role !== b.role ||
+        a.status !== b.status ||
+        a.fullName !== b.fullName ||
+        a.email !== b.email ||
+        a.mobile !== b.mobile ||
+        a.branch !== b.branch ||
+        a.firebaseUid !== b.firebaseUid ||
+        a.mustChangePassword !== b.mustChangePassword ||
+        a.passwordMigrationRequired !== b.passwordMigrationRequired ||
+        a.isFirstLogin !== b.isFirstLogin ||
+        a.isMasterAdmin !== b.isMasterAdmin ||
+        a.avatarInitials !== b.avatarInitials
+      ) {
+        return false;
+      }
+      const ap = a.permissions || {};
+      const bp = b.permissions || {};
+      const aKeys = Object.keys(ap);
+      const bKeys = Object.keys(bp);
+      if (aKeys.length !== bKeys.length) return false;
+      for (const k of aKeys) {
+        if (Boolean(ap[k]) !== Boolean(bp[k])) return false;
+      }
+      return true;
+    };
+
+    const hydrateSession = async (force = false) => {
+      const now = Date.now();
+      if (!force && currentUserRef.current && now - lastSessionCheckAtRef.current < 60_000) {
+        return;
+      }
+      lastSessionCheckAtRef.current = now;
       securityRequest<{
         authenticated: boolean;
         reason?: string;
@@ -638,9 +661,12 @@ export function MunComputerApp() {
             avatarInitials: initials || 'MC',
             permissions: res.data.permissions || {},
           };
-          try {
-            localStorage.setItem('mun_cached_user_profile', JSON.stringify(loadedUser));
-          } catch {}
+          const prevUser = currentUserRef.current;
+          if (!prevUser || !areUsersEquivalent(prevUser, loadedUser)) {
+            try {
+              localStorage.setItem('mun_cached_user_profile', JSON.stringify(loadedUser));
+            } catch {}
+          }
           setActiveServerApiSession({
             authenticated: true,
             userId: loadedUser.userId,
@@ -657,14 +683,22 @@ export function MunComputerApp() {
             role: loadedUser.role,
           });
           if (!active) return;
-          setCurrentUser(loadedUser);
+          setCurrentUser((prev) =>
+            prev && areUsersEquivalent(prev, loadedUser) ? prev : loadedUser
+          );
           setAuthReadyForData(true);
           if (res.data.session?.expiresAt) {
-            setSessionExpiresAt(res.data.session.expiresAt);
-            setSessionRememberMe(Boolean(res.data.session.rememberMe));
+            setSessionExpiresAt((prev) =>
+              prev === res.data.session?.expiresAt ? prev : res.data.session?.expiresAt || null
+            );
+            const nextRemember = Boolean(res.data.session.rememberMe);
+            setSessionRememberMe((prev) => (prev === nextRemember ? prev : nextRemember));
           }
           if (loadedUser.role === 'CUSTOMER') {
-            setActivePage('customer-portal');
+            const curPage = activePageRef.current;
+            if (!prevUser || prevUser.role !== 'CUSTOMER' || (curPage !== 'customer-portal' && curPage !== 'user-profile')) {
+              setActivePage('customer-portal');
+            }
           }
         })
         .catch((err: unknown) => {
@@ -693,11 +727,11 @@ export function MunComputerApp() {
         });
     };
 
-    const hydrateServerSession = () => {
-      void hydrateSession();
+    const hydrateServerSession = (force = false) => {
+      void hydrateSession(force);
     };
 
-    void hydrateSession();
+    void hydrateSession(true);
 
     const handleAuthExpired = () => {
       if (!active) return;
@@ -781,7 +815,7 @@ export function MunComputerApp() {
         if (parsed?.type === 'LOGOUT') {
           clearLocalSessionState();
         } else if (parsed?.type === 'LOGIN') {
-          hydrateServerSession();
+          hydrateServerSession(true);
         }
       } catch {
         // Ignore malformed cross-tab event
@@ -791,7 +825,7 @@ export function MunComputerApp() {
     const handleVisibilityRefresh = () => {
       if (!active || typeof document === 'undefined') return;
       if (document.visibilityState === 'visible') {
-        hydrateServerSession();
+        hydrateServerSession(false);
       }
     };
 
@@ -814,7 +848,7 @@ export function MunComputerApp() {
         if (evt.data?.type === 'LOGOUT') {
           clearLocalSessionState();
         } else if (evt.data?.type === 'LOGIN') {
-          hydrateServerSession();
+          hydrateServerSession(true);
         } else if (evt.data?.type === 'REFRESHED') {
           markCrossTabSessionRefreshed(evt.data.at, evt.data.csrfToken);
         }
@@ -846,7 +880,10 @@ export function MunComputerApp() {
   }, [showToast, wipeSensitiveUiState]);
 
   const loadPhase03Workspace = useCallback(
-    async (role?: UserProfile['role']): Promise<boolean> => {
+    async (
+      role?: UserProfile['role'],
+      options?: { applyUiPrefs?: boolean }
+    ): Promise<boolean> => {
       lastWorkspaceLoadedAtRef.current = Date.now();
       try {
         if (role === 'CUSTOMER') {
@@ -887,11 +924,13 @@ export function MunComputerApp() {
 
         if (ovRes.status === 'fulfilled') {
           setMasterOverview(ovRes.value.data);
-          const nextLang = ovRes.value.data.userLanguage ?? 'en';
-          const nextTheme = ovRes.value.data.appearanceTheme ?? 'light';
-          setLanguage(nextLang);
-          setTheme(nextTheme);
-          cacheUiPrefs({ theme: nextTheme, language: nextLang });
+          if (options?.applyUiPrefs) {
+            const nextLang = ovRes.value.data.userLanguage ?? 'en';
+            const nextTheme = ovRes.value.data.appearanceTheme ?? 'light';
+            setLanguage((prev) => (prev === nextLang ? prev : nextLang));
+            setTheme((prev) => (prev === nextTheme ? prev : nextTheme));
+            cacheUiPrefs({ theme: nextTheme, language: nextLang });
+          }
         }
         if (ratesRes.status === 'fulfilled') {
           setServiceRates(ratesRes.value.data.rates);
@@ -942,7 +981,32 @@ export function MunComputerApp() {
                   }
                 : dash
             );
-            setApplications((dash.recentApplications || []).map(mapErpApplicationToRecord));
+            setApplications(
+              (dash.recentApplications || []).map((a) => ({
+                id: a.id,
+                applicationNo: a.applicationNo,
+                customerId: 0,
+                customerCode: a.customerId,
+                customerName: a.customerSnapshot.fullName,
+                customerPhone: a.customerSnapshot.mobile,
+                serviceName: a.serviceSnapshot.name,
+                category: a.serviceSnapshot.categoryName,
+                feeAmount: a.financialSummary.serviceCharge,
+                paidAmount: a.financialSummary.totalPaid,
+                assignedTo: a.assignedStaffId || 'Unassigned',
+                status:
+                  a.status === 'Completed' || a.status === 'Approved'
+                    ? 'Completed'
+                    : a.status === 'On Hold' || a.status === 'Rejected' || a.status === 'Cancelled'
+                      ? 'On Hold'
+                      : a.status === 'Processing' || a.status === 'Under Review'
+                        ? 'Processing'
+                        : 'Pending',
+                submittedAt: a.createdAt,
+                dueDate: a.expectedCompletionDate,
+                notes: `Status: ${a.status}`,
+              }))
+            );
           }
           if (!fsSyncLoadedRef.current.payments) {
             setTransactions(
@@ -1011,8 +1075,14 @@ export function MunComputerApp() {
   );
 
   useEffect(() => {
-    initCloudSyncMonitor(currentUser);
-  }, [currentUser]);
+    initCloudSyncMonitor(currentUserRef.current);
+  }, [
+    currentUser?.userId,
+    currentUser?.role,
+    currentUser?.status,
+    currentUser?.firebaseUid,
+    currentUser?.mustChangePassword,
+  ]);
 
   const activeSessionUid =
     cloudSync.sessionUserId ||
@@ -1021,9 +1091,15 @@ export function MunComputerApp() {
     null;
 
   useEffect(() => {
-    if (currentUser && authReadyForData) {
-      loadPhase03Workspace(currentUser.role);
+    const user = currentUserRef.current;
+    if (user && authReadyForData) {
+      const workspaceKey = `${user.userId}:${user.role}`;
+      if (loadedWorkspaceKeyRef.current !== workspaceKey) {
+        loadedWorkspaceKeyRef.current = workspaceKey;
+        void loadPhase03Workspace(user.role, { applyUiPrefs: true });
+      }
     } else if (!currentUser) {
+      loadedWorkspaceKeyRef.current = null;
       setWorkspaceLoadError(null);
       setMasterOverview(null);
       setServiceRates([]);
@@ -1042,11 +1118,12 @@ export function MunComputerApp() {
       lastWorkspaceLoadedAtRef.current = 0;
       lastSyncSignaturesRef.current = {};
     }
-  }, [currentUser, authReadyForData, loadPhase03Workspace]);
+  }, [currentUser?.userId, currentUser?.role, Boolean(currentUser), authReadyForData, loadPhase03Workspace]);
 
   useEffect(() => {
-    if (!currentUser || !authReadyForData || !activeSessionUid) return;
-    if (currentUser.role !== 'ADMIN' && currentUser.role !== 'MANAGER' && !currentUser.isMasterAdmin) {
+    const user = currentUserRef.current;
+    if (!user || !authReadyForData || !activeSessionUid) return;
+    if (user.role !== 'ADMIN' && user.role !== 'MANAGER' && !user.isMasterAdmin) {
       return;
     }
     let cancelled = false;
@@ -1120,7 +1197,7 @@ export function MunComputerApp() {
           fsRes.rehomedServices > 0
         ) {
           void writeServiceAuditLogToFirestore({
-            actorUserId: currentUser.userId,
+            actorUserId: user.userId,
             eventType: 'SERVICE_CATALOG_SYNCED',
             summary: `Auto-synced Services Catalog updates to Firestore (+${fsRes.createdCategories} categories, +${fsRes.createdSubcategories} subcategories, +${fsRes.createdServices} services, ${fsRes.rehomedServices} re-homed).`,
           }).catch((auditErr) => {
@@ -1135,7 +1212,7 @@ export function MunComputerApp() {
     return () => {
       cancelled = true;
     };
-  }, [currentUser, authReadyForData, activeSessionUid]);
+  }, [currentUser?.userId, currentUser?.role, currentUser?.isMasterAdmin, authReadyForData, activeSessionUid]);
 
   // Real-time Firestore auto-fetch subscriptions on load / auth restore
   useEffect(() => {
@@ -1227,7 +1304,32 @@ export function MunComputerApp() {
         if (lastSyncSignaturesRef.current.apps === sig) return;
         lastSyncSignaturesRef.current.apps = sig;
         setFsRawApps(activeApps);
-        setApplications(activeApps.map(mapErpApplicationToRecord));
+        setApplications(
+          activeApps.map((a) => ({
+            id: a.id,
+            applicationNo: a.applicationNo,
+            customerId: 0,
+            customerCode: a.customerId,
+            customerName: a.customerSnapshot.fullName,
+            customerPhone: a.customerSnapshot.mobile,
+            serviceName: a.serviceSnapshot.name,
+            category: a.serviceSnapshot.categoryName,
+            feeAmount: a.financialSummary.serviceCharge,
+            paidAmount: a.financialSummary.totalPaid,
+            assignedTo: a.assignedStaffId || 'Unassigned',
+            status:
+              a.status === 'Completed' || a.status === 'Approved'
+                ? 'Completed'
+                : a.status === 'On Hold' || a.status === 'Rejected' || a.status === 'Cancelled'
+                  ? 'On Hold'
+                  : a.status === 'Processing' || a.status === 'Under Review'
+                    ? 'Processing'
+                    : 'Pending',
+            submittedAt: a.createdAt,
+            dueDate: a.expectedCompletionDate,
+            notes: `Status: ${a.status}`,
+          }))
+        );
       },
       handleSubscriptionError('Applications'),
       accessOpts
@@ -1312,9 +1414,36 @@ export function MunComputerApp() {
       currentUser.userId,
       (liveProfile) => {
         if (!liveProfile) return;
-        setCurrentUser((prev) =>
-          prev ? { ...prev, ...liveProfile, permissions: liveProfile.permissions ?? prev.permissions } : prev
-        );
+        setCurrentUser((prev) => {
+          if (!prev) return prev;
+          const nextPerms = liveProfile.permissions ?? prev.permissions;
+          const nextUser: UserProfile = {
+            ...prev,
+            ...liveProfile,
+            permissions: nextPerms,
+          };
+          const sameCore =
+            prev.userId === nextUser.userId &&
+            prev.role === nextUser.role &&
+            prev.status === nextUser.status &&
+            prev.fullName === nextUser.fullName &&
+            prev.email === nextUser.email &&
+            prev.mobile === nextUser.mobile &&
+            prev.branch === nextUser.branch &&
+            prev.mustChangePassword === nextUser.mustChangePassword &&
+            prev.passwordMigrationRequired === nextUser.passwordMigrationRequired &&
+            prev.isFirstLogin === nextUser.isFirstLogin &&
+            prev.isMasterAdmin === nextUser.isMasterAdmin;
+          if (!sameCore) return nextUser;
+          const prevPerms = prev.permissions || {};
+          const curPerms = nextPerms || {};
+          const pKeys = Object.keys(prevPerms);
+          if (pKeys.length !== Object.keys(curPerms).length) return nextUser;
+          for (const k of pKeys) {
+            if (Boolean(prevPerms[k]) !== Boolean(curPerms[k])) return nextUser;
+          }
+          return prev;
+        });
       },
       undefined,
       accessOpts
@@ -1464,13 +1593,7 @@ export function MunComputerApp() {
         prev.kpis.netCashBalance === nextNetCash &&
         prev.recentApplications.length === recentApplications.length &&
         prev.recentPayments.length === recentPayments.length &&
-        prev.recentApplications.every(
-          (r, idx) =>
-            r.applicationNo === recentApplications[idx]?.applicationNo &&
-            r.status === recentApplications[idx]?.status &&
-            r.updatedAt === recentApplications[idx]?.updatedAt &&
-            r.financialSummary?.totalPaid === recentApplications[idx]?.financialSummary?.totalPaid
-        ) &&
+        prev.recentApplications[0]?.applicationNo === recentApplications[0]?.applicationNo &&
         prev.recentPayments[0]?.transactionId === recentPayments[0]?.transactionId
       ) {
         return prev;
@@ -1506,13 +1629,14 @@ export function MunComputerApp() {
   }, [activeSessionUid, fsRawCustomersCount, fsRawApps, fsRawPayments, fsRawExpenses]);
 
   useEffect(() => {
-    if (!currentUser || !authReadyForData) return;
+    const user = currentUserRef.current;
+    if (!user || !authReadyForData) return;
     const handleCloudReconnect = () => {
-      void loadPhase03Workspace(currentUser.role);
+      void loadPhase03Workspace(user.role, { applyUiPrefs: false });
     };
     let deltaTimer: number | null = null;
     const handleDataMutation = () => {
-      if (currentUser.role === 'CUSTOMER') return;
+      if (user.role === 'CUSTOMER') return;
       if (fsSyncLoadedRef.current.customers && fsSyncLoadedRef.current.apps) return;
       if (deltaTimer !== null) window.clearTimeout(deltaTimer);
       deltaTimer = window.setTimeout(() => {
@@ -1563,7 +1687,7 @@ export function MunComputerApp() {
       window.removeEventListener('mun:applications-changed', handleDataMutation);
       window.removeEventListener('mun:cloud-reconnected', handleCloudReconnect);
     };
-  }, [currentUser, authReadyForData, loadPhase03Workspace]);
+  }, [currentUser?.userId, currentUser?.role, Boolean(currentUser), authReadyForData, loadPhase03Workspace]);
 
   const performLogout = useCallback(
     async (title = 'Signed Out', description = 'Session ended.') => {
@@ -1575,6 +1699,7 @@ export function MunComputerApp() {
         await revokeActiveFirestoreSession();
       } finally {
         clearClientAuthSessionStorage();
+        clearAllFormDrafts();
         setActiveServerApiSession({ authenticated: false });
         setCustomerCacheSession({ authenticated: false });
         setRuntimeSyncSession({ authenticated: false });
@@ -1619,7 +1744,7 @@ export function MunComputerApp() {
     checkExpiry();
     const timer = setInterval(checkExpiry, 15_000);
     return () => clearInterval(timer);
-  }, [currentUser, sessionExpiresAt, sessionRememberMe, performLogout]);
+  }, [Boolean(currentUser), sessionExpiresAt, sessionRememberMe, performLogout]);
 
   // 60-minute inactivity auto-logout timer
   useEffect(() => {
@@ -1650,14 +1775,15 @@ export function MunComputerApp() {
       clearTimeout(timeoutId);
       events.forEach((evt) => window.removeEventListener(evt, resetTimer));
     };
-  }, [currentUser, performLogout]);
+  }, [Boolean(currentUser), performLogout]);
 
   const handleChangeTheme = useCallback(
     async (nextTheme: ThemeMode) => {
       setTheme(nextTheme);
       cacheUiPrefs({ theme: nextTheme });
-      if (currentUser) {
-        if (currentUser.role === 'ADMIN' || currentUser.isMasterAdmin) {
+      const user = currentUserRef.current;
+      if (user) {
+        if (user.role === 'ADMIN' || user.isMasterAdmin) {
           try {
             await securityRequest('/api/master-settings/appearance', {
               method: 'PUT',
@@ -1672,14 +1798,15 @@ export function MunComputerApp() {
         });
       }
     },
-    [currentUser]
+    [currentUser?.userId, currentUser?.role, currentUser?.isMasterAdmin]
   );
 
   const handleChangeLanguage = useCallback(
     async (nextLang: LanguageCode) => {
       setLanguage(nextLang);
       cacheUiPrefs({ language: nextLang });
-      if (currentUser) {
+      const user = currentUserRef.current;
+      if (user) {
         try {
           await securityRequest('/api/master-settings/user-language', {
             method: 'PUT',
@@ -1695,7 +1822,7 @@ export function MunComputerApp() {
         }
       }
     },
-    [currentUser, activeSessionUid]
+    [currentUser?.userId, activeSessionUid]
   );
 
   const handleLoginSuccess = async (
@@ -1736,7 +1863,8 @@ export function MunComputerApp() {
     setSessionRememberMe(rememberMe);
     setActivePage(user.role === 'CUSTOMER' ? 'customer-portal' : 'dashboard');
     setAuthReadyForData(true);
-    void loadPhase03Workspace(user.role);
+    loadedWorkspaceKeyRef.current = `${user.userId}:${user.role}`;
+    void loadPhase03Workspace(user.role, { applyUiPrefs: true });
     authChannelRef.current?.postMessage({ type: 'LOGIN' });
     emitCrossTabAuthEvent('LOGIN');
   };
@@ -1745,17 +1873,38 @@ export function MunComputerApp() {
     await performLogout();
   };
 
-  const handleNavigate = (page: PageKey) => {
+  const handleConsumeInitialCustomer = useCallback(() => {
+    setPendingCustomerProfileId(null);
+  }, []);
+
+  const handleConsumeWizardLaunch = useCallback(() => {
+    setAppLaunchContext((prev) => ({
+      ...prev,
+      startWizard: false,
+      selectedAppNo: null,
+      selectedAppTab: undefined,
+    }));
+  }, []);
+
+  const handleConsumeCscService = useCallback(() => {
+    setCscLaunchServiceId(null);
+  }, []);
+
+  const handleConsumeAnnapurnaAutoOpen = useCallback(() => {
+    setAnnapurnaAutoOpenCreate(false);
+  }, []);
+
+  const handleNavigate = useCallback((page: PageKey) => {
     if (page === 'user-profile') {
       setInspectedUser(null);
     }
     setActivePage(page);
     if (page === 'dashboard' || page === 'notifications') {
-      if (Date.now() - lastWorkspaceLoadedAtRef.current > 8_000) {
-        void loadPhase03Workspace(currentUser?.role);
+      if (Date.now() - lastWorkspaceLoadedAtRef.current > 30_000) {
+        void loadPhase03Workspace(currentUserRef.current?.role, { applyUiPrefs: false });
       }
     }
-  };
+  }, [loadPhase03Workspace]);
 
   const handleOpenQuickCreate = (mode: QuickCreateMode) => {
     if (mode === 'application') {
@@ -1878,118 +2027,11 @@ export function MunComputerApp() {
     setActivePage('customers');
   }, []);
 
-  const handleCompleteApplication = async (
-    appOrId: ApplicationRecord | number,
-    options?: SingleStepCompletionOptions
-  ): Promise<boolean> => {
-    const target =
-      typeof appOrId === 'number'
-        ? applications.find((app) => app.id === appOrId)
-        : appOrId;
-    const appNo = target?.applicationNo;
-    if (!appNo) return false;
-    if (completingAppLockRef.current.has(appNo)) {
-      return false;
-    }
-
-    completingAppLockRef.current.add(appNo);
-    const existingKeys = completionIdempotencyKeysRef.current.get(appNo);
-    const nonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-    const keys = existingKeys ?? {
-      payKey: `cmp-pay-${appNo}-${nonce}`,
-      statusKey: `cmp-stat-${appNo}-${nonce}`,
-    };
-    if (!existingKeys) {
-      completionIdempotencyKeysRef.current.set(appNo, keys);
-    }
-
-    try {
-      let paymentNoteSuffix = '';
-      if (options?.payment && options.payment.amount > 0) {
-        const payRes = await erpApi.recordPayment(
-          {
-            applicationNo: appNo,
-            amount: options.payment.amount,
-            paymentMethod: options.payment.paymentMethod,
-            ...(options.payment.upiReference ? { upiReference: options.payment.upiReference } : {}),
-            paymentType: 'Full',
-            notes: options.completionNote?.trim() || 'Payment confirmed on single-step completion',
-            clientTxnRef: keys.payKey,
-          },
-          { idempotencyKey: keys.payKey }
-        );
-        await savePaymentToFirestore(payRes.data);
-        paymentNoteSuffix = ` · ₹${options.payment.amount.toFixed(0)} ${options.payment.paymentMethod} confirmed`;
-      }
-
-      const trimmedNote = options?.completionNote?.trim();
-      const res = await erpApi.transitionStatus(
-        appNo,
-        {
-          nextStatus: 'Completed',
-          reason: trimmedNote || 'Marked as Completed',
-          remarks: trimmedNote || 'Single-step atomic completion from Operation Menu',
-        },
-        { idempotencyKey: keys.statusKey }
-      );
-
-      const pendingFollowUps = (res.data.followUps ?? []).filter((f) => f.status === 'Pending');
-      if (pendingFollowUps.length > 0) {
-        await Promise.allSettled(
-          pendingFollowUps.map((f) =>
-            erpApi.updateFollowUp(f.id, {
-              status: 'Completed',
-              remarks: 'Cleared on single-step application completion',
-            })
-          )
-        );
-      }
-
-      await saveApplicationToFirestore(res.data);
-      emitApiSyncTopic(
-        [
-          API_SYNC_TOPICS.csc,
-          API_SYNC_TOPICS.reports,
-          ...(options?.payment && options.payment.amount > 0 ? [API_SYNC_TOPICS.payments] : []),
-        ],
-        { applicationNo: appNo, status: 'Completed' }
-      );
-      await loadPhase03Workspace(currentUser?.role);
-      completionIdempotencyKeysRef.current.delete(appNo);
-
-      const remainingDue = Math.max(0, Number(res.data.financialSummary?.balanceDue ?? 0));
-      const dueSuffix =
-        !paymentNoteSuffix && remainingDue > 0
-          ? ` · ₹${remainingDue.toFixed(0)} due tracked in Pending Payments`
-          : '';
-      showToast(
-        'success',
-        'Application Completed',
-        `${appNo} marked as Completed${paymentNoteSuffix}${dueSuffix}.`
-      );
-      return true;
-    } catch (err) {
-      showToast(
-        'error',
-        'Completion Failed',
-        extractFriendlyErrorMessage(err, `Could not complete ${appNo}.`)
-      );
-      return false;
-    } finally {
-      completingAppLockRef.current.delete(appNo);
-    }
-  };
-
   const handleUpdateApplicationStatus = async (
     id: number,
     status: ApplicationRecord['status']
   ): Promise<boolean> => {
-    if (status === 'Completed') {
-      return handleCompleteApplication(id);
-    }
-    const target =
-      applications.find((app) => app.id === id) ??
-      erpSummary?.recentApplications?.find((app) => app.id === id);
+    const target = applications.find((app) => app.id === id);
     if (!target?.applicationNo) return false;
     try {
       const res = await erpApi.transitionStatus(target.applicationNo, {
@@ -1997,10 +2039,6 @@ export function MunComputerApp() {
         remarks: 'Updated from Dashboard detail modal',
       });
       await saveApplicationToFirestore(res.data);
-      emitApiSyncTopic([API_SYNC_TOPICS.csc, API_SYNC_TOPICS.reports], {
-        applicationNo: target.applicationNo,
-        status,
-      });
       await loadPhase03Workspace(currentUser?.role);
       showToast('success', 'Status Saved', `${target.applicationNo} moved to ${status}.`);
       return true;
@@ -2155,8 +2193,6 @@ export function MunComputerApp() {
             onRefreshErp={loadPhase03Workspace}
             onOpenQuickCreate={handleOpenQuickCreate}
             onSelectApplication={setSelectedApplication}
-            onCompleteApplication={handleCompleteApplication}
-            onUpdateApplicationStatus={handleUpdateApplicationStatus}
             onShowToast={showToast}
           />
         );
@@ -2165,7 +2201,7 @@ export function MunComputerApp() {
           <CustomersCrmPage
             currentUser={user}
             initialCustomerId={pendingCustomerProfileId}
-            onConsumeInitialCustomer={() => setPendingCustomerProfileId(null)}
+            onConsumeInitialCustomer={handleConsumeInitialCustomer}
             onStartApplicationForCustomer={(customerId) => {
               setAppLaunchContext({
                 scope: 'all',
@@ -2220,14 +2256,7 @@ export function MunComputerApp() {
             initialSelectedAppNo={appLaunchContext.selectedAppNo}
             initialSelectedTab={appLaunchContext.selectedAppTab}
             startWizardOnOpen={appLaunchContext.startWizard}
-            onConsumeWizardLaunch={() =>
-              setAppLaunchContext((prev) => ({
-                ...prev,
-                startWizard: false,
-                selectedAppNo: null,
-                selectedAppTab: undefined,
-              }))
-            }
+            onConsumeWizardLaunch={handleConsumeWizardLaunch}
             onOpenCustomerProfile={handleOpenCustomerProfile}
             onShowToast={showToast}
           />
@@ -2491,7 +2520,7 @@ export function MunComputerApp() {
           <CscOrdersPage
             currentUser={user}
             initialServiceId={cscLaunchServiceId}
-            onConsumeInitialService={() => setCscLaunchServiceId(null)}
+            onConsumeInitialService={handleConsumeCscService}
             onShowToast={showToast}
           />
         );
@@ -2521,7 +2550,7 @@ export function MunComputerApp() {
           <AnnapurnaYojanaPage
             currentUser={user}
             autoOpenCreate={annapurnaAutoOpenCreate}
-            onConsumeAutoOpenCreate={() => setAnnapurnaAutoOpenCreate(false)}
+            onConsumeAutoOpenCreate={handleConsumeAnnapurnaAutoOpen}
             onShowToast={showToast}
           />
         );
@@ -2752,27 +2781,7 @@ export function MunComputerApp() {
               application={selectedApplication}
               onClose={() => setSelectedApplication(null)}
               onUpdateStatus={handleUpdateApplicationStatus}
-              onCompleteApplication={handleCompleteApplication}
               onOpenApplicationBill={handleOpenApplicationBill}
-              onOpenApplicationScope={(scope, appNo) => {
-                setAppLaunchContext({
-                  scope,
-                  customerId: null,
-                  serviceId: null,
-                  selectedAppNo: appNo ?? null,
-                  selectedAppTab: undefined,
-                  startWizard: false,
-                });
-                setActivePage('applications');
-              }}
-              onOpenCustomerProfile={handleOpenCustomerProfile}
-              onOpenReport={() => {
-                if (activePage === 'dashboard' && typeof window !== 'undefined') {
-                  window.dispatchEvent(new CustomEvent('mun:open-dashboard-report'));
-                } else {
-                  setActivePage('reports');
-                }
-              }}
             />
           </Suspense>
         )}

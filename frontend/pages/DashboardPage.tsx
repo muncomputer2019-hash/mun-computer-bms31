@@ -1,29 +1,18 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
-  CheckCircle2,
-  ChevronDown,
   Clock,
   CreditCard,
   DollarSign,
-  ExternalLink,
-  Eye,
-  FileBarChart2,
   FilePlus2,
   FileText,
-  FolderKanban,
-  Layers,
-  MoreHorizontal,
   Printer,
   Receipt,
   RefreshCw,
-  RotateCcw,
   Search,
   Settings,
   SlidersHorizontal,
   TrendingUp,
-  User,
   UserPlus,
   Users,
   Wallet,
@@ -37,7 +26,6 @@ import {
   ErpDashboardSummary,
   PageKey,
   ServiceRateItem,
-  SingleStepCompletionOptions,
   TransactionRecord,
   UserProfile,
 } from '../modules/types';
@@ -45,7 +33,6 @@ import { Button } from '../components/Button';
 import { DataTable, TableColumn } from '../components/DataTable';
 import { StatusText } from '../components/StatusText';
 import { KpiSkeletonGrid } from '../components/LoadingSkeleton';
-import { ApplicationReportModal } from '../components/ApplicationReportModal';
 import { formatCurrency, paginateArray } from '../services/apiClient';
 import { cscApi } from '../services/cscApi';
 import { SecurityApiError } from '../services/securityApi';
@@ -55,7 +42,7 @@ import { QuickCreateMode } from '../components/QuickCreateModal';
 import { useLanguage } from '../i18n/translations';
 import { useServicesStore } from '../services/servicesStore';
 import { formatCatalogCountSummary } from '../../shared/catalogStats';
-import { API_SYNC_TOPICS, emitApiSyncTopic } from '../services/realtimeApiSync';
+import { API_SYNC_TOPICS } from '../services/realtimeApiSync';
 
 interface DashboardPageProps {
   currentUser?: UserProfile;
@@ -73,14 +60,6 @@ interface DashboardPageProps {
   onRefreshErp?: () => Promise<boolean | void> | void;
   onOpenQuickCreate: (mode: QuickCreateMode) => void;
   onSelectApplication: (app: ApplicationRecord) => void;
-  onCompleteApplication?: (
-    app: ApplicationRecord,
-    options?: SingleStepCompletionOptions
-  ) => Promise<boolean>;
-  onUpdateApplicationStatus?: (
-    id: number,
-    status: ApplicationRecord['status']
-  ) => Promise<boolean | void> | void;
   onShowToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
@@ -108,8 +87,6 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   onRefreshErp,
   onOpenQuickCreate,
   onSelectApplication,
-  onCompleteApplication,
-  onUpdateApplicationStatus,
   onShowToast,
 }) => {
   const { t } = useLanguage();
@@ -122,17 +99,6 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     dashboardPreferences?.defaultPeriod ?? 'Today'
   );
   const [customizeOpen, setCustomizeOpen] = useState(false);
-  const [operationMenuOpen, setOperationMenuOpen] = useState(false);
-  const [reportModalOpen, setReportModalOpen] = useState(false);
-  const [completingAppNos, setCompletingAppNos] = useState<Record<string, boolean>>({});
-  const completingLockRef = useRef<Set<string>>(new Set());
-  const operationMenuRef = useRef<HTMLDivElement>(null);
-  const [rowMenuState, setRowMenuState] = useState<{
-    app: ApplicationRecord;
-    top: number;
-    left: number;
-  } | null>(null);
-  const rowMenuRef = useRef<HTMLDivElement>(null);
 
   // Part 13: CSC 24 Operational KPIs & Date Filter
   const [cscKpis, setCscKpis] = useState<CscAdminDashboardKpis | null>(null);
@@ -273,79 +239,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     }
   };
 
-  useEffect(() => {
-    if (!operationMenuOpen) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (operationMenuRef.current && !operationMenuRef.current.contains(event.target as Node)) {
-        setOperationMenuOpen(false);
-      }
-    };
-    const handleKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOperationMenuOpen(false);
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKey);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKey);
-    };
-  }, [operationMenuOpen]);
-
-  useEffect(() => {
-    if (!rowMenuState) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (rowMenuRef.current && !rowMenuRef.current.contains(event.target as Node)) {
-        setRowMenuState(null);
-      }
-    };
-    const handleKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setRowMenuState(null);
-    };
-    const handleScroll = () => setRowMenuState(null);
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKey);
-    window.addEventListener('scroll', handleScroll, true);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKey);
-      window.removeEventListener('scroll', handleScroll, true);
-    };
-  }, [rowMenuState]);
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const handleOpenReportEvent = () => setReportModalOpen(true);
-    window.addEventListener('mun:open-dashboard-report', handleOpenReportEvent);
-    return () => window.removeEventListener('mun:open-dashboard-report', handleOpenReportEvent);
-  }, []);
-
-  const handleRowSingleStepComplete = useCallback(
-    async (row: ApplicationRecord) => {
-      if (completingLockRef.current.has(row.applicationNo)) return;
-      completingLockRef.current.add(row.applicationNo);
-      setCompletingAppNos((prev) => ({ ...prev, [row.applicationNo]: true }));
-      try {
-        const succeeded = onCompleteApplication
-          ? await onCompleteApplication(row)
-          : onUpdateApplicationStatus
-            ? (await onUpdateApplicationStatus(row.id, 'Completed')) !== false
-            : false;
-        if (succeeded) {
-          await loadCscKpis({ notifyOnError: false });
-        }
-      } finally {
-        completingLockRef.current.delete(row.applicationNo);
-        setCompletingAppNos((prev) => {
-          const next = { ...prev };
-          delete next[row.applicationNo];
-          return next;
-        });
-      }
-    },
-    [onCompleteApplication, onUpdateApplicationStatus, loadCscKpis]
-  );
-
-  // Map live ERP recent applications & payments into table shape while retaining full ErpApplicationItem context
+  // Map live ERP recent applications & payments into table shape when available
   const displayApplications = useMemo<ApplicationRecord[]>(() => {
     if (erpSummary?.recentApplications && erpSummary.recentApplications.length > 0) {
       return erpSummary.recentApplications.map((a) => ({
@@ -356,12 +250,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         customerName: a.customerSnapshot.fullName,
         customerPhone: a.customerSnapshot.mobile,
         serviceName: a.serviceSnapshot.name,
-        serviceCode: a.serviceSnapshot.serviceCode,
         category: a.serviceSnapshot.categoryName,
         feeAmount: a.financialSummary.serviceCharge,
         paidAmount: a.financialSummary.totalPaid,
         assignedTo: a.assignedStaffId || 'Unassigned',
-        counterCode: a.assignedCounterCode || undefined,
         status:
           a.status === 'Completed' || a.status === 'Approved'
             ? 'Completed'
@@ -370,13 +262,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             : a.status === 'Processing' || a.status === 'Under Review'
             ? 'Processing'
             : 'Pending',
-        liveStatus: a.status,
         submittedAt: a.createdAt,
         dueDate: a.expectedCompletionDate,
-        completedAt: a.actualCompletionDate,
-        updatedAt: a.updatedAt,
         notes: `Live Status: ${a.status}`,
-        erpApplication: a,
       }));
     }
     return applications;
@@ -471,20 +359,6 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     return Math.max(0, Math.round(periodCollection * 0.62) - totalExpenses);
   }, [erpSummary, periodCollection, totalExpenses, serviceRates]);
 
-  const statusCountsMap = useMemo(() => {
-    const map: Record<'All' | ApplicationStatus, number> = {
-      All: displayApplications.length,
-      Processing: 0,
-      Pending: 0,
-      Completed: 0,
-      'On Hold': 0,
-    };
-    for (const app of displayApplications) {
-      map[app.status] = (map[app.status] ?? 0) + 1;
-    }
-    return map;
-  }, [displayApplications]);
-
   // Filtered Recent Applications
   const filteredApplications = useMemo(() => {
     const q = appSearch.trim().toLowerCase();
@@ -494,9 +368,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         !q ||
         app.applicationNo.toLowerCase().includes(q) ||
         app.customerName.toLowerCase().includes(q) ||
-        (app.customerCode || '').toLowerCase().includes(q) ||
-        app.serviceName.toLowerCase().includes(q) ||
-        app.category.toLowerCase().includes(q);
+        app.serviceName.toLowerCase().includes(q);
       return matchesStatus && matchesQuery;
     });
   }, [displayApplications, appSearch, statusFilter]);
@@ -624,58 +496,30 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         </span>
       ),
     },
-    {
-      key: 'operationsAction',
-      header: 'Operations',
-      align: 'right',
-      render: (row: ApplicationRecord) => {
-        const isRowBusy = Boolean(completingAppNos[row.applicationNo]);
-        const isMenuOpen = rowMenuState?.app.applicationNo === row.applicationNo;
-        return (
-          <div className="flex items-center justify-end gap-1.5">
-            {onOpenApplicationBill && (
-              <Button
-                size="sm"
-                variant="outline"
-                icon={<Printer className="h-3 w-3" />}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onOpenApplicationBill(row.applicationNo);
-                }}
-              >
-                Bill
-              </Button>
-            )}
-            <button
-              type="button"
-              aria-label={`Operations for ${row.applicationNo}`}
-              aria-expanded={isMenuOpen}
-              disabled={isRowBusy}
-              onClick={(e) => {
-                e.stopPropagation();
-                if (isMenuOpen) {
-                  setRowMenuState(null);
-                  return;
-                }
-                const rect = (e.currentTarget as HTMLButtonElement).getBoundingClientRect();
-                const menuWidth = 236;
-                const left = Math.max(8, Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 8));
-                const estimatedHeight = 290;
-                const openAbove = rect.bottom + estimatedHeight > window.innerHeight - 12;
-                const top = openAbove
-                  ? Math.max(8, rect.top - estimatedHeight)
-                  : rect.bottom + 6;
-                setRowMenuState({ app: row, top, left });
-              }}
-              className="inline-flex items-center gap-1 h-8 px-2.5 text-xs font-medium rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 transition-colors cursor-pointer disabled:opacity-50"
-            >
-              <MoreHorizontal className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{isRowBusy ? 'Saving...' : 'Actions'}</span>
-            </button>
-          </div>
-        );
-      },
-    },
+    ...(onOpenApplicationBill
+      ? [
+          {
+            key: 'billAction',
+            header: 'Bill / Print',
+            align: 'right' as const,
+            render: (row: ApplicationRecord) => (
+              <div className="flex justify-end">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  icon={<Printer className="h-3 w-3" />}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenApplicationBill(row.applicationNo);
+                  }}
+                >
+                  View / Print Bill
+                </Button>
+              </div>
+            ),
+          },
+        ]
+      : []),
   ];
 
   const transactionColumns: TableColumn<TransactionRecord>[] = [
@@ -1373,275 +1217,52 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
       {/* Main Content Split: Recent Applications Table + Overviews */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Recent Applications Operation Hub (8 cols) */}
+        {/* Recent Applications Table (8 cols) */}
         <section className="lg:col-span-8 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg overflow-hidden">
           <div className="px-4 sm:px-5 py-4 border-b border-neutral-200 dark:border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-sm font-semibold text-neutral-950 dark:text-white">
-                  Recent Applications
-                </h3>
-                {statusFilter !== 'All' && (
-                  <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200 dark:bg-blue-950/50 dark:text-blue-300 dark:border-blue-800">
-                    {statusFilter} ({filteredApplications.length})
-                  </span>
-                )}
-              </div>
+              <h3 className="text-sm font-semibold text-neutral-950 dark:text-white">
+                Recent Applications
+              </h3>
               <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-                Click any row to inspect full service details, or use the Operation Menu for filters, reports, and quick actions
+                Click any row to inspect details or update status
               </p>
             </div>
 
-            <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 w-full sm:w-auto">
-              <div className="relative flex-1 sm:w-52">
-                <Search className="h-3.5 w-3.5 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="search"
-                  value={appSearch}
-                  onChange={(e) => {
-                    setAppSearch(e.target.value);
-                    setAppPage(1);
-                  }}
-                  placeholder="Filter applications..."
-                  aria-label="Filter recent applications"
-                  className="w-full h-9 pl-8 pr-3 text-xs bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md text-neutral-950 dark:text-neutral-100 focus:outline-none focus:border-blue-800"
-                />
-              </div>
-
-              {/* Unified Operation Menu Dropdown */}
-              <div ref={operationMenuRef} className="relative shrink-0">
-                <button
-                  type="button"
-                  aria-expanded={operationMenuOpen}
-                  aria-haspopup="menu"
-                  onClick={() => setOperationMenuOpen((prev) => !prev)}
-                  className={`inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium rounded-md border transition-colors cursor-pointer whitespace-nowrap ${
-                    statusFilter !== 'All' || operationMenuOpen
-                      ? 'border-blue-800 bg-blue-50/70 text-blue-900 dark:border-blue-500 dark:bg-blue-950/50 dark:text-blue-200'
-                      : 'border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-neutral-800 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800'
-                  }`}
-                >
-                  <Layers className="h-3.5 w-3.5 shrink-0" />
-                  <span>Operation Menu</span>
-                  {statusFilter !== 'All' && (
-                    <span className="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded bg-blue-800 text-white dark:bg-blue-500 dark:text-neutral-950">
-                      {statusFilter}
-                    </span>
-                  )}
-                  <ChevronDown
-                    className={`h-3.5 w-3.5 transition-transform ${operationMenuOpen ? 'rotate-180' : ''}`}
-                  />
-                </button>
-
-                {operationMenuOpen && (
-                  <div
-                    role="menu"
-                    className="absolute right-0 z-40 mt-2 w-80 sm:w-96 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg shadow-xl p-3 space-y-3"
-                  >
-                    {/* Section 1: Status Filter + Reset Filter */}
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between">
-                        <span className="text-[11px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
-                          Status Filter
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setStatusFilter('All');
-                            setAppSearch('');
-                            setAppPage(1);
-                            setOperationMenuOpen(false);
-                          }}
-                          className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-800 dark:text-blue-400 hover:underline cursor-pointer"
-                        >
-                          <RotateCcw className="h-3 w-3" />
-                          Reset Filter
-                        </button>
-                      </div>
-
-                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
-                        {STATUS_FILTERS.map((status) => {
-                          const active = statusFilter === status;
-                          return (
-                            <button
-                              key={status}
-                              type="button"
-                              role="menuitemradio"
-                              aria-checked={active}
-                              onClick={() => {
-                                setStatusFilter(status);
-                                setAppPage(1);
-                                setOperationMenuOpen(false);
-                              }}
-                              className={`flex items-center justify-between px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
-                                active
-                                  ? 'bg-neutral-950 text-white border-neutral-950 dark:bg-white dark:text-neutral-950 dark:border-white'
-                                  : 'bg-neutral-50 dark:bg-neutral-950 text-neutral-700 dark:text-neutral-300 border-neutral-200 dark:border-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-800'
-                              }`}
-                            >
-                              <span className="truncate">{status}</span>
-                              <span className="font-mono text-[10px] opacity-80 tabular-nums ml-1">
-                                {statusCountsMap[status]}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    {/* Section 2: Quick Operations Across All Services */}
-                    <div className="pt-2.5 border-t border-neutral-100 dark:border-neutral-800 space-y-2">
-                      <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
-                        All-Service Quick Operations
-                      </div>
-                      <div className="grid grid-cols-2 gap-1.5 text-xs">
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setOperationMenuOpen(false);
-                            onOpenQuickCreate('application');
-                          }}
-                          className="flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left font-medium text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
-                        >
-                          <FilePlus2 className="h-3.5 w-3.5 text-blue-800 dark:text-blue-400 shrink-0" />
-                          <span className="truncate">New Application</span>
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setOperationMenuOpen(false);
-                            if (onOpenApplicationScope) {
-                              onOpenApplicationScope('all');
-                            } else {
-                              onNavigate('applications');
-                            }
-                          }}
-                          className="flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left font-medium text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
-                        >
-                          <FolderKanban className="h-3.5 w-3.5 text-neutral-500 shrink-0" />
-                          <span className="truncate">All Applications</span>
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setOperationMenuOpen(false);
-                            onNavigate('csc-services');
-                          }}
-                          className="flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
-                        >
-                          <Layers className="h-3.5 w-3.5 text-neutral-500 shrink-0" />
-                          <span className="truncate">CSC Services &amp; Rates</span>
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setOperationMenuOpen(false);
-                            onNavigate('csc-orders');
-                          }}
-                          className="flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
-                        >
-                          <FileText className="h-3.5 w-3.5 text-neutral-500 shrink-0" />
-                          <span className="truncate">PAN / Aadhaar / Voter / Ration</span>
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setOperationMenuOpen(false);
-                            onNavigate('csc-pvc');
-                          }}
-                          className="flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
-                        >
-                          <CreditCard className="h-3.5 w-3.5 text-neutral-500 shrink-0" />
-                          <span className="truncate">PVC Card Printing</span>
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setOperationMenuOpen(false);
-                            onNavigate('csc-schemes');
-                          }}
-                          className="flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
-                        >
-                          <ArrowUpRight className="h-3.5 w-3.5 text-neutral-500 shrink-0" />
-                          <span className="truncate">Schemes Hub</span>
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setOperationMenuOpen(false);
-                            onNavigate('csc-grievances');
-                          }}
-                          className="flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
-                        >
-                          <Receipt className="h-3.5 w-3.5 text-neutral-500 shrink-0" />
-                          <span className="truncate">Grievance &amp; RTI</span>
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setOperationMenuOpen(false);
-                            onNavigate('annapurna-yojana');
-                          }}
-                          className="flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
-                        >
-                          <Users className="h-3.5 w-3.5 text-neutral-500 shrink-0" />
-                          <span className="truncate">Annapurna Yojana</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Section 3: Reports & Snapshot Sync */}
-                    <div className="pt-2.5 border-t border-neutral-100 dark:border-neutral-800 flex flex-col gap-1">
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setOperationMenuOpen(false);
-                          setReportModalOpen(true);
-                        }}
-                        className="w-full flex items-center justify-between px-2.5 py-2 rounded-md text-xs font-medium text-neutral-900 dark:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
-                      >
-                        <span className="inline-flex items-center gap-2">
-                          <FileBarChart2 className="h-3.5 w-3.5 text-blue-800 dark:text-blue-400" />
-                          View / Export Application Report
-                        </span>
-                        <span className="font-mono text-[10px] text-neutral-500">
-                          {filteredApplications.length} rows
-                        </span>
-                      </button>
-
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setOperationMenuOpen(false);
-                          emitApiSyncTopic([
-                            API_SYNC_TOPICS.applications,
-                            API_SYNC_TOPICS.csc,
-                            API_SYNC_TOPICS.reports,
-                          ]);
-                          void handleRefresh();
-                        }}
-                        className="w-full flex items-center justify-between px-2.5 py-2 rounded-md text-xs font-medium text-neutral-900 dark:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
-                      >
-                        <span className="inline-flex items-center gap-2">
-                          <RefreshCw className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
-                          Sync Dashboard, KPIs &amp; Snapshot
-                        </span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
+            <div className="relative w-full sm:w-56">
+              <Search className="h-3.5 w-3.5 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={appSearch}
+                onChange={(e) => {
+                  setAppSearch(e.target.value);
+                  setAppPage(1);
+                }}
+                placeholder="Filter applications..."
+                aria-label="Filter recent applications"
+                className="w-full h-9 pl-8 pr-3 text-xs bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md text-neutral-950 dark:text-neutral-100 focus:outline-none focus:border-blue-800"
+              />
             </div>
+          </div>
+
+          <div className="px-4 sm:px-5 py-2.5 border-b border-neutral-100 dark:border-neutral-800 bg-neutral-50/50 dark:bg-neutral-950/40 flex items-center gap-1 overflow-x-auto">
+            {STATUS_FILTERS.map((status) => (
+              <button
+                key={status}
+                type="button"
+                onClick={() => {
+                  setStatusFilter(status);
+                  setAppPage(1);
+                }}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  statusFilter === status
+                    ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+                    : 'text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 hover:text-neutral-950 dark:hover:text-white'
+                }`}
+              >
+                {status}
+              </button>
+            ))}
           </div>
 
           <DataTable
@@ -1651,7 +1272,13 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             loading={isRefreshing}
             pagination={paginatedApps.pagination}
             onPageChange={setAppPage}
-            onRowClick={(row) => onSelectApplication(row)}
+            onRowClick={(row) => {
+              if (erpSummary && onOpenApplicationScope) {
+                onOpenApplicationScope('all', row.applicationNo);
+              } else {
+                onSelectApplication(row);
+              }
+            }}
             emptyTitle="No matching applications"
             emptyDescription="Clear the filter or create a new application."
             emptyActionLabel="Reset Filters"
@@ -1662,167 +1289,6 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             }}
           />
         </section>
-
-        {/* Per-row Floating Operation / Actions Menu (Portal to prevent table overflow clipping) */}
-        {rowMenuState &&
-          typeof document !== 'undefined' &&
-          createPortal(
-            <div
-              ref={rowMenuRef}
-              role="menu"
-              style={{
-                position: 'fixed',
-                top: `${rowMenuState.top}px`,
-                left: `${rowMenuState.left}px`,
-                width: '236px',
-              }}
-              className="z-50 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg shadow-xl py-1.5 text-xs"
-            >
-              <div className="px-3 py-1.5 border-b border-neutral-100 dark:border-neutral-800">
-                <div className="font-mono font-semibold text-neutral-950 dark:text-white truncate">
-                  {rowMenuState.app.applicationNo}
-                </div>
-                <div className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate">
-                  {rowMenuState.app.customerName} · {rowMenuState.app.serviceName}
-                </div>
-              </div>
-
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  const target = rowMenuState.app;
-                  setRowMenuState(null);
-                  onSelectApplication(target);
-                }}
-                className="w-full flex items-center gap-2 px-3 py-2 text-left text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
-              >
-                <Eye className="h-3.5 w-3.5 text-neutral-500" />
-                <span>Inspect Full Details</span>
-              </button>
-
-              {rowMenuState.app.status !== 'Completed' &&
-                rowMenuState.app.liveStatus !== 'Rejected' &&
-                rowMenuState.app.liveStatus !== 'Cancelled' && (
-                  <>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      disabled={Boolean(completingAppNos[rowMenuState.app.applicationNo])}
-                      onClick={() => {
-                        const target = rowMenuState.app;
-                        setRowMenuState(null);
-                        void handleRowSingleStepComplete(target);
-                      }}
-                      className="w-full flex items-center gap-2 px-3 py-2 text-left font-medium text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 cursor-pointer disabled:opacity-50"
-                    >
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      <span>Mark as Completed</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        const target = rowMenuState.app;
-                        setRowMenuState(null);
-                        onSelectApplication(target);
-                      }}
-                      className="w-full flex items-center gap-2 px-3 py-2 text-left text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
-                    >
-                      <Wallet className="h-3.5 w-3.5 text-neutral-500" />
-                      <span>Complete with Payment / Note...</span>
-                    </button>
-                  </>
-                )}
-
-              {rowMenuState.app.status === 'Pending' && onUpdateApplicationStatus && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={async () => {
-                    const target = rowMenuState.app;
-                    setRowMenuState(null);
-                    const ok = (await onUpdateApplicationStatus(target.id, 'Processing')) !== false;
-                    if (ok) {
-                      await loadCscKpis({ notifyOnError: false });
-                    }
-                  }}
-                  className="w-full flex items-center gap-2 px-3 py-2 text-left text-blue-800 dark:text-blue-400 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
-                >
-                  <Clock className="h-3.5 w-3.5" />
-                  <span>Move to Processing</span>
-                </button>
-              )}
-
-              <div className="my-1 border-t border-neutral-100 dark:border-neutral-800" />
-
-              {onOpenApplicationBill && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    const appNo = rowMenuState.app.applicationNo;
-                    setRowMenuState(null);
-                    onOpenApplicationBill(appNo);
-                  }}
-                  className="w-full flex items-center gap-2 px-3 py-2 text-left text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
-                >
-                  <Printer className="h-3.5 w-3.5 text-neutral-500" />
-                  <span>View / Print Bill</span>
-                </button>
-              )}
-
-              {onOpenApplicationScope && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    const appNo = rowMenuState.app.applicationNo;
-                    setRowMenuState(null);
-                    onOpenApplicationScope('all', appNo);
-                  }}
-                  className="w-full flex items-center gap-2 px-3 py-2 text-left text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
-                >
-                  <ExternalLink className="h-3.5 w-3.5 text-neutral-500" />
-                  <span>Open Full Workspace</span>
-                </button>
-              )}
-
-              {onOpenCustomerProfile && rowMenuState.app.customerCode && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    const code = rowMenuState.app.customerCode!;
-                    setRowMenuState(null);
-                    onOpenCustomerProfile(code);
-                  }}
-                  className="w-full flex items-center gap-2 px-3 py-2 text-left text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
-                >
-                  <User className="h-3.5 w-3.5 text-neutral-500" />
-                  <span>View Customer Profile</span>
-                </button>
-              )}
-            </div>,
-            document.body
-          )}
-
-        <ApplicationReportModal
-          isOpen={reportModalOpen}
-          onClose={() => setReportModalOpen(false)}
-          applications={filteredApplications}
-          totalWorkspaceApps={erpSummary?.kpis.totalApplications ?? displayApplications.length}
-          activeStatusFilter={statusFilter}
-          searchQuery={appSearch}
-          erpSummary={erpSummary}
-          isSyncing={isRefreshing}
-          onSyncDashboard={async () => {
-            await handleRefresh();
-          }}
-          onInspectApplication={onSelectApplication}
-          onOpenApplicationBill={onOpenApplicationBill}
-        />
 
         {/* Right Column: Application Status Overview + Service/Customer Overview (4 cols) */}
         <div className="lg:col-span-4 space-y-6">

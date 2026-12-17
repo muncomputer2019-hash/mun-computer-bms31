@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FileText, Printer, Receipt, RefreshCw, Search } from 'lucide-react';
 import {
   ErpApplicationItem,
@@ -52,30 +52,38 @@ export const BillsReceiptsPage: React.FC<BillsReceiptsPageProps> = ({
   const activeSessionUid =
     cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
+  const onShowToastRef = useRef(onShowToast);
+  onShowToastRef.current = onShowToast;
+  const hasLoadedBillsRef = useRef(false);
+
+  const loadData = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = Boolean(options?.silent) || hasLoadedBillsRef.current;
+    if (!silent) {
+      setLoading(true);
+    }
     try {
       const [appsRes, payRes, tombRes] = await Promise.all([
         erpApi.listApplications(),
         erpApi.getFinanceLedger(),
         erpApi.getTombstones().catch(() => null),
       ]);
+      hasLoadedBillsRef.current = true;
       setApiApplications(appsRes.data || []);
       setApiPayments(payRes.data.payments || []);
       if (tombRes?.data?.deletedApplicationNos) {
         setDeletedAppNos((prev) => Array.from(new Set([...prev, ...tombRes.data.deletedApplicationNos])));
       }
     } catch (err) {
-      onShowToast('error', 'Failed to load Bills & Receipts', extractFriendlyErrorMessage(err));
+      onShowToastRef.current('error', 'Failed to load Bills & Receipts', extractFriendlyErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [onShowToast]);
+  }, []);
 
   useEffect(() => {
-    void loadData();
+    void loadData({ silent: false });
     const handleRefresh = () => {
-      void loadData();
+      void loadData({ silent: true });
     };
     window.addEventListener('mun:applications-changed', handleRefresh);
     window.addEventListener('mun:payments-changed', handleRefresh);
@@ -97,20 +105,26 @@ export const BillsReceiptsPage: React.FC<BillsReceiptsPageProps> = ({
       uid: activeSessionUid,
     };
     const unsubApps = subscribeApplicationsFromFirestore(
-      (docs) => setFsApplications(docs),
-      (err) => onShowToast('error', 'Applications Sync Error', extractFriendlyErrorMessage(err)),
+      (docs) => {
+        hasLoadedBillsRef.current = true;
+        setFsApplications(docs);
+      },
+      (err) => onShowToastRef.current('error', 'Applications Sync Error', extractFriendlyErrorMessage(err)),
       accessOpts
     );
     const unsubPay = subscribePaymentsFromFirestore(
-      (docs) => setFsPayments(docs),
-      (err) => onShowToast('error', 'Receipts Sync Error', extractFriendlyErrorMessage(err)),
+      (docs) => {
+        hasLoadedBillsRef.current = true;
+        setFsPayments(docs);
+      },
+      (err) => onShowToastRef.current('error', 'Receipts Sync Error', extractFriendlyErrorMessage(err)),
       accessOpts
     );
     return () => {
       unsubApps();
       unsubPay();
     };
-  }, [activeSessionUid, currentUser.role, currentUser.status, onShowToast]);
+  }, [activeSessionUid, currentUser.role, currentUser.status]);
 
   const mergedApplications = useMemo(() => {
     const deletedSet = new Set(deletedAppNos);

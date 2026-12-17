@@ -16,25 +16,28 @@ export interface AutoUpdateDetectedInfo {
   builtAt?: string;
 }
 
-const POLL_INTERVAL_MS = 60_000;
-const INITIAL_DELAY_MS = 4_000;
-const MIN_CHECK_GAP_MS = 15_000;
-const RELOAD_COOLDOWN_MS = 30_000;
+const POLL_INTERVAL_MS = 120_000;
+const INITIAL_DELAY_MS = 8_000;
+const MIN_CHECK_GAP_MS = 30_000;
+const RELOAD_COOLDOWN_MS = 60_000;
 const RELOAD_GUARD_KEY = 'mun_auto_update_guard';
 
 let lastCheckedAtMs = 0;
-let pendingReloadTimer: ReturnType<typeof setTimeout> | null = null;
 let updateDetected = false;
+let lastDetectedInfo: AutoUpdateDetectedInfo | null = null;
 
-function isUserTypingInField(): boolean {
+function isUserActivelyEditing(): boolean {
   if (typeof document === 'undefined') return false;
   const el = document.activeElement as HTMLElement | null;
-  if (!el) return false;
-  const tag = el.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
-    return true;
+  if (el) {
+    const tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable) {
+      return true;
+    }
   }
-  return Boolean(el.isContentEditable);
+  return Boolean(
+    document.querySelector('[role="dialog"], form[data-dirty="true"], [data-mun-login-active-challenge="true"]')
+  );
 }
 
 function canAttemptReloadForBuild(targetBuildId: string): boolean {
@@ -138,8 +141,10 @@ export async function checkForAppUpdate(force = false): Promise<AutoUpdateDetect
   if (
     !currentBuildId ||
     currentBuildId === 'dev' ||
+    currentBuildId === 'local' ||
     !remote.buildId ||
-    remote.buildId === 'dev'
+    remote.buildId === 'dev' ||
+    remote.buildId === 'local'
   ) {
     return null;
   }
@@ -151,7 +156,11 @@ export async function checkForAppUpdate(force = false): Promise<AutoUpdateDetect
   // Never downgrade or revert a newer local/current build if edge cache serves an older manifest
   const currentBuiltMs = BRAND.builtAt ? Date.parse(BRAND.builtAt) : NaN;
   const remoteBuiltMs = remote.builtAt ? Date.parse(remote.builtAt) : NaN;
-  if (Number.isFinite(currentBuiltMs) && Number.isFinite(remoteBuiltMs) && remoteBuiltMs <= currentBuiltMs) {
+  if (
+    !Number.isFinite(currentBuiltMs) ||
+    !Number.isFinite(remoteBuiltMs) ||
+    remoteBuiltMs <= currentBuiltMs + 10_000
+  ) {
     return null;
   }
 
@@ -162,38 +171,6 @@ export async function checkForAppUpdate(force = false): Promise<AutoUpdateDetect
     nextBuildId: remote.buildId,
     builtAt: remote.builtAt,
   };
-}
-
-function isLoginChallengeInProgress(): boolean {
-  if (typeof document === 'undefined') return false;
-  return Boolean(document.querySelector('[data-mun-login-active-challenge="true"]'));
-}
-
-function scheduleAutoReload(targetBuildId: string): void {
-  if (pendingReloadTimer || !canAttemptReloadForBuild(targetBuildId)) return;
-
-  const runReload = () => {
-    pendingReloadTimer = null;
-    if (isLoginChallengeInProgress()) {
-      pendingReloadTimer = setTimeout(runReload, 15_000);
-      return;
-    }
-    if (isUserTypingInField()) {
-      const onBlur = () => {
-        window.removeEventListener('blur', onBlur, true);
-        void applyAppUpdateNow(targetBuildId);
-      };
-      window.addEventListener('blur', onBlur, true);
-      pendingReloadTimer = setTimeout(() => {
-        window.removeEventListener('blur', onBlur, true);
-        void applyAppUpdateNow(targetBuildId);
-      }, 15_000);
-      return;
-    }
-    void applyAppUpdateNow(targetBuildId);
-  };
-
-  pendingReloadTimer = setTimeout(runReload, 1_500);
 }
 
 export function startAutoUpdater(
@@ -216,8 +193,8 @@ export function startAutoUpdater(
     if (!canAttemptReloadForBuild(info.nextBuildId)) return;
 
     updateDetected = true;
+    lastDetectedInfo = info;
     onUpdateDetected?.(info);
-    scheduleAutoReload(info.nextBuildId);
   };
 
   const initialTimer = setTimeout(() => {
@@ -235,9 +212,6 @@ export function startAutoUpdater(
       void runCheck(false);
     }
   };
-  const handleFocus = () => {
-    void runCheck(false);
-  };
   const handleOnline = () => {
     void runCheck(true);
   };
@@ -254,12 +228,25 @@ export function startAutoUpdater(
         message
       )
     ) {
+      if (isUserActivelyEditing()) {
+        if (!updateDetected) {
+          updateDetected = true;
+          onUpdateDetected?.(
+            lastDetectedInfo ?? {
+              currentVersion: BRAND.version,
+              currentBuildId: BRAND.buildId,
+              nextVersion: BRAND.version,
+              nextBuildId: 'chunk-recovery',
+            }
+          );
+        }
+        return;
+      }
       void applyAppUpdateNow('chunk-recovery');
     }
   };
 
   document.addEventListener('visibilitychange', handleVisibility);
-  window.addEventListener('focus', handleFocus);
   window.addEventListener('online', handleOnline);
   window.addEventListener('vite:preloadError', handleChunkError);
   window.addEventListener('unhandledrejection', handleChunkError);
@@ -268,12 +255,7 @@ export function startAutoUpdater(
     active = false;
     clearTimeout(initialTimer);
     clearInterval(pollTimer);
-    if (pendingReloadTimer) {
-      clearTimeout(pendingReloadTimer);
-      pendingReloadTimer = null;
-    }
     document.removeEventListener('visibilitychange', handleVisibility);
-    window.removeEventListener('focus', handleFocus);
     window.removeEventListener('online', handleOnline);
     window.removeEventListener('vite:preloadError', handleChunkError);
     window.removeEventListener('unhandledrejection', handleChunkError);

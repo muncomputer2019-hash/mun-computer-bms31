@@ -182,8 +182,18 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
   const [printCopyLayout, setPrintCopyLayout] = useState<'dual' | 'single'>('dual');
   const { companyProfile, printSettings, paymentQrSettings, maxDiscountPercent } = useCompanyBranding();
 
+  const onShowToastRef = useRef(onShowToast);
+  onShowToastRef.current = onShowToast;
+  const loadedAppNoRef = useRef<string | null>(null);
+  const editingFormRef = useRef(editingForm);
+  editingFormRef.current = editingForm;
+  const appliedInitialTabKeyRef = useRef<string | null>(null);
+
   const loadDetail = useCallback(async (): Promise<ErpApplicationItem | null> => {
-    setLoading(true);
+    const isSameAppRefresh = loadedAppNoRef.current === applicationNo;
+    if (!isSameAppRefresh) {
+      setLoading(true);
+    }
     try {
       let loadedApp: ErpApplicationItem | null = null;
       let loadedRefs: ReferenceFieldDefItem[] = [];
@@ -213,8 +223,11 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
         loadedServices = svcRes.data || [];
       }
       setApp(loadedApp);
-      setEditingForm(false);
-      setEditFormErrors({});
+      loadedAppNoRef.current = applicationNo;
+      if (!isSameAppRefresh || !editingFormRef.current) {
+        setEditingForm(false);
+        setEditFormErrors({});
+      }
       setLinkedPvcOrders(loadedLinkedPvcOrders);
       setRefFields(loadedRefs);
       if (loadedServices.length > 0) setCatalogServices(loadedServices);
@@ -269,19 +282,23 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
       }
       return loadedApp;
     } catch (err) {
-      onShowToast('error', 'Failed to inspect Application', extractFriendlyErrorMessage(err));
+      onShowToastRef.current('error', 'Failed to inspect Application', extractFriendlyErrorMessage(err));
       return null;
     } finally {
-      setLoading(false);
+      if (!isSameAppRefresh) {
+        setLoading(false);
+      }
     }
-  }, [applicationNo, onShowToast]);
+  }, [applicationNo]);
 
   useEffect(() => {
     void loadDetail();
   }, [loadDetail]);
 
   useEffect(() => {
-    if (initialTab) {
+    const key = `${applicationNo}:${initialTab || ''}`;
+    if (initialTab && appliedInitialTabKeyRef.current !== key) {
+      appliedInitialTabKeyRef.current = key;
       setTab(initialTab);
     }
   }, [initialTab, applicationNo]);

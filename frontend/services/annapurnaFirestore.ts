@@ -1,7 +1,6 @@
 import {
   collection,
   doc,
-  limit,
   onSnapshot,
   query,
   where,
@@ -103,7 +102,6 @@ export interface AnnapurnaFollowUpPreviewResponse {
   shiftReason: string | null;
   advanceBookingDays?: number;
   maxAdvanceDate?: string;
-  daysFromToday?: number;
   isBeyondAdvanceWindow?: boolean;
   canOverrideAdvanceBooking?: boolean;
 }
@@ -176,7 +174,6 @@ export interface AnnapurnaDayScheduleResponse {
   isPastDate?: boolean;
   advanceBookingDays?: number;
   maxAdvanceDate?: string;
-  daysFromToday?: number;
   isBeyondAdvanceWindow?: boolean;
   canOverrideAdvanceBooking?: boolean;
   advanceBookingNotice?: string;
@@ -318,7 +315,7 @@ export function subscribeAnnapurnaFollowUpSlotsLive(
     let apptsInitialized = false;
     unsubscribers.push(
       onSnapshot(
-        query(collection(db, 'appointments'), where('appointmentDate', '==', cleanDate), limit(200)),
+        query(collection(db, 'appointments'), where('appointmentDate', '==', cleanDate)),
         () => {
           if (!apptsInitialized) {
             apptsInitialized = true;
@@ -333,40 +330,10 @@ export function subscribeAnnapurnaFollowUpSlotsLive(
     let casesInitialized = false;
     unsubscribers.push(
       onSnapshot(
-        query(collection(db, 'annapurnaCases'), where('followUpDate', '==', cleanDate), limit(200)),
+        query(collection(db, 'annapurnaCases'), where('followUpDate', '==', cleanDate)),
         () => {
           if (!casesInitialized) {
             casesInitialized = true;
-            return;
-          }
-          onChanged();
-        },
-        handleSnapshotErr
-      )
-    );
-
-    let annSettingsInitialized = false;
-    unsubscribers.push(
-      onSnapshot(
-        doc(db, 'masterSettings', 'annapurnaSettings'),
-        () => {
-          if (!annSettingsInitialized) {
-            annSettingsInitialized = true;
-            return;
-          }
-          onChanged();
-        },
-        handleSnapshotErr
-      )
-    );
-
-    let apptSettingsInitialized = false;
-    unsubscribers.push(
-      onSnapshot(
-        doc(db, 'masterSettings', 'appointmentSettings'),
-        () => {
-          if (!apptSettingsInitialized) {
-            apptSettingsInitialized = true;
             return;
           }
           onChanged();
@@ -387,33 +354,6 @@ export function subscribeAnnapurnaFollowUpSlotsLive(
       }
     }
   };
-}
-
-/**
- * Real-time Firestore listener for Annapurna module settings (including custom statuses & calendar rules).
- */
-export function subscribeAnnapurnaSettingsLive(onChanged: () => void): () => void {
-  if (!isFirebaseConfigured() || !db || !auth?.currentUser) return () => {};
-  let initialized = false;
-  try {
-    return onSnapshot(
-      doc(db, 'masterSettings', 'annapurnaSettings'),
-      () => {
-        if (!initialized) {
-          initialized = true;
-          return;
-        }
-        onChanged();
-      },
-      (err) => {
-        const code = String((err as { code?: string })?.code || '');
-        if (code === 'permission-denied' || code === 'unauthenticated') return;
-        reportModuleSyncError('annapurnaSettings', err);
-      }
-    );
-  } catch {
-    return () => {};
-  }
 }
 
 export const annapurnaApi = {
@@ -662,26 +602,11 @@ export const annapurnaApi = {
       body: JSON.stringify({ departments }),
     }),
 
-  updateStatuses: async (statuses: AnnapurnaStatusConfig[]) => {
-    const res = await securityRequest<AnnapurnaStatusConfig[]>('/api/annapurna/settings/statuses', {
+  updateStatuses: (statuses: AnnapurnaStatusConfig[]) =>
+    securityRequest<AnnapurnaStatusConfig[]>('/api/annapurna/settings/statuses', {
       method: 'PATCH',
       body: JSON.stringify({ statuses }),
-    });
-    emitApiSyncTopic([API_SYNC_TOPICS.annapurna, API_SYNC_TOPICS.masterSettings]);
-    return res;
-  },
-
-  addCustomStatus: async (label: string) => {
-    const res = await securityRequest<{
-      status: AnnapurnaStatusConfig;
-      statuses: AnnapurnaStatusConfig[];
-    }>('/api/annapurna/settings/statuses', {
-      method: 'POST',
-      body: JSON.stringify({ label }),
-    });
-    emitApiSyncTopic([API_SYNC_TOPICS.annapurna, API_SYNC_TOPICS.masterSettings]);
-    return res;
-  },
+    }),
 
   updatePermissions: (permissionMatrix: Partial<AnnapurnaPermissionMatrix>) =>
     securityRequest<AnnapurnaPermissionMatrix>('/api/annapurna/settings/permissions', {

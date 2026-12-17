@@ -62,6 +62,7 @@ import {
   resolveServiceDurationMinutes,
   synthesizeAppointmentServiceItems,
 } from '../../../shared/appointmentHelpers';
+import { clearFormDraft, loadFormDraft, saveFormDraft } from '../../utils/formDraftStorage';
 import { Button } from '../../components/Button';
 import { Modal } from '../../components/Modal';
 import { PrintDocumentHeader } from '../../components/PrintLayout';
@@ -740,8 +741,16 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
     return `${window.location.origin}/?bookAppointment=1`;
   }, []);
 
-  const loadWorkspace = useCallback(async () => {
-    setLoading(true);
+  const onShowToastRef = useRef(onShowToast);
+  onShowToastRef.current = onShowToast;
+  const hasLoadedWorkspaceRef = useRef(false);
+  const createDraftKey = `appointments_create_${currentUser.userId || 'anon'}`;
+
+  const loadWorkspace = useCallback(async (opts?: { silent?: boolean }) => {
+    const silent = opts?.silent ?? hasLoadedWorkspaceRef.current;
+    if (!silent) {
+      setLoading(true);
+    }
     try {
       const dateParam = activeTab === 'register' ? 'ALL' : selectedDate;
       const [listRes, slotRes] = await Promise.all([
@@ -755,19 +764,22 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
       ]);
       setListData(listRes.data);
       setSlotsData(slotRes.data);
+      hasLoadedWorkspaceRef.current = true;
     } catch (err) {
-      onShowToast(
+      onShowToastRef.current(
         'error',
         'Failed to Load Appointments',
         err instanceof Error ? err.message : undefined
       );
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
-  }, [activeTab, selectedDate, statusFilter, sourceFilter, searchQuery, onShowToast]);
+  }, [activeTab, selectedDate, statusFilter, sourceFilter, searchQuery]);
 
   useEffect(() => {
-    void loadWorkspace();
+    void loadWorkspace({ silent: hasLoadedWorkspaceRef.current });
   }, [loadWorkspace]);
 
   useEffect(() => {
@@ -783,7 +795,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
       if (syncTimer) clearTimeout(syncTimer);
       syncTimer = setTimeout(() => {
         void refreshUnifiedServices();
-        void loadWorkspace();
+        void loadWorkspace({ silent: true });
       }, 80);
     };
     for (const evt of topics) window.addEventListener(evt, handleSync);
@@ -825,7 +837,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
           }
         }
         if (lookupFailures.length > 0) {
-          onShowToast(
+          onShowToastRef.current(
             'error',
             'Appointments Lookup Load Issue',
             lookupFailures.join('; ')
@@ -838,7 +850,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
     return () => {
       active = false;
     };
-  }, [servicesProp, customersProp, onShowToast]);
+  }, [servicesProp, customersProp]);
 
   const activeSessionUid =
     cloudSync.sessionUserId ||
@@ -1104,7 +1116,8 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
   );
 
   const handleOpenCreateModal = (prefillSlot?: string) => {
-    setCreateForm({
+    const draft = loadFormDraft<typeof createForm>(createDraftKey);
+    const defaultForm = {
       serviceIds: activeServices[0]?.serviceId ? [activeServices[0].serviceId] : [],
       customerName: '',
       fatherOrHusbandName: '',
@@ -1118,9 +1131,31 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
       assignedCounterCode: '',
       capacityOverride: false,
       overrideReason: '',
-    });
+    };
+    if (draft) {
+      setCreateForm({
+        ...defaultForm,
+        ...draft,
+        ...(prefillSlot ? { appointmentDate: selectedDate, slotStartTime: prefillSlot } : {}),
+      });
+    } else {
+      setCreateForm(defaultForm);
+    }
     setCreateOpen(true);
   };
+
+  useEffect(() => {
+    if (!createOpen) return;
+    const hasDraftContent = Boolean(
+      createForm.customerName.trim() ||
+        createForm.mobile.trim() ||
+        createForm.existingCustomerId.trim() ||
+        createForm.referenceNumber.trim() ||
+        createForm.remarks.trim()
+    );
+    if (!hasDraftContent) return;
+    saveFormDraft(createDraftKey, createForm);
+  }, [createOpen, createDraftKey, createForm]);
 
   const handleOpenEditModal = (apt: AppointmentRecord) => {
     const initialIds =
@@ -1219,11 +1254,12 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
         'Appointment Confirmed',
         `${res.data.appointment.appointmentId} · Token ${res.data.appointment.tokenNumber}`
       );
+      clearFormDraft(createDraftKey);
       setCreateOpen(false);
       setSelectedDate(createForm.appointmentDate);
       emitApiSyncTopic(API_SYNC_TOPICS.appointments);
       void refreshUnifiedServices();
-      void loadWorkspace();
+      void loadWorkspace({ silent: true });
     } catch (err) {
       onShowToast('error', 'Booking Failed', err instanceof Error ? err.message : undefined);
     } finally {
@@ -2151,7 +2187,14 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
           )}
 
           <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="outline" onClick={() => setCreateOpen(false)}>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                clearFormDraft(createDraftKey);
+                setCreateOpen(false);
+              }}
+            >
               Cancel
             </Button>
             <Button type="submit" variant="primary" loading={creating}>

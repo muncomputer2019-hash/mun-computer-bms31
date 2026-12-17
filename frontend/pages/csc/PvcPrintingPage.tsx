@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
@@ -63,6 +63,7 @@ import {
   subscribePvcSlabsFromFirestore,
   subscribeWholesaleShopsFromFirestore,
 } from '../../services/cscFirestore';
+import { clearFormDraft, loadFormDraft, saveFormDraft } from '../../utils/formDraftStorage';
 import { useCloudSync } from '../../services/cloudSync';
 import { useCompanyBranding } from '../../services/companyBranding';
 import { formatDateIST, formatDateTimeIST, formatIndianMobile, formatINR } from '../../services/formatters';
@@ -383,28 +384,61 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
   const isAdmin = currentUser.role === 'ADMIN';
   const canEditSlabs = isAdmin || Boolean(currentUser.permissions?.['csc.rateEdit']);
 
+  const pvcDraftKey = `pvc_order_draft_${currentUser.userId || 'anon'}`;
+  type PvcOrderDraft = {
+    orderMode?: 'INDIVIDUAL' | 'WHOLESALE';
+    selectedCustomerId?: string | null;
+    custName?: string;
+    custMobile?: string;
+    selectedShopId?: string;
+    orderAddress?: string;
+    orderCountry?: string;
+    orderPinCode?: string;
+    draftLines?: Array<{ cardTypeId: string; quantity: number }>;
+    discountType?: DiscountType;
+    discountValue?: string;
+    discountReason?: string;
+    advancePayment?: string;
+    paymentMethod?: string;
+    paymentReference?: string;
+    orderRemarks?: string;
+  };
+  const initialPvcDraftRef = useRef<PvcOrderDraft | null | undefined>(undefined);
+  if (initialPvcDraftRef.current === undefined) {
+    initialPvcDraftRef.current = loadFormDraft<PvcOrderDraft>(pvcDraftKey);
+  }
+  const pvcDraft = initialPvcDraftRef.current;
+
   // Main Customer Profile directory for INDIVIDUAL auto-lookup & linking
   const [mainCustomers, setMainCustomers] = useState<ErpCustomerItem[]>(() =>
     loadCachedCustomers().filter((c) => !c.deletedAt && !c.isArchived)
   );
-  const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
+  const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(
+    () => pvcDraft?.selectedCustomerId ?? null
+  );
   const [lookupField, setLookupField] = useState<'name' | 'mobile' | null>(null);
   const [debouncedLookupQuery, setDebouncedLookupQuery] = useState('');
 
   // New Order Builder State
-  const [orderMode, setOrderMode] = useState<'INDIVIDUAL' | 'WHOLESALE'>('INDIVIDUAL');
-  const [custName, setCustName] = useState('');
-  const [custMobile, setCustMobile] = useState('');
-  const [selectedShopId, setSelectedShopId] = useState('');
-  const [orderAddress, setOrderAddress] = useState('');
-  const [orderCountry, setOrderCountry] = useState('India');
-  const [orderPinCode, setOrderPinCode] = useState('');
-  const [draftLines, setDraftLines] = useState<Array<{ cardTypeId: string; quantity: number }>>([
-    { cardTypeId: 'PVC-01', quantity: 1 },
-  ]);
-  const [discountType, setDiscountType] = useState<DiscountType>('FLAT');
-  const [discountValue, setDiscountValue] = useState('0');
-  const [discountReason, setDiscountReason] = useState('');
+  const [orderMode, setOrderMode] = useState<'INDIVIDUAL' | 'WHOLESALE'>(
+    () => pvcDraft?.orderMode || 'INDIVIDUAL'
+  );
+  const [custName, setCustName] = useState(() => pvcDraft?.custName || '');
+  const [custMobile, setCustMobile] = useState(() => pvcDraft?.custMobile || '');
+  const [selectedShopId, setSelectedShopId] = useState(() => pvcDraft?.selectedShopId || '');
+  const [orderAddress, setOrderAddress] = useState(() => pvcDraft?.orderAddress || '');
+  const [orderCountry, setOrderCountry] = useState(() => pvcDraft?.orderCountry || 'India');
+  const [orderPinCode, setOrderPinCode] = useState(() => pvcDraft?.orderPinCode || '');
+  const [draftLines, setDraftLines] = useState<Array<{ cardTypeId: string; quantity: number }>>(() =>
+    Array.isArray(pvcDraft?.draftLines) && pvcDraft.draftLines.length > 0
+      ? pvcDraft.draftLines
+      : [{ cardTypeId: 'PVC-01', quantity: 1 }]
+  );
+  const [discountType, setDiscountType] = useState<DiscountType>(
+    () => pvcDraft?.discountType || 'FLAT'
+  );
+  const [discountValue, setDiscountValue] = useState(() => pvcDraft?.discountValue ?? '0');
+  const [discountReason, setDiscountReason] = useState(() => pvcDraft?.discountReason || '');
   const [quoteItems, setQuoteItems] = useState<PvcOrderItem[]>([]);
   const [quoteSubtotal, setQuoteSubtotal] = useState(0);
   const [quoteDiscount, setQuoteDiscount] = useState(0);
@@ -416,10 +450,10 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
     appliedSlabRange?: string | null;
   } | null>(null);
   const [quoteError, setQuoteError] = useState<string | null>(null);
-  const [advancePayment, setAdvancePayment] = useState('0');
-  const [paymentMethod, setPaymentMethod] = useState('Cash');
-  const [paymentReference, setPaymentReference] = useState('');
-  const [orderRemarks, setOrderRemarks] = useState('');
+  const [advancePayment, setAdvancePayment] = useState(() => pvcDraft?.advancePayment ?? '0');
+  const [paymentMethod, setPaymentMethod] = useState(() => pvcDraft?.paymentMethod || 'Cash');
+  const [paymentReference, setPaymentReference] = useState(() => pvcDraft?.paymentReference || '');
+  const [orderRemarks, setOrderRemarks] = useState(() => pvcDraft?.orderRemarks || '');
   const [submittingOrder, setSubmittingOrder] = useState(false);
 
   // Order List Filter
@@ -487,8 +521,66 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [receiptPreview, setReceiptPreview] = useState<CscReceiptPayload | null>(null);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  const onShowToastRef = useRef(onShowToast);
+  onShowToastRef.current = onShowToast;
+  const hasLoadedRef = useRef(false);
+
+  useEffect(() => {
+    const hasDraft = Boolean(
+      selectedCustomerId ||
+        custName.trim() ||
+        custMobile.trim() ||
+        selectedShopId ||
+        orderAddress.trim() ||
+        orderPinCode.trim() ||
+        orderRemarks.trim() ||
+        draftLines.length > 1 ||
+        (draftLines[0]?.quantity ?? 1) !== 1
+    );
+    if (!hasDraft) return;
+    saveFormDraft(pvcDraftKey, {
+      orderMode,
+      selectedCustomerId,
+      custName,
+      custMobile,
+      selectedShopId,
+      orderAddress,
+      orderCountry,
+      orderPinCode,
+      draftLines,
+      discountType,
+      discountValue,
+      discountReason,
+      advancePayment,
+      paymentMethod,
+      paymentReference,
+      orderRemarks,
+    });
+  }, [
+    pvcDraftKey,
+    orderMode,
+    selectedCustomerId,
+    custName,
+    custMobile,
+    selectedShopId,
+    orderAddress,
+    orderCountry,
+    orderPinCode,
+    draftLines,
+    discountType,
+    discountValue,
+    discountReason,
+    advancePayment,
+    paymentMethod,
+    paymentReference,
+    orderRemarks,
+  ]);
+
+  const loadAll = useCallback(async (opts?: { silent?: boolean }) => {
+    const silent = opts?.silent ?? hasLoadedRef.current;
+    if (!silent) {
+      setLoading(true);
+    }
     try {
       const [ctRes, slRes, shRes, ordRes, pmRes, histRes, profRes] = await Promise.all([
         cscApi.getPvcCardTypes(),
@@ -506,18 +598,25 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
       setPaymentMethods(pmRes.data);
       setBaseRateHistory(histRes.data);
       setApiProfiles(profRes.data);
-      if (ctRes.data.length > 0 && draftLines.length === 1 && !ctRes.data.some((c) => c.id === draftLines[0].cardTypeId)) {
-        setDraftLines([{ cardTypeId: ctRes.data[0].id, quantity: 1 }]);
+      hasLoadedRef.current = true;
+      if (ctRes.data.length > 0) {
+        setDraftLines((prev) =>
+          prev.length === 1 && !ctRes.data.some((c) => c.id === prev[0].cardTypeId)
+            ? [{ cardTypeId: ctRes.data[0].id, quantity: 1 }]
+            : prev
+        );
       }
     } catch (err) {
-      onShowToast('error', 'Failed to load PVC module', extractFriendlyErrorMessage(err));
+      onShowToastRef.current('error', 'Failed to load PVC module', extractFriendlyErrorMessage(err));
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
-  }, [onShowToast]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
-    loadAll();
+    void loadAll({ silent: hasLoadedRef.current });
   }, [loadAll]);
 
   const activeSessionUid =
@@ -1085,6 +1184,7 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
         'PVC Order Created & Synced',
         `${savedOrder.orderId} · Total ${formatINR(savedOrder.grandTotal)}`
       );
+      clearFormDraft(pvcDraftKey);
       setSelectedCustomerId(null);
       setLookupField(null);
       setCustName('');
@@ -1097,7 +1197,7 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
       setAdvancePayment('0');
       setPaymentReference('');
       setOrderRemarks('');
-      void loadAll();
+      void loadAll({ silent: true });
     } catch (err) {
       onShowToast('error', 'Order Failed', extractFriendlyErrorMessage(err));
     } finally {
@@ -1680,7 +1780,7 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
               );
             })}
           </div>
-          <Button variant="outline" size="sm" onClick={loadAll} loading={loading} icon={<RefreshCw className="h-3.5 w-3.5" />}>
+          <Button type="button" variant="outline" size="sm" onClick={() => void loadAll({ silent: false })} loading={loading} icon={<RefreshCw className="h-3.5 w-3.5" />}>
             Refresh
           </Button>
         </div>

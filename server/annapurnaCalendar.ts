@@ -5,11 +5,9 @@ import {
 } from '../shared/annapurnaTypes.js';
 import {
   AppointmentHolidayRecord,
-  buildFollowUpSlotKey,
   formatSlotRange12h,
   formatTime12h,
   generateOperatingDaySlots,
-  parseFollowUpSlotKey,
   parseTimeToMinutes,
 } from '../shared/appointmentHelpers.js';
 import { AppointmentRecord, AppointmentSettings, AppointmentSlotInfo } from './erpTypes.js';
@@ -33,30 +31,9 @@ export interface AnnapurnaFollowUpSlotBookingRef {
   caseId: string;
   followUpDate?: string | null;
   followUpSlotId?: string | null;
-  followUpSlotStatus?: string | null;
-  followUpAppointmentId?: string | null;
   linkedAppointmentIds?: string[];
   isArchived?: boolean;
   status?: string;
-}
-
-export interface AnnapurnaSlotLockEntry {
-  slotStartTime?: string;
-  followUpSlotId?: string | null;
-  capacity?: number;
-  bookedCount?: number;
-  bookedCaseIds?: string[];
-  bookedAppointmentIds?: string[];
-  locked?: boolean;
-  isFull?: boolean;
-  active?: boolean;
-}
-
-export interface AnnapurnaSlotLockOverlay {
-  dayBooked?: number;
-  dailyCapacity?: number;
-  slots?: Record<string, number | AnnapurnaSlotLockEntry>;
-  slotLocks?: Record<string, AnnapurnaSlotLockEntry>;
 }
 
 export interface ResolvedDaySchedule {
@@ -340,7 +317,6 @@ export class AnnapurnaCalendarEngine {
     ignoreAdvanceWindow?: boolean;
     caseFollowUpSlots?: AnnapurnaFollowUpSlotBookingRef[];
     excludeCaseId?: string;
-    slotLockOverlay?: AnnapurnaSlotLockOverlay | null;
   }) {
     const now = params.now || new Date();
     const todayIst = this.getTodayIstDate(now);
@@ -352,184 +328,40 @@ export class AnnapurnaCalendarEngine {
       params.dateStr
     );
 
-    const inactiveApptIds = new Set<string>();
-    const inactiveApptRefs = new Set<string>();
-    const activeDayAppointments: AppointmentRecord[] = [];
-    for (const appt of params.existingAppointments) {
-      if (appt.status === 'Cancelled' || appt.status === 'Rescheduled') {
-        inactiveApptIds.add(appt.appointmentId);
-        if (appt.referenceNumber && /^ANN-/i.test(appt.referenceNumber)) {
-          inactiveApptRefs.add(appt.referenceNumber);
-        }
-        continue;
-      }
-      if (appt.appointmentDate === params.dateStr) {
-        activeDayAppointments.push(appt);
-      }
-    }
-
-    const activeApptById = new Map<string, AppointmentRecord>();
+    const activeDayAppointments = params.existingAppointments.filter(
+      (a) =>
+        a.appointmentDate === params.dateStr &&
+        a.status !== 'Cancelled' &&
+        a.status !== 'Rescheduled'
+    );
     const bySlot = new Map<string, AppointmentRecord[]>();
     const slotBookingCounts = new Map<string, number>();
-    const slotApptIds = new Map<string, Set<string>>();
-    const slotCaseIds = new Map<string, Set<string>>();
-
     for (const appt of activeDayAppointments) {
-      activeApptById.set(appt.appointmentId, appt);
       const arr = bySlot.get(appt.slotStartTime);
       if (arr) arr.push(appt);
       else bySlot.set(appt.slotStartTime, [appt]);
       slotBookingCounts.set(appt.slotStartTime, (slotBookingCounts.get(appt.slotStartTime) ?? 0) + 1);
-      if (!slotApptIds.has(appt.slotStartTime)) slotApptIds.set(appt.slotStartTime, new Set());
-      slotApptIds.get(appt.slotStartTime)!.add(appt.appointmentId);
-      if (appt.referenceNumber && /^ANN-/i.test(appt.referenceNumber)) {
-        inactiveApptRefs.delete(appt.referenceNumber);
-        if (!slotCaseIds.has(appt.slotStartTime)) slotCaseIds.set(appt.slotStartTime, new Set());
-        slotCaseIds.get(appt.slotStartTime)!.add(appt.referenceNumber);
-      }
     }
 
-    const inactiveCaseIds = new Set<string>(inactiveApptRefs);
-    let caseExtraDayBooked = 0;
-    for (const c of params.caseFollowUpSlots || []) {
-      if (!c || c.isArchived || c.followUpSlotStatus === 'CANCELLED' || c.status === 'Rejected') {
-        if (c?.caseId) inactiveCaseIds.add(c.caseId);
-        continue;
-      }
-      if (params.excludeCaseId && c.caseId === params.excludeCaseId) {
-        continue;
-      }
-      const parsed = parseFollowUpSlotKey(c.followUpSlotId);
-      if (!parsed || parsed.date !== params.dateStr) {
-        continue;
-      }
-      const slotKey = parsed.slotStartTime;
-      const linkedApptIds = [
-        ...(c.followUpAppointmentId ? [c.followUpAppointmentId] : []),
-        ...(Array.isArray(c.linkedAppointmentIds) ? c.linkedAppointmentIds : []),
-      ].filter(Boolean);
-
-      const alreadyCountedInAppts =
-        activeDayAppointments.some(
-          (a) => a.referenceNumber === c.caseId && a.slotStartTime === slotKey
-        ) ||
-        linkedApptIds.some((id) => {
-          const matched = activeApptById.get(id);
-          return Boolean(matched && matched.slotStartTime === slotKey);
-        });
-      if (alreadyCountedInAppts) {
-        if (c.caseId) inactiveCaseIds.delete(c.caseId);
-        if (!slotCaseIds.has(slotKey)) slotCaseIds.set(slotKey, new Set());
-        slotCaseIds.get(slotKey)!.add(c.caseId);
-        continue;
-      }
-
-      // If this case had an explicit follow-up appointment that was cancelled/rescheduled
-      // and no other active appointment holds the slot, do not keep the cancelled slot blocked.
-      if (
-        c.followUpAppointmentId &&
-        inactiveApptIds.has(c.followUpAppointmentId) &&
-        !linkedApptIds.some((id) => activeApptById.has(id))
-      ) {
-        if (c.caseId) inactiveCaseIds.add(c.caseId);
-        continue;
-      }
-
-      if (c.caseId) inactiveCaseIds.delete(c.caseId);
-      const alreadyTrackedCase = slotCaseIds.get(slotKey)?.has(c.caseId);
-      if (!alreadyTrackedCase) {
-        if (!slotCaseIds.has(slotKey)) slotCaseIds.set(slotKey, new Set());
-        slotCaseIds.get(slotKey)!.add(c.caseId);
-        slotBookingCounts.set(slotKey, (slotBookingCounts.get(slotKey) ?? 0) + 1);
-        caseExtraDayBooked += 1;
-      }
+    const activeCaseFollowUps = (params.caseFollowUpSlots || []).filter((c) => {
+      if (c.isArchived) return false;
+      if (params.excludeCaseId && c.caseId === params.excludeCaseId) return false;
+      if (c.followUpDate !== params.dateStr || !c.followUpSlotId) return false;
+      const linkedSet = new Set(c.linkedAppointmentIds || []);
+      const alreadyCountedViaAppt = activeDayAppointments.some(
+        (a) =>
+          a.slotStartTime === c.followUpSlotId &&
+          (a.referenceNumber === c.caseId || linkedSet.has(a.appointmentId))
+      );
+      return !alreadyCountedViaAppt;
+    });
+    for (const fupCase of activeCaseFollowUps) {
+      const sid = String(fupCase.followUpSlotId || '');
+      if (!sid) continue;
+      slotBookingCounts.set(sid, (slotBookingCounts.get(sid) ?? 0) + 1);
     }
 
-    const overlayLockedSlots = new Set<string>();
-    const overlay = params.slotLockOverlay;
-    if (overlay) {
-      const mergeSlotLock = (slotKey: string, entry: number | AnnapurnaSlotLockEntry | undefined) => {
-        if (!slotKey || entry === undefined || entry === null) return;
-        if (typeof entry === 'number') {
-          const currentCount = slotBookingCounts.get(slotKey) ?? 0;
-          if (Number.isFinite(entry) && entry > currentCount) {
-            slotBookingCounts.set(slotKey, Math.max(0, Math.trunc(entry)));
-          }
-          return;
-        }
-        const entryCaseIds = (Array.isArray(entry.bookedCaseIds) ? entry.bookedCaseIds : []).filter(
-          (id) => Boolean(id) && !inactiveCaseIds.has(id) && id !== params.excludeCaseId
-        );
-        const entryApptIds = (Array.isArray(entry.bookedAppointmentIds) ? entry.bookedAppointmentIds : []).filter(
-          (id) => Boolean(id) && !inactiveApptIds.has(id)
-        );
-        if (!slotCaseIds.has(slotKey)) slotCaseIds.set(slotKey, new Set());
-        if (!slotApptIds.has(slotKey)) slotApptIds.set(slotKey, new Set());
-        let unseenCaseCount = 0;
-        let unseenApptCount = 0;
-        for (const cid of entryCaseIds) {
-          if (!slotCaseIds.get(slotKey)!.has(cid)) {
-            slotCaseIds.get(slotKey)!.add(cid);
-            const hasApptForCase = Array.from(slotApptIds.get(slotKey) || []).some(
-              (aid) => activeApptById.get(aid)?.referenceNumber === cid
-            );
-            if (!hasApptForCase) unseenCaseCount += 1;
-          }
-        }
-        for (const aid of entryApptIds) {
-          if (!slotApptIds.get(slotKey)!.has(aid)) {
-            slotApptIds.get(slotKey)!.add(aid);
-            unseenApptCount += 1;
-          }
-        }
-        const rawOverlayCount = Number(entry.bookedCount);
-        const rawTrackedTotal =
-          (Array.isArray(entry.bookedCaseIds) ? entry.bookedCaseIds.length : 0) +
-          (Array.isArray(entry.bookedAppointmentIds) ? entry.bookedAppointmentIds.length : 0);
-        const currentCount = slotBookingCounts.get(slotKey) ?? 0;
-        let addedDistinct =
-          unseenCaseCount > 0 && unseenApptCount > 0
-            ? Math.max(unseenCaseCount, unseenApptCount)
-            : unseenCaseCount + unseenApptCount;
-        if (Number.isFinite(rawOverlayCount) && rawOverlayCount >= 0 && addedDistinct > rawOverlayCount) {
-          addedDistinct = Math.max(0, Math.trunc(rawOverlayCount));
-        }
-        // If explicit IDs were supplied and some were known-cancelled/archived, trust live IDs + new distinct ones;
-        // otherwise honor numeric bookedCount when higher than in-memory state.
-        const nextCount =
-          rawTrackedTotal > 0
-            ? currentCount + addedDistinct
-            : Number.isFinite(rawOverlayCount)
-              ? Math.max(currentCount, Math.max(0, Math.trunc(rawOverlayCount)))
-              : currentCount;
-        slotBookingCounts.set(slotKey, nextCount);
-
-        if (entry.active === false) {
-          overlayLockedSlots.add(slotKey);
-        } else if (entry.locked && rawTrackedTotal === 0 && nextCount >= (entry.capacity ?? schedule.maxCustomersPerSlot)) {
-          overlayLockedSlots.add(slotKey);
-        }
-      };
-
-      for (const [slotKey, entry] of Object.entries(overlay.slots || {})) {
-        mergeSlotLock(slotKey, entry);
-      }
-      for (const [slotKey, entry] of Object.entries(overlay.slotLocks || {})) {
-        mergeSlotLock(slotKey, entry);
-      }
-    }
-
-    const totalSlotCountsSum = Array.from(slotBookingCounts.values()).reduce((acc, n) => acc + n, 0);
-    const hasExplicitInactiveOverrides = inactiveApptIds.size > 0 || inactiveCaseIds.size > 0;
-    const rawOverlayDayCount =
-      !hasExplicitInactiveOverrides && Number.isFinite(Number(overlay?.dayBooked))
-        ? Math.max(0, Math.trunc(Number(overlay?.dayBooked)))
-        : 0;
-    const bookedCount = Math.max(
-      activeDayAppointments.length + caseExtraDayBooked,
-      totalSlotCountsSum,
-      rawOverlayDayCount
-    );
+    const bookedCount = activeDayAppointments.length + activeCaseFollowUps.length;
     const remainingCapacity = Math.max(0, schedule.dailyCapacity - bookedCount);
 
     const rawSlots = schedule.isClosed
@@ -544,49 +376,31 @@ export class AnnapurnaCalendarEngine {
         });
 
     const isPastDate = params.dateStr < todayIst;
-    const advanceBookingDays = Math.max(
-      1,
-      Math.round(Number(params.schedulerSettings.advanceBookingDays) || 14)
+    const maxAdvanceDate = this.addCalendarDays(
+      todayIst,
+      Math.max(1, Math.round(Number(params.schedulerSettings.advanceBookingDays) || 14))
     );
-    const maxAdvanceDate = this.addCalendarDays(todayIst, advanceBookingDays);
-    const isBeyondAdvanceWindow = !isPastDate && params.dateStr > maxAdvanceDate;
     const isWithinWindow = params.ignoreAdvanceWindow
       ? !isPastDate
       : !isPastDate && params.dateStr <= maxAdvanceDate;
 
-    const slots: Array<
-      AppointmentSlotInfo & {
-        slotId: string;
-        followUpSlotId: string;
-        capacity: number;
-        isFull: boolean;
-        isLocked: boolean;
-        bookedCaseIds: string[];
-        bookedAppointmentIds: string[];
-      }
-    > = rawSlots.map((raw) => {
+    const slots: Array<AppointmentSlotInfo & { slotId: string }> = rawSlots.map((raw) => {
       const slotBookings = bySlot.get(raw.slotStartTime) ?? [];
       const slotBookedCount = slotBookingCounts.get(raw.slotStartTime) ?? 0;
       const startMin = parseTimeToMinutes(raw.slotStartTime);
-      const slotCapacity = schedule.maxCustomersPerSlot;
-      const remainingSlotCapacity = Math.max(0, slotCapacity - slotBookedCount);
-      const slotFullOrLocked =
-        slotBookedCount >= slotCapacity ||
-        remainingCapacity <= 0 ||
-        overlayLockedSlots.has(raw.slotStartTime);
+      const remainingSlotCapacity = Math.max(0, schedule.maxCustomersPerSlot - slotBookedCount);
 
       let status: AppointmentSlotInfo['status'] = 'AVAILABLE';
       if (isPastDate || (params.dateStr === todayIst && startMin < nowMinutesIst + minAdvance)) {
         status = 'PAST';
       } else if (schedule.isClosed || !schedule.isWorkingDay || !isWithinWindow) {
         status = 'CLOSED';
-      } else if (slotFullOrLocked) {
+      } else if (slotBookedCount >= schedule.maxCustomersPerSlot || remainingCapacity <= 0) {
         status = 'BOOKED';
       }
 
       return {
         slotId: raw.slotStartTime,
-        followUpSlotId: buildFollowUpSlotKey(params.dateStr, raw.slotStartTime),
         slotStartTime: raw.slotStartTime,
         slotEndTime: raw.slotEndTime,
         slotStartTimeDisplay: formatTime12h(raw.slotStartTime),
@@ -595,15 +409,10 @@ export class AnnapurnaCalendarEngine {
         label: formatSlotRange12h(raw.slotStartTime, raw.slotEndTime),
         status,
         bookedCount: slotBookedCount,
-        capacity: slotCapacity,
-        maxCustomersPerSlot: slotCapacity,
+        maxCustomersPerSlot: schedule.maxCustomersPerSlot,
         remainingSlotCapacity: status === 'AVAILABLE' ? remainingSlotCapacity : 0,
         capacityRemainingForDay: remainingCapacity,
         dailyCapacity: schedule.dailyCapacity,
-        isFull: slotFullOrLocked,
-        isLocked: status !== 'AVAILABLE',
-        bookedCaseIds: Array.from(slotCaseIds.get(raw.slotStartTime) || []),
-        bookedAppointmentIds: Array.from(slotApptIds.get(raw.slotStartTime) || []),
         ...(slotBookings[0] ? { appointmentId: slotBookings[0].appointmentId } : {}),
       };
     });
@@ -611,9 +420,6 @@ export class AnnapurnaCalendarEngine {
     return {
       ...schedule,
       isPastDate,
-      advanceBookingDays,
-      maxAdvanceDate,
-      isBeyondAdvanceWindow,
       isWithinWindow,
       bookedCount,
       remainingCapacity,

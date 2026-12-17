@@ -2097,6 +2097,8 @@ export function createApp(
     ]);
   };
 
+  const fallbackBootBuiltAt = new Date().toISOString();
+
   const readLiveBuildManifest = () => {
     const manifestPath = path.resolve(process.cwd(), 'dist', 'version.json');
     try {
@@ -2113,7 +2115,7 @@ export function createApp(
             version: parsed.version,
             baseVersion: parsed.baseVersion || parsed.version,
             buildId: parsed.buildId,
-            builtAt: parsed.builtAt || new Date().toISOString(),
+            builtAt: parsed.builtAt || fallbackBootBuiltAt,
             commitSha: parsed.commitSha ?? null,
           };
         }
@@ -2133,14 +2135,14 @@ export function createApp(
       // Keep default version
     }
     const sha =
-      process.env.VERCEL_GIT_COMMIT_SHA?.trim().slice(0, 7) ||
-      process.env.GITHUB_SHA?.trim().slice(0, 7) ||
+      process.env.VERCEL_GIT_COMMIT_SHA?.trim().slice(0, 8) ||
+      process.env.GITHUB_SHA?.trim().slice(0, 8) ||
       '';
     return {
       version: sha ? `${baseVersion}+${sha}` : baseVersion,
       baseVersion,
-      buildId: sha || 'dev',
-      builtAt: new Date().toISOString(),
+      buildId: sha || 'local',
+      builtAt: fallbackBootBuiltAt,
       commitSha: sha || null,
     };
   };

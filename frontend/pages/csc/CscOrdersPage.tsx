@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
@@ -51,6 +51,7 @@ import {
   getBlockMunicipalityDropdownOptions,
   useBlockMunicipalityMaster,
 } from '../../services/blockMunicipalityApi';
+import { clearFormDraft, loadFormDraft, saveFormDraft } from '../../utils/formDraftStorage';
 
 interface CscOrdersPageProps {
   currentUser: UserProfile;
@@ -143,8 +144,20 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
 
   const isAdmin = currentUser.role === 'ADMIN';
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
+  const onShowToastRef = useRef(onShowToast);
+  onShowToastRef.current = onShowToast;
+  const onConsumeInitialServiceRef = useRef(onConsumeInitialService);
+  onConsumeInitialServiceRef.current = onConsumeInitialService;
+  const hasLoadedRef = useRef(false);
+  const selectedOrderIdRef = useRef<string | null>(selectedOrder?.orderId ?? null);
+  selectedOrderIdRef.current = selectedOrder?.orderId ?? null;
+  const orderDraftKey = `csc_order_builder_${currentUser.userId || 'anon'}`;
+
+  const loadData = useCallback(async (opts?: { silent?: boolean }) => {
+    const silent = opts?.silent ?? hasLoadedRef.current;
+    if (!silent) {
+      setLoading(true);
+    }
     try {
       const [svcRes, ordRes, docRes, pmRes] = await Promise.all([
         cscApi.getServices(),
@@ -156,19 +169,32 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
       setBaseOrders(ordRes.data);
       setDocuments(docRes.data);
       setPaymentMethods(pmRes.data);
-      if (selectedOrder) {
-        const refreshed = ordRes.data.find((o) => o.orderId === selectedOrder.orderId);
-        if (refreshed) setSelectedOrder(refreshed);
+      hasLoadedRef.current = true;
+      if (selectedOrderIdRef.current) {
+        const refreshed = ordRes.data.find((o) => o.orderId === selectedOrderIdRef.current);
+        if (refreshed) {
+          setSelectedOrder((prev) =>
+            prev &&
+            prev.orderId === refreshed.orderId &&
+            prev.updatedAt === refreshed.updatedAt &&
+            prev.applicationStatus === refreshed.applicationStatus &&
+            prev.paymentStatus === refreshed.paymentStatus
+              ? prev
+              : refreshed
+          );
+        }
       }
     } catch (err) {
-      onShowToast('error', 'Failed to load CSC Orders', extractFriendlyErrorMessage(err));
+      onShowToastRef.current('error', 'Failed to load CSC Orders', extractFriendlyErrorMessage(err));
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
-  }, [onShowToast]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
-    loadData();
+    void loadData({ silent: hasLoadedRef.current });
   }, [loadData]);
 
   const activeSessionUid =
@@ -199,7 +225,13 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
   useEffect(() => {
     if (!selectedOrder) return;
     const synced = orders.find((o) => o.orderId === selectedOrder.orderId);
-    if (synced && synced !== selectedOrder) {
+    if (
+      synced &&
+      (synced.updatedAt !== selectedOrder.updatedAt ||
+        synced.applicationStatus !== selectedOrder.applicationStatus ||
+        synced.paymentStatus !== selectedOrder.paymentStatus ||
+        (synced.payments?.length ?? 0) !== (selectedOrder.payments?.length ?? 0))
+    ) {
       setSelectedOrder(synced);
     }
   }, [orders, selectedOrder]);
@@ -212,12 +244,110 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
         if (found.rateConfigured) {
           setCart([{ service: found, quantity: 1 }]);
         } else {
-          onShowToast('error', 'Rate Not Configured', `${found.name} has blank rates. Configure rate first.`);
+          onShowToastRef.current('error', 'Rate Not Configured', `${found.name} has blank rates. Configure rate first.`);
         }
       }
-      onConsumeInitialService?.();
+      onConsumeInitialServiceRef.current?.();
     }
-  }, [initialServiceId, services, onConsumeInitialService, onShowToast]);
+  }, [initialServiceId, services]);
+
+  const openOrderBuilder = useCallback(() => {
+    type CscOrderBuilderDraft = {
+      custName?: string;
+      custMobile?: string;
+      custAddress?: string;
+      custDistrict?: string;
+      custAreaType?: '' | BlockAreaType;
+      custBlockId?: string;
+      custBlock?: string;
+      cartItems?: Array<{ serviceId: string; quantity: number }>;
+      discountType?: DiscountType;
+      discountValue?: string;
+      discountReason?: string;
+      advancePay?: string;
+      payMethod?: string;
+      payRef?: string;
+      adminRemarks?: string;
+      ekycMethod?: CscOrderRecord['ekycMethod'];
+    };
+    const draft = loadFormDraft<CscOrderBuilderDraft>(orderDraftKey);
+    if (draft) {
+      if (draft.custName !== undefined) setCustName(draft.custName);
+      if (draft.custMobile !== undefined) setCustMobile(draft.custMobile);
+      if (draft.custAddress !== undefined) setCustAddress(draft.custAddress);
+      if (draft.custDistrict !== undefined) setCustDistrict(draft.custDistrict);
+      if (draft.custAreaType !== undefined) setCustAreaType(draft.custAreaType);
+      if (draft.custBlockId !== undefined) setCustBlockId(draft.custBlockId);
+      if (draft.custBlock !== undefined) setCustBlock(draft.custBlock);
+      if (Array.isArray(draft.cartItems) && draft.cartItems.length > 0 && services.length > 0) {
+        const restoredCart: Array<{ service: CscService; quantity: number }> = [];
+        for (const item of draft.cartItems) {
+          const svc = services.find((s) => s.id === item.serviceId);
+          if (svc) restoredCart.push({ service: svc, quantity: Math.max(1, item.quantity || 1) });
+        }
+        if (restoredCart.length > 0) setCart(restoredCart);
+      }
+      if (draft.discountType !== undefined) setDiscountType(draft.discountType);
+      if (draft.discountValue !== undefined) setDiscountValue(draft.discountValue);
+      if (draft.discountReason !== undefined) setDiscountReason(draft.discountReason);
+      if (draft.advancePay !== undefined) setAdvancePay(draft.advancePay);
+      if (draft.payMethod !== undefined) setPayMethod(draft.payMethod);
+      if (draft.payRef !== undefined) setPayRef(draft.payRef);
+      if (draft.adminRemarks !== undefined) setAdminRemarks(draft.adminRemarks);
+      if (draft.ekycMethod !== undefined) setEkycMethod(draft.ekycMethod);
+    }
+    setOrderError(null);
+    setBuilderOpen(true);
+  }, [orderDraftKey, services]);
+
+  useEffect(() => {
+    if (!builderOpen) return;
+    const hasDraft = Boolean(
+      custName.trim() ||
+        custMobile.trim() ||
+        custAddress.trim() ||
+        cart.length > 0 ||
+        adminRemarks.trim()
+    );
+    if (!hasDraft) return;
+    saveFormDraft(orderDraftKey, {
+      custName,
+      custMobile,
+      custAddress,
+      custDistrict,
+      custAreaType,
+      custBlockId,
+      custBlock,
+      cartItems: cart.map((c) => ({ serviceId: c.service.id, quantity: c.quantity })),
+      discountType,
+      discountValue,
+      discountReason,
+      advancePay,
+      payMethod,
+      payRef,
+      adminRemarks,
+      ekycMethod,
+    });
+  }, [
+    builderOpen,
+    orderDraftKey,
+    custName,
+    custMobile,
+    custAddress,
+    custDistrict,
+    custAreaType,
+    custBlockId,
+    custBlock,
+    cart,
+    discountType,
+    discountValue,
+    discountReason,
+    advancePay,
+    payMethod,
+    payRef,
+    adminRemarks,
+    ekycMethod,
+  ]);
 
   const configuredServices = useMemo(
     () =>
@@ -460,6 +590,7 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
         'CSC Order Saved',
         `${savedOrder.orderId} · Total ${formatINR(savedOrder.totalAmount)} synced to cloud.`
       );
+      clearFormDraft(orderDraftKey);
       setBuilderOpen(false);
       setCart([]);
       setCustName('');
@@ -473,7 +604,7 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
       setDiscountReason('');
       setAdvancePay('0');
       setSelectedOrder(savedOrder);
-      void loadData();
+      void loadData({ silent: true });
       emitApiSyncTopic([API_SYNC_TOPICS.csc, API_SYNC_TOPICS.reports]);
       void refreshUnifiedStats();
     } catch (err) {
@@ -775,14 +906,11 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
             variant="primary"
             size="sm"
             icon={<Plus className="h-3.5 w-3.5" />}
-            onClick={() => {
-              setOrderError(null);
-              setBuilderOpen(true);
-            }}
+            onClick={openOrderBuilder}
           >
             New CSC Service Order
           </Button>
-          <Button variant="outline" size="sm" onClick={loadData} loading={loading} icon={<RefreshCw className="h-3.5 w-3.5" />}>
+          <Button type="button" variant="outline" size="sm" onClick={() => void loadData({ silent: false })} loading={loading} icon={<RefreshCw className="h-3.5 w-3.5" />}>
             Refresh
           </Button>
         </div>
@@ -1529,7 +1657,15 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
           </div>
 
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="outline" size="sm" onClick={() => setBuilderOpen(false)}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                clearFormDraft(orderDraftKey);
+                setBuilderOpen(false);
+              }}
+            >
               Cancel
             </Button>
             <Button type="submit" variant="primary" size="sm" loading={submitting}>

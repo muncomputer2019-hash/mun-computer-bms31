@@ -14,6 +14,7 @@ import {
 import { normalizeServiceName } from '../shared/serviceDedupe.js';
 import { normalizeTimeTo24h } from '../shared/appointmentHelpers.js';
 import {
+  formatWardLabel,
   normalizeBlockAreaType,
   resolveBlockMunicipalityRecord,
   sanitizeBlockMunicipalityName,
@@ -2119,6 +2120,25 @@ export function registerErpRoutes(
         resolvedBlockName = requestedBlockName;
       }
     }
+    const requestedWardId = String(b.wardId ?? '').trim();
+    const requestedWardNo = String(b.wardNo ?? '').trim();
+    let resolvedWardId: string | undefined;
+    let resolvedWardNo: string | undefined;
+    if (resolvedBlockId && (requestedWardId || requestedWardNo)) {
+      const matchedWard = p3.wardMaster.find(
+        (w) => w.municipalityId === resolvedBlockId && (w.wardId === requestedWardId || String(w.wardNo).trim() === requestedWardNo)
+      );
+      if (matchedWard) {
+        if (matchedWard.status !== 'Active') {
+          errors.ward = [`Selected Ward ${matchedWard.wardNo} is inactive.`];
+        } else {
+          resolvedWardId = matchedWard.wardId;
+          resolvedWardNo = formatWardLabel(matchedWard.wardNo, matchedWard.wardName);
+        }
+      } else if (requestedWardNo) {
+        resolvedWardNo = requestedWardNo;
+      }
+    }
 
     if (Object.keys(errors).length > 0) {
       return fail(res, 'Customer validation failed.', 422, errors, 'VALIDATION_FAILED');
@@ -2343,6 +2363,8 @@ export function registerErpRoutes(
             ...(resolvedAreaType ? { areaType: resolvedAreaType } : {}),
             ...(resolvedBlockId ? { blockMunicipalityId: resolvedBlockId } : {}),
             ...(resolvedBlockName ? { blockMunicipality: resolvedBlockName } : {}),
+            ...(resolvedWardId ? { wardId: resolvedWardId } : {}),
+            ...(resolvedWardNo ? { wardNo: resolvedWardNo } : {}),
             district: sanitizeText(String(b.district ?? 'Murshidabad')),
             country: sanitizeText(String(b.country ?? 'India')) || 'India',
             pinCode: rawPin,
@@ -2651,6 +2673,37 @@ export function registerErpRoutes(
       }
     }
 
+    const hasWardEditInput = b.wardId !== undefined || b.wardNo !== undefined;
+    let nextWardId = customer.wardId;
+    let nextWardNo = customer.wardNo;
+    if (hasBlockEditInput || hasWardEditInput) {
+      const targetMId = nextBlockId;
+      const reqWardId = String(b.wardId ?? '').trim();
+      const reqWardNo = String(b.wardNo ?? '').trim();
+      if (!targetMId || (!reqWardId && !reqWardNo)) {
+        nextWardId = undefined;
+        nextWardNo = undefined;
+      } else {
+        const matchedWard = p3.wardMaster.find(
+          (w) => w.municipalityId === targetMId && (w.wardId === reqWardId || String(w.wardNo).trim() === reqWardNo)
+        );
+        if (matchedWard) {
+          const isKeepingExisting = customer.wardId === matchedWard.wardId || String(customer.wardNo ?? '').trim() === String(matchedWard.wardNo).trim();
+          if (matchedWard.status !== 'Active' && !isKeepingExisting) {
+            errors.ward = [`Selected Ward ${matchedWard.wardNo} is inactive.`];
+          } else {
+            nextWardId = matchedWard.wardId;
+            nextWardNo = formatWardLabel(matchedWard.wardNo, matchedWard.wardName);
+          }
+        } else if (reqWardNo) {
+          nextWardNo = reqWardNo;
+          nextWardId = undefined;
+        } else {
+          nextWardId = undefined;
+          nextWardNo = undefined;
+        }
+      }
+    }
     if (Object.keys(errors).length > 0) {
       return fail(res, 'Customer validation failed.', 422, errors);
     }
@@ -2703,10 +2756,12 @@ export function registerErpRoutes(
       if (typeof b.village === 'string' && b.village.trim()) customer.village = sanitizeText(b.village);
       if (typeof b.postOffice === 'string') customer.postOffice = sanitizeText(b.postOffice);
       if (typeof b.policeStation === 'string') customer.policeStation = sanitizeText(b.policeStation);
-      if (hasBlockEditInput) {
+      if (hasBlockEditInput || hasWardEditInput) {
         customer.areaType = nextAreaType;
         customer.blockMunicipalityId = nextBlockId;
         customer.blockMunicipality = nextBlockName;
+        customer.wardId = nextWardId;
+        customer.wardNo = nextWardNo;
       }
       if (typeof b.district === 'string') customer.district = sanitizeText(b.district);
       if (typeof b.country === 'string') customer.country = sanitizeText(b.country) || 'India';

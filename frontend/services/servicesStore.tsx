@@ -157,12 +157,22 @@ export const ServicesProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [error, setError] = useState<string | null>(null);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  const lastPayloadSigRef = useRef<string>('');
+  const lastVisibilityRefreshAtRef = useRef<number>(0);
 
   const applyCatalogPayload = useCallback((payload: UnifiedCatalogPayload) => {
     if (!mountedRef.current) return;
     const nextCats = Array.isArray(payload.categories) ? payload.categories : [];
     const nextSubs = Array.isArray(payload.subcategories) ? payload.subcategories : [];
     const nextSvcs = Array.isArray(payload.services) ? payload.services : [];
+    const sig = `${nextCats.length}:${nextSubs.length}:${nextSvcs.length}:${nextSvcs
+      .map((s) => `${s.id}:${s.price ?? s.totalCustomerCharge ?? ''}:${s.active ? 1 : 0}:${s.updatedAt ?? ''}`)
+      .join('|')}`;
+    if (sig === lastPayloadSigRef.current) {
+      setError(null);
+      return;
+    }
+    lastPayloadSigRef.current = sig;
     setCategories(nextCats);
     setSubcategories(nextSubs);
     setServices(nextSvcs);
@@ -247,13 +257,15 @@ export const ServicesProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     for (const evtName of syncEvents) {
       window.addEventListener(evtName, scheduleRefresh);
     }
-    const handleVisibilityOrFocus = () => {
+    const handleVisibilityRefresh = () => {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        const now = Date.now();
+        if (now - lastVisibilityRefreshAtRef.current < 20_000) return;
+        lastVisibilityRefreshAtRef.current = now;
         scheduleRefresh();
       }
     };
-    window.addEventListener('focus', handleVisibilityOrFocus);
-    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityRefresh);
     window.addEventListener('mun:api-session-changed', handleSessionChanged);
 
     return () => {
@@ -262,8 +274,7 @@ export const ServicesProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       for (const evtName of syncEvents) {
         window.removeEventListener(evtName, scheduleRefresh);
       }
-      window.removeEventListener('focus', handleVisibilityOrFocus);
-      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityRefresh);
       window.removeEventListener('mun:api-session-changed', handleSessionChanged);
     };
   }, [refreshServices]);
@@ -375,9 +386,14 @@ export const ServicesProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       ];
       for (const colName of watchedCollections) {
         try {
+          let isInitialSnapshot = true;
           const unsub = onSnapshot(
             collection(activeDb, colName),
             () => {
+              if (isInitialSnapshot) {
+                isInitialSnapshot = false;
+                return;
+              }
               triggerSyncFromSnapshot();
             },
             (err) => {

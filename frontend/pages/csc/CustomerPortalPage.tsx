@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
   Check,
@@ -112,8 +112,15 @@ export const CustomerPortalPage: React.FC<CustomerPortalPageProps> = ({
   const [grvDetails, setGrvDetails] = useState('');
   const [grvDept, setGrvDept] = useState('Citizen Support');
 
-  const loadPortal = useCallback(async () => {
-    setLoading(true);
+  const onShowToastRef = useRef(onShowToast);
+  onShowToastRef.current = onShowToast;
+  const hasLoadedRef = useRef(false);
+
+  const loadPortal = useCallback(async (opts?: { silent?: boolean }) => {
+    const silent = opts?.silent ?? hasLoadedRef.current;
+    if (!silent) {
+      setLoading(true);
+    }
     try {
       const [portalRes, myApptsRes] = await Promise.all([
         cscApi.getPortalMe(),
@@ -130,19 +137,22 @@ export const CustomerPortalPage: React.FC<CustomerPortalPageProps> = ({
       } else {
         setMyAppointments((portalRes.data?.appointments as AppointmentRecord[]) || []);
       }
+      hasLoadedRef.current = true;
     } catch (err) {
-      onShowToast(
+      onShowToastRef.current(
         'error',
         'Failed to load Customer Portal',
         err instanceof Error ? err.message : undefined
       );
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
-  }, [onShowToast]);
+  }, []);
 
   useEffect(() => {
-    void loadPortal();
+    void loadPortal({ silent: hasLoadedRef.current });
   }, [loadPortal]);
 
   const maxServicesAllowed = useMemo(() => {
@@ -417,9 +427,10 @@ export const CustomerPortalPage: React.FC<CustomerPortalPageProps> = ({
           </p>
         </div>
         <Button
+          type="button"
           variant="outline"
           size="sm"
-          onClick={() => void loadPortal()}
+          onClick={() => void loadPortal({ silent: false })}
           loading={loading}
           icon={<RefreshCw className="h-3.5 w-3.5" />}
         >

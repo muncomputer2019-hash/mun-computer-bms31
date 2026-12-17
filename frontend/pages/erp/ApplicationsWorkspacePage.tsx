@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Plus, Printer, Search, Settings2, Trash2, UserCheck } from 'lucide-react';
 import {
   ErpApplicationItem,
@@ -97,6 +97,12 @@ export const ApplicationsWorkspacePage: React.FC<ApplicationsWorkspacePageProps>
     uniqueScope: 'NONE' as 'NONE' | 'GLOBAL' | 'PER_SERVICE',
   });
 
+  const onShowToastRef = useRef(onShowToast);
+  onShowToastRef.current = onShowToast;
+  const onConsumeWizardLaunchRef = useRef(onConsumeWizardLaunch);
+  onConsumeWizardLaunchRef.current = onConsumeWizardLaunch;
+  const hasLoadedAppsRef = useRef(false);
+
   useEffect(() => {
     const trimmed = query.trim();
     if (!trimmed) {
@@ -112,17 +118,17 @@ export const ApplicationsWorkspacePage: React.FC<ApplicationsWorkspacePageProps>
   useEffect(() => {
     if (startWizardOnOpen) {
       setWizardOpen(true);
-      onConsumeWizardLaunch?.();
+      onConsumeWizardLaunchRef.current?.();
     }
-  }, [startWizardOnOpen, onConsumeWizardLaunch]);
+  }, [startWizardOnOpen]);
 
   useEffect(() => {
     if (initialSelectedAppNo) {
       setSelectedAppTab(initialSelectedTab || 'overview');
       setSelectedAppNo(initialSelectedAppNo);
-      onConsumeWizardLaunch?.();
+      onConsumeWizardLaunchRef.current?.();
     }
-  }, [initialSelectedAppNo, initialSelectedTab, onConsumeWizardLaunch]);
+  }, [initialSelectedAppNo, initialSelectedTab]);
 
   useEffect(() => {
     if (initialScope && ['all', 'mine', 'unassigned', 'pending_docs', 'overdue'].includes(initialScope)) {
@@ -151,8 +157,11 @@ export const ApplicationsWorkspacePage: React.FC<ApplicationsWorkspacePageProps>
     void loadMeta();
   }, [loadMeta]);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
+  const loadData = useCallback(async (opts?: { silent?: boolean }) => {
+    const silent = opts?.silent ?? hasLoadedAppsRef.current;
+    if (!silent) {
+      setLoading(true);
+    }
     try {
       const apiScope = ['all', 'mine', 'unassigned', 'pending_docs', 'overdue'].includes(scope)
         ? scope
@@ -163,18 +172,21 @@ export const ApplicationsWorkspacePage: React.FC<ApplicationsWorkspacePageProps>
         scope: apiScope,
       });
       setApiApplications(appsRes.data);
+      hasLoadedAppsRef.current = true;
       if (scope === 'reassignments' || scope === 'ref_config') {
         void loadMeta();
       }
     } catch (err) {
-      onShowToast('error', 'Failed to load Applications', extractFriendlyErrorMessage(err));
+      onShowToastRef.current('error', 'Failed to load Applications', extractFriendlyErrorMessage(err));
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
-  }, [scope, debouncedQuery, statusFilter, loadMeta, onShowToast]);
+  }, [scope, debouncedQuery, statusFilter, loadMeta]);
 
   useEffect(() => {
-    loadData();
+    void loadData({ silent: hasLoadedAppsRef.current });
   }, [loadData]);
 
   const activeSessionUid =
@@ -188,7 +200,7 @@ export const ApplicationsWorkspacePage: React.FC<ApplicationsWorkspacePageProps>
     const unsub = subscribeApplicationsFromFirestore(
       (docs) => setFsApplications(docs),
       (err) => {
-        onShowToast('error', 'Cloud Applications Sync Error', extractFriendlyErrorMessage(err));
+        onShowToastRef.current('error', 'Cloud Applications Sync Error', extractFriendlyErrorMessage(err));
       },
       {
         role: currentUser.role,
@@ -197,7 +209,7 @@ export const ApplicationsWorkspacePage: React.FC<ApplicationsWorkspacePageProps>
       }
     );
     return () => unsub();
-  }, [activeSessionUid, currentUser.role, currentUser.status, onShowToast]);
+  }, [activeSessionUid, currentUser.role, currentUser.status]);
 
   const applications = useMemo(() => {
     const deletedSet = new Set(deletedAppNos);

@@ -125,6 +125,7 @@ import {
   useCloudSync,
 } from '../../services/cloudSync';
 import { subscribeApplicationsFromFirestore, subscribePaymentsFromFirestore } from '../../services/erpFirestore';
+import { clearFormDraft, loadFormDraft, saveFormDraft } from '../../utils/formDraftStorage';
 
 interface CustomersCrmPageProps {
   currentUser: UserProfile;
@@ -224,7 +225,8 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     photoUploadError?: string | null;
     pendingRetryPhoto?: SelectedCustomerPhoto | null;
   } | null>(null);
-  const [form, setForm] = useState({
+  const crmDraftKey = `crm_customer_register_${currentUser.userId || 'anon'}`;
+  const defaultRegForm = {
     fullName: '',
     fatherOrHusbandName: '',
     dob: '',
@@ -252,8 +254,27 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     permanentAddress: '',
     segment: 'Regular' as CustomerSegment,
     overrideDuplicateReason: '',
+  };
+  const [form, setForm] = useState(() => {
+    const saved = loadFormDraft<typeof defaultRegForm>(crmDraftKey);
+    return saved ? { ...defaultRegForm, ...saved } : defaultRegForm;
   });
   const [newConsents, setNewConsents] = useState<Record<string, boolean>>(createDefaultConsentsState);
+
+  useEffect(() => {
+    if (!createOpen || registrationSuccess) return;
+    const hasDraft = Boolean(
+      form.fullName.trim() ||
+        form.fatherOrHusbandName.trim() ||
+        form.mobile.trim() ||
+        form.village.trim() ||
+        form.aadhaarNumber.trim() ||
+        form.panNumber.trim() ||
+        form.presentAddress.trim()
+    );
+    if (!hasDraft) return;
+    saveFormDraft(crmDraftKey, form);
+  }, [createOpen, registrationSuccess, crmDraftKey, form]);
 
   // Customer 360 Profile modal
   const [profileLoading, setProfileLoading] = useState(false);
@@ -386,7 +407,7 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
           setCachedCustomers(fallbackCached);
           hasAnyLoadedRef.current = true;
         } else if (!activeFirebaseUid) {
-          onShowToast('error', 'Failed to load Customers', extractFriendlyErrorMessage(err));
+          onShowToastRef.current('error', 'Failed to load Customers', extractFriendlyErrorMessage(err));
         }
       } finally {
         if (seq === fetchSeqRef.current) {
@@ -394,7 +415,7 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
         }
       }
     },
-    [activeFirebaseUid, onShowToast, showArchived]
+    [activeFirebaseUid, showArchived]
   );
 
   useEffect(() => {
@@ -859,15 +880,18 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
 
   const openProfileRef = useRef(openProfile);
   openProfileRef.current = openProfile;
+  const onConsumeInitialCustomerRef = useRef(onConsumeInitialCustomer);
+  onConsumeInitialCustomerRef.current = onConsumeInitialCustomer;
 
   useEffect(() => {
     if (initialCustomerId) {
       void openProfileRef.current(initialCustomerId);
-      onConsumeInitialCustomer?.();
+      onConsumeInitialCustomerRef.current?.();
     }
-  }, [initialCustomerId, onConsumeInitialCustomer]);
+  }, [initialCustomerId]);
 
   const resetRegistrationForm = useCallback(() => {
+    clearFormDraft(crmDraftKey);
     setForm({
       fullName: '',
       fatherOrHusbandName: '',
@@ -911,7 +935,7 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     createAttemptSeqRef.current = 0;
     correlationIdRef.current = crypto.randomUUID();
     setNewConsents(createDefaultConsentsState());
-  }, []);
+  }, [crmDraftKey]);
 
 
   const validateRegistrationForm = useCallback((): Record<string, string> => {
@@ -3607,7 +3631,10 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                 variant="outline"
                 size="sm"
                 disabled={savingCustomer}
-                onClick={() => setCreateOpen(false)}
+                onClick={() => {
+                  resetRegistrationForm();
+                  setCreateOpen(false);
+                }}
               >
                 Cancel
               </Button>

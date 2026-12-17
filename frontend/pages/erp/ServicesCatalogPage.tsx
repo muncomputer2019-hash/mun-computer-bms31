@@ -723,8 +723,13 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
     return () => unsub();
   }, [activeSessionUid]);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  const hasLoadedCatalogRef = useRef(false);
+
+  const loadAll = useCallback(async (opts?: { silent?: boolean }) => {
+    const silent = opts?.silent ?? hasLoadedCatalogRef.current;
+    if (!silent) {
+      setLoading(true);
+    }
     setSyncError(null);
     try {
       let [sRes, cRes, subRes, tombRes] = await Promise.all([
@@ -781,17 +786,20 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       setApiServices(sRes.data);
       setApiCategories(cRes.data);
       setApiSubcategories(subRes.data);
+      hasLoadedCatalogRef.current = true;
     } catch (err) {
       const msg = extractFriendlyErrorMessage(err);
       setSyncError(msg);
       onShowToastRef.current('error', 'Failed to load Services', msg);
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }, [canSyncCatalog]);
 
   useEffect(() => {
-    void loadAll();
+    void loadAll({ silent: hasLoadedCatalogRef.current });
   }, [loadAll]);
 
   const autoCloudAdditiveSyncUidRef = useRef<string | null>(null);

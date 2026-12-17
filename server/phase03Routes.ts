@@ -22,12 +22,13 @@ import {
   BlockMunicipalityRecord,
   BlockMunicipalityUsageCounts,
   BlockMunicipalityWithUsage,
+  WardRecord,
+  parseWardNumberValue,
+  formatWardLabel,
   normalizeBlockAreaType,
   normalizeBlockNameKey,
-  parseWardNumberValue,
   resolveBlockMunicipalityRecord,
   validateBlockMunicipalityInput,
-  WardRecord,
 } from '../shared/blockMunicipalityMaster.js';
 import {
   cleanFast2SmsApiKey,
@@ -3376,7 +3377,8 @@ export function registerPhase03Routes(
     }
   );
 
-  app.get('/api/master-settings/wards', requireAuth, (req: AuthedRequest, res: Response) => {
+  // --- Ward Management Endpoints ---
+  app.get('/api/master-settings/wards', requireAuth, (req: AuthedRequest, res) => {
     p3.ensureDomkalWardsSeeded();
     const municipalityId = String(req.query.municipalityId ?? '').trim();
     const list = municipalityId
@@ -3389,16 +3391,12 @@ export function registerPhase03Routes(
     '/api/master-settings/block-municipalities/:municipalityId/wards/seed-domkal',
     requireAuth,
     requireStrictAdminRole,
-    (_req: AuthedRequest, res: Response) => {
+    (req: AuthedRequest, res) => {
       p3.ensureDomkalWardsSeeded();
       const domkalWards = p3.wardMaster.filter((w) => w.municipalityId === 'BM-0005');
       persistSecurityState?.();
       extraDeps?.onPersistRuntime?.();
-      return apiOk(
-        res,
-        { count: domkalWards.length, wards: domkalWards },
-        'Domkal Municipality wards (1-21) verified and seeded successfully.'
-      );
+      return apiOk(res, { count: domkalWards.length, wards: domkalWards }, 'Domkal Municipality wards (1-21) verified and seeded successfully.');
     }
   );
 
@@ -3406,9 +3404,9 @@ export function registerPhase03Routes(
     '/api/master-settings/block-municipalities/:municipalityId/wards',
     requireAuth,
     requireStrictAdminRole,
-    (req: AuthedRequest, res: Response) => {
+    (req: AuthedRequest, res) => {
       const actor = req.authUser!;
-      const municipalityId = String(req.params.municipalityId ?? '').trim();
+      const municipalityId = req.params.municipalityId;
       const mRecord = p3.blockMunicipalityMaster.find((m) => m.id === municipalityId);
       if (!mRecord) {
         return apiFail(res, 'Block / Municipality record not found.', 404);
@@ -3466,22 +3464,16 @@ export function registerPhase03Routes(
     '/api/master-settings/block-municipalities/:municipalityId/wards/range',
     requireAuth,
     requireStrictAdminRole,
-    (req: AuthedRequest, res: Response) => {
+    (req: AuthedRequest, res) => {
       const actor = req.authUser!;
-      const municipalityId = String(req.params.municipalityId ?? '').trim();
+      const municipalityId = req.params.municipalityId;
       const mRecord = p3.blockMunicipalityMaster.find((m) => m.id === municipalityId);
       if (!mRecord) {
         return apiFail(res, 'Block / Municipality record not found.', 404);
       }
       const fromVal = Number(req.body?.from);
       const toVal = Number(req.body?.to);
-      if (
-        !Number.isFinite(fromVal) ||
-        !Number.isFinite(toVal) ||
-        fromVal <= 0 ||
-        toVal < fromVal ||
-        toVal - fromVal > 200
-      ) {
+      if (!Number.isFinite(fromVal) || !Number.isFinite(toVal) || fromVal <= 0 || toVal < fromVal || toVal - fromVal > 200) {
         return apiFail(res, 'Invalid ward range (max 200 wards per batch).', 422);
       }
       const now = new Date().toISOString();
@@ -3521,11 +3513,7 @@ export function registerPhase03Routes(
       }
       persistSecurityState?.();
       extraDeps?.onPersistRuntime?.();
-      return apiOk(
-        res,
-        { addedCount, createdList },
-        `Added ${addedCount} wards (range ${fromVal}-${toVal}).`
-      );
+      return apiOk(res, { addedCount, createdList }, `Added ${addedCount} wards (range ${fromVal}-${toVal}).`);
     }
   );
 
@@ -3533,9 +3521,9 @@ export function registerPhase03Routes(
     '/api/master-settings/wards/:wardId',
     requireAuth,
     requireStrictAdminRole,
-    (req: AuthedRequest, res: Response) => {
+    (req: AuthedRequest, res) => {
       const actor = req.authUser!;
-      const wardId = String(req.params.wardId ?? '').trim();
+      const wardId = req.params.wardId;
       const ward = p3.wardMaster.find((w) => w.wardId === wardId);
       if (!ward) {
         return apiFail(res, 'Ward not found.', 404);
@@ -3543,22 +3531,17 @@ export function registerPhase03Routes(
       const { wardName, status } = req.body || {};
       const now = new Date().toISOString();
       const oldSummary = `Ward ${ward.wardNo} (${ward.status})`;
+
       if (status === 'Inactive' && ward.status === 'Active') {
         const customers = erpStore?.customers ?? [];
         const isUsed = customers.some(
-          (c) =>
-            c.wardId === ward.wardId ||
-            (String(c.wardNo).trim() === String(ward.wardNo).trim() &&
-              c.blockMunicipalityId === ward.municipalityId)
+          (c: any) => c.wardId === ward.wardId || (String(c.wardNo).trim() === String(ward.wardNo).trim() && c.blockMunicipalityId === ward.municipalityId)
         );
         if (isUsed) {
-          return apiFail(
-            res,
-            `Cannot deactivate Ward ${ward.wardNo} because it is referenced by existing customer records.`,
-            422
-          );
+          return apiFail(res, `Cannot deactivate Ward ${ward.wardNo} because it is referenced by existing customer records.`, 422);
         }
       }
+
       if (wardName !== undefined) {
         ward.wardName = sanitizeText(wardName);
       }
@@ -3567,6 +3550,7 @@ export function registerPhase03Routes(
       }
       ward.updatedAt = now;
       ward.updatedBy = actor.userId;
+
       const newSummary = `Ward ${ward.wardNo} (${ward.status})`;
       p3.blockMunicipalityAuditLogs.unshift({
         id: `BM-AUDIT-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
@@ -3576,6 +3560,7 @@ export function registerPhase03Routes(
         actorId: actor.userId,
         timestamp: now,
       });
+
       persistSecurityState?.();
       extraDeps?.onPersistRuntime?.();
       return apiOk(res, ward, `Ward ${ward.wardNo} updated successfully.`);
