@@ -3,6 +3,7 @@ import {
   ApplicationRecord,
   CustomerRecord,
   DailyCashClosingRecord,
+  ErpApplicationItem,
   ErpDashboardSummary,
   ErpNotificationDispatchItem,
   LanguageCode,
@@ -10,6 +11,7 @@ import {
   NotificationItem,
   PageKey,
   ServiceRateItem,
+  SingleStepCompletionOptions,
   ThemeMode,
   ToastMessage,
   TransactionRecord,
@@ -42,6 +44,7 @@ import {
   markNotificationReadInFirestore,
   saveApplicationToFirestore,
   saveNotificationToFirestore,
+  savePaymentToFirestore,
   saveUserUiPrefsToFirestore,
   subscribeApplicationsFromFirestore,
   subscribeDailyCashFromFirestore,
@@ -87,7 +90,7 @@ import {
   observeRuntimeStatus,
   setRuntimeSyncSession,
 } from './services/runtimeSync';
-import { setActiveServerApiSession } from './services/realtimeApiSync';
+import { API_SYNC_TOPICS, emitApiSyncTopic, setActiveServerApiSession } from './services/realtimeApiSync';
 import { erpApi } from './services/erpApi';
 import { startAutoUpdater } from './services/autoUpdater';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -367,6 +370,39 @@ function parsePublicAppointmentFromLocation(): PublicAppointmentRoute | null {
 
 const INACTIVITY_TIMEOUT_MS = 60 * 60 * 1000; // 60 minutes
 
+function mapErpApplicationToRecord(a: ErpApplicationItem): ApplicationRecord {
+  return {
+    id: a.id,
+    applicationNo: a.applicationNo,
+    customerId: 0,
+    customerCode: a.customerId,
+    customerName: a.customerSnapshot.fullName,
+    customerPhone: a.customerSnapshot.mobile,
+    serviceName: a.serviceSnapshot.name,
+    serviceCode: a.serviceSnapshot.serviceCode,
+    category: a.serviceSnapshot.categoryName,
+    feeAmount: a.financialSummary.serviceCharge,
+    paidAmount: a.financialSummary.totalPaid,
+    assignedTo: a.assignedStaffId || 'Unassigned',
+    counterCode: a.assignedCounterCode || undefined,
+    status:
+      a.status === 'Completed' || a.status === 'Approved'
+        ? 'Completed'
+        : a.status === 'On Hold' || a.status === 'Rejected' || a.status === 'Cancelled'
+          ? 'On Hold'
+          : a.status === 'Processing' || a.status === 'Under Review'
+            ? 'Processing'
+            : 'Pending',
+    liveStatus: a.status,
+    submittedAt: a.createdAt,
+    dueDate: a.expectedCompletionDate,
+    completedAt: a.actualCompletionDate,
+    updatedAt: a.updatedAt,
+    notes: `Status: ${a.status}`,
+    erpApplication: a,
+  };
+}
+
 export function MunComputerApp() {
   const [publicVerifyCustomerId, setPublicVerifyCustomerId] = useState<string | null>(() =>
     parseVerifyCustomerIdFromLocation()
@@ -453,6 +489,8 @@ export function MunComputerApp() {
   });
   const lastWorkspaceLoadedAtRef = useRef<number>(0);
   const lastSyncSignaturesRef = useRef<Record<string, string>>({});
+  const completingAppLockRef = useRef<Set<string>>(new Set());
+  const completionIdempotencyKeysRef = useRef<Map<string, { payKey: string; statusKey: string }>>(new Map());
   const [appLaunchContext, setAppLaunchContext] = useState<{
     scope?: string;
     customerId?: string | null;
@@ -904,32 +942,7 @@ export function MunComputerApp() {
                   }
                 : dash
             );
-            setApplications(
-              (dash.recentApplications || []).map((a) => ({
-                id: a.id,
-                applicationNo: a.applicationNo,
-                customerId: 0,
-                customerCode: a.customerId,
-                customerName: a.customerSnapshot.fullName,
-                customerPhone: a.customerSnapshot.mobile,
-                serviceName: a.serviceSnapshot.name,
-                category: a.serviceSnapshot.categoryName,
-                feeAmount: a.financialSummary.serviceCharge,
-                paidAmount: a.financialSummary.totalPaid,
-                assignedTo: a.assignedStaffId || 'Unassigned',
-                status:
-                  a.status === 'Completed' || a.status === 'Approved'
-                    ? 'Completed'
-                    : a.status === 'On Hold' || a.status === 'Rejected' || a.status === 'Cancelled'
-                      ? 'On Hold'
-                      : a.status === 'Processing' || a.status === 'Under Review'
-                        ? 'Processing'
-                        : 'Pending',
-                submittedAt: a.createdAt,
-                dueDate: a.expectedCompletionDate,
-                notes: `Status: ${a.status}`,
-              }))
-            );
+            setApplications((dash.recentApplications || []).map(mapErpApplicationToRecord));
           }
           if (!fsSyncLoadedRef.current.payments) {
             setTransactions(
@@ -1214,32 +1227,7 @@ export function MunComputerApp() {
         if (lastSyncSignaturesRef.current.apps === sig) return;
         lastSyncSignaturesRef.current.apps = sig;
         setFsRawApps(activeApps);
-        setApplications(
-          activeApps.map((a) => ({
-            id: a.id,
-            applicationNo: a.applicationNo,
-            customerId: 0,
-            customerCode: a.customerId,
-            customerName: a.customerSnapshot.fullName,
-            customerPhone: a.customerSnapshot.mobile,
-            serviceName: a.serviceSnapshot.name,
-            category: a.serviceSnapshot.categoryName,
-            feeAmount: a.financialSummary.serviceCharge,
-            paidAmount: a.financialSummary.totalPaid,
-            assignedTo: a.assignedStaffId || 'Unassigned',
-            status:
-              a.status === 'Completed' || a.status === 'Approved'
-                ? 'Completed'
-                : a.status === 'On Hold' || a.status === 'Rejected' || a.status === 'Cancelled'
-                  ? 'On Hold'
-                  : a.status === 'Processing' || a.status === 'Under Review'
-                    ? 'Processing'
-                    : 'Pending',
-            submittedAt: a.createdAt,
-            dueDate: a.expectedCompletionDate,
-            notes: `Status: ${a.status}`,
-          }))
-        );
+        setApplications(activeApps.map(mapErpApplicationToRecord));
       },
       handleSubscriptionError('Applications'),
       accessOpts
@@ -1476,7 +1464,13 @@ export function MunComputerApp() {
         prev.kpis.netCashBalance === nextNetCash &&
         prev.recentApplications.length === recentApplications.length &&
         prev.recentPayments.length === recentPayments.length &&
-        prev.recentApplications[0]?.applicationNo === recentApplications[0]?.applicationNo &&
+        prev.recentApplications.every(
+          (r, idx) =>
+            r.applicationNo === recentApplications[idx]?.applicationNo &&
+            r.status === recentApplications[idx]?.status &&
+            r.updatedAt === recentApplications[idx]?.updatedAt &&
+            r.financialSummary?.totalPaid === recentApplications[idx]?.financialSummary?.totalPaid
+        ) &&
         prev.recentPayments[0]?.transactionId === recentPayments[0]?.transactionId
       ) {
         return prev;
@@ -1884,11 +1878,118 @@ export function MunComputerApp() {
     setActivePage('customers');
   }, []);
 
+  const handleCompleteApplication = async (
+    appOrId: ApplicationRecord | number,
+    options?: SingleStepCompletionOptions
+  ): Promise<boolean> => {
+    const target =
+      typeof appOrId === 'number'
+        ? applications.find((app) => app.id === appOrId)
+        : appOrId;
+    const appNo = target?.applicationNo;
+    if (!appNo) return false;
+    if (completingAppLockRef.current.has(appNo)) {
+      return false;
+    }
+
+    completingAppLockRef.current.add(appNo);
+    const existingKeys = completionIdempotencyKeysRef.current.get(appNo);
+    const nonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const keys = existingKeys ?? {
+      payKey: `cmp-pay-${appNo}-${nonce}`,
+      statusKey: `cmp-stat-${appNo}-${nonce}`,
+    };
+    if (!existingKeys) {
+      completionIdempotencyKeysRef.current.set(appNo, keys);
+    }
+
+    try {
+      let paymentNoteSuffix = '';
+      if (options?.payment && options.payment.amount > 0) {
+        const payRes = await erpApi.recordPayment(
+          {
+            applicationNo: appNo,
+            amount: options.payment.amount,
+            paymentMethod: options.payment.paymentMethod,
+            ...(options.payment.upiReference ? { upiReference: options.payment.upiReference } : {}),
+            paymentType: 'Full',
+            notes: options.completionNote?.trim() || 'Payment confirmed on single-step completion',
+            clientTxnRef: keys.payKey,
+          },
+          { idempotencyKey: keys.payKey }
+        );
+        await savePaymentToFirestore(payRes.data);
+        paymentNoteSuffix = ` · ₹${options.payment.amount.toFixed(0)} ${options.payment.paymentMethod} confirmed`;
+      }
+
+      const trimmedNote = options?.completionNote?.trim();
+      const res = await erpApi.transitionStatus(
+        appNo,
+        {
+          nextStatus: 'Completed',
+          reason: trimmedNote || 'Marked as Completed',
+          remarks: trimmedNote || 'Single-step atomic completion from Operation Menu',
+        },
+        { idempotencyKey: keys.statusKey }
+      );
+
+      const pendingFollowUps = (res.data.followUps ?? []).filter((f) => f.status === 'Pending');
+      if (pendingFollowUps.length > 0) {
+        await Promise.allSettled(
+          pendingFollowUps.map((f) =>
+            erpApi.updateFollowUp(f.id, {
+              status: 'Completed',
+              remarks: 'Cleared on single-step application completion',
+            })
+          )
+        );
+      }
+
+      await saveApplicationToFirestore(res.data);
+      emitApiSyncTopic(
+        [
+          API_SYNC_TOPICS.csc,
+          API_SYNC_TOPICS.reports,
+          ...(options?.payment && options.payment.amount > 0 ? [API_SYNC_TOPICS.payments] : []),
+        ],
+        { applicationNo: appNo, status: 'Completed' }
+      );
+      await loadPhase03Workspace(currentUser?.role);
+      completionIdempotencyKeysRef.current.delete(appNo);
+
+      const remainingDue = Math.max(0, Number(res.data.financialSummary?.balanceDue ?? 0));
+      const dueSuffix =
+        !paymentNoteSuffix && remainingDue > 0
+          ? ` · ₹${remainingDue.toFixed(0)} due tracked in Pending Payments`
+          : '';
+      showToast(
+        'success',
+        'Application Completed',
+        `${appNo} marked as Completed${paymentNoteSuffix}${dueSuffix}.`
+      );
+      return true;
+    } catch (err) {
+      showToast(
+        'error',
+        'Completion Failed',
+        extractFriendlyErrorMessage(err, `Could not complete ${appNo}.`)
+      );
+      return false;
+    } finally {
+      completingAppLockRef.current.delete(appNo);
+    }
+  };
+
   const handleUpdateApplicationStatus = async (
     id: number,
     status: ApplicationRecord['status']
   ): Promise<boolean> => {
-    const target = applications.find((app) => app.id === id);
+    if (status === 'Completed') {
+      return handleCompleteApplication(id);
+    }
+    const target =
+      applications.find((app) => app.id === id) ??
+      erpSummary?.recentApplications?.find((app) => app.id === id);
     if (!target?.applicationNo) return false;
     try {
       const res = await erpApi.transitionStatus(target.applicationNo, {
@@ -1896,6 +1997,10 @@ export function MunComputerApp() {
         remarks: 'Updated from Dashboard detail modal',
       });
       await saveApplicationToFirestore(res.data);
+      emitApiSyncTopic([API_SYNC_TOPICS.csc, API_SYNC_TOPICS.reports], {
+        applicationNo: target.applicationNo,
+        status,
+      });
       await loadPhase03Workspace(currentUser?.role);
       showToast('success', 'Status Saved', `${target.applicationNo} moved to ${status}.`);
       return true;
@@ -2050,6 +2155,8 @@ export function MunComputerApp() {
             onRefreshErp={loadPhase03Workspace}
             onOpenQuickCreate={handleOpenQuickCreate}
             onSelectApplication={setSelectedApplication}
+            onCompleteApplication={handleCompleteApplication}
+            onUpdateApplicationStatus={handleUpdateApplicationStatus}
             onShowToast={showToast}
           />
         );
@@ -2645,7 +2752,27 @@ export function MunComputerApp() {
               application={selectedApplication}
               onClose={() => setSelectedApplication(null)}
               onUpdateStatus={handleUpdateApplicationStatus}
+              onCompleteApplication={handleCompleteApplication}
               onOpenApplicationBill={handleOpenApplicationBill}
+              onOpenApplicationScope={(scope, appNo) => {
+                setAppLaunchContext({
+                  scope,
+                  customerId: null,
+                  serviceId: null,
+                  selectedAppNo: appNo ?? null,
+                  selectedAppTab: undefined,
+                  startWizard: false,
+                });
+                setActivePage('applications');
+              }}
+              onOpenCustomerProfile={handleOpenCustomerProfile}
+              onOpenReport={() => {
+                if (activePage === 'dashboard' && typeof window !== 'undefined') {
+                  window.dispatchEvent(new CustomEvent('mun:open-dashboard-report'));
+                } else {
+                  setActivePage('reports');
+                }
+              }}
             />
           </Suspense>
         )}

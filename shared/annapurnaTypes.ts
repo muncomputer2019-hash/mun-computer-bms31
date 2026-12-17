@@ -206,10 +206,6 @@ export interface AnnapurnaCaseAuditEntry {
   beforeValues?: Record<string, unknown> | null;
   afterValues?: Record<string, unknown> | null;
   note?: string;
-  customerId?: string;
-  date?: string;
-  slot?: string;
-  window?: number;
 }
 
 export interface AnnapurnaStatusHistoryEntry {
@@ -422,15 +418,8 @@ export interface AnnapurnaPermissionMatrix {
   viewFullRationCard: AnnapurnaRoleKey[];
   viewFamilyDetails: AnnapurnaRoleKey[];
   bookAppointment: AnnapurnaRoleKey[];
-  advanceBooking?: AnnapurnaRoleKey[];
   viewAuditLogs: AnnapurnaRoleKey[];
 }
-
-export type AnnapurnaFollowUpSlotStatus =
-  | 'NONE'
-  | 'PENDING_SLOT_ALLOCATION'
-  | 'CONFIRMED'
-  | 'CANCELLED';
 
 export interface AnnapurnaPortalReference {
   scope: string;
@@ -508,15 +497,9 @@ export interface AnnapurnaCaseRecord {
   nextFollowUpDate?: string | null;
   followUpDate?: string | null;
   scheduledDate?: string | null;
-  followUpOriginalComputedDate?: string | null;
-  followUpShiftReason?: string | null;
-  followUpSlotId?: string | null;
-  followUpSlotLabel?: string | null;
+  followUpSlotStatus?: string;
   followUpAppointmentId?: string | null;
-  followUpSlotStatus?: AnnapurnaFollowUpSlotStatus;
-  slotAutoSyncedAt?: string | null;
-  advanceBookingOverrideUsed?: boolean;
-  advanceBookingReason?: string | null;
+  followUpSlotLabel?: string;
   smsConsentGranted?: boolean;
   whatsappConsentGranted?: boolean;
   status: AnnapurnaCaseStatus;

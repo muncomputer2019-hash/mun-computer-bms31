@@ -290,7 +290,15 @@ export function parseFollowUpSlotKey(
   };
 }
 
-export type AppointmentServiceItemStatus = 'Pending' | 'In Progress' | 'Completed' | 'Cancelled';
+export const DEFAULT_MAX_SERVICES_PER_APPOINTMENT = 4;
+export const MIN_SERVICES_PER_APPOINTMENT = 1;
+export const MAX_SERVICES_PER_APPOINTMENT = 20;
+
+export type AppointmentServiceItemStatus =
+  | 'Pending'
+  | 'In Progress'
+  | 'Completed'
+  | 'Cancelled';
 
 export interface AppointmentServiceItem {
   itemId: string;
@@ -302,13 +310,33 @@ export interface AppointmentServiceItem {
   durationSnapshot: number;
   capacityUnits: number;
   serviceStatus: AppointmentServiceItemStatus;
-  linkedApplicationId?: string;
+  notes?: string;
 }
 
-export const DEFAULT_MAX_SERVICES_PER_APPOINTMENT = 4;
-export const MIN_SERVICES_PER_APPOINTMENT = 1;
-export const MAX_SERVICES_PER_APPOINTMENT = 20;
-export const INACTIVE_APPOINTMENT_STATUSES = new Set<string>(['Cancelled', 'Rescheduled']);
+export interface AppointmentSettingsDurationLike {
+  slotDurationMinutes?: number;
+  maxServicesPerAppointment?: number;
+  perServiceSettings?: Record<string, ServiceAppointmentSetting | { slotDurationMinutes?: number }>;
+}
+
+export interface AppointmentRecordLike {
+  appointmentId?: string;
+  appointmentDate?: string;
+  slotStartTime?: string;
+  slotEndTime?: string;
+  status?: string;
+  serviceId?: string;
+  serviceCode?: string;
+  serviceName?: string;
+  categoryName?: string;
+  estimatedCharge?: number;
+  slotDurationMinutes?: number;
+  totalDurationMinutes?: number;
+  totalCapacityUnits?: number;
+  serviceItems?: AppointmentServiceItem[];
+}
+
+const INACTIVE_APPOINTMENT_STATUSES = new Set(['Cancelled', 'Rescheduled']);
 
 export function clampMaxServicesPerAppointment(
   raw: unknown,
@@ -322,18 +350,18 @@ export function clampMaxServicesPerAppointment(
   );
 }
 
-export function resolveMaxServicesPerAppointment(settings?: {
-  maxServicesPerAppointment?: number | null;
-} | null): number {
+export function resolveMaxServicesPerAppointment(
+  settings?: AppointmentSettingsDurationLike | null
+): number {
   return clampMaxServicesPerAppointment(
     settings?.maxServicesPerAppointment,
     DEFAULT_MAX_SERVICES_PER_APPOINTMENT
   );
 }
 
-export function resolveBaseSlotMinutes(settings?: {
-  slotDurationMinutes?: number | null;
-} | null): number {
+export function resolveBaseSlotMinutes(
+  settings?: AppointmentSettingsDurationLike | null
+): number {
   return Math.max(
     5,
     Math.min(120, Math.round(Number(settings?.slotDurationMinutes) || DEFAULT_SLOT_DURATION_MINUTES))
@@ -342,10 +370,7 @@ export function resolveBaseSlotMinutes(settings?: {
 
 export function resolveServiceDurationMinutes(
   serviceId?: string | null,
-  settings?: {
-    slotDurationMinutes?: number | null;
-    perServiceSettings?: Record<string, { slotDurationMinutes?: number | null }> | null;
-  } | null
+  settings?: AppointmentSettingsDurationLike | null
 ): number {
   const baseSlotMinutes = resolveBaseSlotMinutes(settings);
   if (!serviceId) return baseSlotMinutes;
@@ -357,13 +382,10 @@ export function resolveServiceDurationMinutes(
   return baseSlotMinutes;
 }
 
-export function resolvePublicSlotsRequireOtp(settings?: {
-  publicSlotsRequireOtp?: boolean | null;
-} | null): boolean {
-  return Boolean(settings?.publicSlotsRequireOtp === true);
-}
-
-export function calculateCapacityUnits(durationMinutes: number, baseSlotMinutes: number): number {
+export function calculateCapacityUnits(
+  durationMinutes: number,
+  baseSlotMinutes = DEFAULT_SLOT_DURATION_MINUTES
+): number {
   const base = Math.max(5, Math.round(Number(baseSlotMinutes) || DEFAULT_SLOT_DURATION_MINUTES));
   const dur = Math.max(1, Math.round(Number(durationMinutes) || base));
   return Math.max(1, Math.ceil(dur / base));
@@ -379,21 +401,8 @@ export function mapParentStatusToServiceItemStatus(
 }
 
 export function synthesizeAppointmentServiceItems(
-  record: {
-    serviceItems?: AppointmentServiceItem[] | null;
-    totalDurationMinutes?: number | null;
-    slotDurationMinutes?: number | null;
-    serviceId?: string | null;
-    serviceCode?: string | null;
-    serviceName?: string | null;
-    categoryName?: string | null;
-    estimatedCharge?: number | null;
-    status?: string | null;
-  },
-  settings?: {
-    slotDurationMinutes?: number | null;
-    perServiceSettings?: Record<string, { slotDurationMinutes?: number | null }> | null;
-  } | null
+  record: AppointmentRecordLike,
+  settings?: AppointmentSettingsDurationLike | null
 ): AppointmentServiceItem[] {
   if (Array.isArray(record.serviceItems) && record.serviceItems.length > 0) {
     return record.serviceItems;
@@ -408,6 +417,7 @@ export function synthesizeAppointmentServiceItems(
           record.slotDurationMinutes > 0
         ? Math.round(record.slotDurationMinutes)
         : resolveServiceDurationMinutes(record.serviceId, settings);
+
   return [
     {
       itemId: 'item-1',
@@ -423,11 +433,7 @@ export function synthesizeAppointmentServiceItems(
   ];
 }
 
-export function getAppointmentCapacityUnits(record: {
-  status?: string | null;
-  serviceItems?: AppointmentServiceItem[] | null;
-  totalCapacityUnits?: number | null;
-}): number {
+export function getAppointmentCapacityUnits(record: AppointmentRecordLike): number {
   if (record.status && INACTIVE_APPOINTMENT_STATUSES.has(record.status)) {
     return 0;
   }
@@ -452,12 +458,8 @@ export function getAppointmentCapacityUnits(record: {
 }
 
 export function getAppointmentEffectiveDurationMinutes(
-  record: {
-    totalDurationMinutes?: number | null;
-    serviceItems?: AppointmentServiceItem[] | null;
-    slotDurationMinutes?: number | null;
-  },
-  baseSlotMinutes: number
+  record: AppointmentRecordLike,
+  baseSlotMinutes = DEFAULT_SLOT_DURATION_MINUTES
 ): number {
   if (
     typeof record.totalDurationMinutes === 'number' &&
@@ -486,16 +488,8 @@ export function getAppointmentEffectiveDurationMinutes(
 }
 
 export function getAppointmentOccupiedIntervalMinutes(
-  record: {
-    status?: string | null;
-    serviceItems?: AppointmentServiceItem[] | null;
-    totalCapacityUnits?: number | null;
-    totalDurationMinutes?: number | null;
-    slotDurationMinutes?: number | null;
-    slotStartTime?: string | null;
-    slotEndTime?: string | null;
-  },
-  baseSlotMinutes: number
+  record: AppointmentRecordLike,
+  baseSlotMinutes = DEFAULT_SLOT_DURATION_MINUTES
 ): { startMin: number; endMin: number; units: number } | null {
   const units = getAppointmentCapacityUnits(record);
   if (units <= 0) return null;
@@ -511,13 +505,7 @@ export function getAppointmentOccupiedIntervalMinutes(
 }
 
 export function calculateDayBookedUnits(
-  appointments: Array<{
-    appointmentId?: string;
-    appointmentDate?: string;
-    status?: string | null;
-    serviceItems?: AppointmentServiceItem[] | null;
-    totalCapacityUnits?: number | null;
-  }>,
+  appointments: AppointmentRecordLike[],
   dateStr: string,
   excludeAppointmentId?: string
 ): number {
@@ -530,139 +518,10 @@ export function calculateDayBookedUnits(
   return total;
 }
 
-export function evaluateSlotContiguousAvailability(params: {
-  rawSlots: RawGeneratedSlot[];
-  appointmentsForDate: Array<{
-    appointmentId?: string;
-    status?: string | null;
-    serviceItems?: AppointmentServiceItem[] | null;
-    totalCapacityUnits?: number | null;
-    totalDurationMinutes?: number | null;
-    slotDurationMinutes?: number | null;
-    slotStartTime?: string | null;
-    slotEndTime?: string | null;
-  }>;
-  baseSlotMinutes: number;
-  requiredDurationMinutes: number;
-  requiredUnits: number;
-  maxCustomersPerSlot: number;
-  dailyCapacity: number;
-  bookedUnitsForDay: number;
-  dayStartTime: string;
-  dayEndTime: string;
-  lunchBreakEnabled?: boolean;
-  lunchStartTime?: string;
-  lunchEndTime?: string;
-  bookingEnabled: boolean;
-  isPastDate: boolean;
-  dateStr: string;
-  todayIst: string;
-  nowMinutesIst: number;
-  minAdvanceBookingMinutes: number;
-  isWorkingDay: boolean;
-  isClosed: boolean;
-  isWithinWindow: boolean;
-  excludeAppointmentId?: string;
-}) {
-  const baseSlot = Math.max(5, Math.round(Number(params.baseSlotMinutes) || DEFAULT_SLOT_DURATION_MINUTES));
-  const reqDuration = Math.max(baseSlot, Math.round(Number(params.requiredDurationMinutes) || baseSlot));
-  const reqUnits = Math.max(1, Math.trunc(Number(params.requiredUnits) || 1));
-  const maxPerSlot = Math.max(1, Math.trunc(Number(params.maxCustomersPerSlot) || 1));
-  const dailyCap = Math.max(1, Math.trunc(Number(params.dailyCapacity) || 1));
-  const remainingDayUnits = Math.max(0, dailyCap - Math.max(0, params.bookedUnitsForDay));
-  const dayStartMin = parseTimeToMinutes(params.dayStartTime);
-  const dayEndMin = parseTimeToMinutes(params.dayEndTime);
-  const lunchStartMin = params.lunchBreakEnabled ? parseTimeToMinutes(params.lunchStartTime || '') : NaN;
-  const lunchEndMin = params.lunchBreakEnabled ? parseTimeToMinutes(params.lunchEndTime || '') : NaN;
-  const hasValidLunch =
-    Boolean(params.lunchBreakEnabled) &&
-    Number.isFinite(lunchStartMin) &&
-    Number.isFinite(lunchEndMin) &&
-    lunchEndMin > lunchStartMin;
-
-  const occupiedIntervals = params.appointmentsForDate
-    .filter((a) => !params.excludeAppointmentId || a.appointmentId !== params.excludeAppointmentId)
-    .map((a) => {
-      const iv = getAppointmentOccupiedIntervalMinutes(a, baseSlot);
-      return iv ? { ...iv, appointmentId: a.appointmentId } : null;
-    })
-    .filter((v): v is { startMin: number; endMin: number; units: number; appointmentId: string | undefined } => Boolean(v));
-
-  const getPeakConcurrency = (startMin: number, endMin: number): number => {
-    let peak = 0;
-    for (let t = startMin; t < endMin; t += 1) {
-      let c = 0;
-      for (const iv of occupiedIntervals) {
-        if (t >= iv.startMin && t < iv.endMin) {
-          c += 1;
-        }
-      }
-      if (c > peak) peak = c;
-    }
-    return peak;
-  };
-
-  return params.rawSlots.map((raw) => {
-    const slotStartMin = parseTimeToMinutes(raw.slotStartTime);
-    const slotEndMin = parseTimeToMinutes(raw.slotEndTime);
-    const bookingEndMin = slotStartMin + reqDuration;
-    const bookingEndTime = formatMinutesToHHMM(bookingEndMin);
-    const directBookings = occupiedIntervals.filter((iv) => iv.startMin === slotStartMin);
-    const overlappingHere = occupiedIntervals.filter(
-      (iv) => iv.startMin < slotEndMin && iv.endMin > slotStartMin
-    );
-    const slotPeakOccupancy = getPeakConcurrency(slotStartMin, slotEndMin);
-    const spanPeakOccupancy = getPeakConcurrency(slotStartMin, bookingEndMin);
-    const withinHours =
-      Number.isFinite(dayStartMin) &&
-      Number.isFinite(dayEndMin) &&
-      slotStartMin >= dayStartMin &&
-      bookingEndMin <= dayEndMin;
-    const overlapsLunch = hasValidLunch && slotStartMin < lunchEndMin && bookingEndMin > lunchStartMin;
-    const fitsScheduleContiguous = withinHours && !overlapsLunch;
-    const fitsSlotCapacity = spanPeakOccupancy < maxPerSlot;
-    const fitsDayCapacity = remainingDayUnits >= reqUnits;
-    const contiguousFit = fitsScheduleContiguous && fitsSlotCapacity;
-    const remainingSlotCap = Math.max(0, maxPerSlot - spanPeakOccupancy);
-
-    let status: 'AVAILABLE' | 'BOOKED' | 'CLOSED' | 'PAST' = 'AVAILABLE';
-    if (!params.bookingEnabled) {
-      status = 'CLOSED';
-    } else if (
-      params.isPastDate ||
-      (params.dateStr === params.todayIst &&
-        slotStartMin < params.nowMinutesIst + params.minAdvanceBookingMinutes)
-    ) {
-      status = 'PAST';
-    } else if (!params.isWorkingDay || params.isClosed || !params.isWithinWindow) {
-      status = 'CLOSED';
-    } else if (!fitsSlotCapacity || !fitsDayCapacity) {
-      status = 'BOOKED';
-    } else if (!fitsScheduleContiguous) {
-      status = 'CLOSED';
-    }
-
-    const firstApptId = directBookings[0]?.appointmentId || overlappingHere[0]?.appointmentId;
-    return {
-      slotStartTime: raw.slotStartTime,
-      slotEndTime: raw.slotEndTime,
-      slotStartTimeDisplay: formatTime12h(raw.slotStartTime),
-      slotEndTimeDisplay: formatTime12h(raw.slotEndTime),
-      bookingEndTime,
-      bookingEndTimeDisplay: formatTime12h(bookingEndTime),
-      session: raw.session,
-      label: raw.label,
-      status,
-      bookedCount: slotPeakOccupancy,
-      maxCustomersPerSlot: maxPerSlot,
-      remainingSlotCapacity: status === 'AVAILABLE' ? remainingSlotCap : 0,
-      capacityRemainingForDay: remainingDayUnits,
-      dailyCapacity: dailyCap,
-      requiredDurationMinutes: reqDuration,
-      requiredUnits: reqUnits,
-      contiguousFit,
-      ...(firstApptId ? { appointmentId: firstApptId } : {}),
-    };
-  });
+export function resolvePublicSlotsRequireOtp(
+  settings?: { publicSlotsRequireOtp?: boolean } | null
+): boolean {
+  return settings?.publicSlotsRequireOtp !== false;
 }
+
 

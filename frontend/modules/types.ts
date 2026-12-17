@@ -339,6 +339,15 @@ export interface CustomerRecord {
   createdAt: string;
 }
 
+export interface SingleStepCompletionOptions {
+  completionNote?: string;
+  payment?: {
+    amount: number;
+    paymentMethod: 'Cash' | 'UPI' | 'Card' | 'Bank Transfer';
+    upiReference?: string;
+  };
+}
+
 export interface ApplicationRecord {
   id: number;
   applicationNo: string;
@@ -347,14 +356,20 @@ export interface ApplicationRecord {
   customerName: string;
   customerPhone: string;
   serviceName: string;
+  serviceCode?: string;
   category: string;
   feeAmount: number;
   paidAmount: number;
   assignedTo: string;
+  counterCode?: string;
   status: ApplicationStatus;
+  liveStatus?: string;
   submittedAt: string;
   dueDate: string;
+  completedAt?: string | null;
+  updatedAt?: string;
   notes?: string;
+  erpApplication?: ErpApplicationItem;
 }
 
 export interface TransactionRecord {

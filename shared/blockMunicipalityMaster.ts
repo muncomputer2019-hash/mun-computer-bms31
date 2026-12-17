@@ -24,38 +24,38 @@ export type BlockMunicipalityAuditAction =
   | 'RENAME'
   | 'DEACTIVATE'
   | 'ACTIVATE'
-  | 'DELETE'
-  | 'WARD_ADD'
-  | 'WARD_RANGE_ADD'
-  | 'WARD_EDIT';
+  | 'DELETE';
 
 export interface BlockMunicipalityAuditEntry {
   id: string;
   action: BlockMunicipalityAuditAction;
   recordId: string;
-  recordName?: string;
-  areaType?: BlockAreaType;
-  actorUserId?: string;
-  actorId?: string;
-  actorName?: string;
-  actorRole?: string;
-  oldValue?: string;
-  newValue?: string;
-  details?: string;
-  timestampIso?: string;
-  timestampIst?: string;
+  recordName: string;
+  areaType: BlockAreaType;
+  actorUserId: string;
+  actorName: string;
+  actorRole: string;
+  oldValue: string;
+  newValue: string;
+  timestampIso: string;
+  timestampIst: string;
   timestamp?: string;
+  actorId?: string;
+  details?: string;
 }
+
+export type WardStatus = 'Active' | 'Inactive';
 
 export interface WardRecord {
   wardId: string;
   municipalityId: string;
-  wardNo: number;
+  wardNo: string | number;
   wardName: string;
-  status: 'Active' | 'Inactive';
-  createdAt: string;
-  updatedAt: string;
-  updatedBy: string;
+  status: WardStatus;
+  createdAt?: string;
+  updatedAt?: string;
+  createdBy?: string;
+  updatedBy?: string;
 }
 
 export interface BlockMunicipalityDropdownOption {
@@ -385,3 +385,4 @@ export function formatWardLabel(wardNo: unknown, wardName?: string | null): stri
   }
   return base || cleanName;
 }
+
