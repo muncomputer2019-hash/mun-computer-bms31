@@ -2124,27 +2124,9 @@ export function registerErpRoutes(
     const requestedWardNo = String(b.wardNo ?? '').trim();
     let resolvedWardId: string | undefined;
     let resolvedWardNo: string | undefined;
-    if (requestedWardId && !requestedWardId.startsWith('__legacy__:')) {
-      if (!resolvedBlockId) {
-        if (!errors.blockMunicipality) {
-          errors.ward = ['Select a Municipality / Block before choosing a Ward.'];
-        }
-      } else {
-        const matchedWard = p3.wardMaster.find(
-          (w) => w.municipalityId === resolvedBlockId && w.wardId === requestedWardId
-        );
-        if (!matchedWard) {
-          errors.ward = ['Selected Ward does not belong to the chosen Municipality.'];
-        } else if (matchedWard.status !== 'Active') {
-          errors.ward = [`Selected Ward ${matchedWard.wardNo} is inactive.`];
-        } else {
-          resolvedWardId = matchedWard.wardId;
-          resolvedWardNo = formatWardLabel(matchedWard.wardNo, matchedWard.wardName);
-        }
-      }
-    } else if (resolvedBlockId && requestedWardNo) {
+    if (resolvedBlockId && (requestedWardId || requestedWardNo)) {
       const matchedWard = p3.wardMaster.find(
-        (w) => w.municipalityId === resolvedBlockId && String(w.wardNo).trim() === requestedWardNo
+        (w) => w.municipalityId === resolvedBlockId && (w.wardId === requestedWardId || String(w.wardNo).trim() === requestedWardNo)
       );
       if (matchedWard) {
         if (matchedWard.status !== 'Active') {
@@ -2153,11 +2135,9 @@ export function registerErpRoutes(
           resolvedWardId = matchedWard.wardId;
           resolvedWardNo = formatWardLabel(matchedWard.wardNo, matchedWard.wardName);
         }
-      } else {
+      } else if (requestedWardNo) {
         resolvedWardNo = requestedWardNo;
       }
-    } else if (requestedWardNo) {
-      resolvedWardNo = requestedWardNo;
     }
 
     if (Object.keys(errors).length > 0) {
@@ -2703,36 +2683,12 @@ export function registerErpRoutes(
       if (!targetMId || (!reqWardId && !reqWardNo)) {
         nextWardId = undefined;
         nextWardNo = undefined;
-      } else if (reqWardId && !reqWardId.startsWith('__legacy__:')) {
-        const matchedWard = p3.wardMaster.find(
-          (w) => w.municipalityId === targetMId && w.wardId === reqWardId
-        );
-        if (!matchedWard) {
-          errors.ward = ['Selected Ward does not belong to the chosen Municipality.'];
-        } else {
-          const isKeepingExisting =
-            customer.wardId === matchedWard.wardId ||
-            (customer.blockMunicipalityId === targetMId &&
-              (String(customer.wardNo ?? '').trim() === String(matchedWard.wardNo).trim() ||
-                formatWardLabel(matchedWard.wardNo, matchedWard.wardName) ===
-                  String(customer.wardNo ?? '').trim()));
-          if (matchedWard.status !== 'Active' && !isKeepingExisting) {
-            errors.ward = [`Selected Ward ${matchedWard.wardNo} is inactive.`];
-          } else {
-            nextWardId = matchedWard.wardId;
-            nextWardNo = formatWardLabel(matchedWard.wardNo, matchedWard.wardName);
-          }
-        }
       } else {
         const matchedWard = p3.wardMaster.find(
-          (w) => w.municipalityId === targetMId && String(w.wardNo).trim() === reqWardNo
+          (w) => w.municipalityId === targetMId && (w.wardId === reqWardId || String(w.wardNo).trim() === reqWardNo)
         );
         if (matchedWard) {
-          const isKeepingExisting =
-            customer.wardId === matchedWard.wardId ||
-            String(customer.wardNo ?? '').trim() === String(matchedWard.wardNo).trim() ||
-            formatWardLabel(matchedWard.wardNo, matchedWard.wardName) ===
-              String(customer.wardNo ?? '').trim();
+          const isKeepingExisting = customer.wardId === matchedWard.wardId || String(customer.wardNo ?? '').trim() === String(matchedWard.wardNo).trim();
           if (matchedWard.status !== 'Active' && !isKeepingExisting) {
             errors.ward = [`Selected Ward ${matchedWard.wardNo} is inactive.`];
           } else {

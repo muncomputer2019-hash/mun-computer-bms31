@@ -7,6 +7,7 @@ import {
   AnnapurnaCaseReference,
   AnnapurnaCaseStatus,
   AnnapurnaDepartmentConfig,
+  AnnapurnaFollowUpSlotStatus,
   AnnapurnaFollowUpTask,
   AnnapurnaHolidayCategory,
   AnnapurnaHolidayEntry,
@@ -24,6 +25,7 @@ import {
   RATION_CARD_CATEGORIES,
   RationCardCategory,
   RationCardFieldMode,
+  createDefaultAnnapurnaSettings,
   filterSelectableAnnapurnaPortalDepartments,
   isWbsedclDepartment,
   isWcdSocialWelfareDepartment,
@@ -31,7 +33,15 @@ import {
   mergeWcdAndSocialWelfareDepartments,
   normalizePortalDepartmentScope,
 } from '../shared/annapurnaTypes.js';
-import { formatSlotRange12h, formatTime12h, normalizeTimeTo24h, parseTimeToMinutes } from '../shared/appointmentHelpers.js';
+import {
+  buildFollowUpSlotKey,
+  formatIsoDateDdMmYyyy,
+  formatSlotRange12h,
+  formatTime12h,
+  normalizeTimeTo24h,
+  parseFollowUpSlotKey,
+  parseTimeToMinutes,
+} from '../shared/appointmentHelpers.js';
 import {
   normalizeBlockAreaType,
   resolveBlockMunicipalityDisplay,
@@ -44,16 +54,18 @@ import { getClientIp } from './clientIp.js';
 import { decryptSensitiveField, generateToken, maskAadhaar, sanitizeText, sha256 } from './crypto.js';
 import { assertNoForbiddenSensitiveFields, CscStore } from './cscStore.js';
 import { ErpStore } from './erpStore.js';
-import { AppointmentRecord, AppointmentSettings, ErpCustomer } from './erpTypes.js';
+import { AppointmentRecord, AppointmentSettings, AppointmentSlotInfo, ErpCustomer, ErpNotificationDispatch } from './erpTypes.js';
 import {
   FirestorePersistenceError,
   getFirebaseAdminFirestore,
   isTestRuntimeWithoutEmulator,
   logSafeFirestoreSyncError,
   stripUndefinedDeep,
+  syncNotificationToFirebase,
 } from './firebaseAdminDb.js';
 import {
   commitRecordRevision,
+  commitRecordRevisionsAtomic,
   executeIdempotentMutation,
   hasContextDurableOrUncertainWrites,
   operationContextStorage,
@@ -257,7 +269,8 @@ export function registerAnnapurnaRoutes(
     key: keyof AnnapurnaPermissionMatrix
   ): boolean => {
     if (actor.status !== 'ACTIVE') return false;
-    const allowedRoles = annapurnaStore.settings.permissionMatrix?.[key] ?? [];
+    const defaultMatrix = createDefaultAnnapurnaSettings().permissionMatrix;
+    const allowedRoles = annapurnaStore.settings.permissionMatrix?.[key] ?? defaultMatrix[key] ?? [];
     if (actor.role === 'ADMIN' && key === 'manageSettings') return true;
     return allowedRoles.includes(actor.role as AnnapurnaRoleKey);
   };
@@ -551,6 +564,316 @@ export function registerAnnapurnaRoutes(
       updatedAt: new Date().toISOString(),
       updatedBy: 'SYSTEM',
     };
+
+  type SlotsForDateResult = ReturnType<typeof AnnapurnaCalendarEngine.buildSlotsForDate>;
+  type AnnapurnaSlotItem = SlotsForDateResult['slots'][number];
+
+  interface PreparedCaseAppointmentBooking {
+    apptRecord: AppointmentRecord;
+    matchedSlot: AnnapurnaSlotItem;
+    slotsInfo: SlotsForDateResult;
+    isBeyondAdvanceWindow: boolean;
+    advanceBookingReason: string;
+    tokenAlloc: { tokenNumber: string; tokenSequence: number };
+  }
+
+  /**
+   * Shared helper used by BOTH POST /api/annapurna/cases/:caseId/appointments
+   * and POST /api/annapurna/cases so appointment creation and slot validation
+   * share ONE authoritative implementation.
+   */
+  const prepareAnnapurnaCaseAppointment = async (params: {
+    actor: ServerUser;
+    caseId: string;
+    beneficiaryName: string;
+    guardianName?: string;
+    mobile10: string;
+    customerId?: string;
+    totalFee?: number;
+    appointmentDate: string;
+    slotStartTime: string;
+    remarks?: string;
+    advanceBookingReason?: string;
+    bookingNote?: string;
+    nowIso?: string;
+    precomputedSlotsInfo?: SlotsForDateResult;
+  }): Promise<PreparedCaseAppointmentBooking> => {
+    if (!erpStore || !phase03Store) {
+      throw new FirestorePersistenceError('Scheduler store unavailable.', 503, 'SCHEDULER_UNAVAILABLE');
+    }
+    const { actor, appointmentDate, slotStartTime, mobile10 } = params;
+    const settings = erpStore.appointmentSettings;
+    const canOverrideAdvance = hasMatrixPermission(actor, 'advanceBooking');
+    const slotsInfo =
+      params.precomputedSlotsInfo ||
+      AnnapurnaCalendarEngine.buildSlotsForDate({
+        dateStr: appointmentDate,
+        schedulerSettings: settings,
+        calendar: annapurnaStore.settings.calendar,
+        existingAppointments: erpStore.appointments,
+        ignoreAdvanceWindow: canOverrideAdvance,
+      });
+
+    if (slotsInfo.isClosed || !slotsInfo.isWorkingDay) {
+      throw new FirestorePersistenceError(
+        `Booking closed on ${appointmentDate} (${slotsInfo.closedReason || 'Non-working day'}).`,
+        422,
+        'DATE_CLOSED'
+      );
+    }
+    if (slotsInfo.isPastDate) {
+      throw new FirestorePersistenceError('Cannot book an appointment in the past.', 422, 'PAST_DATE');
+    }
+    if (slotsInfo.isBeyondAdvanceWindow) {
+      if (!canOverrideAdvance) {
+        throw new FirestorePersistenceError(
+          `Slots beyond ${slotsInfo.advanceBookingDays} days need advance booking permission.`,
+          403,
+          'ADVANCE_BOOKING_FORBIDDEN'
+        );
+      }
+      const cleanReason = sanitizeText(String(params.advanceBookingReason || '')).trim();
+      if (cleanReason.length < 3) {
+        throw new FirestorePersistenceError(
+          `An advance booking reason (at least 3 characters) is required for bookings beyond ${slotsInfo.advanceBookingDays} days.`,
+          422,
+          'ADVANCE_BOOKING_REASON_REQUIRED'
+        );
+      }
+    }
+
+    const matchedSlot = slotsInfo.slots.find((s) => s.slotStartTime === slotStartTime);
+    if (!matchedSlot) {
+      throw new FirestorePersistenceError(
+        `Invalid slot ${formatTime12h(slotStartTime)} on ${appointmentDate}.`,
+        422,
+        'INVALID_SLOT'
+      );
+    }
+    if (slotsInfo.remainingCapacity <= 0) {
+      throw new FirestorePersistenceError(
+        `Daily capacity (${slotsInfo.dailyCapacity}/${slotsInfo.dailyCapacity}) reached for ${appointmentDate}.`,
+        409,
+        'DAILY_CAPACITY_FULL'
+      );
+    }
+    if (matchedSlot.status !== 'AVAILABLE') {
+      throw new FirestorePersistenceError(
+        `Slot ${matchedSlot.label} is not available (${matchedSlot.status}).`,
+        409,
+        'SLOT_UNAVAILABLE'
+      );
+    }
+
+    const duplicateBooking = erpStore.appointments.find(
+      (a) =>
+        a.appointmentDate === appointmentDate &&
+        a.mobile === mobile10 &&
+        a.referenceNumber === params.caseId &&
+        a.status !== 'Cancelled' &&
+        a.status !== 'Rescheduled' &&
+        a.status !== 'Completed'
+    );
+    if (duplicateBooking) {
+      throw new FirestorePersistenceError(
+        `Duplicate booking prevented: ${duplicateBooking.appointmentId} is already scheduled for ${params.caseId} on ${appointmentDate}.`,
+        409,
+        'DUPLICATE_APPOINTMENT'
+      );
+    }
+
+    const prefix = phase03Store.globalConfig.prefixes.APPOINTMENT || 'MAP';
+    const formattedAppointmentId = await phase03Store.docSequence.allocateNext('APPOINTMENT', prefix);
+    const financialYear = phase03Store.docSequence.getCurrentFinancialYear();
+    const tokenAlloc = erpStore.allocateNextDailyToken(appointmentDate);
+    const trackingToken = generateToken(18);
+    const nowIso = params.nowIso || new Date().toISOString();
+    const cleanAdvReason = sanitizeText(String(params.advanceBookingReason || '')).trim();
+
+    const annapurnaSvc =
+      erpStore.services.find((s) => /annapurna/i.test(s.name)) || erpStore.services[0];
+
+    const auditHistory: AppointmentRecord['auditHistory'] = [
+      {
+        at: nowIso,
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'BOOKED',
+        newValue: `${appointmentDate} ${formatTime12h(matchedSlot.slotStartTime)} IST (${tokenAlloc.tokenNumber})`,
+        notes: params.bookingNote || `Optional appointment booked from Annapurna Case ${params.caseId}`,
+      },
+    ];
+    if (slotsInfo.isBeyondAdvanceWindow && cleanAdvReason) {
+      auditHistory.push({
+        at: nowIso,
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'ADVANCE_BOOKING_OVERRIDE',
+        newValue: `${appointmentDate} (>${slotsInfo.advanceBookingDays}d limit)`,
+        reason: cleanAdvReason,
+        notes: `Advance booking beyond ${slotsInfo.advanceBookingDays} days approved by ${actor.userId}`,
+      });
+    }
+
+    const apptRecord: AppointmentRecord = {
+      id: erpStore.nextNumericId('appointment'),
+      appointmentId: formattedAppointmentId,
+      financialYear,
+      tokenNumber: tokenAlloc.tokenNumber,
+      tokenSequence: tokenAlloc.tokenSequence,
+      bookingSource: 'Admin Created Booking',
+      confirmationMode: settings.confirmationMode,
+      status: 'Confirmed',
+      serviceId: annapurnaSvc?.serviceId || 'ANNAPURNA_CASE',
+      serviceCode: annapurnaSvc?.serviceCode || 'ANNAPURNA',
+      serviceName: `Annapurna Yojana Case (${params.caseId})`,
+      categoryName: annapurnaSvc?.categoryName || 'Annapurna Yojana',
+      estimatedCharge: Number(params.totalFee || 0),
+      appointmentDate,
+      slotStartTime: matchedSlot.slotStartTime,
+      slotEndTime: matchedSlot.slotEndTime,
+      slotStartTimeDisplay: formatTime12h(matchedSlot.slotStartTime),
+      slotEndTimeDisplay: formatTime12h(matchedSlot.slotEndTime),
+      slotLabelDisplay: formatSlotRange12h(matchedSlot.slotStartTime, matchedSlot.slotEndTime),
+      slotDurationMinutes: slotsInfo.slotDurationMinutes,
+      customerName: params.beneficiaryName,
+      fatherOrHusbandName: params.guardianName || undefined,
+      mobile: mobile10,
+      existingCustomerId: params.customerId,
+      referenceNumber: params.caseId,
+      remarks: params.remarks
+        ? sanitizeText(String(params.remarks)).slice(0, 300)
+        : `Case follow-up visit for ${params.caseId}`,
+      otpVerified: false,
+      assignedStaffId: actor.userId,
+      assignedStaffName: actor.fullName,
+      assignedCounterCode: null,
+      trackingTokenHash: sha256(trackingToken),
+      qrPayload: `?trackAppointment=${encodeURIComponent(formattedAppointmentId)}&token=${encodeURIComponent(trackingToken)}`,
+      auditHistory,
+      createdBy: actor.userId,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    return {
+      apptRecord,
+      matchedSlot,
+      slotsInfo,
+      isBeyondAdvanceWindow: slotsInfo.isBeyondAdvanceWindow,
+      advanceBookingReason: cleanAdvReason,
+      tokenAlloc,
+    };
+  };
+
+  const applyConfirmedAppointmentToCase = (params: {
+    targetCase: AnnapurnaCaseRecord;
+    apptRecord: AppointmentRecord;
+    matchedSlot: AnnapurnaSlotItem;
+    appointmentDate: string;
+    actor: ServerUser;
+    nowIso: string;
+    slotAutoSyncedAt?: string | null;
+    isBeyondAdvanceWindow?: boolean;
+    advanceBookingDays?: number;
+    advanceBookingReason?: string;
+    smsConsent?: boolean;
+    whatsappConsent?: boolean;
+    auditNote?: string;
+    followUpId?: string;
+  }): void => {
+    const { targetCase, apptRecord, matchedSlot, appointmentDate, actor, nowIso } = params;
+    if (params.smsConsent !== undefined) targetCase.smsConsentGranted = params.smsConsent;
+    if (params.whatsappConsent !== undefined) targetCase.whatsappConsentGranted = params.whatsappConsent;
+    targetCase.linkedAppointmentIds = targetCase.linkedAppointmentIds || [];
+    if (!targetCase.linkedAppointmentIds.includes(apptRecord.appointmentId)) {
+      targetCase.linkedAppointmentIds.push(apptRecord.appointmentId);
+    }
+    targetCase.followUpSlotId = buildFollowUpSlotKey(appointmentDate, matchedSlot.slotStartTime);
+    targetCase.followUpSlotLabel = matchedSlot.label;
+    targetCase.followUpAppointmentId = apptRecord.appointmentId;
+    targetCase.followUpSlotStatus = 'CONFIRMED';
+    targetCase.scheduledDate = appointmentDate;
+    targetCase.followUpDate = targetCase.followUpDate || targetCase.nextFollowUpDate || appointmentDate;
+    targetCase.nextFollowUpDate = targetCase.nextFollowUpDate || appointmentDate;
+    targetCase.slotAutoSyncedAt = params.slotAutoSyncedAt || nowIso;
+    if (params.isBeyondAdvanceWindow && params.advanceBookingReason) {
+      targetCase.advanceBookingOverrideUsed = true;
+      targetCase.advanceBookingReason = params.advanceBookingReason;
+    }
+    targetCase.updatedAt = nowIso;
+
+    const apptAudit = annapurnaStore.appendAuditLog({
+      timestamp: nowIso,
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'APPOINTMENT_BOOKED',
+      caseId: targetCase.caseId,
+      note:
+        params.auditNote ||
+        `Booked follow-up appointment ${apptRecord.appointmentId} (${formatIsoDateDdMmYyyy(appointmentDate)} ${matchedSlot.label} IST)`,
+    });
+    targetCase.auditTrail.push(apptAudit);
+
+    if (params.isBeyondAdvanceWindow && params.advanceBookingReason) {
+      const advAudit = annapurnaStore.appendAuditLog({
+        timestamp: nowIso,
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'ADVANCE_BOOKING_OVERRIDE',
+        caseId: targetCase.caseId,
+        reason: params.advanceBookingReason,
+        note: `Advance booking beyond ${params.advanceBookingDays ?? 14} days approved (${params.advanceBookingReason})`,
+      });
+      targetCase.auditTrail.push(advAudit);
+    }
+
+    if (params.followUpId) {
+      const fup = annapurnaStore.followUps.find((f) => f.followUpId === String(params.followUpId));
+      if (fup) {
+        fup.linkedAppointmentId = apptRecord.appointmentId;
+        fup.scheduledDate = appointmentDate;
+        fup.updatedAt = nowIso;
+      }
+    }
+  };
+
+  const dispatchPendingSlotAdminManagerAlert = async (params: {
+    caseRecord: AnnapurnaCaseRecord;
+    followUpDate: string;
+    reason: string;
+    actorUserId: string;
+    nowIso: string;
+  }): Promise<void> => {
+    if (!erpStore) return;
+    const notifNum = erpStore.nextNumericId('notif');
+    const notifId = `NOTIF-${Date.now()}-${notifNum}`;
+    const dispatch: ErpNotificationDispatch = {
+      id: notifNum,
+      notificationId: notifId,
+      applicationNo: params.caseRecord.caseId,
+      customerId: 'ADMIN_MANAGER',
+      channel: 'DASHBOARD',
+      eventKey: 'ANNAPURNA_SLOT_PENDING_ALLOCATION',
+      recipient: 'ADMIN_MANAGER',
+      messagePreview: `Annapurna case ${params.caseRecord.caseId} (${params.caseRecord.beneficiaryName}) saved with follow-up date ${formatIsoDateDdMmYyyy(params.followUpDate)} without slot booking (${params.reason}). Admin/Manager allocation required.`,
+      consentChecked: true,
+      consentGranted: true,
+      status: 'Delivered (Internal)',
+      statusReason: 'Pending follow-up slot allocation requires Admin/Manager review',
+      isRead: false,
+      readAt: null,
+      createdBy: params.actorUserId,
+      createdAt: params.nowIso,
+    };
+    erpStore.notifications.unshift(dispatch);
+    if (!isTestRuntimeWithoutEmulator() && getFirebaseAdminFirestore()) {
+      await syncNotificationToFirebase({
+        ...dispatch,
+        notificationId: notifId,
+      }).catch((err) => logSafeFirestoreSyncError('notifications/annapurna-pending-slot', err));
+    }
+  };
 
   const persistAuxSettingsIfPossible = async () => {
     if (isTestRuntimeWithoutEmulator()) return;
@@ -1207,6 +1530,31 @@ export function registerAnnapurnaRoutes(
       };
     }
 
+    const rawFollowUpSlotMode = sanitizeText(String(body.followUpSlotMode || '')).trim().toUpperCase();
+    const rawFollowUpSlotId = typeof body.followUpSlotId === 'string' ? sanitizeText(body.followUpSlotId).trim() : '';
+    const parsedSlotKey = parseFollowUpSlotKey(rawFollowUpSlotId);
+    const rawFollowUpSlotStart = normalizeTimeTo24h(
+      String(body.followUpSlotStartTime || parsedSlotKey?.slotStartTime || '')
+    ) || '';
+    const hasExplicitSlotBookingPayload =
+      body.followUpSlotMode !== undefined ||
+      body.followUpSlotStartTime !== undefined ||
+      body.followUpSlotId !== undefined;
+    const requestedSlotMode: 'AUTO' | 'MANUAL' | 'NONE' =
+      rawFollowUpSlotMode === 'NONE'
+        ? 'NONE'
+        : rawFollowUpSlotMode === 'MANUAL' || (rawFollowUpSlotMode !== 'AUTO' && rawFollowUpSlotStart)
+          ? 'MANUAL'
+          : 'AUTO';
+    if (requestedSlotMode === 'MANUAL' && !rawFollowUpSlotStart) {
+      return fail(res, 'Select a valid time slot (12-hour AM/PM IST) for manual follow-up slot booking.', 422);
+    }
+    const advanceBookingReasonInput = sanitizeText(String(body.advanceBookingReason || '')).trim().slice(0, 300);
+    const slotAutoSyncedAtInput =
+      typeof body.slotAutoSyncedAt === 'string' && !Number.isNaN(Date.parse(body.slotAutoSyncedAt))
+        ? new Date(body.slotAutoSyncedAt).toISOString()
+        : null;
+
     const requestedStatusRaw = String(
       body.status || (isCaseManagementMode ? 'New Application' : 'Submitted')
     ).trim() as AnnapurnaCaseStatus;
@@ -1226,6 +1574,7 @@ export function registerAnnapurnaRoutes(
     const duplicateOverrideReason = sanitizeText(String(body.duplicateOverrideReason || '')).trim();
 
     let record: AnnapurnaCaseRecord | null = null;
+    let pendingAllocationAlertParams: { followUpDate: string; reason: string } | null = null;
 
     try {
       const { duplicate: idempReplay, result: persistedRecord } = await executeIdempotentMutation({
@@ -1547,70 +1896,18 @@ export function registerAnnapurnaRoutes(
               };
             };
 
-            if (firestore && typeof firestore.runTransaction === 'function') {
-              await runCoordinatorProtectedDirectWrite({
-                collection: 'annapurnaCases',
-                docId: `fy-${fy}`,
-                label: 'annapurnaCases/create-tx',
-                rawBody: req.body,
-                writeFn: () =>
-                  firestore.runTransaction(async (tx) => {
-                    const seqRef = firestore.collection('sequences').doc('annapurnaSequences');
-                    const seqSnap = await tx.get(seqRef);
-                    const seqData = (seqSnap.exists ? seqSnap.data() : {}) as {
-                      caseCounter?: number;
-                      fyCounters?: Record<string, number>;
-                    };
-                    const fyCounters = { ...(seqData.fyCounters || {}) };
-                    const memSeq = annapurnaStore.getFyCounter(fy);
-                    const fsSeq = Number(fyCounters[fy] || 0);
-                    const nextSeq = Math.max(memSeq, fsSeq) + 1;
-                    const nextCaseCounter = Math.max(Number(seqData.caseCounter || 0) + 1, nextSeq);
-                    const allocatedId = `ANN-${fy}-${String(nextSeq).padStart(6, '0')}`;
-                    fyCounters[fy] = nextSeq;
-                    caseId = allocatedId;
-                    annapurnaStore.seedFyCounter(fy, nextSeq);
-                    annapurnaStore.syncCaseCounter(nextCaseCounter);
+            let createdApptRecord: AppointmentRecord | null = null;
 
-                    record = buildRecordWithCaseId(allocatedId);
-                    tx.set(seqRef, {
-                      caseCounter: nextCaseCounter,
-                      fyCounters,
-                      updatedAt: now,
-                    });
-                    tx.set(
-                      firestore.collection('annapurnaCases').doc(allocatedId),
-                      stripUndefinedDeep(record) as unknown as Record<string, unknown>
-                    );
-                  }),
-              });
-              annapurnaStore.cases.unshift(record!);
-            } else {
-              caseId = annapurnaStore.nextCaseId();
-              record = buildRecordWithCaseId(caseId);
-              annapurnaStore.cases.unshift(record);
-              await commitRecordRevision({
-                req,
-                collection: 'annapurnaCases',
-                docId: record.caseId,
-                record: record as unknown as Record<string, unknown>,
-                actorUserId: actor.userId,
-                requireExpectedIfExisting: false,
-              });
-            }
-
-            // Append immutable module audit logs
-            for (const entry of record!.auditTrail) {
-              annapurnaStore.appendAuditLog(entry);
-            }
-
-            if (pendingFollowUpCalc) {
-              const fupTask: AnnapurnaFollowUpTask = {
+            const finalizeAndBuildFollowUpTask = (
+              savedCase: AnnapurnaCaseRecord
+            ): AnnapurnaFollowUpTask | null => {
+              if (!pendingFollowUpCalc) return null;
+              return {
                 followUpId: `FUP-${Date.now()}-${annapurnaStore.followUps.length + 1}`,
-                caseId: record!.caseId,
-                customerId: record!.customerId,
-                beneficiaryName: record!.beneficiaryName,
-                mobile: record!.mobile,
+                caseId: savedCase.caseId,
+                customerId: savedCase.customerId,
+                beneficiaryName: savedCase.beneficiaryName,
+                mobile: savedCase.mobile,
                 referenceId: null,
                 ...(latestPortalRef ? { departmentCode: latestPortalRef.scope, referenceNumber: latestPortalRef.refNo } : {}),
                 startingDate: pendingFollowUpCalc.startingDate,
@@ -1619,6 +1916,7 @@ export function registerAnnapurnaRoutes(
                 originalComputedDate: pendingFollowUpCalc.originalComputedDate,
                 shiftReason: pendingFollowUpCalc.shiftReason,
                 status: 'Open',
+                linkedAppointmentId: savedCase.followUpAppointmentId || null,
                 notes:
                   pendingFollowUpCalc.intervalDays > 0 || resolvedFollowUpIntervalDays !== null
                     ? `Scheduled case follow-up (${pendingFollowUpCalc.intervalDays}d interval)`
@@ -1627,16 +1925,411 @@ export function registerAnnapurnaRoutes(
                 createdAt: now,
                 updatedAt: now,
               };
-              annapurnaStore.followUps.unshift(fupTask);
-              annapurnaStore.appendAuditLog({
-                timestamp: now,
-                actorUserId: actor.userId,
-                actorRole: actor.role,
-                action: 'FOLLOWUP_CREATED',
-                caseId: record!.caseId,
-                note: `Initial follow-up scheduled for ${fupTask.scheduledDate}${pendingFollowUpCalc.shiftReason ? ` (shifted: ${pendingFollowUpCalc.shiftReason})` : ''}`,
+            };
+
+            const persistCaseOnly = async (
+              decorateCase?: (c: AnnapurnaCaseRecord) => void
+            ): Promise<AnnapurnaCaseRecord> => {
+              let savedCase!: AnnapurnaCaseRecord;
+              if (firestore && typeof firestore.runTransaction === 'function') {
+                await runCoordinatorProtectedDirectWrite({
+                  collection: 'annapurnaCases',
+                  docId: `fy-${fy}`,
+                  label: 'annapurnaCases/create-tx',
+                  rawBody: req.body,
+                  writeFn: () =>
+                    firestore.runTransaction(async (tx) => {
+                      const seqRef = firestore.collection('sequences').doc('annapurnaSequences');
+                      const seqSnap = await tx.get(seqRef);
+                      const seqData = (seqSnap.exists ? seqSnap.data() : {}) as {
+                        caseCounter?: number;
+                        fyCounters?: Record<string, number>;
+                      };
+                      const fyCounters = { ...(seqData.fyCounters || {}) };
+                      const memSeq = annapurnaStore.getFyCounter(fy);
+                      const fsSeq = Number(seqData.fyCounters?.[fy] || 0);
+                      const nextSeq = Math.max(memSeq, fsSeq) + 1;
+                      const nextCaseCounter = Math.max(Number(seqData.caseCounter || 0) + 1, nextSeq);
+                      const allocatedId = `ANN-${fy}-${String(nextSeq).padStart(6, '0')}`;
+                      fyCounters[fy] = nextSeq;
+                      caseId = allocatedId;
+                      annapurnaStore.seedFyCounter(fy, nextSeq);
+                      annapurnaStore.syncCaseCounter(nextCaseCounter);
+
+                      savedCase = buildRecordWithCaseId(allocatedId);
+                      decorateCase?.(savedCase);
+                      tx.set(seqRef, {
+                        caseCounter: nextCaseCounter,
+                        fyCounters,
+                        updatedAt: now,
+                      });
+                      tx.set(
+                        firestore.collection('annapurnaCases').doc(allocatedId),
+                        stripUndefinedDeep(savedCase) as unknown as Record<string, unknown>
+                      );
+                    }),
+                });
+              } else {
+                caseId = annapurnaStore.nextCaseId();
+                savedCase = buildRecordWithCaseId(caseId);
+                decorateCase?.(savedCase);
+                await commitRecordRevision({
+                  req,
+                  collection: 'annapurnaCases',
+                  docId: savedCase.caseId,
+                  record: savedCase as unknown as Record<string, unknown>,
+                  actorUserId: actor.userId,
+                  requireExpectedIfExisting: false,
+                });
+              }
+              return savedCase;
+            };
+
+            if (pendingFollowUpCalc && requestedSlotMode !== 'NONE' && erpStore && phase03Store) {
+              await erpStore.runAppointmentAtomic(async () => {
+                // Re-resolve effective working date inside atomic lock in case calendar rules changed
+                const freshCalc = AnnapurnaCalendarEngine.computeNextWorkingFollowUpDate(
+                  hasIntervalInput ? pendingFollowUpCalc!.startingDate : pendingFollowUpCalc!.originalComputedDate,
+                  hasIntervalInput ? pendingFollowUpCalc!.intervalDays : 0,
+                  getEffectiveSchedulerSettings(),
+                  annapurnaStore.settings.calendar
+                );
+                pendingFollowUpCalc = {
+                  ...pendingFollowUpCalc!,
+                  scheduledDate: freshCalc.scheduledDate,
+                  originalComputedDate: freshCalc.originalComputedDate,
+                  shiftReason: freshCalc.shiftReason,
+                };
+                resolvedNextFollowUpDate = freshCalc.scheduledDate;
+                const effectiveDate = freshCalc.scheduledDate;
+
+                const canBookAppt =
+                  actor.role !== 'CUSTOMER' &&
+                  actor.role !== 'AUDITOR' &&
+                  hasMatrixPermission(actor, 'bookAppointment') &&
+                  securityStore.hasPermission(actor, 'appointments', 'ADD');
+                const canOverrideAdvance = hasMatrixPermission(actor, 'advanceBooking');
+
+                const slotsInfo = AnnapurnaCalendarEngine.buildSlotsForDate({
+                  dateStr: effectiveDate,
+                  schedulerSettings: erpStore.appointmentSettings,
+                  calendar: annapurnaStore.settings.calendar,
+                  existingAppointments: erpStore.appointments,
+                  ignoreAdvanceWindow: canOverrideAdvance,
+                });
+
+                let chosenSlot: AnnapurnaSlotItem | null = null;
+                let pendingSlotReason: string | null = null;
+
+                if (requestedSlotMode === 'MANUAL') {
+                  if (!canBookAppt) {
+                    throw new FirestorePersistenceError(
+                      'Forbidden: insufficient permissions to book a follow-up appointment slot.',
+                      403,
+                      'APPOINTMENT_BOOKING_FORBIDDEN'
+                    );
+                  }
+                  if (!/^[6-9]\d{9}$/.test(mobile10)) {
+                    throw new FirestorePersistenceError(
+                      'Beneficiary mobile number must be valid 10 digits (starting with 6-9) to book a follow-up slot.',
+                      422,
+                      'INVALID_MOBILE_FOR_APPOINTMENT'
+                    );
+                  }
+                  if (slotsInfo.isBeyondAdvanceWindow && !canOverrideAdvance) {
+                    throw {
+                      httpStatus: 403,
+                      code: 'ADVANCE_BOOKING_FORBIDDEN',
+                      message: `Slots beyond ${slotsInfo.advanceBookingDays} days need advance booking permission.`,
+                      extra: { slotsData: { ...slotsInfo, canOverrideAdvanceBooking: false } },
+                    };
+                  }
+                  if (parsedSlotKey?.date && parsedSlotKey.date !== effectiveDate) {
+                    throw {
+                      httpStatus: 409,
+                      code: 'SLOT_UNAVAILABLE',
+                      message: `Selected follow-up date shifted to ${formatIsoDateDdMmYyyy(effectiveDate)}. Please review available slots before saving.`,
+                      extra: { slotsData: { ...slotsInfo, canOverrideAdvanceBooking: canOverrideAdvance } },
+                    };
+                  }
+                  const manualMatched = slotsInfo.slots.find(
+                    (s) => s.slotStartTime === rawFollowUpSlotStart
+                  );
+                  if (
+                    slotsInfo.isClosed ||
+                    !slotsInfo.isWorkingDay ||
+                    slotsInfo.isPastDate ||
+                    slotsInfo.remainingCapacity <= 0 ||
+                    !manualMatched ||
+                    manualMatched.status !== 'AVAILABLE'
+                  ) {
+                    throw {
+                      httpStatus: 409,
+                      code: 'SLOT_UNAVAILABLE',
+                      message: manualMatched
+                        ? `Selected slot ${manualMatched.label} on ${formatIsoDateDdMmYyyy(effectiveDate)} is no longer available (${manualMatched.status}).`
+                        : `Selected slot is no longer available on ${formatIsoDateDdMmYyyy(effectiveDate)}.`,
+                      extra: { slotsData: { ...slotsInfo, canOverrideAdvanceBooking: canOverrideAdvance } },
+                    };
+                  }
+                  chosenSlot = manualMatched;
+                } else {
+                  // AUTO-ASSIGN MODE
+                  if (!canBookAppt) {
+                    pendingSlotReason = 'User role lacks appointment booking permission';
+                  } else if (!/^[6-9]\d{9}$/.test(mobile10)) {
+                    pendingSlotReason = 'Invalid beneficiary mobile number for appointment booking';
+                  } else if (slotsInfo.isClosed || !slotsInfo.isWorkingDay || slotsInfo.isPastDate) {
+                    pendingSlotReason = slotsInfo.closedReason || 'No working schedule on resolved follow-up date';
+                  } else if (slotsInfo.isBeyondAdvanceWindow && !canOverrideAdvance) {
+                    pendingSlotReason = `Slots beyond ${slotsInfo.advanceBookingDays} days need advance booking permission`;
+                  } else if (slotsInfo.remainingCapacity <= 0) {
+                    pendingSlotReason = `Daily capacity reached on ${formatIsoDateDdMmYyyy(effectiveDate)}`;
+                  } else {
+                    const firstAvail = slotsInfo.slots.find((s) => s.status === 'AVAILABLE') || null;
+                    if (!firstAvail) {
+                      pendingSlotReason = `No available slots remaining on ${formatIsoDateDdMmYyyy(effectiveDate)}`;
+                    } else if (
+                      slotsInfo.isBeyondAdvanceWindow &&
+                      canOverrideAdvance &&
+                      !hasExplicitSlotBookingPayload &&
+                      advanceBookingReasonInput.length < 3
+                    ) {
+                      // Legacy API calls without explicit slot payload & without advance reason fall back gracefully
+                      pendingSlotReason = `Date beyond ${slotsInfo.advanceBookingDays}-day advance window without override reason`;
+                    } else {
+                      chosenSlot = firstAvail;
+                    }
+                  }
+                }
+
+                if (chosenSlot) {
+                  if (slotsInfo.isBeyondAdvanceWindow && advanceBookingReasonInput.length < 3) {
+                    throw new FirestorePersistenceError(
+                      `An advance booking reason (at least 3 characters) is required when booking beyond ${slotsInfo.advanceBookingDays} days.`,
+                      422,
+                      'ADVANCE_BOOKING_REASON_REQUIRED'
+                    );
+                  }
+
+                  const applyBookingOnCaseAndPrepareAppt = async (
+                    allocatedCaseId: string,
+                    savedCase: AnnapurnaCaseRecord
+                  ): Promise<PreparedCaseAppointmentBooking> => {
+                    const prep = await prepareAnnapurnaCaseAppointment({
+                      actor,
+                      caseId: allocatedCaseId,
+                      beneficiaryName: savedCase.beneficiaryName,
+                      guardianName: savedCase.guardianName,
+                      mobile10,
+                      customerId: savedCase.customerId,
+                      totalFee: savedCase.totalFee,
+                      appointmentDate: effectiveDate,
+                      slotStartTime: chosenSlot!.slotStartTime,
+                      remarks: savedCase.remarks || `Auto-linked follow-up visit for ${allocatedCaseId}`,
+                      advanceBookingReason: advanceBookingReasonInput,
+                      bookingNote: `Follow-up slot booked during creation of Annapurna Case ${allocatedCaseId}`,
+                      nowIso: now,
+                      precomputedSlotsInfo: slotsInfo,
+                    });
+                    savedCase.followUpDate = effectiveDate;
+                    savedCase.scheduledDate = effectiveDate;
+                    savedCase.nextFollowUpDate = effectiveDate;
+                    savedCase.followUpOriginalComputedDate = pendingFollowUpCalc!.originalComputedDate;
+                    savedCase.followUpShiftReason = pendingFollowUpCalc!.shiftReason;
+                    applyConfirmedAppointmentToCase({
+                      targetCase: savedCase,
+                      apptRecord: prep.apptRecord,
+                      matchedSlot: prep.matchedSlot,
+                      appointmentDate: effectiveDate,
+                      actor,
+                      nowIso: now,
+                      slotAutoSyncedAt: slotAutoSyncedAtInput || now,
+                      isBeyondAdvanceWindow: prep.isBeyondAdvanceWindow,
+                      advanceBookingDays: slotsInfo.advanceBookingDays,
+                      advanceBookingReason: prep.advanceBookingReason,
+                      auditNote: `Confirmed follow-up appointment ${prep.apptRecord.appointmentId} (${formatIsoDateDdMmYyyy(effectiveDate)} ${prep.matchedSlot.label} IST)`,
+                    });
+                    return prep;
+                  };
+
+                  if (firestore && typeof firestore.runTransaction === 'function') {
+                    let bookedPrep: PreparedCaseAppointmentBooking | null = null;
+                    await runCoordinatorProtectedDirectWrite({
+                      collection: 'annapurnaCases',
+                      docId: `fy-${fy}`,
+                      label: 'annapurnaCases/create-with-appointment-tx',
+                      rawBody: req.body,
+                      writeFn: () =>
+                        firestore.runTransaction(async (tx) => {
+                          const seqRef = firestore.collection('sequences').doc('annapurnaSequences');
+                          const capRef = firestore.collection('sequences').doc(`annapurnaSlotCap_${effectiveDate}`);
+                          const [seqSnap, capSnap] = await Promise.all([tx.get(seqRef), tx.get(capRef)]);
+
+                          const seqData = (seqSnap.exists ? seqSnap.data() : {}) as {
+                            caseCounter?: number;
+                            fyCounters?: Record<string, number>;
+                          };
+                          const fyCounters = { ...(seqData.fyCounters || {}) };
+                          const memSeq = annapurnaStore.getFyCounter(fy);
+                          const fsSeq = Number(seqData.fyCounters?.[fy] || 0);
+                          const nextSeq = Math.max(memSeq, fsSeq) + 1;
+                          const nextCaseCounter = Math.max(Number(seqData.caseCounter || 0) + 1, nextSeq);
+                          const allocatedId = `ANN-${fy}-${String(nextSeq).padStart(6, '0')}`;
+                          fyCounters[fy] = nextSeq;
+                          caseId = allocatedId;
+                          annapurnaStore.seedFyCounter(fy, nextSeq);
+                          annapurnaStore.syncCaseCounter(nextCaseCounter);
+
+                          const capData = (capSnap.exists ? capSnap.data() : {}) as {
+                            dayBooked?: number;
+                            slots?: Record<string, number>;
+                          };
+                          const txSlots = { ...(capData.slots || {}) };
+                          const liveDayCount = Math.max(Number(capData.dayBooked || 0), slotsInfo.bookedCount);
+                          const liveSlotCount = Math.max(
+                            Number(txSlots[chosenSlot!.slotStartTime] || 0),
+                            chosenSlot!.bookedCount
+                          );
+                          if (liveDayCount >= slotsInfo.dailyCapacity) {
+                            throw new FirestorePersistenceError(
+                              `Daily capacity (${slotsInfo.dailyCapacity}) exceeded inside Firestore transaction.`,
+                              409,
+                              'DAILY_CAPACITY_FULL'
+                            );
+                          }
+                          if (liveSlotCount >= slotsInfo.maxCustomersPerSlot) {
+                            throw new FirestorePersistenceError(
+                              `Slot capacity (${slotsInfo.maxCustomersPerSlot}) exceeded inside Firestore transaction.`,
+                              409,
+                              'SLOT_UNAVAILABLE'
+                            );
+                          }
+
+                          const candidateCase = buildRecordWithCaseId(allocatedId);
+                          const prep = await applyBookingOnCaseAndPrepareAppt(allocatedId, candidateCase);
+                          bookedPrep = prep;
+                          record = candidateCase;
+
+                          txSlots[chosenSlot!.slotStartTime] = liveSlotCount + 1;
+                          tx.set(seqRef, {
+                            caseCounter: nextCaseCounter,
+                            fyCounters,
+                            updatedAt: now,
+                          });
+                          tx.set(capRef, { dayBooked: liveDayCount + 1, slots: txSlots, updatedAt: now });
+                          const { trackingTokenHash: _omit, ...safeAppt } = prep.apptRecord;
+                          tx.set(
+                            firestore.collection('appointments').doc(prep.apptRecord.appointmentId),
+                            stripUndefinedDeep(safeAppt) as Record<string, unknown>
+                          );
+                          tx.set(
+                            firestore.collection('annapurnaCases').doc(allocatedId),
+                            stripUndefinedDeep(candidateCase) as unknown as Record<string, unknown>
+                          );
+                        }),
+                    });
+                    createdApptRecord = bookedPrep!.apptRecord;
+                  } else {
+                    caseId = annapurnaStore.nextCaseId();
+                    const candidateCase = buildRecordWithCaseId(caseId);
+                    const prep = await applyBookingOnCaseAndPrepareAppt(caseId, candidateCase);
+                    await commitRecordRevisionsAtomic({
+                      req,
+                      actorUserId: actor.userId,
+                      entries: [
+                        {
+                          collection: 'appointments',
+                          docId: prep.apptRecord.appointmentId,
+                          record: prep.apptRecord as unknown as Record<string, unknown>,
+                          requireExpectedIfExisting: false,
+                        },
+                        {
+                          collection: 'annapurnaCases',
+                          docId: candidateCase.caseId,
+                          record: candidateCase as unknown as Record<string, unknown>,
+                          requireExpectedIfExisting: false,
+                        },
+                      ],
+                    });
+                    createdApptRecord = prep.apptRecord;
+                    record = candidateCase;
+                  }
+                } else {
+                  // PENDING_SLOT_ALLOCATION path: case saved with follow-up date, NO appointment created
+                  const reasonText = pendingSlotReason || `No available slot on ${formatIsoDateDdMmYyyy(effectiveDate)}`;
+                  record = await persistCaseOnly((c) => {
+                    c.followUpDate = effectiveDate;
+                    c.scheduledDate = effectiveDate;
+                    c.nextFollowUpDate = effectiveDate;
+                    c.followUpSlotId = null;
+                    c.followUpSlotLabel = null;
+                    c.followUpAppointmentId = null;
+                    c.followUpSlotStatus = 'PENDING_SLOT_ALLOCATION';
+                    c.slotAutoSyncedAt = slotAutoSyncedAtInput || now;
+                    c.followUpOriginalComputedDate = pendingFollowUpCalc!.originalComputedDate;
+                    c.followUpShiftReason = pendingFollowUpCalc!.shiftReason;
+                    c.auditTrail.push({
+                      timestamp: now,
+                      actorUserId: actor.userId,
+                      actorRole: actor.role,
+                      action: 'FOLLOWUP_SLOT_PENDING_ALLOCATION',
+                      caseId: c.caseId,
+                      note: `Follow-up date ${formatIsoDateDdMmYyyy(effectiveDate)} saved as PENDING_SLOT_ALLOCATION (${reasonText})`,
+                    });
+                  });
+                  pendingAllocationAlertParams = {
+                    followUpDate: effectiveDate,
+                    reason: reasonText,
+                  };
+                }
               });
+            } else {
+              record = await persistCaseOnly((c) => {
+                if (pendingFollowUpCalc) {
+                  c.followUpDate = pendingFollowUpCalc.scheduledDate;
+                  c.scheduledDate = pendingFollowUpCalc.scheduledDate;
+                  c.followUpOriginalComputedDate = pendingFollowUpCalc.originalComputedDate;
+                  c.followUpShiftReason = pendingFollowUpCalc.shiftReason;
+                }
+              });
+            }
+
+            // Commit in-memory store updates only after atomic durability succeeds
+            if (createdApptRecord && erpStore) {
+              erpStore.appointments.unshift(createdApptRecord);
+            }
+            annapurnaStore.cases.unshift(record!);
+
+            // Append immutable module audit logs
+            for (const entry of record!.auditTrail) {
+              annapurnaStore.appendAuditLog(entry);
+            }
+
+            if (pendingFollowUpCalc) {
+              const followUpTaskToAdd = finalizeAndBuildFollowUpTask(record!);
+              if (followUpTaskToAdd) {
+                annapurnaStore.followUps.unshift(followUpTaskToAdd);
+                annapurnaStore.appendAuditLog({
+                  timestamp: now,
+                  actorUserId: actor.userId,
+                  actorRole: actor.role,
+                  action: 'FOLLOWUP_CREATED',
+                  caseId: record!.caseId,
+                  note: `Initial follow-up scheduled for ${followUpTaskToAdd.scheduledDate}${pendingFollowUpCalc.shiftReason ? ` (shifted: ${pendingFollowUpCalc.shiftReason})` : ''}${record!.followUpAppointmentId ? ` [Appointment ${record!.followUpAppointmentId}]` : ' [Pending Slot Allocation]'}`,
+                });
+              }
               await persistAuxSettingsIfPossible();
+            }
+
+            if (pendingAllocationAlertParams && record) {
+              await dispatchPendingSlotAdminManagerAlert({
+                caseRecord: record,
+                followUpDate: pendingAllocationAlertParams.followUpDate,
+                reason: pendingAllocationAlertParams.reason,
+                actorUserId: actor.userId,
+                nowIso: now,
+              });
             }
 
             return record!;
@@ -3038,6 +3731,12 @@ export function registerAnnapurnaRoutes(
       typeof req.query.intervalDays === 'string' && req.query.intervalDays.trim() !== '';
 
     const schedulerSettings = getEffectiveSchedulerSettings();
+    const advanceBookingDays = Math.max(
+      1,
+      Math.round(Number(schedulerSettings.advanceBookingDays) || 14)
+    );
+    const maxAdvanceDate = AnnapurnaCalendarEngine.addCalendarDays(todayIst, advanceBookingDays);
+    const canOverrideAdvanceBooking = hasMatrixPermission(actor, 'advanceBooking');
 
     if (manualDate) {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(manualDate)) {
@@ -3059,6 +3758,10 @@ export function registerAnnapurnaRoutes(
         originalComputedDate: calc.originalComputedDate,
         scheduledDate: calc.scheduledDate,
         shiftReason: calc.shiftReason,
+        advanceBookingDays,
+        maxAdvanceDate,
+        isBeyondAdvanceWindow: calc.scheduledDate > maxAdvanceDate,
+        canOverrideAdvanceBooking,
       });
     }
 
@@ -3080,6 +3783,10 @@ export function registerAnnapurnaRoutes(
         originalComputedDate: calc.originalComputedDate,
         scheduledDate: calc.scheduledDate,
         shiftReason: calc.shiftReason,
+        advanceBookingDays,
+        maxAdvanceDate,
+        isBeyondAdvanceWindow: calc.scheduledDate > maxAdvanceDate,
+        canOverrideAdvanceBooking,
       });
     }
 
@@ -3206,12 +3913,19 @@ export function registerAnnapurnaRoutes(
       : null;
 
     return ok(res, {
-      settings: annapurnaStore.settings,
+      settings: {
+        ...annapurnaStore.settings,
+        permissionMatrix: {
+          ...createDefaultAnnapurnaSettings().permissionMatrix,
+          ...(annapurnaStore.settings.permissionMatrix || {}),
+        },
+      },
       schedulerSnapshot: schedulerSettings
         ? {
             dailyCapacity: schedulerSettings.dailyCapacity,
             slotDurationMinutes: schedulerSettings.slotDurationMinutes,
             maxCustomersPerSlot: schedulerSettings.maxCustomersPerSlot ?? 1,
+            advanceBookingDays: schedulerSettings.advanceBookingDays ?? 14,
             startTime: schedulerSettings.startTime,
             endTime: schedulerSettings.endTime,
             startTimeDisplay: formatTime12h(schedulerSettings.startTime),
@@ -3409,7 +4123,10 @@ export function registerAnnapurnaRoutes(
       return fail(res, 'permissionMatrix object is required.', 422);
     }
     const validRoles = new Set<AnnapurnaRoleKey>(['ADMIN', 'MANAGER', 'STAFF', 'AUDITOR', 'EMPLOYEE', 'CUSTOMER']);
-    const next = { ...annapurnaStore.settings.permissionMatrix };
+    const next = {
+      ...createDefaultAnnapurnaSettings().permissionMatrix,
+      ...(annapurnaStore.settings.permissionMatrix || {}),
+    };
     for (const k of Object.keys(next) as Array<keyof AnnapurnaPermissionMatrix>) {
       if (Array.isArray(matrix[k])) {
         const filtered = (matrix[k] as AnnapurnaRoleKey[]).filter((r) => validRoles.has(r));
@@ -3770,13 +4487,23 @@ export function registerAnnapurnaRoutes(
         : AnnapurnaCalendarEngine.getTodayIstDate();
     if (!erpStore) return fail(res, 'ERP appointment scheduler unavailable.', 503);
 
+    const canOverrideAdvanceBooking = hasMatrixPermission(actor, 'advanceBooking');
     const data = AnnapurnaCalendarEngine.buildSlotsForDate({
       dateStr: date,
       schedulerSettings: erpStore.appointmentSettings,
       calendar: annapurnaStore.settings.calendar,
       existingAppointments: erpStore.appointments,
+      ignoreAdvanceWindow: canOverrideAdvanceBooking,
     });
-    return ok(res, data);
+    return ok(res, {
+      ...data,
+      canOverrideAdvanceBooking,
+      ...(data.isBeyondAdvanceWindow && !canOverrideAdvanceBooking
+        ? {
+            advanceBookingNotice: `Slots beyond ${data.advanceBookingDays} days need advance booking permission`,
+          }
+        : {}),
+    });
   });
 
   app.post('/api/annapurna/cases/:caseId/appointments', requireAuth, async (req: AuthedRequest, res) => {
@@ -3823,202 +4550,118 @@ export function registerAnnapurnaRoutes(
     let createdAppointment: AppointmentRecord | null = null;
     try {
       await erpStore.runAppointmentAtomic(async () => {
-        const settings = erpStore.appointmentSettings;
-        const slotsInfo = AnnapurnaCalendarEngine.buildSlotsForDate({
-          dateStr: appointmentDate,
-          schedulerSettings: settings,
-          calendar: annapurnaStore.settings.calendar,
-          existingAppointments: erpStore.appointments,
+        const nowIso = new Date().toISOString();
+        const prep = await prepareAnnapurnaCaseAppointment({
+          actor,
+          caseId: targetCase.caseId,
+          beneficiaryName: targetCase.beneficiaryName,
+          guardianName: targetCase.guardianName,
+          mobile10,
+          customerId: targetCase.customerId,
+          totalFee: targetCase.totalFee,
+          appointmentDate,
+          slotStartTime,
+          remarks: body.remarks ? String(body.remarks) : undefined,
+          advanceBookingReason: body.advanceBookingReason ? String(body.advanceBookingReason) : undefined,
+          nowIso,
         });
 
-        if (slotsInfo.isClosed || !slotsInfo.isWorkingDay) {
-          throw new FirestorePersistenceError(
-            `Booking closed on ${appointmentDate} (${slotsInfo.closedReason || 'Non-working day'}).`,
-            422,
-            'DATE_CLOSED'
-          );
-        }
-        if (slotsInfo.isPastDate) {
-          throw new FirestorePersistenceError('Cannot book an appointment in the past.', 422, 'PAST_DATE');
-        }
-
-        const matchedSlot = slotsInfo.slots.find((s) => s.slotStartTime === slotStartTime);
-        if (!matchedSlot) {
-          throw new FirestorePersistenceError(
-            `Invalid slot ${formatTime12h(slotStartTime)} on ${appointmentDate}.`,
-            422,
-            'INVALID_SLOT'
-          );
-        }
-        if (slotsInfo.remainingCapacity <= 0) {
-          throw new FirestorePersistenceError(
-            `Daily capacity (${slotsInfo.dailyCapacity}/${slotsInfo.dailyCapacity}) reached for ${appointmentDate}.`,
-            409,
-            'DAILY_CAPACITY_FULL'
-          );
-        }
-        if (matchedSlot.status !== 'AVAILABLE') {
-          throw new FirestorePersistenceError(
-            `Slot ${matchedSlot.label} is not available (${matchedSlot.status}).`,
-            409,
-            'SLOT_UNAVAILABLE'
-          );
-        }
-
-        const duplicateBooking = erpStore.appointments.find(
-          (a) =>
-            a.appointmentDate === appointmentDate &&
-            a.mobile === mobile10 &&
-            a.referenceNumber === targetCase.caseId &&
-            a.status !== 'Cancelled' &&
-            a.status !== 'Rescheduled' &&
-            a.status !== 'Completed'
-        );
-        if (duplicateBooking) {
-          throw new FirestorePersistenceError(
-            `Duplicate booking prevented: ${duplicateBooking.appointmentId} is already scheduled for ${targetCase.caseId} on ${appointmentDate}.`,
-            409,
-            'DUPLICATE_APPOINTMENT'
-          );
-        }
-
-        const prefix = phase03Store.globalConfig.prefixes.APPOINTMENT || 'MAP';
-        const formattedAppointmentId = await phase03Store.docSequence.allocateNext('APPOINTMENT', prefix);
-        const financialYear = phase03Store.docSequence.getCurrentFinancialYear();
-        const tokenAlloc = erpStore.allocateNextDailyToken(appointmentDate);
-        const trackingToken = generateToken(18);
-        const nowIso = new Date().toISOString();
-
-        const annapurnaSvc = erpStore.services.find((s) =>
-          /annapurna/i.test(s.name)
-        ) || erpStore.services[0];
-
-        const apptRecord: AppointmentRecord = {
-          id: erpStore.nextNumericId('appointment'),
-          appointmentId: formattedAppointmentId,
-          financialYear,
-          tokenNumber: tokenAlloc.tokenNumber,
-          tokenSequence: tokenAlloc.tokenSequence,
-          bookingSource: 'Admin Created Booking',
-          confirmationMode: settings.confirmationMode,
-          status: 'Confirmed',
-          serviceId: annapurnaSvc?.serviceId || 'ANNAPURNA_CASE',
-          serviceCode: annapurnaSvc?.serviceCode || 'ANNAPURNA',
-          serviceName: `Annapurna Yojana Case (${targetCase.caseId})`,
-          categoryName: annapurnaSvc?.categoryName || 'Annapurna Yojana',
-          estimatedCharge: Number(targetCase.totalFee || 0),
+        const prevCaseSnapshot = structuredClone(targetCase);
+        applyConfirmedAppointmentToCase({
+          targetCase,
+          apptRecord: prep.apptRecord,
+          matchedSlot: prep.matchedSlot,
           appointmentDate,
-          slotStartTime: matchedSlot.slotStartTime,
-          slotEndTime: matchedSlot.slotEndTime,
-          slotStartTimeDisplay: formatTime12h(matchedSlot.slotStartTime),
-          slotEndTimeDisplay: formatTime12h(matchedSlot.slotEndTime),
-          slotLabelDisplay: formatSlotRange12h(matchedSlot.slotStartTime, matchedSlot.slotEndTime),
-          slotDurationMinutes: slotsInfo.slotDurationMinutes,
-          customerName: targetCase.beneficiaryName,
-          fatherOrHusbandName: targetCase.guardianName || undefined,
-          mobile: mobile10,
-          existingCustomerId: targetCase.customerId,
-          referenceNumber: targetCase.caseId,
-          remarks: body.remarks ? sanitizeText(String(body.remarks)).slice(0, 300) : `Case follow-up visit for ${targetCase.caseId}`,
-          otpVerified: false,
-          assignedStaffId: actor.userId,
-          assignedStaffName: actor.fullName,
-          assignedCounterCode: null,
-          trackingTokenHash: sha256(trackingToken),
-          qrPayload: `?trackAppointment=${encodeURIComponent(formattedAppointmentId)}&token=${encodeURIComponent(trackingToken)}`,
-          auditHistory: [
-            {
-              at: nowIso,
-              actorUserId: actor.userId,
-              actorRole: actor.role,
-              action: 'BOOKED',
-              newValue: `${appointmentDate} ${formatTime12h(matchedSlot.slotStartTime)} IST (${tokenAlloc.tokenNumber})`,
-              notes: `Optional appointment booked from Annapurna Case ${targetCase.caseId}`,
-            },
-          ],
-          createdBy: actor.userId,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
+          actor,
+          nowIso,
+          isBeyondAdvanceWindow: prep.isBeyondAdvanceWindow,
+          advanceBookingDays: prep.slotsInfo.advanceBookingDays,
+          advanceBookingReason: prep.advanceBookingReason,
+          smsConsent,
+          whatsappConsent,
+          followUpId: body.followUpId ? String(body.followUpId) : undefined,
+          auditNote: `Booked optional appointment ${prep.apptRecord.appointmentId} (${appointmentDate} ${prep.matchedSlot.label})`,
+        });
 
         const firestore = !isTestRuntimeWithoutEmulator() ? getFirebaseAdminFirestore() : null;
         if (firestore && typeof firestore.runTransaction === 'function') {
-          await runCoordinatorProtectedDirectWrite({
-            collection: 'appointments',
-            docId: apptRecord.appointmentId,
-            label: `appointments/${apptRecord.appointmentId}`,
-            rawBody: req.body,
-            writeFn: () =>
-              firestore.runTransaction(async (tx) => {
-                const capRef = firestore.collection('sequences').doc(`annapurnaSlotCap_${appointmentDate}`);
-                const capSnap = await tx.get(capRef);
-                const capData = (capSnap.exists ? capSnap.data() : {}) as {
-                  dayBooked?: number;
-                  slots?: Record<string, number>;
-                };
-                const txSlots = { ...(capData.slots || {}) };
-                const liveDayCount = Math.max(Number(capData.dayBooked || 0), slotsInfo.bookedCount);
-                const liveSlotCount = Math.max(Number(txSlots[slotStartTime] || 0), matchedSlot.bookedCount);
+          try {
+            await runCoordinatorProtectedDirectWrite({
+              collection: 'appointments',
+              docId: prep.apptRecord.appointmentId,
+              label: `appointments/${prep.apptRecord.appointmentId}`,
+              rawBody: req.body,
+              writeFn: () =>
+                firestore.runTransaction(async (tx) => {
+                  const capRef = firestore.collection('sequences').doc(`annapurnaSlotCap_${appointmentDate}`);
+                  const capSnap = await tx.get(capRef);
+                  const capData = (capSnap.exists ? capSnap.data() : {}) as {
+                    dayBooked?: number;
+                    slots?: Record<string, number>;
+                  };
+                  const txSlots = { ...(capData.slots || {}) };
+                  const liveDayCount = Math.max(Number(capData.dayBooked || 0), prep.slotsInfo.bookedCount);
+                  const liveSlotCount = Math.max(Number(txSlots[slotStartTime] || 0), prep.matchedSlot.bookedCount);
 
-                if (liveDayCount >= slotsInfo.dailyCapacity) {
-                  throw new FirestorePersistenceError(
-                    `Daily capacity (${slotsInfo.dailyCapacity}) exceeded inside Firestore transaction.`,
-                    409,
-                    'DAILY_CAPACITY_FULL'
-                  );
-                }
-                if (liveSlotCount >= slotsInfo.maxCustomersPerSlot) {
-                  throw new FirestorePersistenceError(
-                    `Slot capacity (${slotsInfo.maxCustomersPerSlot}) exceeded inside Firestore transaction.`,
-                    409,
-                    'SLOT_UNAVAILABLE'
-                  );
-                }
+                  if (liveDayCount >= prep.slotsInfo.dailyCapacity) {
+                    throw new FirestorePersistenceError(
+                      `Daily capacity (${prep.slotsInfo.dailyCapacity}) exceeded inside Firestore transaction.`,
+                      409,
+                      'DAILY_CAPACITY_FULL'
+                    );
+                  }
+                  if (liveSlotCount >= prep.slotsInfo.maxCustomersPerSlot) {
+                    throw new FirestorePersistenceError(
+                      `Slot capacity (${prep.slotsInfo.maxCustomersPerSlot}) exceeded inside Firestore transaction.`,
+                      409,
+                      'SLOT_UNAVAILABLE'
+                    );
+                  }
 
-                txSlots[slotStartTime] = liveSlotCount + 1;
-                tx.set(capRef, { dayBooked: liveDayCount + 1, slots: txSlots, updatedAt: nowIso });
-                const { trackingTokenHash: _omit, ...safeAppt } = apptRecord;
-                tx.set(
-                  firestore.collection('appointments').doc(apptRecord.appointmentId),
-                  stripUndefinedDeep(safeAppt) as Record<string, unknown>
-                );
-              }),
-          });
+                  txSlots[slotStartTime] = liveSlotCount + 1;
+                  tx.set(capRef, { dayBooked: liveDayCount + 1, slots: txSlots, updatedAt: nowIso });
+                  const { trackingTokenHash: _omit, ...safeAppt } = prep.apptRecord;
+                  tx.set(
+                    firestore.collection('appointments').doc(prep.apptRecord.appointmentId),
+                    stripUndefinedDeep(safeAppt) as Record<string, unknown>
+                  );
+                  tx.set(
+                    firestore.collection('annapurnaCases').doc(targetCase.caseId),
+                    stripUndefinedDeep(targetCase) as unknown as Record<string, unknown>
+                  );
+                }),
+            });
+          } catch (txErr) {
+            Object.assign(targetCase, prevCaseSnapshot);
+            throw txErr;
+          }
         } else {
-          await commitRecordRevision({
-            req,
-            collection: 'appointments',
-            docId: apptRecord.appointmentId,
-            record: apptRecord as unknown as Record<string, unknown>,
-            actorUserId: actor.userId,
-          });
-        }
-
-        erpStore.appointments.unshift(apptRecord);
-        createdAppointment = apptRecord;
-
-        targetCase.smsConsentGranted = smsConsent;
-        targetCase.whatsappConsentGranted = whatsappConsent;
-        targetCase.linkedAppointmentIds = targetCase.linkedAppointmentIds || [];
-        targetCase.linkedAppointmentIds.push(apptRecord.appointmentId);
-        targetCase.updatedAt = nowIso;
-        const apptAudit = annapurnaStore.appendAuditLog({
-          timestamp: nowIso,
-          actorUserId: actor.userId,
-          actorRole: actor.role,
-          action: 'APPOINTMENT_BOOKED',
-          caseId: targetCase.caseId,
-          note: `Booked optional appointment ${apptRecord.appointmentId} (${appointmentDate} ${matchedSlot.label})`,
-        });
-        targetCase.auditTrail.push(apptAudit);
-
-        if (body.followUpId) {
-          const fup = annapurnaStore.followUps.find((f) => f.followUpId === String(body.followUpId));
-          if (fup) {
-            fup.linkedAppointmentId = apptRecord.appointmentId;
-            fup.updatedAt = nowIso;
+          try {
+            await commitRecordRevisionsAtomic({
+              req,
+              actorUserId: actor.userId,
+              entries: [
+                {
+                  collection: 'appointments',
+                  docId: prep.apptRecord.appointmentId,
+                  record: prep.apptRecord as unknown as Record<string, unknown>,
+                  requireExpectedIfExisting: false,
+                },
+                {
+                  collection: 'annapurnaCases',
+                  docId: targetCase.caseId,
+                  record: targetCase as unknown as Record<string, unknown>,
+                },
+              ],
+            });
+          } catch (persistErr) {
+            Object.assign(targetCase, prevCaseSnapshot);
+            throw persistErr;
           }
         }
+
+        erpStore.appointments.unshift(prep.apptRecord);
+        createdAppointment = prep.apptRecord;
       });
     } catch (err) {
       if (err instanceof FirestorePersistenceError) {

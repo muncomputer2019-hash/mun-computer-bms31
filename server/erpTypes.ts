@@ -877,6 +877,7 @@ export interface AppointmentAuditEntry {
     | 'BOOKED'
     | 'EDITED'
     | 'CAPACITY_OVERRIDE'
+    | 'ADVANCE_BOOKING_OVERRIDE'
     | 'RESCHEDULED'
     | 'STATUS_CHANGED'
     | 'STAFF_ASSIGNED'

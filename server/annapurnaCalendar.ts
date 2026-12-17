@@ -343,25 +343,7 @@ export class AnnapurnaCalendarEngine {
       slotBookingCounts.set(appt.slotStartTime, (slotBookingCounts.get(appt.slotStartTime) ?? 0) + 1);
     }
 
-    const activeCaseFollowUps = (params.caseFollowUpSlots || []).filter((c) => {
-      if (c.isArchived) return false;
-      if (params.excludeCaseId && c.caseId === params.excludeCaseId) return false;
-      if (c.followUpDate !== params.dateStr || !c.followUpSlotId) return false;
-      const linkedSet = new Set(c.linkedAppointmentIds || []);
-      const alreadyCountedViaAppt = activeDayAppointments.some(
-        (a) =>
-          a.slotStartTime === c.followUpSlotId &&
-          (a.referenceNumber === c.caseId || linkedSet.has(a.appointmentId))
-      );
-      return !alreadyCountedViaAppt;
-    });
-    for (const fupCase of activeCaseFollowUps) {
-      const sid = String(fupCase.followUpSlotId || '');
-      if (!sid) continue;
-      slotBookingCounts.set(sid, (slotBookingCounts.get(sid) ?? 0) + 1);
-    }
-
-    const bookedCount = activeDayAppointments.length + activeCaseFollowUps.length;
+    const bookedCount = activeDayAppointments.length;
     const remainingCapacity = Math.max(0, schedule.dailyCapacity - bookedCount);
 
     const rawSlots = schedule.isClosed
@@ -376,10 +358,12 @@ export class AnnapurnaCalendarEngine {
         });
 
     const isPastDate = params.dateStr < todayIst;
-    const maxAdvanceDate = this.addCalendarDays(
-      todayIst,
-      Math.max(1, Math.round(Number(params.schedulerSettings.advanceBookingDays) || 14))
+    const advanceBookingDays = Math.max(
+      1,
+      Math.round(Number(params.schedulerSettings.advanceBookingDays) || 14)
     );
+    const maxAdvanceDate = this.addCalendarDays(todayIst, advanceBookingDays);
+    const isBeyondAdvanceWindow = !isPastDate && params.dateStr > maxAdvanceDate;
     const isWithinWindow = params.ignoreAdvanceWindow
       ? !isPastDate
       : !isPastDate && params.dateStr <= maxAdvanceDate;
@@ -420,6 +404,9 @@ export class AnnapurnaCalendarEngine {
     return {
       ...schedule,
       isPastDate,
+      advanceBookingDays,
+      maxAdvanceDate,
+      isBeyondAdvanceWindow,
       isWithinWindow,
       bookedCount,
       remainingCapacity,

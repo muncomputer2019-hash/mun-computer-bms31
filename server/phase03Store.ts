@@ -28,8 +28,8 @@ import {
 import {
   BlockMunicipalityAuditEntry,
   BlockMunicipalityRecord,
-  WardRecord,
   BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ,
+  WardRecord,
   cloneDefaultBlockMunicipalitySeed,
   formatBlockIstTimestamp,
   formatBlockMunicipalityId,
@@ -680,7 +680,6 @@ export class Phase03Store {
   public blockMunicipalityMasterSeeded = true;
   public blockMunicipalityAuditLogs: BlockMunicipalityAuditEntry[] = [];
   private blockMunicipalityNextSeq = BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ;
-
   public wardMaster: WardRecord[] = [];
   public wardMasterSeeded = false;
 
@@ -700,54 +699,7 @@ export class Phase03Store {
     this.docSequence.seed('REFUND', 'MCRF', '2026-27', 0);
     this.docSequence.seed('APPOINTMENT', 'MAP', '2026-27', 0);
     this.docSequence.seed('PAYMENT_CORRECTION', 'MCPC', '2026-27', 0);
-    this.ensureDomkalWardsSeeded();
   }
-
-  public ensureDomkalWardsSeeded(): void {
-    const bm0005 = this.blockMunicipalityMaster.find((r) => r.id === 'BM-0005');
-    if (!bm0005) return;
-    const existingWards = this.wardMaster.filter((w) => w.municipalityId === 'BM-0005');
-    const existingNos = new Set(
-      existingWards.map((w) => String(w.wardNo).trim().toLowerCase())
-    );
-    let addedCount = 0;
-    const now = new Date().toISOString();
-    for (let i = 1; i <= 21; i++) {
-      const numStr = String(i);
-      const numPad = String(i).padStart(2, '0');
-      if (
-        !existingNos.has(numStr) &&
-        !existingNos.has(numPad) &&
-        !existingNos.has(`ward ${i}`)
-      ) {
-        const wardId = `WARD-BM0005-${numPad}`;
-        this.wardMaster.push({
-          wardId,
-          municipalityId: 'BM-0005',
-          wardNo: i,
-          wardName: `Ward ${i}`,
-          status: 'Active',
-          createdAt: now,
-          updatedAt: now,
-          updatedBy: 'OWNER_APPROVED_SEED',
-        });
-        addedCount++;
-      }
-    }
-    this.wardMasterSeeded = true;
-    if (addedCount > 0 && !this._domkalAuditLogged) {
-      this._domkalAuditLogged = true;
-      this.blockMunicipalityAuditLogs.unshift({
-        id: `BM-AUDIT-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-        action: 'DOMKAL_WARD_SEED',
-        recordId: 'BM-0005',
-        details: `Owner-approved automatic seed: verified/added ${addedCount} wards (1 to 21) for Domkal Municipality (BM-0005).`,
-        actorId: 'OWNER_APPROVED_SEED',
-        timestamp: now,
-      });
-    }
-  }
-  private _domkalAuditLogged = false;
 
   public addHistory(
     entry: Omit<SettingsHistoryEntry, 'id' | 'createdAt'>
@@ -808,6 +760,25 @@ export class Phase03Store {
     areaType?: unknown;
   } | null) {
     return resolveBlockMunicipalityDisplay(this.blockMunicipalityMaster, input);
+  }
+
+  public ensureDomkalWardsSeeded(): void {
+    const existingDomkal = this.wardMaster.some((w) => w.municipalityId === 'BM-0005');
+    if (existingDomkal || this.wardMasterSeeded) return;
+    const now = '2026-04-01T00:00:00.000Z';
+    for (let i = 1; i <= 21; i++) {
+      this.wardMaster.push({
+        wardId: `WARD-BM-0005-${String(i).padStart(2, '0')}`,
+        municipalityId: 'BM-0005',
+        wardNo: i,
+        wardName: `Ward ${i}`,
+        status: 'Active',
+        createdAt: now,
+        updatedAt: now,
+        updatedBy: 'SYSTEM',
+      });
+    }
+    this.wardMasterSeeded = true;
   }
 
   public saveIntegrationCredential(channel: string, rawSecret: string): void {
@@ -1027,8 +998,6 @@ export class Phase03Store {
       customerPrivacy: this.customerPrivacy,
       blockMunicipalityMaster: this.blockMunicipalityMaster,
       blockMunicipalityMasterSeeded: this.blockMunicipalityMasterSeeded,
-      wardMaster: this.wardMaster,
-      wardMasterSeeded: this.wardMasterSeeded,
       blockMunicipalityNextSeq: this.blockMunicipalityNextSeq,
     });
     const encryptedPayload = encryptSensitiveField(snapshot);
@@ -1099,10 +1068,10 @@ export class Phase03Store {
       lastSuccessfulBackupAt: this.lastSuccessfulBackupAt,
       blockMunicipalityMaster: this.blockMunicipalityMaster,
       blockMunicipalityMasterSeeded: this.blockMunicipalityMasterSeeded,
-      wardMaster: this.wardMaster,
-      wardMasterSeeded: this.wardMasterSeeded,
       blockMunicipalityAuditLogs: this.blockMunicipalityAuditLogs,
       blockMunicipalityNextSeq: this.blockMunicipalityNextSeq,
+      wardMaster: this.wardMaster,
+      wardMasterSeeded: this.wardMasterSeeded,
       nextHistoryId: this.nextHistoryId,
       nextProposalNum: this.nextProposalNum,
       nextRateId: this.nextRateId,
@@ -1203,12 +1172,6 @@ export class Phase03Store {
     if (Array.isArray(snapshot.blockMunicipalityAuditLogs)) {
       this.blockMunicipalityAuditLogs = snapshot.blockMunicipalityAuditLogs.map((a) => ({ ...a }));
     }
-    if (Array.isArray(snapshot.wardMaster)) {
-      this.wardMaster = snapshot.wardMaster.map((item: any) => ({ ...item }));
-      this.wardMasterSeeded = true;
-    } else {
-      this.ensureDomkalWardsSeeded();
-    }
     const maxItemSeq = this.blockMunicipalityMaster.reduce(
       (max, item) => Math.max(max, parseBlockMunicipalitySeq(item.id) + 1),
       BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ
@@ -1219,6 +1182,12 @@ export class Phase03Store {
         : Math.max(this.blockMunicipalityNextSeq, snapshot.blockMunicipalityNextSeq, maxItemSeq);
     } else {
       this.blockMunicipalityNextSeq = Math.max(this.blockMunicipalityNextSeq, maxItemSeq);
+    }
+    if (Array.isArray(snapshot.wardMaster)) {
+      this.wardMaster = snapshot.wardMaster.map((w) => ({ ...w }));
+      this.wardMasterSeeded = true;
+    } else if (snapshot.wardMasterSeeded === true) {
+      this.wardMasterSeeded = true;
     }
   }
 }

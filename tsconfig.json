@@ -1,41 +1,22 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "experimentalDecorators": true,
     "useDefineForClassFields": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "module": "ESNext",
-    "lib": [
-      "ES2022",
-      "DOM",
-      "DOM.Iterable"
-    ],
     "skipLibCheck": true,
-    "types": [
-      "node"
-    ],
     "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
     "isolatedModules": true,
-    "moduleDetection": "force",
     "noEmit": true,
     "jsx": "react-jsx",
-    "allowImportingTsExtensions": true,
     "strict": false,
     "strictNullChecks": true,
-    "noImplicitAny": false,
-    "resolveJsonModule": true,
-    "esModuleInterop": true
+    "noUnusedLocals": false,
+    "noUnusedParameters": false,
+    "types": ["node", "vite/client"]
   },
-  "include": [
-    "src",
-    "frontend",
-    "shared",
-    "server",
-    "server.ts"
-  ],
-  "exclude": [
-    "node_modules",
-    "dist",
-    ".backups",
-    "tests"
-  ]
+  "include": ["src", "frontend", "server", "shared", "server.ts", "vite.config.ts"],
+  "exclude": ["node_modules", "dist", ".backups", "tests"]
 }

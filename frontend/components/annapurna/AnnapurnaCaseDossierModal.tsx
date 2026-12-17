@@ -199,6 +199,8 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
   const [selectedSlotTime, setSelectedSlotTime] = useState('');
   const [apptFollowUpId, setApptFollowUpId] = useState('');
   const [apptRemarks, setApptRemarks] = useState('');
+  const [apptAdvanceBookingReason, setApptAdvanceBookingReason] = useState('');
+  const [apptAllocatePending, setApptAllocatePending] = useState(false);
   const [apptNotifyCustomer, setApptNotifyCustomer] = useState(false);
   const [apptSmsConsent, setApptSmsConsent] = useState(Boolean(caseItem.smsConsentGranted));
   const [apptWaConsent, setApptWaConsent] = useState(Boolean(caseItem.whatsappConsentGranted));
@@ -523,6 +525,18 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
       onShowToast('error', 'Select Slot', 'Please choose an available 12h AM/PM slot.');
       return;
     }
+    if (
+      slotsData?.isBeyondAdvanceWindow &&
+      slotsData.canOverrideAdvanceBooking &&
+      apptAdvanceBookingReason.trim().length < 3
+    ) {
+      onShowToast(
+        'error',
+        'Advance Booking Reason Required',
+        `Enter a reason (minimum 3 characters) for bookings beyond ${slotsData.advanceBookingDays ?? 14} days.`
+      );
+      return;
+    }
     setBookingAppt(true);
     try {
       const res = await annapurnaApi.bookAppointmentForCase(caseItem.caseId, {
@@ -533,8 +547,14 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
         smsConsent: apptSmsConsent,
         whatsappConsent: apptWaConsent,
         notifyCustomer: apptNotifyCustomer,
+        ...(slotsData?.isBeyondAdvanceWindow && apptAdvanceBookingReason.trim()
+          ? { advanceBookingReason: apptAdvanceBookingReason.trim() }
+          : {}),
+        ...(apptAllocatePending ? { allocatePendingFollowUp: true } : {}),
       });
       setApptOpen(false);
+      setApptAllocatePending(false);
+      setApptAdvanceBookingReason('');
       await loadAuxData();
       await onGlobalRefresh();
       onShowToast(
@@ -747,13 +767,60 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
                 )}
               </div>
               <div>
-                <span className="text-neutral-500">Next Follow-up Date:</span>{' '}
+                <span className="text-neutral-500">Next Follow-up Date (Reminder):</span>{' '}
                 <span className="font-mono font-semibold">
-                  {caseItem.nextFollowUpDate ? formatDateIST(caseItem.nextFollowUpDate) : '—'}
+                  {caseItem.followUpDate || caseItem.nextFollowUpDate
+                    ? formatDateIST(caseItem.followUpDate || caseItem.nextFollowUpDate)
+                    : '—'}
                   {caseItem.followUpIntervalDays !== null && caseItem.followUpIntervalDays !== undefined
                     ? ` (${caseItem.followUpIntervalDays}d)`
                     : ''}
                 </span>
+              </div>
+              <div>
+                <span className="text-neutral-500">Follow-up Appointment / Slot Booking:</span>{' '}
+                {caseItem.followUpSlotStatus === 'CONFIRMED' && caseItem.followUpAppointmentId ? (
+                  <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-300">
+                    Confirmed ·{' '}
+                    {formatDateIST(
+                      caseItem.scheduledDate || caseItem.followUpDate || caseItem.nextFollowUpDate
+                    )}{' '}
+                    · {caseItem.followUpSlotLabel || 'Scheduled'} IST ({caseItem.followUpAppointmentId})
+                  </span>
+                ) : caseItem.followUpSlotStatus === 'PENDING_SLOT_ALLOCATION' ? (
+                  <span className="inline-flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-amber-700 dark:text-amber-300">
+                      Pending Slot Allocation (No appointment booked)
+                    </span>
+                    {canBookAppt && (
+                      <Button
+                        type="button"
+                        variant="primary"
+                        size="sm"
+                        onClick={() => {
+                          setApptFollowUpId(caseFollowUps.find((f) => f.status === 'Open')?.followUpId || '');
+                          setApptDate(
+                            caseItem.scheduledDate ||
+                              caseItem.followUpDate ||
+                              caseItem.nextFollowUpDate ||
+                              getTodayIsoIST()
+                          );
+                          setApptAllocatePending(true);
+                          setApptAdvanceBookingReason('');
+                          setApptOpen(true);
+                        }}
+                      >
+                        Allocate slot
+                      </Button>
+                    )}
+                  </span>
+                ) : (caseItem.linkedAppointmentIds || []).length > 0 ? (
+                  <span className="font-mono font-semibold">
+                    Linked Appointment: {(caseItem.linkedAppointmentIds || []).join(', ')}
+                  </span>
+                ) : (
+                  <span className="text-neutral-500">No appointment booked</span>
+                )}
               </div>
               <div>
                 <span className="text-neutral-500">Communication Consent:</span>{' '}
@@ -1389,25 +1456,44 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
             </div>
 
             {canBookAppt && (
-              <div className="flex items-center justify-between p-3 rounded-md bg-blue-50/60 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-900">
+              <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-md bg-blue-50/60 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-900">
                 <div>
                   <div className="font-semibold text-blue-950 dark:text-blue-200">
-                    Optional Customer Visit Appointment
+                    {caseItem.followUpSlotStatus === 'PENDING_SLOT_ALLOCATION'
+                      ? 'Pending Follow-up Slot Allocation'
+                      : 'Optional Customer Visit Appointment'}
                   </div>
                   <div className="text-[11px] text-blue-800 dark:text-blue-300">
-                    Follow-ups stay internal unless staff manually books a 15-min slot using the ERP Scheduler.
+                    {caseItem.followUpSlotStatus === 'PENDING_SLOT_ALLOCATION'
+                      ? `Follow-up date ${formatDateIST(caseItem.scheduledDate || caseItem.followUpDate || caseItem.nextFollowUpDate)} has no confirmed appointment yet. Allocate a slot now.`
+                      : 'Follow-ups stay internal unless staff manually books a 15-min slot using the ERP Scheduler.'}
                   </div>
                 </div>
                 <Button
                   variant="primary"
                   size="sm"
                   onClick={() => {
-                    setApptFollowUpId('');
+                    if (caseItem.followUpSlotStatus === 'PENDING_SLOT_ALLOCATION') {
+                      setApptFollowUpId(caseFollowUps.find((f) => f.status === 'Open')?.followUpId || '');
+                      setApptDate(
+                        caseItem.scheduledDate ||
+                          caseItem.followUpDate ||
+                          caseItem.nextFollowUpDate ||
+                          getTodayIsoIST()
+                      );
+                      setApptAllocatePending(true);
+                    } else {
+                      setApptFollowUpId('');
+                      setApptAllocatePending(false);
+                    }
+                    setApptAdvanceBookingReason('');
                     setApptOpen(true);
                   }}
                   icon={<CalendarPlus className="h-3.5 w-3.5" />}
                 >
-                  Book Optional Appointment
+                  {caseItem.followUpSlotStatus === 'PENDING_SLOT_ALLOCATION'
+                    ? 'Allocate slot'
+                    : 'Book Optional Appointment'}
                 </Button>
               </div>
             )}
@@ -1614,6 +1700,27 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
               </label>
             </div>
 
+            {slotsData?.isBeyondAdvanceWindow && !slotsData.canOverrideAdvanceBooking && (
+              <div className="p-2.5 rounded bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200">
+                Slots beyond {slotsData.advanceBookingDays ?? 14} days need advance booking permission.
+              </div>
+            )}
+
+            {slotsData?.isBeyondAdvanceWindow && slotsData.canOverrideAdvanceBooking && (
+              <div>
+                <label className="block font-medium mb-1">
+                  Advance Booking Reason * (beyond {slotsData.advanceBookingDays ?? 14}d limit)
+                </label>
+                <input
+                  required
+                  value={apptAdvanceBookingReason}
+                  onChange={(e) => setApptAdvanceBookingReason(e.target.value)}
+                  placeholder="Provide reason for booking beyond advance limit..."
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+            )}
+
             <input
               value={apptRemarks}
               onChange={(e) => setApptRemarks(e.target.value)}
@@ -1622,7 +1729,15 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
             />
 
             <div className="flex justify-end gap-2">
-              <Button type="button" variant="outline" size="sm" onClick={() => setApptOpen(false)}>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setApptOpen(false);
+                  setApptAllocatePending(false);
+                }}
+              >
                 Cancel
               </Button>
               <Button type="submit" variant="primary" size="sm" loading={bookingAppt} disabled={!selectedSlotTime}>

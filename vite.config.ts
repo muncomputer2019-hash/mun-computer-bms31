@@ -1,51 +1,25 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
+import fs from 'node:fs';
+import path from 'node:path';
 
-const pkgPath = path.resolve(process.cwd(), 'package.json');
-let pkgVersion = '1.1.0';
-try {
-  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-  if (pkg?.version) pkgVersion = String(pkg.version);
-} catch {
-  // fallback
-}
+const pkg = JSON.parse(
+  fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf-8')
+) as { version?: string };
 
+const appVersion = pkg.version || '1.1.0';
+const buildId =
+  process.env.VITE_APP_BUILD_ID ||
+  process.env.VERCEL_GIT_COMMIT_SHA?.slice(0, 8) ||
+  'dev';
 const builtAt = new Date().toISOString();
-const buildId = process.env.VERCEL_GIT_COMMIT_SHA?.slice(0, 8) || `build-${Date.now()}`;
 
 export default defineConfig({
-  plugins: [
-    react(),
-    tailwindcss(),
-    {
-      name: 'mun-version-manifest',
-      closeBundle() {
-        const distDir = path.resolve(process.cwd(), 'dist');
-        if (fs.existsSync(distDir)) {
-          fs.writeFileSync(
-            path.join(distDir, 'version.json'),
-            JSON.stringify(
-              {
-                version: pkgVersion,
-                baseVersion: pkgVersion,
-                buildId,
-                builtAt,
-              },
-              null,
-              2
-            ),
-            'utf8'
-          );
-        }
-      },
-    },
-  ],
+  plugins: [react(), tailwindcss()],
   define: {
-    __APP_VERSION__: JSON.stringify(pkgVersion),
-    __APP_BASE_VERSION__: JSON.stringify(pkgVersion),
+    __APP_VERSION__: JSON.stringify(appVersion),
+    __APP_BASE_VERSION__: JSON.stringify(appVersion),
     __APP_BUILD_ID__: JSON.stringify(buildId),
     __APP_BUILT_AT__: JSON.stringify(builtAt),
   },
@@ -54,5 +28,22 @@ export default defineConfig({
     port: 3000,
     allowedHosts: true,
     hmr: process.env.DISABLE_HMR !== 'true',
+  },
+  build: {
+    outDir: 'dist',
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('react') || id.includes('react-dom')) return 'vendor-react';
+          if (id.includes('firebase')) return 'vendor-firebase';
+          if (id.includes('lucide-react')) return 'vendor-icons';
+          if (id.includes('jspdf') || id.includes('exceljs') || id.includes('pdfkit')) {
+            return 'vendor-export';
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

@@ -92,12 +92,17 @@ export interface AnnapurnaFollowUpPreviewResponse {
   originalComputedDate: string;
   scheduledDate: string;
   shiftReason: string | null;
+  advanceBookingDays?: number;
+  maxAdvanceDate?: string;
+  isBeyondAdvanceWindow?: boolean;
+  canOverrideAdvanceBooking?: boolean;
 }
 
 export interface AnnapurnaSchedulerSnapshot {
   dailyCapacity: number;
   slotDurationMinutes: number;
   maxCustomersPerSlot: number;
+  advanceBookingDays?: number;
   startTime: string;
   endTime: string;
   startTimeDisplay: string;
@@ -116,7 +121,7 @@ export interface AnnapurnaDaySlotInfo {
   slotEndTime: string;
   slotStartTimeDisplay?: string;
   slotEndTimeDisplay?: string;
-  session: 'Morning' | 'Afternoon' | 'Evening';
+  session: 'MORNING' | 'AFTERNOON' | 'Morning' | 'Afternoon' | 'Evening';
   label: string;
   status: 'AVAILABLE' | 'BOOKED' | 'CLOSED' | 'PAST';
   bookedCount: number;
@@ -153,6 +158,11 @@ export interface AnnapurnaDayScheduleResponse {
   totalSlotCapacity: number;
   capacityMismatchWarning: string | null;
   isPastDate?: boolean;
+  advanceBookingDays?: number;
+  maxAdvanceDate?: string;
+  isBeyondAdvanceWindow?: boolean;
+  canOverrideAdvanceBooking?: boolean;
+  advanceBookingNotice?: string;
   isWithinWindow?: boolean;
   bookedCount?: number;
   remainingCapacity?: number;
@@ -208,7 +218,7 @@ export async function saveAnnapurnaCaseToFirestore(
     updatedAt: record.updatedAt || nowIso,
   };
   recordCloudSyncSuccess();
-  emitApiSyncTopic(API_SYNC_TOPICS.annapurna, { caseId: safeId });
+  emitApiSyncTopic([API_SYNC_TOPICS.annapurna, API_SYNC_TOPICS.appointments], { caseId: safeId });
   return normalized;
 }
 
@@ -451,7 +461,8 @@ export const annapurnaApi = {
       qs.set('startingDate', params.startingDate);
     }
     return securityRequest<AnnapurnaFollowUpPreviewResponse>(
-      `/api/annapurna/follow-ups/preview?${qs.toString()}`
+      `/api/annapurna/follow-ups/preview?${qs.toString()}`,
+      { dedupe: false }
     );
   },
 
@@ -574,11 +585,12 @@ export const annapurnaApi = {
       body: JSON.stringify(payload),
     }),
 
-  getSlots: (date: string, opts?: { context?: 'followup' }) => {
+  getSlots: (date: string, opts?: { context?: 'followup'; dedupe?: boolean }) => {
     const qs = new URLSearchParams({ date });
     if (opts?.context) qs.set('context', opts.context);
     return securityRequest<AnnapurnaDayScheduleResponse>(
-      `/api/annapurna/slots?${qs.toString()}`
+      `/api/annapurna/slots?${qs.toString()}`,
+      { dedupe: opts?.dedupe ?? false }
     );
   },
 
@@ -592,6 +604,8 @@ export const annapurnaApi = {
       smsConsent?: boolean;
       whatsappConsent?: boolean;
       notifyCustomer?: boolean;
+      advanceBookingReason?: string;
+      allocatePendingFollowUp?: boolean;
     }
   ) =>
     securityRequest<{

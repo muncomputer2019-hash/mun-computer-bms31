@@ -105,6 +105,37 @@ export function formatSlotRange12h(startHHMM: string, endHHMM: string): string {
   return `${formatTime12h(startHHMM)} - ${formatTime12h(endHHMM)}`;
 }
 
+export function formatIsoDateDdMmYyyy(isoDate?: string | null): string {
+  const clean = String(isoDate || '').trim();
+  if (!clean) return '—';
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(clean);
+  if (!m) return clean;
+  return `${m[3]}/${m[2]}/${m[1]}`;
+}
+
+export function buildFollowUpSlotKey(dateStr: string, slotStartTime: string): string {
+  const cleanDate = String(dateStr || '').trim();
+  const normalizedTime = normalizeTimeTo24h(slotStartTime) || String(slotStartTime || '').trim();
+  if (!cleanDate || !normalizedTime) return '';
+  return `${cleanDate}_${normalizedTime}`;
+}
+
+export function parseFollowUpSlotKey(
+  slotKey?: string | null
+): { date: string; slotStartTime: string } | null {
+  const clean = String(slotKey || '').trim();
+  if (!clean) return null;
+  const idx = clean.indexOf('_');
+  if (idx === -1) {
+    const normalized = normalizeTimeTo24h(clean);
+    return normalized ? { date: '', slotStartTime: normalized } : null;
+  }
+  const datePart = clean.slice(0, idx).trim();
+  const timePart = normalizeTimeTo24h(clean.slice(idx + 1).trim());
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(datePart) || !timePart) return null;
+  return { date: datePart, slotStartTime: timePart };
+}
+
 export function formatDateTime12hIST(input: string | Date | null | undefined): string {
   if (!input) return '—';
   if (typeof input === 'string') {

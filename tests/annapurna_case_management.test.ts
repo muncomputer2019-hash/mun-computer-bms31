@@ -624,47 +624,9 @@ test('Annapurna Case Management E2E: Customer link & sync prompt, Financial/Rati
   }
 });
 
-test('Annapurna Section 4 & 5: WBSEDCL permanent removal from defaults/dropdowns, legacy WBSEDCL case preservation, Portal References repeater, duplicate checks, follow-up quick/custom/manual/holiday shift', async () => {
-  const {
-    createDefaultAnnapurnaDepartments,
-    filterSelectableAnnapurnaPortalDepartments,
-  } = await import('../shared/annapurnaTypes.js');
-
-  // 0. Default seed never includes WBSEDCL and retains required standard departments
-  const defaultDepts = createDefaultAnnapurnaDepartments();
-  assert.equal(
-    defaultDepts.some((d) => String(d.code || '').toUpperCase() === 'WBSEDCL' || String(d.name || '').toUpperCase() === 'WBSEDCL'),
-    false
-  );
-  for (const expectedCode of ['CMO', 'MLA', 'CPGRAMS', 'RTI_FILE', 'WCD_SOCIAL_WELFARE_MAIL', 'OTHER']) {
-    assert.ok(defaultDepts.some((d) => d.code === expectedCode), `Missing default department ${expectedCode}`);
-  }
-
-  // Dropdown filter strips WBSEDCL even if stale local/Firestore config contains it
-  const filteredFromStale = filterSelectableAnnapurnaPortalDepartments([
-    ...defaultDepts,
-    {
-      code: 'WBSEDCL',
-      name: 'WBSEDCL',
-      contactMethods: ['Portal'],
-      defaultFollowUpIntervalDays: 7,
-      active: true,
-      displayOrder: 99,
-    },
-    {
-      code: 'DYNAMIC_BDO',
-      name: 'Dynamic BDO Desk',
-      contactMethods: ['Portal'],
-      defaultFollowUpIntervalDays: 7,
-      active: true,
-      displayOrder: 100,
-    },
-  ]);
-  assert.equal(filteredFromStale.some((d) => d.code === 'WBSEDCL'), false);
-  assert.equal(filteredFromStale.some((d) => d.code === 'DYNAMIC_BDO'), true);
-
+test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References repeater, duplicate checks, follow-up quick/custom/manual/holiday shift, and legacy cases', async () => {
   const env = buildTestEnvironment();
-  // Seed legacy saved settings THAT STILL CONTAIN WBSEDCL from older migration, plus a legacy WBSEDCL case
+  // Seed legacy saved settings WITHOUT WBSEDCL and WITHOUT wbsedclDepartmentMigrated
   env.annapurnaStore.hydrateSnapshot({
     cases: [
       {
@@ -704,8 +666,7 @@ test('Annapurna Section 4 & 5: WBSEDCL permanent removal from defaults/dropdowns
     caseCounter: 1,
     settings: {
       ...createDefaultAnnapurnaSettings(),
-      wbsedclDepartmentMigrated: true,
-      wbsedclRemovedFromDefaults: undefined,
+      wbsedclDepartmentMigrated: undefined,
       departments: [
         {
           code: 'CMO',
@@ -722,14 +683,6 @@ test('Annapurna Section 4 & 5: WBSEDCL permanent removal from defaults/dropdowns
           defaultFollowUpIntervalDays: 12,
           active: true,
           displayOrder: 2,
-        },
-        {
-          code: 'WBSEDCL',
-          name: 'WBSEDCL',
-          contactMethods: ['WBSEDCL Online Portal'],
-          defaultFollowUpIntervalDays: 7,
-          active: true,
-          displayOrder: 3,
         },
       ],
     },
@@ -757,26 +710,44 @@ test('Annapurna Section 4 & 5: WBSEDCL permanent removal from defaults/dropdowns
       'StaffPortal#2026'
     );
 
-    // 1. Settings load removes legacy seeded WBSEDCL cleanly, keeps custom departments, and never re-injects WBSEDCL
+    // 1. WBSEDCL additive once-only migration preserves existing departments
     const settingsRes = await apiJson(baseUrl, 'GET', '/api/annapurna/settings', undefined, admin.cookies);
     assert.equal(settingsRes.status, 200);
     const depts: any[] = settingsRes.body.data.settings.departments;
     const cmoDept = depts.find((d) => d.code === 'CMO');
     const customDept = depts.find((d) => d.code === 'CUSTOM_DEPT');
+    const wbsedclDept = depts.find((d) => d.code === 'WBSEDCL');
     assert.ok(cmoDept && cmoDept.name === 'CMO Custom Existing' && cmoDept.defaultFollowUpIntervalDays === 9);
     assert.ok(customDept && customDept.name === 'Custom Existing Dept');
-    assert.equal(depts.some((d) => d.code === 'WBSEDCL'), false);
-    assert.equal(settingsRes.body.data.settings.wbsedclRemovedFromDefaults, true);
+    assert.ok(wbsedclDept && wbsedclDept.name === 'WBSEDCL' && wbsedclDept.active === true);
+    assert.equal(settingsRes.body.data.settings.wbsedclDepartmentMigrated, true);
 
-    // Reload settings again to confirm WBSEDCL never re-appears
-    const settingsReload = await apiJson(baseUrl, 'GET', '/api/annapurna/settings', undefined, admin.cookies);
-    assert.equal(settingsReload.status, 200);
+    // Verify migration runs once: if admin updates departments without WBSEDCL, GET /settings does not re-add it
+    const withoutWbsedcl = depts.filter((d) => d.code !== 'WBSEDCL');
+    const patchDeptsRes = await apiJson(
+      baseUrl,
+      'PATCH',
+      '/api/annapurna/settings/departments',
+      { departments: withoutWbsedcl },
+      admin.cookies
+    );
+    assert.equal(patchDeptsRes.status, 200);
+    const settingsAfterRemove = await apiJson(baseUrl, 'GET', '/api/annapurna/settings', undefined, admin.cookies);
     assert.equal(
-      settingsReload.body.data.settings.departments.some((d: any) => d.code === 'WBSEDCL'),
+      settingsAfterRemove.body.data.settings.departments.some((d: any) => d.code === 'WBSEDCL'),
       false
     );
 
-    // 2. Old legacy cases (including stored WBSEDCL reference) still open, match search, and allow editing remarks
+    // Restore WBSEDCL for the remainder of the test
+    await apiJson(
+      baseUrl,
+      'PATCH',
+      '/api/annapurna/settings/departments',
+      { departments: [...withoutWbsedcl, wbsedclDept] },
+      admin.cookies
+    );
+
+    // 2. Old legacy cases still open and match search
     const legacyListRes = await apiJson(
       baseUrl,
       'GET',
@@ -788,27 +759,7 @@ test('Annapurna Section 4 & 5: WBSEDCL permanent removal from defaults/dropdowns
     assert.equal(legacyListRes.body.data.length, 1);
     assert.equal(legacyListRes.body.data[0].caseId, 'ANN-2025-26-000099');
     assert.equal(legacyListRes.body.data[0].portalClaimRefNo, 'LEGACY-REF-099');
-    assert.equal(legacyListRes.body.data[0].portalReferences?.[0]?.scope, 'WBSEDCL');
     assert.equal(legacyListRes.body.data[0].portalReferences?.[0]?.consumerNo, 'LEGACY-CON-99');
-
-    const legacySearchByWbsRef = await apiJson(
-      baseUrl,
-      'GET',
-      '/api/annapurna/cases?q=LEGACY-WBS-99',
-      undefined,
-      staff.cookies
-    );
-    assert.equal(legacySearchByWbsRef.status, 200);
-    assert.equal(legacySearchByWbsRef.body.data.length, 1);
-
-    const legacyEditRes = await apiJson(
-      baseUrl,
-      'PATCH',
-      '/api/annapurna/cases/ANN-2025-26-000099',
-      { remarks: 'Legacy record still editable cleanly' },
-      staff.cookies
-    );
-    assert.equal(legacyEditRes.status, 200);
 
     // Create customer for new case tests
     const custRes = await apiJson(
@@ -828,7 +779,7 @@ test('Annapurna Section 4 & 5: WBSEDCL permanent removal from defaults/dropdowns
     assert.equal(custRes.status, 201);
     const customerId = custRes.body.data.customerId;
 
-    // 3. Reject refNo without scope, reject GEN/NONE, and reject WBSEDCL for new case selections
+    // 3. Reject refNo without scope and reject GEN/NONE
     const missingScopeRes = await apiJson(
       baseUrl,
       'POST',
@@ -856,20 +807,6 @@ test('Annapurna Section 4 & 5: WBSEDCL permanent removal from defaults/dropdowns
       staff.cookies
     );
     assert.equal(genScopeRes.status, 422);
-
-    const wbsedclRejectedRes = await apiJson(
-      baseUrl,
-      'POST',
-      '/api/annapurna/cases',
-      {
-        caseFormMode: 'CASE_MANAGEMENT',
-        customerId,
-        rationCardCategory: 'PHH',
-        portalReferences: [{ scope: 'WBSEDCL', refNo: 'WBS-NEW-1' }],
-      },
-      staff.cookies
-    );
-    assert.equal(wbsedclRejectedRes.status, 422);
 
     // 4. Reject duplicate scope + refNo inside one submission
     const sameSubmissionDupRes = await apiJson(
@@ -914,7 +851,7 @@ test('Annapurna Section 4 & 5: WBSEDCL permanent removal from defaults/dropdowns
         portalReferences: [
           { scope: '', refNo: '' },
           { scope: 'cmo', refNo: ' CMO-1234 ' },
-          { scope: 'custom_dept', refNo: ' CUST-5678 ' },
+          { scope: 'wbsedcl', refNo: ' WBS-5678 ' },
         ],
         followUpIntervalDays: quickButtonDays,
       },
@@ -925,12 +862,12 @@ test('Annapurna Section 4 & 5: WBSEDCL permanent removal from defaults/dropdowns
     assert.equal(case1.portalReferences.length, 2);
     assert.deepEqual(case1.portalReferences[0], { scope: 'CMO', refNo: 'CMO-1234' });
     assert.deepEqual(case1.portalReferences[1], {
-      scope: 'CUSTOM_DEPT',
-      refNo: 'CUST-5678',
+      scope: 'WBSEDCL',
+      refNo: 'WBS-5678',
     });
     // Legacy copy = LATEST valid row
-    assert.equal(case1.portalClaimRefNo, 'CUST-5678');
-    assert.equal(case1.portalClaimDepartmentCode, 'CUSTOM_DEPT');
+    assert.equal(case1.portalClaimRefNo, 'WBS-5678');
+    assert.equal(case1.portalClaimDepartmentCode, 'WBSEDCL');
     assert.equal(case1.followUpIntervalDays, quickButtonDays);
     assert.equal(case1.nextFollowUpDate, previewQuick.body.data.scheduledDate);
 
@@ -938,7 +875,7 @@ test('Annapurna Section 4 & 5: WBSEDCL permanent removal from defaults/dropdowns
     const searchRow1 = await apiJson(baseUrl, 'GET', '/api/annapurna/cases?q=CMO-1234', undefined, staff.cookies);
     assert.equal(searchRow1.status, 200);
     assert.ok(searchRow1.body.data.some((c: any) => c.caseId === case1.caseId));
-    const searchRow2 = await apiJson(baseUrl, 'GET', '/api/annapurna/cases?q=CUST-5678', undefined, staff.cookies);
+    const searchRow2 = await apiJson(baseUrl, 'GET', '/api/annapurna/cases?q=WBS-5678', undefined, staff.cookies);
     assert.equal(searchRow2.status, 200);
     assert.ok(searchRow2.body.data.some((c: any) => c.caseId === case1.caseId));
 
@@ -1698,13 +1635,9 @@ test('Annapurna Merged WCD / Social Welfare Mail Department, Legacy Mapping, Inl
     const mergedTwice = mergeWcdAndSocialWelfareDepartments(depts);
     assert.equal(mergedTwice.changed, false);
 
-    // UI contains conditional Inline Mail Sending Service, Send Mail / Log Mail, and WBSEDCL dropdown filter
+    // UI contains conditional Inline Mail Sending Service, Send Mail / Log Mail, and merged constant
     const pageSrc = fs.readFileSync(
       path.join(process.cwd(), 'frontend/pages/csc/AnnapurnaYojanaPage.tsx'),
-      'utf8'
-    );
-    const dossierSrc = fs.readFileSync(
-      path.join(process.cwd(), 'frontend/components/annapurna/AnnapurnaCaseDossierModal.tsx'),
       'utf8'
     );
     assert.ok(pageSrc.includes('Inline Mail Sending Service'));
@@ -1714,10 +1647,561 @@ test('Annapurna Merged WCD / Social Welfare Mail Department, Legacy Mapping, Inl
     assert.ok(pageSrc.includes('Send Mail'));
     assert.ok(pageSrc.includes('Log Mail'));
     assert.ok(pageSrc.includes('mailto:'));
-    assert.ok(pageSrc.includes('filterSelectableAnnapurnaPortalDepartments'));
-    assert.ok(dossierSrc.includes('filterSelectableAnnapurnaPortalDepartments'));
   } finally {
     await new Promise<void>((r) => env.server.close(() => r()));
   }
 });
+
+test('Annapurna Follow-up Slot Booking: effective date shift, auto/manual reservation, shared capacity, PENDING_SLOT_ALLOCATION fallback, Admin/Manager alert, advanceBooking RBAC, atomicity & UI lock', async () => {
+  const { formatIsoDateDdMmYyyy, buildFollowUpSlotKey } = await import(
+    '../shared/appointmentHelpers.js'
+  );
+  const env = buildTestEnvironment();
+  // Seed a simple deterministic schedule: Mon-Sat 10:00-11:00, 30 min slots (2 slots/day), 1 customer/slot, 2 daily capacity
+  env.erpStore.appointmentSettings = {
+    ...env.erpStore.appointmentSettings,
+    workingDays: [1, 2, 3, 4, 5, 6],
+    startTime: '10:00',
+    endTime: '11:00',
+    lunchBreakEnabled: false,
+    slotDurationMinutes: 30,
+    maxCustomersPerSlot: 1,
+    dailyCapacity: 2,
+    advanceBookingDays: 14,
+  };
+  env.annapurnaStore.settings.calendar = {
+    ...env.annapurnaStore.settings.calendar,
+    weeklySchedule: [1, 2, 3, 4, 5, 6].map((d) => ({
+      dayOfWeek: d,
+      isOpen: true,
+      startTime: '10:00',
+      endTime: '11:00',
+      hasLunchBreak: false,
+      lunchStartTime: '13:00',
+      lunchEndTime: '14:00',
+      isHalfDay: false,
+    })),
+    holidays: [],
+  };
+
+  await new Promise<void>((r) => env.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${(env.server.address() as AddressInfo).port}`;
+
+  try {
+    const admin = await performFourLayerLogin(
+      baseUrl,
+      env.securityStore,
+      'MC2627110001',
+      process.env.ADMIN_DEFAULT_PASSWORD || '8101352105'
+    );
+    const staffAcc = await createTestUser(baseUrl, admin.cookies, {
+      role: 'STAFF',
+      fullName: 'Slot Staff Operator',
+      password: 'StaffSlot#2026',
+    });
+    const staff = await performFourLayerLogin(
+      baseUrl,
+      env.securityStore,
+      staffAcc.userId,
+      'StaffSlot#2026'
+    );
+    const { seedLegacyTestUser } = await import('./testAuthHelper.js');
+    const custPortalAcc = seedLegacyTestUser(env.securityStore, {
+      role: 'CUSTOMER',
+      fullName: 'Portal Viewer',
+      password: 'CustomerSlot#2026',
+    });
+    const custPortal = await performFourLayerLogin(
+      baseUrl,
+      env.securityStore,
+      custPortalAcc.userId,
+      'CustomerSlot#2026'
+    );
+
+    const createCust = async (name: string, mobile: string) => {
+      const r = await apiJson(
+        baseUrl,
+        'POST',
+        '/api/erp/customers',
+        {
+          fullName: name,
+          fatherOrHusbandName: 'Guardian',
+          mobile,
+          village: 'Domkal',
+          district: 'Murshidabad',
+          pinCode: '742406',
+        },
+        staff.cookies
+      );
+      assert.equal(r.status, 201);
+      return r.body.data.customerId as string;
+    };
+
+    const custA = await createCust('Beneficiary Alpha', '9830111101');
+    const custB = await createCust('Beneficiary Beta', '9830111102');
+    const custC = await createCust('Beneficiary Gamma', '9830111103');
+    const custD = await createCust('Beneficiary Delta', '9830111104');
+
+    const todayIst = AnnapurnaCalendarEngine.getTodayIstDate();
+
+    // 1. Resolve Sunday -> Monday effective working date first, then load slots for that resolved date
+    let sundayDate = AnnapurnaCalendarEngine.addCalendarDays(todayIst, 1);
+    while (new Date(`${sundayDate}T00:00:00Z`).getUTCDay() !== 0) {
+      sundayDate = AnnapurnaCalendarEngine.addCalendarDays(sundayDate, 1);
+    }
+    const previewSunRes = await apiJson(
+      baseUrl,
+      'GET',
+      `/api/annapurna/follow-ups/preview?manualDate=${sundayDate}`,
+      undefined,
+      staff.cookies
+    );
+    assert.equal(previewSunRes.status, 200);
+    assert.equal(previewSunRes.body.data.originalComputedDate, sundayDate);
+    assert.notEqual(previewSunRes.body.data.scheduledDate, sundayDate);
+    assert.ok(previewSunRes.body.data.shiftReason?.includes('Sunday'));
+    const workingDay1 = previewSunRes.body.data.scheduledDate as string;
+
+    const slotsDay1Res = await apiJson(
+      baseUrl,
+      'GET',
+      `/api/annapurna/slots?date=${workingDay1}&context=followup`,
+      undefined,
+      staff.cookies
+    );
+    assert.equal(slotsDay1Res.status, 200);
+    assert.equal(slotsDay1Res.body.data.date, workingDay1);
+    assert.equal(slotsDay1Res.body.data.advanceBookingDays, 14);
+    assert.equal(slotsDay1Res.body.data.canOverrideAdvanceBooking, false);
+    assert.equal(slotsDay1Res.body.data.slots.length, 2);
+    assert.equal(slotsDay1Res.body.data.slots[0].slotStartTime, '10:00');
+    assert.equal(slotsDay1Res.body.data.slots[0].bookedCount, 0);
+    assert.equal(slotsDay1Res.body.data.slots[0].maxCustomersPerSlot, 1);
+
+    // 2. Auto-Assign Mode on Case Creation -> creates ONE real Appointment, links on Case & Follow-up task
+    const autoCaseRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: custA,
+        rationCardCategory: 'PHH',
+        nextFollowUpDate: sundayDate, // intentionally pass Sunday to ensure server resolves effective date cleanly
+        followUpSlotMode: 'AUTO',
+        slotAutoSyncedAt: new Date().toISOString(),
+      },
+      staff.cookies
+    );
+    assert.equal(autoCaseRes.status, 201);
+    const autoCase = autoCaseRes.body.data;
+    assert.equal(autoCase.followUpDate, workingDay1);
+    assert.equal(autoCase.scheduledDate, workingDay1);
+    assert.equal(autoCase.nextFollowUpDate, workingDay1);
+    assert.equal(autoCase.followUpSlotStatus, 'CONFIRMED');
+    assert.equal(autoCase.followUpSlotId, buildFollowUpSlotKey(workingDay1, '10:00'));
+    assert.equal(autoCase.followUpSlotLabel, '10:00 AM - 10:30 AM');
+    assert.ok(autoCase.followUpAppointmentId);
+    assert.ok(autoCase.slotAutoSyncedAt);
+    assert.deepEqual(autoCase.linkedAppointmentIds, [autoCase.followUpAppointmentId]);
+
+    const bookedAppt1 = env.erpStore.appointments.find(
+      (a) => a.appointmentId === autoCase.followUpAppointmentId
+    );
+    assert.ok(bookedAppt1);
+    assert.equal(bookedAppt1!.bookingSource, 'Admin Created Booking');
+    assert.equal(bookedAppt1!.referenceNumber, autoCase.caseId);
+    assert.equal(bookedAppt1!.mobile, '9830111101');
+    assert.equal(bookedAppt1!.appointmentDate, workingDay1);
+    assert.equal(bookedAppt1!.slotStartTime, '10:00');
+    assert.equal(bookedAppt1!.status, 'Confirmed');
+
+    const linkedFollowUp = env.annapurnaStore.followUps.find((f) => f.caseId === autoCase.caseId);
+    assert.ok(linkedFollowUp);
+    assert.equal(linkedFollowUp!.linkedAppointmentId, autoCase.followUpAppointmentId);
+    assert.equal(linkedFollowUp!.status, 'Open');
+
+    // 3. Shared capacity visible in Admin (/api/appointments/slots) and Annapurna (/api/annapurna/slots)
+    const [adminSlotsCheck, annaSlotsCheck] = await Promise.all([
+      apiJson(baseUrl, 'GET', `/api/appointments/slots?date=${workingDay1}`, undefined, admin.cookies),
+      apiJson(baseUrl, 'GET', `/api/annapurna/slots?date=${workingDay1}&context=followup`, undefined, staff.cookies),
+    ]);
+    assert.equal(adminSlotsCheck.status, 200);
+    assert.equal(annaSlotsCheck.status, 200);
+    assert.equal(adminSlotsCheck.body.data.slots[0].bookedCount, 1);
+    assert.equal(adminSlotsCheck.body.data.slots[0].status, 'BOOKED');
+    assert.equal(annaSlotsCheck.body.data.slots[0].bookedCount, 1);
+    assert.equal(annaSlotsCheck.body.data.slots[0].status, 'BOOKED');
+
+    // 4. Manual slot selection of FULL slot (10:00) rejects 409 SLOT_UNAVAILABLE and creates NEITHER case NOR appointment
+    const caseCountBeforeReject = env.annapurnaStore.cases.length;
+    const apptCountBeforeReject = env.erpStore.appointments.length;
+    const manualFullReject = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: custB,
+        rationCardCategory: 'PHH',
+        nextFollowUpDate: workingDay1,
+        followUpSlotMode: 'MANUAL',
+        followUpSlotId: buildFollowUpSlotKey(workingDay1, '10:00'),
+        followUpSlotStartTime: '10:00',
+      },
+      staff.cookies
+    );
+    assert.equal(manualFullReject.status, 409);
+    assert.equal(manualFullReject.body.data.code, 'SLOT_UNAVAILABLE');
+    assert.equal(env.annapurnaStore.cases.length, caseCountBeforeReject);
+    assert.equal(env.erpStore.appointments.length, apptCountBeforeReject);
+
+    // 5. Concurrent manual requests for the last remaining slot (10:30) -> exactly 1 succeeds, 1 rejects cleanly (atomicity)
+    const [raceA, raceB] = await Promise.all([
+      apiJson(
+        baseUrl,
+        'POST',
+        '/api/annapurna/cases',
+        {
+          caseFormMode: 'CASE_MANAGEMENT',
+          customerId: custB,
+          rationCardCategory: 'AAY',
+          nextFollowUpDate: workingDay1,
+          followUpSlotMode: 'MANUAL',
+          followUpSlotStartTime: '10:30',
+        },
+        staff.cookies
+      ),
+      apiJson(
+        baseUrl,
+        'POST',
+        '/api/annapurna/cases',
+        {
+          caseFormMode: 'CASE_MANAGEMENT',
+          customerId: custC,
+          rationCardCategory: 'SPHH',
+          nextFollowUpDate: workingDay1,
+          followUpSlotMode: 'MANUAL',
+          followUpSlotStartTime: '10:30',
+        },
+        staff.cookies
+      ),
+    ]);
+    const raceStatuses = [raceA.status, raceB.status].sort((a, b) => a - b);
+    assert.deepEqual(raceStatuses, [201, 409]);
+
+    // 6. All slots full on workingDay1 -> Case is STILL created as PENDING_SLOT_ALLOCATION, NO appointment created, Admin/Manager notified
+    const pendingFullRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: custD,
+        rationCardCategory: 'PHH',
+        nextFollowUpDate: workingDay1,
+        followUpSlotMode: 'AUTO',
+      },
+      staff.cookies
+    );
+    assert.equal(pendingFullRes.status, 201);
+    const pendingCase = pendingFullRes.body.data;
+    assert.equal(pendingCase.followUpDate, workingDay1);
+    assert.equal(pendingCase.scheduledDate, workingDay1);
+    assert.equal(pendingCase.followUpSlotStatus, 'PENDING_SLOT_ALLOCATION');
+    assert.equal(pendingCase.followUpAppointmentId, null);
+    assert.equal(pendingCase.followUpSlotId, null);
+    assert.deepEqual(pendingCase.linkedAppointmentIds, []);
+
+    const pendingFupTask = env.annapurnaStore.followUps.find((f) => f.caseId === pendingCase.caseId);
+    assert.ok(pendingFupTask);
+    assert.equal(pendingFupTask!.linkedAppointmentId, null);
+
+    // Admin/Manager notification exists and Customer cannot see it
+    const adminNotifs = await apiJson(baseUrl, 'GET', '/api/erp/notifications', undefined, admin.cookies);
+    assert.equal(adminNotifs.status, 200);
+    assert.ok(
+      adminNotifs.body.data.some(
+        (n: any) =>
+          n.eventKey === 'ANNAPURNA_SLOT_PENDING_ALLOCATION' &&
+          n.applicationNo === pendingCase.caseId &&
+          n.customerId === 'ADMIN_MANAGER'
+      )
+    );
+    const custNotifs = await apiJson(baseUrl, 'GET', '/api/erp/notifications', undefined, custPortal.cookies);
+    assert.equal(custNotifs.status, 200);
+    assert.equal(
+      custNotifs.body.data.some((n: any) => n.eventKey === 'ANNAPURNA_SLOT_PENDING_ALLOCATION'),
+      false
+    );
+
+    // 7. Admin frees a slot by increasing capacity via /api/appointments/settings; then Dossier "Allocate slot" converts PENDING_SLOT_ALLOCATION -> CONFIRMED
+    const raiseCapRes = await apiJson(
+      baseUrl,
+      'PUT',
+      '/api/appointments/settings',
+      { maxCustomersPerSlot: 2, dailyCapacity: 4 },
+      admin.cookies
+    );
+    assert.equal(raiseCapRes.status, 200);
+
+    const allocateRes = await apiJson(
+      baseUrl,
+      'POST',
+      `/api/annapurna/cases/${pendingCase.caseId}/appointments`,
+      {
+        appointmentDate: workingDay1,
+        slotStartTime: '10:00',
+        allocatePendingFollowUp: true,
+        followUpId: pendingFupTask!.followUpId,
+      },
+      admin.cookies
+    );
+    assert.equal(allocateRes.status, 201);
+    const allocatedAppt = allocateRes.body.data;
+
+    const refreshedPendingRes = await apiJson(
+      baseUrl,
+      'GET',
+      `/api/annapurna/cases?q=${encodeURIComponent(pendingCase.caseId)}`,
+      undefined,
+      admin.cookies
+    );
+    assert.equal(refreshedPendingRes.status, 200);
+    const updatedPendingCase = refreshedPendingRes.body.data.find((c: any) => c.caseId === pendingCase.caseId);
+    assert.equal(updatedPendingCase.followUpSlotStatus, 'CONFIRMED');
+    assert.equal(updatedPendingCase.followUpAppointmentId, allocatedAppt.appointmentId);
+    assert.equal(updatedPendingCase.followUpSlotId, buildFollowUpSlotKey(workingDay1, '10:00'));
+    assert.equal(updatedPendingCase.followUpSlotLabel, '10:00 AM - 10:30 AM');
+    assert.equal(pendingFupTask!.linkedAppointmentId, allocatedAppt.appointmentId);
+
+    // 8. Advance Booking RBAC Permission Matrix: Staff blocked beyond 14 days unless granted 'advanceBooking'
+    const farWorkingDate = AnnapurnaCalendarEngine.computeNextWorkingFollowUpDate(
+      todayIst,
+      25,
+      env.erpStore.appointmentSettings,
+      env.annapurnaStore.settings.calendar
+    ).scheduledDate;
+
+    const custAdv1 = await createCust('Advance Beneficiary One', '9830111105');
+    const custAdv2 = await createCust('Advance Beneficiary Two', '9830111106');
+
+    // Staff blocked on MANUAL beyond advanceBookingDays (403 ADVANCE_BOOKING_FORBIDDEN)
+    const staffFarManualBlocked = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: custAdv1,
+        rationCardCategory: 'PHH',
+        nextFollowUpDate: farWorkingDate,
+        followUpSlotMode: 'MANUAL',
+        followUpSlotStartTime: '10:00',
+      },
+      staff.cookies
+    );
+    assert.equal(staffFarManualBlocked.status, 403);
+    assert.equal(staffFarManualBlocked.body.data.code, 'ADVANCE_BOOKING_FORBIDDEN');
+
+    // Admin has advanceBooking by default -> missing reason fails 422, valid reason succeeds & logs ADVANCE_BOOKING_OVERRIDE
+    const adminMissingReason = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: custAdv1,
+        rationCardCategory: 'PHH',
+        nextFollowUpDate: farWorkingDate,
+        followUpSlotMode: 'MANUAL',
+        followUpSlotStartTime: '10:00',
+      },
+      admin.cookies
+    );
+    assert.equal(adminMissingReason.status, 422);
+
+    const adminAdvOk = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: custAdv1,
+        rationCardCategory: 'PHH',
+        nextFollowUpDate: farWorkingDate,
+        followUpSlotMode: 'MANUAL',
+        followUpSlotStartTime: '10:00',
+        advanceBookingReason: 'Urgent camp review scheduled 25 days ahead',
+      },
+      admin.cookies
+    );
+    assert.equal(adminAdvOk.status, 201);
+    assert.equal(adminAdvOk.body.data.followUpSlotStatus, 'CONFIRMED');
+    assert.equal(adminAdvOk.body.data.advanceBookingOverrideUsed, true);
+    assert.equal(
+      adminAdvOk.body.data.advanceBookingReason,
+      'Urgent camp review scheduled 25 days ahead'
+    );
+    const advAppt = env.erpStore.appointments.find(
+      (a) => a.appointmentId === adminAdvOk.body.data.followUpAppointmentId
+    );
+    assert.ok(advAppt?.auditHistory.some((a) => a.action === 'ADVANCE_BOOKING_OVERRIDE'));
+
+    // Grant STAFF 'advanceBooking' via matrix and verify Staff can now fetch advance slots & book with reason
+    const currentSettings = await apiJson(baseUrl, 'GET', '/api/annapurna/settings', undefined, admin.cookies);
+    const permRes = await apiJson(
+      baseUrl,
+      'PATCH',
+      '/api/annapurna/settings/permissions',
+      {
+        permissionMatrix: {
+          ...currentSettings.body.data.settings.permissionMatrix,
+          advanceBooking: ['ADMIN', 'STAFF'],
+        },
+      },
+      admin.cookies
+    );
+    assert.equal(permRes.status, 200);
+
+    const staffAdvSlots = await apiJson(
+      baseUrl,
+      'GET',
+      `/api/annapurna/slots?date=${farWorkingDate}&context=followup`,
+      undefined,
+      staff.cookies
+    );
+    assert.equal(staffAdvSlots.status, 200);
+    assert.equal(staffAdvSlots.body.data.isBeyondAdvanceWindow, true);
+    assert.equal(staffAdvSlots.body.data.canOverrideAdvanceBooking, true);
+    assert.equal(staffAdvSlots.body.data.slots[0].status, 'AVAILABLE');
+    assert.equal(staffAdvSlots.body.data.slots[1].status, 'AVAILABLE');
+
+    const staffAdvCreate = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: custAdv2,
+        rationCardCategory: 'PHH',
+        nextFollowUpDate: farWorkingDate,
+        followUpSlotMode: 'AUTO',
+        advanceBookingReason: 'Staff granted advance booking permission',
+      },
+      staff.cookies
+    );
+    assert.equal(staffAdvCreate.status, 201);
+    assert.equal(staffAdvCreate.body.data.followUpSlotStatus, 'CONFIRMED');
+    assert.equal(staffAdvCreate.body.data.followUpSlotId, buildFollowUpSlotKey(farWorkingDate, '10:00'));
+
+    // 8b. Admin live edits schedule (endTime 10:30 removes 10:30 slot) -> stale manual 10:30 rejected 409 SLOT_UNAVAILABLE
+    const shortenEndRes = await apiJson(
+      baseUrl,
+      'PUT',
+      '/api/appointments/settings',
+      { endTime: '10:30' },
+      admin.cookies
+    );
+    assert.equal(shortenEndRes.status, 200);
+    env.annapurnaStore.settings.calendar.weeklySchedule =
+      env.annapurnaStore.settings.calendar.weeklySchedule.map((d) => ({ ...d, endTime: '10:30' }));
+
+    const custAdv3 = await createCust('Advance Stale Beneficiary', '9830111108');
+    const staleManualRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: custAdv3,
+        rationCardCategory: 'PHH',
+        nextFollowUpDate: farWorkingDate,
+        followUpSlotMode: 'MANUAL',
+        followUpSlotId: buildFollowUpSlotKey(farWorkingDate, '10:30'),
+        followUpSlotStartTime: '10:30',
+        advanceBookingReason: 'Testing removed slot rejection',
+      },
+      staff.cookies
+    );
+    assert.equal(staleManualRes.status, 409);
+    assert.equal(staleManualRes.body.data.code, 'SLOT_UNAVAILABLE');
+
+    // 9. Atomicity on unexpected persistence failure: neither case nor appointment saved
+    await apiJson(
+      baseUrl,
+      'PUT',
+      '/api/appointments/settings',
+      { endTime: '11:00', maxCustomersPerSlot: 5, dailyCapacity: 10 },
+      admin.cookies
+    );
+    env.annapurnaStore.settings.calendar.weeklySchedule =
+      env.annapurnaStore.settings.calendar.weeklySchedule.map((d) => ({ ...d, endTime: '11:00' }));
+
+    const casesLenBeforeFail = env.annapurnaStore.cases.length;
+    const apptsLenBeforeFail = env.erpStore.appointments.length;
+    const fupsLenBeforeFail = env.annapurnaStore.followUps.length;
+    const origAllocateNext = env.phase03Store.docSequence.allocateNext.bind(env.phase03Store.docSequence);
+    env.phase03Store.docSequence.allocateNext = async (docType: any, prefix: any) => {
+      if (docType === 'APPOINTMENT') {
+        throw new Error('Simulated atomic appointment allocation failure');
+      }
+      return origAllocateNext(docType, prefix);
+    };
+    const custFail = await createCust('Rollback Beneficiary', '9830111107');
+    const atomicFailRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: custFail,
+        rationCardCategory: 'PHH',
+        nextFollowUpDate: farWorkingDate,
+        followUpSlotMode: 'AUTO',
+        advanceBookingReason: 'Testing rollback',
+      },
+      admin.cookies
+    );
+    env.phase03Store.docSequence.allocateNext = origAllocateNext;
+    assert.equal(atomicFailRes.status, 503);
+    assert.equal(env.annapurnaStore.cases.length, casesLenBeforeFail);
+    assert.equal(env.erpStore.appointments.length, apptsLenBeforeFail);
+    assert.equal(env.annapurnaStore.followUps.length, fupsLenBeforeFail);
+
+    // 10. UI & Dossier Lock + Live Sync Verification (zero raw onSnapshot listeners, exact strings/order)
+    const pageSrc = fs.readFileSync(
+      path.join(process.cwd(), 'frontend/pages/csc/AnnapurnaYojanaPage.tsx'),
+      'utf8'
+    );
+    const dossierSrc = fs.readFileSync(
+      path.join(process.cwd(), 'frontend/components/annapurna/AnnapurnaCaseDossierModal.tsx'),
+      'utf8'
+    );
+    const noteText =
+      'Date follows calendar rules: Sunday or holiday moves to the next working day, with the reason shown.';
+    const idxNote = pageSrc.indexOf(noteText);
+    const idxDropdown = pageSrc.indexOf('Follow-up Slot Booking');
+    const idxCancelBtn = pageSrc.indexOf('Create Case &amp; Sync Snapshot');
+    assert.ok(idxNote > 0 && idxDropdown > idxNote && idxCancelBtn > idxDropdown);
+    assert.ok(pageSrc.includes('Auto-Assign Next Available Slot'));
+    assert.ok(pageSrc.includes('updated just now'));
+    assert.ok(pageSrc.includes('Slot timing/availability updated automatically'));
+    assert.ok(pageSrc.includes('Use next available slot'));
+    assert.ok(pageSrc.includes('No slot available'));
+    assert.ok(pageSrc.includes('subscribeApiResource'));
+    assert.ok(pageSrc.includes('API_SYNC_TOPICS.appointments'));
+    assert.ok(pageSrc.includes('API_SYNC_TOPICS.annapurna'));
+    assert.ok(pageSrc.includes('API_SYNC_TOPICS.masterSettings'));
+    assert.equal(pageSrc.includes('onSnapshot'), false);
+    assert.ok(dossierSrc.includes('Next Follow-up Date (Reminder)'));
+    assert.ok(dossierSrc.includes('Follow-up Appointment / Slot Booking'));
+    assert.ok(dossierSrc.includes('Allocate slot'));
+    assert.ok(dossierSrc.includes('Pending Slot Allocation'));
+    assert.ok(formatIsoDateDdMmYyyy(workingDay1).includes('/'));
+  } finally {
+    await new Promise<void>((r) => env.server.close(() => r()));
+  }
+});
+
 

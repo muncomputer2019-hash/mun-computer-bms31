@@ -315,9 +315,6 @@ export interface AnnapurnaFollowUpTask {
   shiftReason?: string | null;
   status: AnnapurnaFollowUpStatus;
   notes: string;
-  followUpSlotId?: string | null;
-  followUpSlotLabel?: string | null;
-  slotAutoSyncedAt?: string | null;
   linkedAppointmentId?: string | null;
   completedBy?: string | null;
   completedAt?: string | null;
@@ -421,6 +418,7 @@ export interface AnnapurnaPermissionMatrix {
   viewFullRationCard: AnnapurnaRoleKey[];
   viewFamilyDetails: AnnapurnaRoleKey[];
   bookAppointment: AnnapurnaRoleKey[];
+  advanceBooking: AnnapurnaRoleKey[];
   viewAuditLogs: AnnapurnaRoleKey[];
 }
 
@@ -449,6 +447,8 @@ export interface AnnapurnaModuleSettings {
   updatedAt: string;
   updatedBy: string;
 }
+
+export type AnnapurnaFollowUpSlotStatus = 'PENDING_SLOT_ALLOCATION' | 'CONFIRMED';
 
 export interface AnnapurnaCaseRecord {
   id: number;
@@ -497,12 +497,18 @@ export interface AnnapurnaCaseRecord {
   portalClaimDepartmentCode?: string;
   portalReferences?: AnnapurnaPortalReference[];
   followUpIntervalDays?: number | null;
-  followUpDate?: string | null;
   nextFollowUpDate?: string | null;
+  followUpDate?: string | null;
+  scheduledDate?: string | null;
   followUpSlotId?: string | null;
   followUpSlotLabel?: string | null;
-  followUpSlotMode?: 'NONE' | 'AUTO' | 'MANUAL';
+  followUpAppointmentId?: string | null;
+  followUpSlotStatus?: AnnapurnaFollowUpSlotStatus | null;
   slotAutoSyncedAt?: string | null;
+  followUpOriginalComputedDate?: string | null;
+  followUpShiftReason?: string | null;
+  advanceBookingOverrideUsed?: boolean;
+  advanceBookingReason?: string | null;
   smsConsentGranted?: boolean;
   whatsappConsentGranted?: boolean;
   status: AnnapurnaCaseStatus;
@@ -574,10 +580,27 @@ export function isWcdSocialWelfareDepartment(value?: string | null): boolean {
 }
 
 export function isWbsedclDepartment(value?: string | null): boolean {
-  const clean = String(value || '').trim().toUpperCase();
+  const clean = String(value || '').trim();
   if (!clean) return false;
-  const normalizedCode = clean.replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '');
-  return normalizedCode === 'WBSEDCL';
+  const upper = clean.toUpperCase();
+  const normalizedCode = upper.replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '');
+  if (normalizedCode === 'WBSEDCL') return true;
+  const lower = clean.toLowerCase().replace(/\s+/g, ' ');
+  return lower.includes('wbsedcl') || lower.includes('electricity office');
+}
+
+export function filterSelectableAnnapurnaPortalDepartments(
+  departments: AnnapurnaDepartmentConfig[]
+): AnnapurnaDepartmentConfig[] {
+  const list = Array.isArray(departments) ? departments : [];
+  return list.filter(
+    (d) =>
+      d &&
+      d.active !== false &&
+      !d.archivedAt &&
+      !isWbsedclDepartment(d.code) &&
+      !isWbsedclDepartment(d.name)
+  );
 }
 
 export function normalizePortalDepartmentScope(scope?: string | null): string {
@@ -587,19 +610,6 @@ export function normalizePortalDepartmentScope(scope?: string | null): string {
     return MERGED_WCD_SWM_DEPT_CODE;
   }
   return upper;
-}
-
-export function filterSelectableAnnapurnaPortalDepartments(
-  departments: AnnapurnaDepartmentConfig[]
-): AnnapurnaDepartmentConfig[] {
-  return mergeWcdAndSocialWelfareDepartments(departments)
-    .departments.filter((d) => d.active && !d.archivedAt)
-    .filter((d) => {
-      const code = String(d.code || '').trim().toUpperCase();
-      if (!code || code === 'GEN' || code === 'NONE') return false;
-      if (isWbsedclDepartment(code) || isWbsedclDepartment(d.name)) return false;
-      return true;
-    });
 }
 
 export function formatPortalScopeLabel(
@@ -832,6 +842,7 @@ export function createDefaultAnnapurnaSettings(): AnnapurnaModuleSettings {
       viewFullRationCard: ['ADMIN', 'MANAGER'],
       viewFamilyDetails: ['ADMIN', 'MANAGER', 'STAFF'],
       bookAppointment: ['ADMIN', 'MANAGER', 'STAFF'],
+      advanceBooking: ['ADMIN'],
       viewAuditLogs: ['ADMIN', 'MANAGER', 'AUDITOR'],
     },
     updatedAt: now,
