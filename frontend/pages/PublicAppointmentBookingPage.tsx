@@ -683,8 +683,8 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
         categoryName: confirmedSlip.categoryName,
         feeSnapshot: confirmedSlip.estimatedCharge,
         durationSnapshot: confirmedSlip.slotDurationMinutes,
-        capacityUnits: 1,
-        serviceStatus: 'Pending' as const,
+        unitsSnapshot: 1,
+        status: 'PENDING' as const,
       },
     ];
   }, [confirmedSlip]);

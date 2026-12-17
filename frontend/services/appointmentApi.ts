@@ -58,6 +58,8 @@ export interface PublicAppointmentServiceItem {
   totalCustomerCharge?: number;
   customerCharge: number;
   estimatedTimeHours: number;
+  durationMinutes?: number;
+  capacityUnits?: number;
   appointmentBookingEnabled?: boolean;
   appointmentSettings?: ServiceAppointmentSetting | null;
 }

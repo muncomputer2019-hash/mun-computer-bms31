@@ -2430,7 +2430,12 @@ async function batchGetDocsWithTimeout(
     const sliceLabel = `${context}[${i}:${i + slice.length}]`;
 
     if (typeof maybeGetAll === 'function') {
-      const snaps = await runWithReadTimeout(sliceLabel, () => maybeGetAll.call(firestore, ...refs));
+      const snaps = (await runWithReadTimeout(sliceLabel, () => maybeGetAll.call(firestore, ...refs))) as Array<{
+        exists?: boolean;
+        id?: string;
+        ref?: { path?: string; id?: string };
+        data: () => Record<string, unknown> | undefined;
+      }>;
       const snapByPath = new Map<string, (typeof snaps)[number]>();
       for (const s of snaps) {
         if (s && typeof s.ref?.path === 'string' && s.ref.path.length > 0) {

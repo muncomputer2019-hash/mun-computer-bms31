@@ -69,12 +69,10 @@ import {
 } from '../shared/cscCatalogSeed.js';
 import type { PvcCardType } from '../shared/cscTypes.js';
 import {
-  clampMaxServicesPerAppointment,
   createSeededWbOfficialHolidays,
   DEFAULT_LUNCH_END_TIME,
   DEFAULT_LUNCH_START_TIME,
   DEFAULT_MAX_CUSTOMERS_PER_SLOT,
-  DEFAULT_MAX_SERVICES_PER_APPOINTMENT,
   DEFAULT_MIN_ADVANCE_MINUTES,
   DEFAULT_OFFICE_END_TIME,
   DEFAULT_OFFICE_START_TIME,
@@ -377,7 +375,6 @@ export class ErpStore {
     publicBookingEnabled: true,
     confirmationMode: 'AUTOMATIC',
     otpRequired: true,
-    publicSlotsRequireOtp: true,
     dailyCapacity: 30,
     slotDurationMinutes: DEFAULT_SLOT_DURATION_MINUTES,
     timezone: 'Asia/Kolkata',
@@ -391,7 +388,6 @@ export class ErpStore {
     minAdvanceBookingMinutes: DEFAULT_MIN_ADVANCE_MINUTES,
     cancelCutoffMinutes: 60,
     maxCustomersPerSlot: DEFAULT_MAX_CUSTOMERS_PER_SLOT,
-    maxServicesPerAppointment: DEFAULT_MAX_SERVICES_PER_APPOINTMENT,
     perServiceSettings: {},
     holidays: createSeededWbOfficialHolidays('MC2627110001'),
     updatedAt: '2026-11-16T09:00:00.000Z',
@@ -528,18 +524,6 @@ export class ErpStore {
       this.appointmentTokenSequences[cleanDate] ?? 0,
       Math.trunc(numSeq)
     );
-  }
-
-  public getAppointmentTokenSequence(appointmentDate: string): number {
-    return this.appointmentTokenSequences[appointmentDate] ?? 0;
-  }
-
-  public restoreAppointmentTokenSequence(appointmentDate: string, seq: number): void {
-    if (seq <= 0) {
-      delete this.appointmentTokenSequences[appointmentDate];
-    } else {
-      this.appointmentTokenSequences[appointmentDate] = Math.trunc(seq);
-    }
   }
 
   public getIndianFinancialYearCode(date = new Date()): string {
@@ -1285,10 +1269,6 @@ export class ErpStore {
       this.appointmentSettings = {
         ...this.appointmentSettings,
         ...snapshot.appointmentSettings,
-        publicSlotsRequireOtp:
-          snapshot.appointmentSettings.publicSlotsRequireOtp !== undefined
-            ? Boolean(snapshot.appointmentSettings.publicSlotsRequireOtp)
-            : (this.appointmentSettings.publicSlotsRequireOtp ?? true),
         dailyCapacity: Math.max(
           1,
           Number(snapshot.appointmentSettings.dailyCapacity ?? this.appointmentSettings.dailyCapacity ?? 30)
@@ -1296,11 +1276,6 @@ export class ErpStore {
         slotDurationMinutes: Math.max(
           5,
           Number(snapshot.appointmentSettings.slotDurationMinutes ?? this.appointmentSettings.slotDurationMinutes ?? 15)
-        ),
-        maxServicesPerAppointment: clampMaxServicesPerAppointment(
-          snapshot.appointmentSettings.maxServicesPerAppointment ??
-            this.appointmentSettings.maxServicesPerAppointment,
-          DEFAULT_MAX_SERVICES_PER_APPOINTMENT
         ),
         timezone: 'Asia/Kolkata',
         workingDays:

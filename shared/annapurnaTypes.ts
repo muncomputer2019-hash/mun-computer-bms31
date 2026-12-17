@@ -305,8 +305,8 @@ export type AnnapurnaFollowUpStatus = 'Open' | 'Completed' | 'Auto-Closed' | 'Re
 export type AnnapurnaFollowUpSlotStatus =
   | 'CONFIRMED'
   | 'PENDING_SLOT_ALLOCATION'
-  | 'NOT_BOOKED'
-  | string;
+  | 'NOT_APPLICABLE'
+  | 'CANCELLED';
 
 export interface AnnapurnaFollowUpTask {
   followUpId: string;
@@ -511,10 +511,10 @@ export interface AnnapurnaCaseRecord {
   followUpSlotId?: string | null;
   followUpSlotLabel?: string | null;
   followUpAppointmentId?: string | null;
-  followUpSlotStatus?: AnnapurnaFollowUpSlotStatus | null;
-  slotAutoSyncedAt?: string | null;
+  followUpSlotStatus?: AnnapurnaFollowUpSlotStatus;
   followUpOriginalComputedDate?: string | null;
   followUpShiftReason?: string | null;
+  slotAutoSyncedAt?: string | null;
   advanceBookingOverrideUsed?: boolean;
   advanceBookingReason?: string | null;
   smsConsentGranted?: boolean;

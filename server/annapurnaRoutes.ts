@@ -35,18 +35,12 @@ import {
 } from '../shared/annapurnaTypes.js';
 import {
   buildFollowUpSlotKey,
-  calculateCapacityUnits,
   formatIsoDateDdMmYyyy,
-  formatMinutesToHHMM,
   formatSlotRange12h,
   formatTime12h,
-  getAppointmentCapacityUnits,
-  getAppointmentEffectiveDurationMinutes,
   normalizeTimeTo24h,
   parseFollowUpSlotKey,
   parseTimeToMinutes,
-  resolveBaseSlotMinutes,
-  resolveServiceDurationMinutes,
 } from '../shared/appointmentHelpers.js';
 import {
   normalizeBlockAreaType,
@@ -610,11 +604,6 @@ export function registerAnnapurnaRoutes(
     const { actor, appointmentDate, slotStartTime, mobile10 } = params;
     const settings = erpStore.appointmentSettings;
     const canOverrideAdvance = hasMatrixPermission(actor, 'advanceBooking');
-    const annapurnaSvc =
-      erpStore.services.find((s) => /annapurna/i.test(s.name)) || erpStore.services[0];
-    const baseSlotMinutes = resolveBaseSlotMinutes(settings);
-    const caseDurationMinutes = resolveServiceDurationMinutes(annapurnaSvc?.serviceId, settings);
-    const caseCapacityUnits = calculateCapacityUnits(caseDurationMinutes, baseSlotMinutes);
     const slotsInfo =
       params.precomputedSlotsInfo ||
       AnnapurnaCalendarEngine.buildSlotsForDate({
@@ -623,8 +612,6 @@ export function registerAnnapurnaRoutes(
         calendar: annapurnaStore.settings.calendar,
         existingAppointments: erpStore.appointments,
         ignoreAdvanceWindow: canOverrideAdvance,
-        requiredDurationMinutes: caseDurationMinutes,
-        requiredUnits: caseCapacityUnits,
       });
 
     if (slotsInfo.isClosed || !slotsInfo.isWorkingDay) {
@@ -703,15 +690,8 @@ export function registerAnnapurnaRoutes(
     const nowIso = params.nowIso || new Date().toISOString();
     const cleanAdvReason = sanitizeText(String(params.advanceBookingReason || '')).trim();
 
-    const caseFee = Number(params.totalFee || 0);
-    const startMin = parseTimeToMinutes(matchedSlot.slotStartTime);
-    const resolvedEndTime = Number.isFinite(startMin)
-      ? formatMinutesToHHMM(Math.min(23 * 60 + 59, startMin + caseDurationMinutes))
-      : matchedSlot.slotEndTime;
-    const resolvedServiceId = annapurnaSvc?.serviceId || 'ANNAPURNA_CASE';
-    const resolvedServiceCode = annapurnaSvc?.serviceCode || 'ANNAPURNA';
-    const resolvedServiceName = `Annapurna Yojana Case (${params.caseId})`;
-    const resolvedCategoryName = annapurnaSvc?.categoryName || 'Annapurna Yojana';
+    const annapurnaSvc =
+      erpStore.services.find((s) => /annapurna/i.test(s.name)) || erpStore.services[0];
 
     const auditHistory: AppointmentRecord['auditHistory'] = [
       {
@@ -744,35 +724,18 @@ export function registerAnnapurnaRoutes(
       bookingSource: 'Admin Created Booking',
       confirmationMode: settings.confirmationMode,
       status: 'Confirmed',
-      serviceId: resolvedServiceId,
-      serviceCode: resolvedServiceCode,
-      serviceName: resolvedServiceName,
-      categoryName: resolvedCategoryName,
-      estimatedCharge: caseFee,
-      serviceItems: [
-        {
-          itemId: 'item-1',
-          serviceId: resolvedServiceId,
-          serviceCode: resolvedServiceCode,
-          serviceName: resolvedServiceName,
-          categoryName: resolvedCategoryName,
-          feeSnapshot: caseFee,
-          durationSnapshot: caseDurationMinutes,
-          capacityUnits: caseCapacityUnits,
-          serviceStatus: 'Pending',
-        },
-      ],
-      totalServices: 1,
-      totalFee: caseFee,
-      totalDurationMinutes: caseDurationMinutes,
-      totalCapacityUnits: caseCapacityUnits,
+      serviceId: annapurnaSvc?.serviceId || 'ANNAPURNA_CASE',
+      serviceCode: annapurnaSvc?.serviceCode || 'ANNAPURNA',
+      serviceName: `Annapurna Yojana Case (${params.caseId})`,
+      categoryName: annapurnaSvc?.categoryName || 'Annapurna Yojana',
+      estimatedCharge: Number(params.totalFee || 0),
       appointmentDate,
       slotStartTime: matchedSlot.slotStartTime,
-      slotEndTime: resolvedEndTime,
+      slotEndTime: matchedSlot.slotEndTime,
       slotStartTimeDisplay: formatTime12h(matchedSlot.slotStartTime),
-      slotEndTimeDisplay: formatTime12h(resolvedEndTime),
-      slotLabelDisplay: formatSlotRange12h(matchedSlot.slotStartTime, resolvedEndTime),
-      slotDurationMinutes: caseDurationMinutes,
+      slotEndTimeDisplay: formatTime12h(matchedSlot.slotEndTime),
+      slotLabelDisplay: formatSlotRange12h(matchedSlot.slotStartTime, matchedSlot.slotEndTime),
+      slotDurationMinutes: slotsInfo.slotDurationMinutes,
       customerName: params.beneficiaryName,
       fatherOrHusbandName: params.guardianName || undefined,
       mobile: mobile10,
@@ -2063,22 +2026,12 @@ export function registerAnnapurnaRoutes(
                   securityStore.hasPermission(actor, 'appointments', 'ADD');
                 const canOverrideAdvance = hasMatrixPermission(actor, 'advanceBooking');
 
-                const caseAnnapurnaSvc =
-                  erpStore.services.find((s) => /annapurna/i.test(s.name)) || erpStore.services[0];
-                const caseBaseSlot = resolveBaseSlotMinutes(erpStore.appointmentSettings);
-                const caseDur = resolveServiceDurationMinutes(
-                  caseAnnapurnaSvc?.serviceId,
-                  erpStore.appointmentSettings
-                );
-                const caseUnits = calculateCapacityUnits(caseDur, caseBaseSlot);
                 const slotsInfo = AnnapurnaCalendarEngine.buildSlotsForDate({
                   dateStr: effectiveDate,
                   schedulerSettings: erpStore.appointmentSettings,
                   calendar: annapurnaStore.settings.calendar,
                   existingAppointments: erpStore.appointments,
                   ignoreAdvanceWindow: canOverrideAdvance,
-                  requiredDurationMinutes: caseDur,
-                  requiredUnits: caseUnits,
                 });
 
                 let chosenSlot: AnnapurnaSlotItem | null = null;
@@ -2271,14 +2224,6 @@ export function registerAnnapurnaRoutes(
 
                           const candidateCase = buildRecordWithCaseId(allocatedId);
                           const prep = await applyBookingOnCaseAndPrepareAppt(allocatedId, candidateCase);
-                          const reqUnits = Math.max(1, prep.apptRecord.totalCapacityUnits ?? 1);
-                          if (liveDayCount + reqUnits > slotsInfo.dailyCapacity) {
-                            throw new FirestorePersistenceError(
-                              `Daily capacity (${slotsInfo.dailyCapacity}) exceeded inside Firestore transaction.`,
-                              409,
-                              'DAILY_CAPACITY_FULL'
-                            );
-                          }
                           bookedPrep = prep;
                           record = candidateCase;
 
@@ -2288,7 +2233,7 @@ export function registerAnnapurnaRoutes(
                             fyCounters,
                             updatedAt: now,
                           });
-                          tx.set(capRef, { dayBooked: liveDayCount + reqUnits, slots: txSlots, updatedAt: now });
+                          tx.set(capRef, { dayBooked: liveDayCount + 1, slots: txSlots, updatedAt: now });
                           const { trackingTokenHash: _omit, ...safeAppt } = prep.apptRecord;
                           tx.set(
                             firestore.collection('appointments').doc(prep.apptRecord.appointmentId),
@@ -4501,19 +4446,11 @@ export function registerAnnapurnaRoutes(
         for (const move of bookingMoves) {
           const appt = erpStore.appointments.find((a) => a.appointmentId === move.appointmentId);
           if (!appt) continue;
-          const reqDur = getAppointmentEffectiveDurationMinutes(
-            appt,
-            resolveBaseSlotMinutes(schedulerSettings)
-          );
-          const reqUnits = getAppointmentCapacityUnits(appt);
           const slotsInfo = AnnapurnaCalendarEngine.buildSlotsForDate({
             dateStr: move.newDate,
             schedulerSettings,
             calendar: annapurnaStore.settings.calendar,
             existingAppointments: erpStore.appointments,
-            requiredDurationMinutes: reqDur,
-            requiredUnits: Math.max(1, reqUnits),
-            excludeAppointmentId: appt.appointmentId,
           });
           const targetSlotTime24 = normalizeTimeTo24h(move.newSlotStartTime) || move.newSlotStartTime;
           const targetSlot = slotsInfo.slots.find(
@@ -4522,15 +4459,14 @@ export function registerAnnapurnaRoutes(
           if (!targetSlot) {
             throw new Error(`Target slot ${move.newDate} ${formatTime12h(targetSlotTime24)} IST is unavailable.`);
           }
-          const resolvedEnd = targetSlot.bookingEndTime || targetSlot.slotEndTime;
           appt.rescheduledFromDate = appt.appointmentDate;
           appt.rescheduledFromSlot = appt.slotStartTime;
           appt.appointmentDate = move.newDate;
           appt.slotStartTime = targetSlot.slotStartTime;
-          appt.slotEndTime = resolvedEnd;
+          appt.slotEndTime = targetSlot.slotEndTime;
           appt.slotStartTimeDisplay = formatTime12h(targetSlot.slotStartTime);
-          appt.slotEndTimeDisplay = formatTime12h(resolvedEnd);
-          appt.slotLabelDisplay = formatSlotRange12h(targetSlot.slotStartTime, resolvedEnd);
+          appt.slotEndTimeDisplay = formatTime12h(targetSlot.slotEndTime);
+          appt.slotLabelDisplay = formatSlotRange12h(targetSlot.slotStartTime, targetSlot.slotEndTime);
           appt.updatedAt = now;
           appt.auditHistory.push({
             at: now,
@@ -4568,22 +4504,12 @@ export function registerAnnapurnaRoutes(
     if (!erpStore) return fail(res, 'ERP appointment scheduler unavailable.', 503);
 
     const canOverrideAdvanceBooking = hasMatrixPermission(actor, 'advanceBooking');
-    const caseAnnapurnaSvc =
-      erpStore.services.find((s) => /annapurna/i.test(s.name)) || erpStore.services[0];
-    const caseBaseSlot = resolveBaseSlotMinutes(erpStore.appointmentSettings);
-    const caseDur = resolveServiceDurationMinutes(
-      caseAnnapurnaSvc?.serviceId,
-      erpStore.appointmentSettings
-    );
-    const caseUnits = calculateCapacityUnits(caseDur, caseBaseSlot);
     const data = AnnapurnaCalendarEngine.buildSlotsForDate({
       dateStr: date,
       schedulerSettings: erpStore.appointmentSettings,
       calendar: annapurnaStore.settings.calendar,
       existingAppointments: erpStore.appointments,
       ignoreAdvanceWindow: canOverrideAdvanceBooking,
-      requiredDurationMinutes: caseDur,
-      requiredUnits: caseUnits,
     });
     return ok(res, {
       ...data,
@@ -4693,8 +4619,7 @@ export function registerAnnapurnaRoutes(
                   const liveDayCount = Math.max(Number(capData.dayBooked || 0), prep.slotsInfo.bookedCount);
                   const liveSlotCount = Math.max(Number(txSlots[slotStartTime] || 0), prep.matchedSlot.bookedCount);
 
-                  const reqUnits = Math.max(1, prep.apptRecord.totalCapacityUnits ?? 1);
-                  if (liveDayCount + reqUnits > prep.slotsInfo.dailyCapacity) {
+                  if (liveDayCount >= prep.slotsInfo.dailyCapacity) {
                     throw new FirestorePersistenceError(
                       `Daily capacity (${prep.slotsInfo.dailyCapacity}) exceeded inside Firestore transaction.`,
                       409,
@@ -4710,7 +4635,7 @@ export function registerAnnapurnaRoutes(
                   }
 
                   txSlots[slotStartTime] = liveSlotCount + 1;
-                  tx.set(capRef, { dayBooked: liveDayCount + reqUnits, slots: txSlots, updatedAt: nowIso });
+                  tx.set(capRef, { dayBooked: liveDayCount + 1, slots: txSlots, updatedAt: nowIso });
                   const { trackingTokenHash: _omit, ...safeAppt } = prep.apptRecord;
                   tx.set(
                     firestore.collection('appointments').doc(prep.apptRecord.appointmentId),

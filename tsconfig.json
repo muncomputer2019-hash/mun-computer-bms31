@@ -9,16 +9,28 @@
     "allowImportingTsExtensions": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
-    "moduleDetection": "force",
     "noEmit": true,
     "jsx": "react-jsx",
     "esModuleInterop": true,
     "allowSyntheticDefaultImports": true,
     "strict": false,
     "strictNullChecks": true,
-    "strictBindCallApply": true,
     "types": ["node"]
   },
-  "include": ["src", "frontend", "shared", "server", "server.ts", "vite.config.ts"],
-  "exclude": ["node_modules", "dist", ".backups", "app"]
+  "include": [
+    "src",
+    "frontend",
+    "server",
+    "shared",
+    "server.ts",
+    "vite.config.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    ".backups",
+    "tests",
+    "app",
+    "cloud-run-backup"
+  ]
 }

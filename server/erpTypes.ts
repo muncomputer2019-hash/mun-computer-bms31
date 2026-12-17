@@ -900,7 +900,6 @@ export interface AppointmentSettings {
   publicBookingEnabled: boolean;
   confirmationMode: AppointmentConfirmationMode;
   otpRequired: boolean;
-  publicSlotsRequireOtp?: boolean; // default true
   dailyCapacity: number;
   slotDurationMinutes: number;
   timezone: 'Asia/Kolkata';
@@ -914,7 +913,8 @@ export interface AppointmentSettings {
   minAdvanceBookingMinutes?: number; // default 30
   cancelCutoffMinutes?: number; // default 60
   maxCustomersPerSlot?: number; // default 1
-  maxServicesPerAppointment?: number; // default 4, min 1, max 20
+  maxServicesPerAppointment?: number; // default 5
+  publicSlotsRequireOtp?: boolean; // default true
   perServiceSettings?: Record<string, ServiceAppointmentSetting>;
   holidays?: AppointmentHolidayRecord[];
   updatedAt: string;
@@ -977,9 +977,9 @@ export interface AppointmentRecord {
 export interface AppointmentSlotInfo {
   slotStartTime: string;
   slotEndTime: string;
+  bookingEndTime?: string;
   slotStartTimeDisplay?: string;
   slotEndTimeDisplay?: string;
-  bookingEndTime?: string;
   bookingEndTimeDisplay?: string;
   session?: 'MORNING' | 'AFTERNOON';
   label: string;
