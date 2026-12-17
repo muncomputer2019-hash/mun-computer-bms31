@@ -30,9 +30,10 @@ import {
   MERGED_WCD_SWM_DEPT_CODE,
   MERGED_WCD_SWM_DEPT_NAME,
   createDefaultAnnapurnaSettings,
+  filterSelectableAnnapurnaPortalDepartments,
   formatPortalScopeLabel,
+  isWbsedclDepartment,
   isWcdSocialWelfareDepartment,
-  mergeWcdAndSocialWelfareDepartments,
   normalizePortalDepartmentScope,
 } from '../../../shared/annapurnaTypes';
 import { Button } from '../../components/Button';
@@ -881,13 +882,7 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
   );
 
   const activeDepartmentsForDropdown = useMemo(
-    () =>
-      mergeWcdAndSocialWelfareDepartments(settings.departments)
-        .departments.filter((d) => d.active && !d.archivedAt)
-        .filter((d) => {
-          const code = String(d.code || '').trim().toUpperCase();
-          return code !== 'GEN' && code !== 'NONE';
-        }),
+    () => filterSelectableAnnapurnaPortalDepartments(settings.departments),
     [settings.departments]
   );
 
@@ -1892,7 +1887,9 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                           value={
                             isWcdMailRow
                               ? normalizePortalDepartmentScope(row.scope)
-                              : row.scope
+                              : isWbsedclDepartment(row.scope)
+                                ? 'CITIZEN_PORTAL'
+                                : row.scope
                           }
                           onChange={(e) => {
                             const nextScope = e.target.value;

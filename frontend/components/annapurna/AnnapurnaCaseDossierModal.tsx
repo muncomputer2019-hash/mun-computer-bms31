@@ -26,8 +26,8 @@ import {
   CASE_MANAGEMENT_RATION_CATEGORY_LABELS,
   CaseManagementRationCategory,
   RationCardCategory,
+  filterSelectableAnnapurnaPortalDepartments,
   formatPortalScopeLabel,
-  mergeWcdAndSocialWelfareDepartments,
 } from '../../../shared/annapurnaTypes';
 import { formatTime12h } from '../../../shared/appointmentHelpers';
 import {
@@ -151,10 +151,7 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
 
   // Re-appeal Form (only when Rejected)
   const activeDepts = useMemo(
-    () =>
-      mergeWcdAndSocialWelfareDepartments(settings.departments).departments.filter(
-        (d) => d.active && !d.archivedAt
-      ),
+    () => filterSelectableAnnapurnaPortalDepartments(settings.departments),
     [settings.departments]
   );
   const [reappealDept, setReappealDept] = useState(activeDepts[0]?.code || 'CMO');

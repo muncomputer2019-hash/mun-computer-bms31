@@ -106447,6 +106447,12 @@ function isWcdSocialWelfareDepartment(value) {
   const lower = clean.toLowerCase().replace(/\s+/g, " ");
   return lower === "women & child development" || lower === "women and child development" || lower === "social welfare mail" || lower === "women & child department / social welfare mail" || lower === "women and child department / social welfare mail";
 }
+function isWbsedclDepartment(value) {
+  const clean = String(value || "").trim().toUpperCase();
+  if (!clean) return false;
+  const normalizedCode = clean.replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "");
+  return normalizedCode === "WBSEDCL";
+}
 function normalizePortalDepartmentScope(scope) {
   const upper = String(scope || "").trim().toUpperCase();
   if (!upper) return "";
@@ -106454,6 +106460,14 @@ function normalizePortalDepartmentScope(scope) {
     return MERGED_WCD_SWM_DEPT_CODE;
   }
   return upper;
+}
+function filterSelectableAnnapurnaPortalDepartments(departments) {
+  return mergeWcdAndSocialWelfareDepartments(departments).departments.filter((d) => d.active && !d.archivedAt).filter((d) => {
+    const code = String(d.code || "").trim().toUpperCase();
+    if (!code || code === "GEN" || code === "NONE") return false;
+    if (isWbsedclDepartment(code) || isWbsedclDepartment(d.name)) return false;
+    return true;
+  });
 }
 function mergeWcdAndSocialWelfareDepartments(departments, nowIso = (/* @__PURE__ */ new Date()).toISOString()) {
   const list = Array.isArray(departments) ? departments : [];
@@ -106590,15 +106604,6 @@ function createDefaultAnnapurnaDepartments() {
       otherSubOptions: ["BDO Office Desk", "SDO Office Desk", "DM Grievance Cell", "Food & Supplies Inspector"],
       active: true,
       displayOrder: 6,
-      updatedAt: now
-    },
-    {
-      code: "WBSEDCL",
-      name: "WBSEDCL",
-      contactMethods: ["WBSEDCL Online Portal", "Electricity Office Desk", "Official Email"],
-      defaultFollowUpIntervalDays: 7,
-      active: true,
-      displayOrder: 7,
       updatedAt: now
     }
   ];
@@ -107291,36 +107296,24 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       })
     );
   };
-  const ensureWbsedclDepartmentMigrated = (persistIfChanged = false) => {
-    if (annapurnaStore.settings.wbsedclDepartmentMigrated) return false;
+  const ensureWbsedclRemovedFromDefaultSettings = (persistIfChanged = false) => {
+    if (annapurnaStore.settings.wbsedclRemovedFromDefaults) return false;
     if (!Array.isArray(annapurnaStore.settings.departments)) {
       annapurnaStore.settings.departments = [];
     }
-    const hasWbsedcl = annapurnaStore.settings.departments.some(
-      (d) => String(d.code || "").trim().toUpperCase() === "WBSEDCL"
+    const beforeCount = annapurnaStore.settings.departments.length;
+    annapurnaStore.settings.departments = annapurnaStore.settings.departments.filter(
+      (d) => !isWbsedclDepartment(d.code) && !isWbsedclDepartment(d.name)
     );
-    if (!hasWbsedcl) {
-      const maxOrder = annapurnaStore.settings.departments.reduce(
-        (max, d) => Math.max(max, Number(d.displayOrder) || 0),
-        0
-      );
-      annapurnaStore.settings.departments.push({
-        code: "WBSEDCL",
-        name: "WBSEDCL",
-        contactMethods: ["WBSEDCL Online Portal", "Electricity Office Desk", "Official Email"],
-        defaultFollowUpIntervalDays: 7,
-        active: true,
-        displayOrder: maxOrder + 1,
-        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-      });
-    }
-    annapurnaStore.settings.wbsedclDepartmentMigrated = true;
-    if (!hasWbsedcl && persistIfChanged) {
+    const didChange = annapurnaStore.settings.departments.length !== beforeCount;
+    annapurnaStore.settings.wbsedclDepartmentMigrated = false;
+    annapurnaStore.settings.wbsedclRemovedFromDefaults = true;
+    if (didChange && persistIfChanged) {
       void persistAuxSettingsIfPossible().catch(() => {
       });
       onPersistRuntime?.();
     }
-    return !hasWbsedcl;
+    return didChange;
   };
   const ensureWcdSocialWelfareDepartmentMerged = (persistIfChanged = false) => {
     if (annapurnaStore.settings.wcdSocialWelfareMerged) return false;
@@ -107365,20 +107358,20 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     }
     return didChange;
   };
-  ensureWbsedclDepartmentMigrated(false);
+  ensureWbsedclRemovedFromDefaultSettings(false);
   ensureWcdSocialWelfareDepartmentMerged(false);
   const isValidOptionalEmail = (email) => {
     if (!email) return true;
     return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
   };
   const validatePortalReferencesInput = (rawInput, options2) => {
-    ensureWbsedclDepartmentMigrated(false);
+    ensureWbsedclRemovedFromDefaultSettings(false);
     ensureWcdSocialWelfareDepartmentMerged(false);
     const activeDeptCodes = new Set(
-      (annapurnaStore.settings.departments || []).filter((d) => d.active && !d.archivedAt).map((d) => normalizePortalDepartmentScope(d.code)).filter(Boolean)
+      filterSelectableAnnapurnaPortalDepartments(annapurnaStore.settings.departments || []).map((d) => normalizePortalDepartmentScope(d.code)).filter(Boolean)
     );
     const isValidScope = (scope) => {
-      if (!scope || scope === "GEN" || scope === "NONE") return false;
+      if (!scope || scope === "GEN" || scope === "NONE" || isWbsedclDepartment(scope)) return false;
       return scope === "CITIZEN_PORTAL" || activeDeptCodes.has(scope);
     };
     const result = [];
@@ -108433,9 +108426,9 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     const otherOptionName = sanitizeText(String(body.otherOptionName || "")).trim();
     const filingDate = sanitizeText(String(body.filingDate || AnnapurnaCalendarEngine.getTodayIstDate())).trim();
     const remarks = sanitizeText(String(body.remarks || "")).trim();
-    const deptCfg = annapurnaStore.settings.departments.find(
-      (d) => d.active && !d.archivedAt && normalizePortalDepartmentScope(d.code) === departmentCode
-    );
+    const deptCfg = filterSelectableAnnapurnaPortalDepartments(
+      annapurnaStore.settings.departments || []
+    ).find((d) => normalizePortalDepartmentScope(d.code) === departmentCode);
     if (!deptCfg) return fail9(res, "Select a valid active Department.", 422);
     if (deptCfg.isOtherType) {
       const validOther = (deptCfg.otherSubOptions || []).some(
@@ -108994,9 +108987,9 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     const filingDate = sanitizeText(String(body.filingDate || AnnapurnaCalendarEngine.getTodayIstDate())).trim();
     const status = sanitizeText(String(body.status || "Open")).trim() || "Open";
     const remarks = sanitizeText(String(body.remarks || "")).trim();
-    const deptCfg = annapurnaStore.settings.departments.find(
-      (d) => d.active && !d.archivedAt && normalizePortalDepartmentScope(d.code) === departmentCode
-    );
+    const deptCfg = filterSelectableAnnapurnaPortalDepartments(
+      annapurnaStore.settings.departments || []
+    ).find((d) => normalizePortalDepartmentScope(d.code) === departmentCode);
     if (!deptCfg) return fail9(res, "Select a valid active Department.", 422);
     if (deptCfg.isOtherType) {
       const validOther = (deptCfg.otherSubOptions || []).some(
@@ -109437,7 +109430,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
   app.get("/api/annapurna/settings", requireAuth, (req, res) => {
     const actor = req.authUser;
     if (!canAccessAnnapurna(actor, "VIEW")) return fail9(res, "Forbidden.", 403);
-    ensureWbsedclDepartmentMigrated(true);
+    ensureWbsedclRemovedFromDefaultSettings(true);
     ensureWcdSocialWelfareDepartmentMerged(true);
     const schedulerSettings = erpStore?.appointmentSettings;
     const todayIst = AnnapurnaCalendarEngine.getTodayIstDate();
@@ -109555,7 +109548,8 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       });
     }
     annapurnaStore.settings.departments = mergeWcdAndSocialWelfareDepartments(cleaned, now).departments;
-    annapurnaStore.settings.wbsedclDepartmentMigrated = true;
+    annapurnaStore.settings.wbsedclDepartmentMigrated = false;
+    annapurnaStore.settings.wbsedclRemovedFromDefaults = true;
     annapurnaStore.settings.wcdSocialWelfareMerged = true;
     annapurnaStore.settings.updatedAt = now;
     annapurnaStore.settings.updatedBy = actor.userId;

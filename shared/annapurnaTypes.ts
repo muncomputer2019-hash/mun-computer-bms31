@@ -438,6 +438,7 @@ export interface AnnapurnaModuleSettings {
   defaultGovtFee: number | null;
   departments: AnnapurnaDepartmentConfig[];
   wbsedclDepartmentMigrated?: boolean;
+  wbsedclRemovedFromDefaults?: boolean;
   wcdSocialWelfareMerged?: boolean;
   statuses: AnnapurnaStatusConfig[];
   calendar: AnnapurnaCalendarSettings;
@@ -564,6 +565,13 @@ export function isWcdSocialWelfareDepartment(value?: string | null): boolean {
   );
 }
 
+export function isWbsedclDepartment(value?: string | null): boolean {
+  const clean = String(value || '').trim().toUpperCase();
+  if (!clean) return false;
+  const normalizedCode = clean.replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '');
+  return normalizedCode === 'WBSEDCL';
+}
+
 export function normalizePortalDepartmentScope(scope?: string | null): string {
   const upper = String(scope || '').trim().toUpperCase();
   if (!upper) return '';
@@ -571,6 +579,19 @@ export function normalizePortalDepartmentScope(scope?: string | null): string {
     return MERGED_WCD_SWM_DEPT_CODE;
   }
   return upper;
+}
+
+export function filterSelectableAnnapurnaPortalDepartments(
+  departments: AnnapurnaDepartmentConfig[]
+): AnnapurnaDepartmentConfig[] {
+  return mergeWcdAndSocialWelfareDepartments(departments)
+    .departments.filter((d) => d.active && !d.archivedAt)
+    .filter((d) => {
+      const code = String(d.code || '').trim().toUpperCase();
+      if (!code || code === 'GEN' || code === 'NONE') return false;
+      if (isWbsedclDepartment(code) || isWbsedclDepartment(d.name)) return false;
+      return true;
+    });
 }
 
 export function formatPortalScopeLabel(
@@ -746,15 +767,6 @@ export function createDefaultAnnapurnaDepartments(): AnnapurnaDepartmentConfig[]
       otherSubOptions: ['BDO Office Desk', 'SDO Office Desk', 'DM Grievance Cell', 'Food & Supplies Inspector'],
       active: true,
       displayOrder: 6,
-      updatedAt: now,
-    },
-    {
-      code: 'WBSEDCL',
-      name: 'WBSEDCL',
-      contactMethods: ['WBSEDCL Online Portal', 'Electricity Office Desk', 'Official Email'],
-      defaultFollowUpIntervalDays: 7,
-      active: true,
-      displayOrder: 7,
       updatedAt: now,
     },
   ];

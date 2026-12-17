@@ -624,9 +624,47 @@ test('Annapurna Case Management E2E: Customer link & sync prompt, Financial/Rati
   }
 });
 
-test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References repeater, duplicate checks, follow-up quick/custom/manual/holiday shift, and legacy cases', async () => {
+test('Annapurna Section 4 & 5: WBSEDCL permanent removal from defaults/dropdowns, legacy WBSEDCL case preservation, Portal References repeater, duplicate checks, follow-up quick/custom/manual/holiday shift', async () => {
+  const {
+    createDefaultAnnapurnaDepartments,
+    filterSelectableAnnapurnaPortalDepartments,
+  } = await import('../shared/annapurnaTypes.js');
+
+  // 0. Default seed never includes WBSEDCL and retains required standard departments
+  const defaultDepts = createDefaultAnnapurnaDepartments();
+  assert.equal(
+    defaultDepts.some((d) => String(d.code || '').toUpperCase() === 'WBSEDCL' || String(d.name || '').toUpperCase() === 'WBSEDCL'),
+    false
+  );
+  for (const expectedCode of ['CMO', 'MLA', 'CPGRAMS', 'RTI_FILE', 'WCD_SOCIAL_WELFARE_MAIL', 'OTHER']) {
+    assert.ok(defaultDepts.some((d) => d.code === expectedCode), `Missing default department ${expectedCode}`);
+  }
+
+  // Dropdown filter strips WBSEDCL even if stale local/Firestore config contains it
+  const filteredFromStale = filterSelectableAnnapurnaPortalDepartments([
+    ...defaultDepts,
+    {
+      code: 'WBSEDCL',
+      name: 'WBSEDCL',
+      contactMethods: ['Portal'],
+      defaultFollowUpIntervalDays: 7,
+      active: true,
+      displayOrder: 99,
+    },
+    {
+      code: 'DYNAMIC_BDO',
+      name: 'Dynamic BDO Desk',
+      contactMethods: ['Portal'],
+      defaultFollowUpIntervalDays: 7,
+      active: true,
+      displayOrder: 100,
+    },
+  ]);
+  assert.equal(filteredFromStale.some((d) => d.code === 'WBSEDCL'), false);
+  assert.equal(filteredFromStale.some((d) => d.code === 'DYNAMIC_BDO'), true);
+
   const env = buildTestEnvironment();
-  // Seed legacy saved settings WITHOUT WBSEDCL and WITHOUT wbsedclDepartmentMigrated
+  // Seed legacy saved settings THAT STILL CONTAIN WBSEDCL from older migration, plus a legacy WBSEDCL case
   env.annapurnaStore.hydrateSnapshot({
     cases: [
       {
@@ -666,7 +704,8 @@ test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References rep
     caseCounter: 1,
     settings: {
       ...createDefaultAnnapurnaSettings(),
-      wbsedclDepartmentMigrated: undefined,
+      wbsedclDepartmentMigrated: true,
+      wbsedclRemovedFromDefaults: undefined,
       departments: [
         {
           code: 'CMO',
@@ -683,6 +722,14 @@ test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References rep
           defaultFollowUpIntervalDays: 12,
           active: true,
           displayOrder: 2,
+        },
+        {
+          code: 'WBSEDCL',
+          name: 'WBSEDCL',
+          contactMethods: ['WBSEDCL Online Portal'],
+          defaultFollowUpIntervalDays: 7,
+          active: true,
+          displayOrder: 3,
         },
       ],
     },
@@ -710,44 +757,26 @@ test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References rep
       'StaffPortal#2026'
     );
 
-    // 1. WBSEDCL additive once-only migration preserves existing departments
+    // 1. Settings load removes legacy seeded WBSEDCL cleanly, keeps custom departments, and never re-injects WBSEDCL
     const settingsRes = await apiJson(baseUrl, 'GET', '/api/annapurna/settings', undefined, admin.cookies);
     assert.equal(settingsRes.status, 200);
     const depts: any[] = settingsRes.body.data.settings.departments;
     const cmoDept = depts.find((d) => d.code === 'CMO');
     const customDept = depts.find((d) => d.code === 'CUSTOM_DEPT');
-    const wbsedclDept = depts.find((d) => d.code === 'WBSEDCL');
     assert.ok(cmoDept && cmoDept.name === 'CMO Custom Existing' && cmoDept.defaultFollowUpIntervalDays === 9);
     assert.ok(customDept && customDept.name === 'Custom Existing Dept');
-    assert.ok(wbsedclDept && wbsedclDept.name === 'WBSEDCL' && wbsedclDept.active === true);
-    assert.equal(settingsRes.body.data.settings.wbsedclDepartmentMigrated, true);
+    assert.equal(depts.some((d) => d.code === 'WBSEDCL'), false);
+    assert.equal(settingsRes.body.data.settings.wbsedclRemovedFromDefaults, true);
 
-    // Verify migration runs once: if admin updates departments without WBSEDCL, GET /settings does not re-add it
-    const withoutWbsedcl = depts.filter((d) => d.code !== 'WBSEDCL');
-    const patchDeptsRes = await apiJson(
-      baseUrl,
-      'PATCH',
-      '/api/annapurna/settings/departments',
-      { departments: withoutWbsedcl },
-      admin.cookies
-    );
-    assert.equal(patchDeptsRes.status, 200);
-    const settingsAfterRemove = await apiJson(baseUrl, 'GET', '/api/annapurna/settings', undefined, admin.cookies);
+    // Reload settings again to confirm WBSEDCL never re-appears
+    const settingsReload = await apiJson(baseUrl, 'GET', '/api/annapurna/settings', undefined, admin.cookies);
+    assert.equal(settingsReload.status, 200);
     assert.equal(
-      settingsAfterRemove.body.data.settings.departments.some((d: any) => d.code === 'WBSEDCL'),
+      settingsReload.body.data.settings.departments.some((d: any) => d.code === 'WBSEDCL'),
       false
     );
 
-    // Restore WBSEDCL for the remainder of the test
-    await apiJson(
-      baseUrl,
-      'PATCH',
-      '/api/annapurna/settings/departments',
-      { departments: [...withoutWbsedcl, wbsedclDept] },
-      admin.cookies
-    );
-
-    // 2. Old legacy cases still open and match search
+    // 2. Old legacy cases (including stored WBSEDCL reference) still open, match search, and allow editing remarks
     const legacyListRes = await apiJson(
       baseUrl,
       'GET',
@@ -759,7 +788,27 @@ test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References rep
     assert.equal(legacyListRes.body.data.length, 1);
     assert.equal(legacyListRes.body.data[0].caseId, 'ANN-2025-26-000099');
     assert.equal(legacyListRes.body.data[0].portalClaimRefNo, 'LEGACY-REF-099');
+    assert.equal(legacyListRes.body.data[0].portalReferences?.[0]?.scope, 'WBSEDCL');
     assert.equal(legacyListRes.body.data[0].portalReferences?.[0]?.consumerNo, 'LEGACY-CON-99');
+
+    const legacySearchByWbsRef = await apiJson(
+      baseUrl,
+      'GET',
+      '/api/annapurna/cases?q=LEGACY-WBS-99',
+      undefined,
+      staff.cookies
+    );
+    assert.equal(legacySearchByWbsRef.status, 200);
+    assert.equal(legacySearchByWbsRef.body.data.length, 1);
+
+    const legacyEditRes = await apiJson(
+      baseUrl,
+      'PATCH',
+      '/api/annapurna/cases/ANN-2025-26-000099',
+      { remarks: 'Legacy record still editable cleanly' },
+      staff.cookies
+    );
+    assert.equal(legacyEditRes.status, 200);
 
     // Create customer for new case tests
     const custRes = await apiJson(
@@ -779,7 +828,7 @@ test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References rep
     assert.equal(custRes.status, 201);
     const customerId = custRes.body.data.customerId;
 
-    // 3. Reject refNo without scope and reject GEN/NONE
+    // 3. Reject refNo without scope, reject GEN/NONE, and reject WBSEDCL for new case selections
     const missingScopeRes = await apiJson(
       baseUrl,
       'POST',
@@ -807,6 +856,20 @@ test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References rep
       staff.cookies
     );
     assert.equal(genScopeRes.status, 422);
+
+    const wbsedclRejectedRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId,
+        rationCardCategory: 'PHH',
+        portalReferences: [{ scope: 'WBSEDCL', refNo: 'WBS-NEW-1' }],
+      },
+      staff.cookies
+    );
+    assert.equal(wbsedclRejectedRes.status, 422);
 
     // 4. Reject duplicate scope + refNo inside one submission
     const sameSubmissionDupRes = await apiJson(
@@ -851,7 +914,7 @@ test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References rep
         portalReferences: [
           { scope: '', refNo: '' },
           { scope: 'cmo', refNo: ' CMO-1234 ' },
-          { scope: 'wbsedcl', refNo: ' WBS-5678 ' },
+          { scope: 'custom_dept', refNo: ' CUST-5678 ' },
         ],
         followUpIntervalDays: quickButtonDays,
       },
@@ -862,12 +925,12 @@ test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References rep
     assert.equal(case1.portalReferences.length, 2);
     assert.deepEqual(case1.portalReferences[0], { scope: 'CMO', refNo: 'CMO-1234' });
     assert.deepEqual(case1.portalReferences[1], {
-      scope: 'WBSEDCL',
-      refNo: 'WBS-5678',
+      scope: 'CUSTOM_DEPT',
+      refNo: 'CUST-5678',
     });
     // Legacy copy = LATEST valid row
-    assert.equal(case1.portalClaimRefNo, 'WBS-5678');
-    assert.equal(case1.portalClaimDepartmentCode, 'WBSEDCL');
+    assert.equal(case1.portalClaimRefNo, 'CUST-5678');
+    assert.equal(case1.portalClaimDepartmentCode, 'CUSTOM_DEPT');
     assert.equal(case1.followUpIntervalDays, quickButtonDays);
     assert.equal(case1.nextFollowUpDate, previewQuick.body.data.scheduledDate);
 
@@ -875,7 +938,7 @@ test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References rep
     const searchRow1 = await apiJson(baseUrl, 'GET', '/api/annapurna/cases?q=CMO-1234', undefined, staff.cookies);
     assert.equal(searchRow1.status, 200);
     assert.ok(searchRow1.body.data.some((c: any) => c.caseId === case1.caseId));
-    const searchRow2 = await apiJson(baseUrl, 'GET', '/api/annapurna/cases?q=WBS-5678', undefined, staff.cookies);
+    const searchRow2 = await apiJson(baseUrl, 'GET', '/api/annapurna/cases?q=CUST-5678', undefined, staff.cookies);
     assert.equal(searchRow2.status, 200);
     assert.ok(searchRow2.body.data.some((c: any) => c.caseId === case1.caseId));
 
@@ -1635,9 +1698,13 @@ test('Annapurna Merged WCD / Social Welfare Mail Department, Legacy Mapping, Inl
     const mergedTwice = mergeWcdAndSocialWelfareDepartments(depts);
     assert.equal(mergedTwice.changed, false);
 
-    // UI contains conditional Inline Mail Sending Service, Send Mail / Log Mail, and merged constant
+    // UI contains conditional Inline Mail Sending Service, Send Mail / Log Mail, and WBSEDCL dropdown filter
     const pageSrc = fs.readFileSync(
       path.join(process.cwd(), 'frontend/pages/csc/AnnapurnaYojanaPage.tsx'),
+      'utf8'
+    );
+    const dossierSrc = fs.readFileSync(
+      path.join(process.cwd(), 'frontend/components/annapurna/AnnapurnaCaseDossierModal.tsx'),
       'utf8'
     );
     assert.ok(pageSrc.includes('Inline Mail Sending Service'));
@@ -1647,6 +1714,8 @@ test('Annapurna Merged WCD / Social Welfare Mail Department, Legacy Mapping, Inl
     assert.ok(pageSrc.includes('Send Mail'));
     assert.ok(pageSrc.includes('Log Mail'));
     assert.ok(pageSrc.includes('mailto:'));
+    assert.ok(pageSrc.includes('filterSelectableAnnapurnaPortalDepartments'));
+    assert.ok(dossierSrc.includes('filterSelectableAnnapurnaPortalDepartments'));
   } finally {
     await new Promise<void>((r) => env.server.close(() => r()));
   }
