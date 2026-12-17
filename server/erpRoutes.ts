@@ -2139,25 +2139,6 @@ export function registerErpRoutes(
         resolvedWardNo = requestedWardNo;
       }
     }
-    const requestedWardId = String(b.wardId ?? '').trim();
-    const requestedWardNo = String(b.wardNo ?? '').trim();
-    let resolvedWardId: string | undefined;
-    let resolvedWardNo: string | undefined;
-    if (resolvedBlockId && (requestedWardId || requestedWardNo)) {
-      const matchedWard = p3.wardMaster.find(
-        (w) => w.municipalityId === resolvedBlockId && (w.wardId === requestedWardId || String(w.wardNo).trim() === requestedWardNo)
-      );
-      if (matchedWard) {
-        if (matchedWard.status !== 'Active') {
-          errors.ward = [`Selected Ward ${matchedWard.wardNo} is inactive.`];
-        } else {
-          resolvedWardId = matchedWard.wardId;
-          resolvedWardNo = formatWardLabel(matchedWard.wardNo, matchedWard.wardName);
-        }
-      } else if (requestedWardNo) {
-        resolvedWardNo = requestedWardNo;
-      }
-    }
 
     if (Object.keys(errors).length > 0) {
       return fail(res, 'Customer validation failed.', 422, errors, 'VALIDATION_FAILED');
@@ -2382,8 +2363,6 @@ export function registerErpRoutes(
             ...(resolvedAreaType ? { areaType: resolvedAreaType } : {}),
             ...(resolvedBlockId ? { blockMunicipalityId: resolvedBlockId } : {}),
             ...(resolvedBlockName ? { blockMunicipality: resolvedBlockName } : {}),
-            ...(resolvedWardId ? { wardId: resolvedWardId } : {}),
-            ...(resolvedWardNo ? { wardNo: resolvedWardNo } : {}),
             ...(resolvedWardId ? { wardId: resolvedWardId } : {}),
             ...(resolvedWardNo ? { wardNo: resolvedWardNo } : {}),
             district: sanitizeText(String(b.district ?? 'Murshidabad')),
@@ -2694,37 +2673,6 @@ export function registerErpRoutes(
       }
     }
 
-    const hasWardEditInput = b.wardId !== undefined || b.wardNo !== undefined;
-    let nextWardId = customer.wardId;
-    let nextWardNo = customer.wardNo;
-    if (hasBlockEditInput || hasWardEditInput) {
-      const targetMId = nextBlockId;
-      const reqWardId = String(b.wardId ?? '').trim();
-      const reqWardNo = String(b.wardNo ?? '').trim();
-      if (!targetMId || (!reqWardId && !reqWardNo)) {
-        nextWardId = undefined;
-        nextWardNo = undefined;
-      } else {
-        const matchedWard = p3.wardMaster.find(
-          (w) => w.municipalityId === targetMId && (w.wardId === reqWardId || String(w.wardNo).trim() === reqWardNo)
-        );
-        if (matchedWard) {
-          const isKeepingExisting = customer.wardId === matchedWard.wardId || String(customer.wardNo ?? '').trim() === String(matchedWard.wardNo).trim();
-          if (matchedWard.status !== 'Active' && !isKeepingExisting) {
-            errors.ward = [`Selected Ward ${matchedWard.wardNo} is inactive.`];
-          } else {
-            nextWardId = matchedWard.wardId;
-            nextWardNo = formatWardLabel(matchedWard.wardNo, matchedWard.wardName);
-          }
-        } else if (reqWardNo) {
-          nextWardNo = reqWardNo;
-          nextWardId = undefined;
-        } else {
-          nextWardId = undefined;
-          nextWardNo = undefined;
-        }
-      }
-    }
     const hasWardEditInput = b.wardId !== undefined || b.wardNo !== undefined;
     let nextWardId = customer.wardId;
     let nextWardNo = customer.wardNo;

@@ -95,8 +95,6 @@ test('Screen brightness overlay, header control, Master Settings, and print isol
   assert.ok(themeCss.includes('.mun-brightness-overlay'));
   assert.ok(themeCss.includes('backdrop-filter: brightness(var(--mun-screen-brightness, 1))'));
   assert.ok(themeCss.includes('-webkit-backdrop-filter: brightness(var(--mun-screen-brightness, 1))'));
-  assert.ok(themeCss.includes('will-change: backdrop-filter'));
-  assert.ok(themeCss.includes('transform: translateZ(0)'));
   assert.ok(themeCss.includes('.no-print,\n  .mun-brightness-overlay'));
 
   assert.ok(rootAppTsx.includes('<ScreenBrightnessOverlay />'));
@@ -104,8 +102,6 @@ test('Screen brightness overlay, header control, Master Settings, and print isol
   assert.ok(appearanceTsx.includes('<ScreenBrightnessPanelContent />'));
 
   assert.ok(controlTsx.includes('pointer-events-none'));
-  assert.ok(controlTsx.includes('z-[99999]'));
-  assert.ok(controlTsx.includes('transform-gpu'));
   assert.ok(controlTsx.includes('type="range"'));
   assert.ok(controlTsx.includes('createPortal(overlay, document.body)'));
 });

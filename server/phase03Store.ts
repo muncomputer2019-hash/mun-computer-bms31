@@ -1209,12 +1209,6 @@ export class Phase03Store {
     } else {
       this.ensureDomkalWardsSeeded();
     }
-    if (Array.isArray(snapshot.wardMaster)) {
-      this.wardMaster = snapshot.wardMaster.map((item: any) => ({ ...item }));
-      this.wardMasterSeeded = true;
-    } else {
-      this.ensureDomkalWardsSeeded();
-    }
     const maxItemSeq = this.blockMunicipalityMaster.reduce(
       (max, item) => Math.max(max, parseBlockMunicipalitySeq(item.id) + 1),
       BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ

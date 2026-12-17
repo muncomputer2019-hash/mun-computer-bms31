@@ -68,7 +68,6 @@ import {
   formatSlotRange12h,
   formatTime12h,
   generateOperatingDaySlots,
-  getAppointmentServices,
   normalizeTimeTo24h,
   parseTimeToMinutes,
 } from '../shared/appointmentHelpers.js';
@@ -293,106 +292,21 @@ function findDuplicateActiveAppointment(
   erp: ErpStore,
   params: {
     mobile: string;
-    serviceId?: string;
-    serviceIds?: string[];
+    serviceId: string;
     appointmentDate: string;
     excludeAppointmentId?: string;
   }
 ) {
-  const targetIds = new Set<string>();
-  if (params.serviceId) targetIds.add(params.serviceId);
-  if (params.serviceIds) {
-    for (const id of params.serviceIds) {
-      if (id) targetIds.add(id);
-    }
-  }
-
-  return erp.appointments.find((a) => {
-    if (a.appointmentId === params.excludeAppointmentId) return false;
-    if (a.mobile !== params.mobile) return false;
-    if (a.appointmentDate !== params.appointmentDate) return false;
-    if (INACTIVE_SLOT_STATUSES.has(a.status) || a.status === 'Completed' || a.status === 'No Show') return false;
-
-    const aServices = getAppointmentServices(a);
-    if (targetIds.size === 0) return true;
-    return aServices.some((s) => targetIds.has(s.serviceId));
-  });
-}
-
-function parseAndValidateAppointmentServices(body: any, erp: ErpStore, req?: Request): {
-  error?: string;
-  services?: Array<{ serviceId: string; serviceCode: string; serviceName: string; category: string; estimatedFee: number; qty: number; remark: string }>;
-  primaryService?: any;
-  totalEstimatedFee?: number;
-  serviceCount?: number;
-} {
-  let rawItems: any[] = [];
-  if (Array.isArray(body?.services) && body.services.length > 0) {
-    rawItems = body.services;
-  } else if (Array.isArray(body?.serviceIds) && body.serviceIds.length > 0) {
-    rawItems = body.serviceIds.map((id: string) => ({ serviceId: id, qty: 1 }));
-  } else {
-    const sId = sanitizeText(String(body?.serviceId || ''));
-    if (sId) {
-      rawItems = [{ serviceId: sId, qty: Number(body?.qty || 1), remark: body?.remarks || body?.remark || '' }];
-    }
-  }
-
-  if (rawItems.length === 0) {
-    return { error: 'Please select at least one service.' };
-  }
-  if (rawItems.length > 5) {
-    return { error: 'Maximum 5 services can be booked in a single appointment.' };
-  }
-
-  const validatedItems: Array<{ serviceId: string; serviceCode: string; serviceName: string; category: string; estimatedFee: number; qty: number; remark: string }> = [];
-  const seenServiceIds = new Set<string>();
-
-  for (const item of rawItems) {
-    const sId = sanitizeText(String(item?.serviceId || item || ''));
-    if (!sId) {
-      return { error: 'Invalid service selection.' };
-    }
-    if (seenServiceIds.has(sId)) {
-      return { error: 'Duplicate services cannot be added to the same appointment.' };
-    }
-    seenServiceIds.add(sId);
-
-    const service = erp.services.find(
-      (s) => s.serviceId === sId && s.status === 'Active' && s.availability === 'Available' && !s.deletedAt
-    );
-    if (!service) {
-      return { error: `Selected service (${sId}) is unavailable or inactive.` };
-    }
-
-    const qty = Math.max(1, Math.min(10, Math.round(Number(item?.qty ?? 1) || 1)));
-    const fee = Number(
-      (req as any)?.app?.locals?.unifiedServicesStore?.getServiceById?.(service.serviceId)?.price ??
-        service.totalCustomerCharge ??
-        service.customerCharge ??
-        0
-    );
-
-    validatedItems.push({
-      serviceId: service.serviceId,
-      serviceCode: service.serviceCode,
-      serviceName: service.name,
-      category: service.categoryName,
-      estimatedFee: fee,
-      qty,
-      remark: sanitizeText(String(item?.remark || item?.remarks || '')).slice(0, 200),
-    });
-  }
-
-  const primaryServiceRecord = erp.services.find((s) => s.serviceId === validatedItems[0].serviceId)!;
-  const totalEstimatedFee = validatedItems.reduce((acc, cur) => acc + cur.estimatedFee * cur.qty, 0);
-
-  return {
-    services: validatedItems,
-    primaryService: primaryServiceRecord,
-    totalEstimatedFee,
-    serviceCount: validatedItems.length,
-  };
+  return erp.appointments.find(
+    (a) =>
+      a.appointmentId !== params.excludeAppointmentId &&
+      a.mobile === params.mobile &&
+      a.serviceId === params.serviceId &&
+      a.appointmentDate === params.appointmentDate &&
+      !INACTIVE_SLOT_STATUSES.has(a.status) &&
+      a.status !== 'Completed' &&
+      a.status !== 'No Show'
+  );
 }
 
 function buildConfirmationSlip(
@@ -1739,6 +1653,7 @@ export function registerAppointmentRoutes(
     const existingCustomerId = sanitizeText(String(req.body?.existingCustomerId || ''));
     const referenceNumber = sanitizeText(String(req.body?.referenceNumber || ''));
     const remarks = sanitizeText(String(req.body?.remarks || '')).slice(0, 400);
+    const serviceId = sanitizeText(String(req.body?.serviceId || ''));
     const appointmentDate = String(req.body?.appointmentDate || '').trim();
     const rawSlotStart = String(req.body?.slotStartTime || '').trim();
     const slotStartTime = normalizeTimeTo24h(rawSlotStart) || rawSlotStart;
@@ -1752,13 +1667,19 @@ export function registerAppointmentRoutes(
     if (!mobCheck.valid) {
       return fail(res, mobCheck.message || 'Valid 10-digit mobile number is required.', 400);
     }
-
-    const parsedServices = parseAndValidateAppointmentServices(req.body, erp, req);
-    if (parsedServices.error) {
-      return fail(res, parsedServices.error, 400);
+    if (!serviceId) {
+      return fail(res, 'Service selection is required.', 400);
     }
-    const { services, primaryService, totalEstimatedFee, serviceCount } = parsedServices;
-
+    const service = erp.services.find(
+      (s) =>
+        s.serviceId === serviceId &&
+        s.status === 'Active' &&
+        s.availability === 'Available' &&
+        !s.deletedAt
+    );
+    if (!service) {
+      return fail(res, 'Selected service is inactive or unavailable.', 400);
+    }
     if (!isValidIsoDate(appointmentDate)) {
       return fail(res, 'Valid appointment date (YYYY-MM-DD) is required.', 400);
     }
@@ -1823,11 +1744,11 @@ export function registerAppointmentRoutes(
         return { errorStatus: 401, errorMessage: 'OTP verification token was already consumed.' };
       }
 
-      const dayInfo = generateSlotsForDate(erp, appointmentDate, new Date(), primaryService.serviceId, true);
+      const dayInfo = generateSlotsForDate(erp, appointmentDate, new Date(), service.serviceId, true);
       if (!dayInfo.bookingEnabled) {
         return {
           errorStatus: 400,
-          errorMessage: `Appointment booking is currently disabled for ${primaryService.name}.`,
+          errorMessage: `Appointment booking is currently disabled for ${service.name}.`,
         };
       }
       if (dayInfo.isPastDate) {
@@ -1842,7 +1763,7 @@ export function registerAppointmentRoutes(
             closedReason: dayInfo.closedReason,
             nextAvailableWorkingDate: dayInfo.nextAvailableWorkingDate,
             nextAvailableSlot: dayInfo.nextAvailableSlot,
-            alternativeDates: getNextAvailableDates(erp, appointmentDate, new Date(), primaryService.serviceId),
+            alternativeDates: getNextAvailableDates(erp, appointmentDate, new Date(), service.serviceId),
           },
         };
       }
@@ -1877,7 +1798,7 @@ export function registerAppointmentRoutes(
           errorStatus: 409,
           errorMessage: `Daily booking limit (${dayInfo.dailyCapacity}/${dayInfo.dailyCapacity}) is full for ${formatDateDdMmYyyy(appointmentDate)}.`,
           extraData: {
-            alternativeDates: getNextAvailableDates(erp, appointmentDate, new Date(), primaryService.serviceId),
+            alternativeDates: getNextAvailableDates(erp, appointmentDate, new Date(), service.serviceId),
             nextAvailableWorkingDate: dayInfo.nextAvailableWorkingDate,
             nextAvailableSlot: dayInfo.nextAvailableSlot,
           },
@@ -1895,13 +1816,13 @@ export function registerAppointmentRoutes(
 
       const duplicateBooking = findDuplicateActiveAppointment(erp, {
         mobile: mobCheck.mobile,
-        serviceIds: services.map((s) => s.serviceId),
+        serviceId: service.serviceId,
         appointmentDate,
       });
       if (duplicateBooking) {
         return {
           errorStatus: 409,
-          errorMessage: `Duplicate booking prevented: Mobile ${mobCheck.mobile} already has an active appointment (${duplicateBooking.appointmentId} · Token ${duplicateBooking.tokenNumber}) for one of the selected services on ${formatDateDdMmYyyy(appointmentDate)}.`,
+          errorMessage: `Duplicate booking prevented: Mobile ${mobCheck.mobile} already has an active appointment (${duplicateBooking.appointmentId} · Token ${duplicateBooking.tokenNumber}) for ${service.name} on ${formatDateDdMmYyyy(appointmentDate)}.`,
         };
       }
 
@@ -1938,14 +1859,16 @@ export function registerAppointmentRoutes(
         bookingSource: 'Public Online Booking',
         confirmationMode: settings.confirmationMode,
         status: 'Confirmed',
-        serviceId: primaryService.serviceId,
-        serviceCode: primaryService.serviceCode,
-        serviceName: primaryService.name,
-        categoryName: primaryService.categoryName,
-        estimatedCharge: Number(totalEstimatedFee ?? 0),
-        services,
-        totalEstimatedFee,
-        serviceCount,
+        serviceId: service.serviceId,
+        serviceCode: service.serviceCode,
+        serviceName: service.name,
+        categoryName: service.categoryName,
+        estimatedCharge: Number(
+          req.app?.locals?.unifiedServicesStore?.getServiceById?.(service.serviceId)?.price ??
+            service.totalCustomerCharge ??
+            service.customerCharge ??
+            0
+        ),
         appointmentDate,
         slotStartTime: requestedSlot.slotStartTime,
         slotEndTime: requestedSlot.slotEndTime,
@@ -4312,12 +4235,15 @@ export function registerAppointmentRoutes(
     if (!mobCheck.valid) {
       return fail(res, mobCheck.message || 'Valid 10-digit mobile number is required on your profile.', 400);
     }
-    const parsedServices = parseAndValidateAppointmentServices(req.body, erp, req);
-    if (parsedServices.error) {
-      return fail(res, parsedServices.error, 400);
+    if (!serviceId) {
+      return fail(res, 'Please select a service.', 400);
     }
-    const { services, primaryService, totalEstimatedFee, serviceCount } = parsedServices;
-
+    const service = erp.services.find(
+      (s) => s.serviceId === serviceId && s.status === 'Active' && s.availability === 'Available' && !s.deletedAt
+    );
+    if (!service) {
+      return fail(res, 'Selected service is unavailable for booking.', 404);
+    }
     if (!isValidIsoDate(appointmentDate)) {
       return fail(res, 'Valid appointment date (YYYY-MM-DD) is required.', 400);
     }
@@ -4326,12 +4252,12 @@ export function registerAppointmentRoutes(
     }
 
     const atomicRes = await erp.runAppointmentAtomic(async () => {
-      const dayInfo = generateSlotsForDate(erp, appointmentDate, new Date(), primaryService.serviceId, true);
+      const dayInfo = generateSlotsForDate(erp, appointmentDate, new Date(), service.serviceId, true);
       if (dayInfo.isPastDate) {
         return { errorStatus: 400, errorMessage: 'Past dates cannot be booked.' };
       }
       if (!dayInfo.bookingEnabled) {
-        return { errorStatus: 400, errorMessage: `Online appointment booking is disabled for ${primaryService.name}.` };
+        return { errorStatus: 400, errorMessage: `Online appointment booking is disabled for ${service.name}.` };
       }
       if (!dayInfo.isWithinWindow) {
         return {
@@ -4380,13 +4306,13 @@ export function registerAppointmentRoutes(
 
       const duplicateBooking = findDuplicateActiveAppointment(erp, {
         mobile: mobCheck.mobile,
-        serviceIds: services.map((s) => s.serviceId),
+        serviceId: service.serviceId,
         appointmentDate,
       });
       if (duplicateBooking) {
         return {
           errorStatus: 409,
-          errorMessage: `Duplicate booking prevented: You already have an active appointment (${duplicateBooking.appointmentId} · Token ${duplicateBooking.tokenNumber}) for one of the selected services on ${formatDateDdMmYyyy(appointmentDate)}.`,
+          errorMessage: `Duplicate booking prevented: You already have an active appointment (${duplicateBooking.appointmentId} · Token ${duplicateBooking.tokenNumber}) for ${service.name} on ${formatDateDdMmYyyy(appointmentDate)}.`,
         };
       }
 
@@ -4407,14 +4333,16 @@ export function registerAppointmentRoutes(
         bookingSource: 'Customer Portal Booking',
         confirmationMode: 'AUTOMATIC',
         status: 'Confirmed',
-        serviceId: primaryService.serviceId,
-        serviceCode: primaryService.serviceCode,
-        serviceName: primaryService.name,
-        categoryName: primaryService.categoryName,
-        estimatedCharge: Number(totalEstimatedFee ?? 0),
-        services,
-        totalEstimatedFee,
-        serviceCount,
+        serviceId: service.serviceId,
+        serviceCode: service.serviceCode,
+        serviceName: service.name,
+        categoryName: service.categoryName,
+        estimatedCharge: Number(
+          req.app?.locals?.unifiedServicesStore?.getServiceById?.(service.serviceId)?.price ??
+            service.totalCustomerCharge ??
+            service.customerCharge ??
+            0
+        ),
         appointmentDate,
         slotStartTime: requestedSlot.slotStartTime,
         slotEndTime: requestedSlot.slotEndTime,

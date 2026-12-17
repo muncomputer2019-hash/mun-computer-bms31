@@ -10,7 +10,7 @@ export function registerWbsedclRoutes(
 ): void {
   const requireAdmin = (req: any, res: Response, next: Function) => {
     const user = req.authUser;
-    if (!user || (user.role !== 'ADMIN' && user.role !== 'Admin' && user.role !== 'Master Admin' && !user.isMasterAdmin)) {
+    if (!user || (user.role !== 'Master Admin' && user.role !== 'Admin')) {
       return res.status(403).json({
         success: false,
         message: 'Access denied: Admin role required for WBSEDCL slab management.',
@@ -59,12 +59,14 @@ export function registerWbsedclRoutes(
     };
 
     erpStore.wbsedclChargeSlabs.push(newSlab);
-    erpStore.addActivity({
+    erpStore.activities.unshift({
+      id: erpStore.nextNumericId('activity'),
       actorUserId: req.authUser?.userId || 'ADMIN',
       actorRole: req.authUser?.role || 'ADMIN',
       action: 'WBSEDCL_SLAB_ADD',
-      reason: `Added WBSEDCL slab ${newSlab.slabId} (${from}-${to} -> ₹${chg})`,
+      newValue: `Added WBSEDCL slab ${newSlab.slabId} (${from}-${to} -> ₹${chg})`,
       ipAddress: req.ip || '127.0.0.1',
+      createdAt: now,
     });
 
     return res.status(201).json({
@@ -94,12 +96,14 @@ export function registerWbsedclRoutes(
     slab.updatedAt = now;
     slab.updatedBy = req.authUser?.userId || 'ADMIN';
 
-    erpStore.addActivity({
+    erpStore.activities.unshift({
+      id: erpStore.nextNumericId('activity'),
       actorUserId: req.authUser?.userId || 'ADMIN',
       actorRole: req.authUser?.role || 'ADMIN',
       action: 'WBSEDCL_SLAB_EDIT',
-      reason: `Edited WBSEDCL slab ${slab.slabId} (v${slab.version})`,
+      newValue: `Edited WBSEDCL slab ${slab.slabId} (v${slab.version})`,
       ipAddress: req.ip || '127.0.0.1',
+      createdAt: now,
     });
 
     return res.json({
@@ -123,12 +127,14 @@ export function registerWbsedclRoutes(
     slab.updatedAt = now;
     slab.updatedBy = req.authUser?.userId || 'ADMIN';
 
-    erpStore.addActivity({
+    erpStore.activities.unshift({
+      id: erpStore.nextNumericId('activity'),
       actorUserId: req.authUser?.userId || 'ADMIN',
       actorRole: req.authUser?.role || 'ADMIN',
       action: 'WBSEDCL_SLAB_DISABLE',
-      reason: `Disabled WBSEDCL slab ${slab.slabId}`,
+      newValue: `Disabled WBSEDCL slab ${slab.slabId}`,
       ipAddress: req.ip || '127.0.0.1',
+      createdAt: now,
     });
 
     return res.json({
