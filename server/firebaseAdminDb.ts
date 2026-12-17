@@ -3631,6 +3631,8 @@ export function buildAdminCustomerRecord(c: ErpCustomer): Record<string, unknown
     ...(c.blockMunicipality ? { blockMunicipality: c.blockMunicipality } : {}),
     ...(c.wardId ? { wardId: c.wardId } : {}),
     ...(c.wardNo ? { wardNo: c.wardNo } : {}),
+    ...(c.wardId ? { wardId: c.wardId } : {}),
+    ...(c.wardNo ? { wardNo: c.wardNo } : {}),
     district: c.district || 'Murshidabad',
     country: c.country || 'India',
     pinCode: c.pinCode || '',

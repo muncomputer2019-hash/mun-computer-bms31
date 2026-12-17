@@ -261,3 +261,47 @@ export function generateOperatingDaySlots(params: {
   }
   return slots;
 }
+
+export interface AppointmentServiceItem {
+  serviceId: string;
+  serviceCode?: string;
+  serviceName: string;
+  category?: string;
+  estimatedFee?: number;
+  qty?: number;
+  remark?: string;
+}
+
+export function getAppointmentServices(appointment: {
+  serviceId?: string;
+  serviceCode?: string;
+  serviceName?: string;
+  category?: string;
+  estimatedFee?: number;
+  fee?: number;
+  services?: AppointmentServiceItem[];
+}): AppointmentServiceItem[] {
+  if (Array.isArray(appointment?.services) && appointment.services.length > 0) {
+    return appointment.services.map((s) => ({
+      serviceId: s.serviceId || '',
+      serviceCode: s.serviceCode || '',
+      serviceName: s.serviceName || 'Service',
+      category: s.category || '',
+      estimatedFee: Number(s.estimatedFee ?? 0),
+      qty: Number(s.qty ?? 1),
+      remark: s.remark || '',
+    }));
+  }
+  return [
+    {
+      serviceId: appointment?.serviceId || '',
+      serviceCode: appointment?.serviceCode || '',
+      serviceName: appointment?.serviceName || 'Appointment Service',
+      category: appointment?.category || '',
+      estimatedFee: Number(appointment?.estimatedFee ?? appointment?.fee ?? 0),
+      qty: 1,
+      remark: '',
+    },
+  ];
+}
+

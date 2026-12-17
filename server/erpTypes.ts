@@ -125,6 +125,8 @@ export interface ErpCustomer {
   blockMunicipality?: string;
   wardId?: string;
   wardNo?: string;
+  wardId?: string;
+  wardNo?: string;
   district: string;
   country?: string;
   pinCode: string;
@@ -925,6 +927,17 @@ export interface AppointmentRecord {
   serviceName: string;
   categoryName: string;
   estimatedCharge: number;
+  services?: Array<{
+    serviceId: string;
+    serviceCode?: string;
+    serviceName: string;
+    category?: string;
+    estimatedFee?: number;
+    qty?: number;
+    remark?: string;
+  }>;
+  totalEstimatedFee?: number;
+  serviceCount?: number;
   appointmentDate: string; // YYYY-MM-DD (IST)
   slotStartTime: string; // HH:mm (IST)
   slotEndTime: string; // HH:mm (IST)
