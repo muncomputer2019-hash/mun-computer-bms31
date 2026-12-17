@@ -156,7 +156,7 @@ test('Booking, rescheduling, cancellation notifications, slips, follow-ups & leg
     let openSlots: any[] = [];
     for (let i = 0; i < 14; i += 1) {
       const candidate = addDaysIstDate(getTodayIstDate(), startOffset + i);
-      const res = await apiReq(baseUrl, 'GET', `/api/public/appointments/slots?date=${candidate}`);
+      const res = await apiReq(baseUrl, 'GET', `/api/appointments/slots?date=${candidate}`, undefined, adminCookies);
       if (res.status === 200 && res.body?.data?.slots?.some((s: any) => s.status === 'AVAILABLE')) {
         targetDate = candidate;
         openSlots = res.body.data.slots;

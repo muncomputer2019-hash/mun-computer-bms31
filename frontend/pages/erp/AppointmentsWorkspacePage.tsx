@@ -24,6 +24,10 @@ import {
 import {
   AdminAppointmentsListResponse,
   appointmentApi,
+  AppointmentConfirmationSlip,
+  AppointmentRecord,
+  AppointmentServiceItem,
+  AppointmentSettings,
   AppointmentSlotsResponse,
 } from '../../services/appointmentApi';
 import { erpApi } from '../../services/erpApi';
@@ -44,8 +48,6 @@ import {
 } from '../../services/customerLocalCache';
 import { mergeCustomerLists } from '../../services/customerCrmHelpers';
 import {
-  AppointmentConfirmationSlip,
-  AppointmentRecord,
   AppointmentStatus,
   CompanyProfileSettings,
   ErpCustomerItem,
@@ -53,6 +55,13 @@ import {
   ToastMessage,
   UserProfile,
 } from '../../modules/types';
+import {
+  calculateCapacityUnits,
+  resolveBaseSlotMinutes,
+  resolveMaxServicesPerAppointment,
+  resolveServiceDurationMinutes,
+  synthesizeAppointmentServiceItems,
+} from '../../../shared/appointmentHelpers';
 import { Button } from '../../components/Button';
 import { Modal } from '../../components/Modal';
 import { PrintDocumentHeader } from '../../components/PrintLayout';
@@ -350,6 +359,253 @@ const SOURCE_BADGE_MAP: Record<string, string> = {
   'Admin Created Booking': 'bg-neutral-100 text-neutral-800 border-neutral-300 dark:bg-neutral-800 dark:text-neutral-200 dark:border-neutral-700',
 };
 
+interface MultiServiceSelectorProps {
+  selectedServiceIds: string[];
+  onChange: (nextIds: string[]) => void;
+  services: ErpServiceItem[];
+  settings?: AppointmentSettings | null;
+  slotsData?: AppointmentSlotsResponse | null;
+  resolvePrice: (service: ErpServiceItem) => number;
+}
+
+const MultiServiceSelector: React.FC<MultiServiceSelectorProps> = ({
+  selectedServiceIds,
+  onChange,
+  services,
+  settings,
+  slotsData,
+  resolvePrice,
+}) => {
+  const [query, setQuery] = useState('');
+  const [dropdownOpen, setDropdownOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const handleOutside = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, []);
+
+  const maxServices = resolveMaxServicesPerAppointment(settings);
+  const baseSlotMinutes = resolveBaseSlotMinutes(settings);
+
+  const selectedServices = useMemo(() => {
+    const map = new Map(services.map((s) => [s.serviceId, s]));
+    return selectedServiceIds
+      .map((id) => map.get(id))
+      .filter((s): s is ErpServiceItem => Boolean(s));
+  }, [services, selectedServiceIds]);
+
+  const filteredServices = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list = q
+      ? services.filter((s) => {
+          const hay = `${s.name} ${s.serviceCode} ${s.categoryName || ''}`.toLowerCase();
+          return hay.includes(q);
+        })
+      : services;
+    return list.slice(0, 40);
+  }, [services, query]);
+
+  const totals = useMemo(() => {
+    let totalFee = 0;
+    let totalDurationMinutes = 0;
+    let totalCapacityUnits = 0;
+    for (const s of selectedServices) {
+      const fee = resolvePrice(s);
+      const dur = resolveServiceDurationMinutes(s.serviceId, settings);
+      const units = calculateCapacityUnits(dur, baseSlotMinutes);
+      totalFee += fee;
+      totalDurationMinutes += dur;
+      totalCapacityUnits += units;
+    }
+    return {
+      count: selectedServices.length,
+      totalFee,
+      totalDurationMinutes,
+      totalCapacityUnits,
+    };
+  }, [selectedServices, settings, baseSlotMinutes, resolvePrice]);
+
+  const atLimit = selectedServiceIds.length >= maxServices;
+  const remainingCap = slotsData?.remainingCapacity;
+  const dailyCap = slotsData?.dailyCapacity;
+  const capExceeded =
+    typeof remainingCap === 'number' && totals.totalCapacityUnits > remainingCap;
+
+  const handleAddService = (serviceId: string) => {
+    if (selectedServiceIds.includes(serviceId)) return;
+    if (selectedServiceIds.length >= maxServices) return;
+    onChange([...selectedServiceIds, serviceId]);
+    setQuery('');
+  };
+
+  const handleRemoveService = (serviceId: string) => {
+    onChange(selectedServiceIds.filter((id) => id !== serviceId));
+  };
+
+  return (
+    <div ref={containerRef} className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <label className="font-semibold">
+          Services *{' '}
+          <span className="font-mono font-normal text-[11px] text-blue-800 dark:text-blue-300">
+            ({selectedServiceIds.length} of {maxServices} services)
+          </span>
+        </label>
+        {typeof remainingCap === 'number' && typeof dailyCap === 'number' && (
+          <span
+            className={`font-mono text-[11px] font-semibold ${
+              capExceeded
+                ? 'text-red-700 dark:text-red-400'
+                : 'text-emerald-700 dark:text-emerald-400'
+            }`}
+          >
+            Remaining Capacity: {remainingCap}/{dailyCap} units
+          </span>
+        )}
+      </div>
+
+      <div className="relative">
+        <Search className="h-3.5 w-3.5 text-neutral-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <input
+          type="text"
+          value={query}
+          onFocus={() => setDropdownOpen(true)}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setDropdownOpen(true);
+          }}
+          placeholder={
+            atLimit
+              ? `Maximum ${maxServices} services selected (remove one to change)`
+              : 'Search service by name or code to add...'
+          }
+          className="w-full h-9 pl-8 pr-3 bg-white dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 rounded-md text-xs focus:outline-none focus:border-blue-700"
+        />
+
+        {dropdownOpen && (
+          <div className="absolute left-0 right-0 top-9 mt-1 z-30 bg-white dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-700 rounded-md shadow-lg max-h-52 overflow-y-auto divide-y divide-neutral-100 dark:divide-neutral-800">
+            {filteredServices.length === 0 ? (
+              <div className="px-3 py-2 text-[11px] text-neutral-500">
+                No matching active services found.
+              </div>
+            ) : (
+              filteredServices.map((s) => {
+                const alreadySelected = selectedServiceIds.includes(s.serviceId);
+                const fee = resolvePrice(s);
+                const dur = resolveServiceDurationMinutes(s.serviceId, settings);
+                const units = calculateCapacityUnits(dur, baseSlotMinutes);
+                const disabled = alreadySelected || atLimit;
+                return (
+                  <button
+                    key={s.serviceId}
+                    type="button"
+                    disabled={disabled}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      if (!disabled) {
+                        handleAddService(s.serviceId);
+                      }
+                    }}
+                    className={`w-full text-left px-3 py-2 flex items-center justify-between gap-2 text-xs transition-colors ${
+                      alreadySelected
+                        ? 'bg-emerald-50/70 dark:bg-emerald-950/30 text-neutral-500 cursor-default'
+                        : atLimit
+                          ? 'opacity-50 cursor-not-allowed'
+                          : 'hover:bg-blue-50 dark:hover:bg-blue-950/40'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold text-neutral-950 dark:text-white truncate">
+                        {s.name}{' '}
+                        <span className="font-mono text-[10px] text-neutral-500">
+                          ({s.serviceCode})
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-neutral-500 font-mono">
+                        {s.categoryName} · {dur} min ({units} unit{units === 1 ? '' : 's'})
+                      </div>
+                    </div>
+                    <div className="shrink-0 text-right font-mono">
+                      <div className="font-bold text-neutral-950 dark:text-white tabular-nums">
+                        {formatINR(fee)}
+                      </div>
+                      <div className="text-[10px] text-blue-700 dark:text-blue-300">
+                        {alreadySelected ? 'Selected' : atLimit ? 'Limit Reached' : '+ Add'}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        )}
+      </div>
+
+      {selectedServices.length === 0 ? (
+        <div className="px-3 py-2 rounded border border-dashed border-amber-300 dark:border-amber-800 bg-amber-50/60 dark:bg-amber-950/20 text-[11px] text-amber-900 dark:text-amber-300">
+          Select at least 1 service from the search box above.
+        </div>
+      ) : (
+        <div className="space-y-1.5">
+          {selectedServices.map((s, idx) => {
+            const fee = resolvePrice(s);
+            const dur = resolveServiceDurationMinutes(s.serviceId, settings);
+            const units = calculateCapacityUnits(dur, baseSlotMinutes);
+            return (
+              <div
+                key={s.serviceId}
+                className="px-2.5 py-2 rounded bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-2 text-[11px]"
+              >
+                <div className="min-w-0">
+                  <div className="font-semibold text-neutral-950 dark:text-white truncate">
+                    {idx + 1}. {s.name}{' '}
+                    <span className="font-mono text-[10px] text-neutral-500">
+                      ({s.serviceCode})
+                    </span>
+                  </div>
+                  <div className="font-mono text-[10px] text-neutral-500">
+                    {s.categoryName} · {dur} min · {units} unit{units === 1 ? '' : 's'}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="font-mono font-bold text-neutral-950 dark:text-white tabular-nums">
+                    {formatINR(fee)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveService(s.serviceId)}
+                    title={`Remove ${s.name}`}
+                    className="p-1 rounded text-neutral-500 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/40"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+
+          <div className="px-3 py-2 rounded bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+            <span className="font-semibold text-blue-950 dark:text-blue-200">
+              Totals: {totals.count} service{totals.count === 1 ? '' : 's'} ·{' '}
+              {totals.totalDurationMinutes} min · {totals.totalCapacityUnits} unit
+              {totals.totalCapacityUnits === 1 ? '' : 's'}
+            </span>
+            <span className="font-bold text-blue-950 dark:text-white tabular-nums">
+              Total Fee: {formatINR(totals.totalFee)}
+            </span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
 export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps> = ({
   currentUser,
   services: servicesProp,
@@ -405,7 +661,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
   const [createOpen, setCreateOpen] = useState(false);
   const [createSlotsData, setCreateSlotsData] = useState<AppointmentSlotsResponse | null>(null);
   const [createForm, setCreateForm] = useState({
-    serviceId: '',
+    serviceIds: [] as string[],
     customerName: '',
     fatherOrHusbandName: '',
     mobile: '',
@@ -425,7 +681,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
   const [editTarget, setEditTarget] = useState<AppointmentRecord | null>(null);
   const [editSlotsData, setEditSlotsData] = useState<AppointmentSlotsResponse | null>(null);
   const [editForm, setEditForm] = useState({
-    serviceId: '',
+    serviceIds: [] as string[],
     customerName: '',
     fatherOrHusbandName: '',
     mobile: '',
@@ -684,26 +940,66 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
       .catch(() => setPublicQrUrl(''));
   }, [shareOpen, publicBookingUrl]);
 
+  const createServiceIdsKey = createForm.serviceIds.join(',');
   useEffect(() => {
     if (!createOpen || !createForm.appointmentDate) return;
+    let active = true;
     void appointmentApi
-      .getAdminSlots(createForm.appointmentDate)
-      .then((res) => setCreateSlotsData(res.data))
-      .catch(() => setCreateSlotsData(null));
-  }, [createOpen, createForm.appointmentDate]);
+      .getAdminSlots(createForm.appointmentDate, createForm.serviceIds)
+      .then((res) => {
+        if (!active) return;
+        setCreateSlotsData(res.data);
+        setCreateForm((prev) => {
+          if (!prev.slotStartTime || prev.capacityOverride) return prev;
+          const match = res.data.slots.find((s) => s.slotStartTime === prev.slotStartTime);
+          if (!match || match.status !== 'AVAILABLE') {
+            return { ...prev, slotStartTime: '' };
+          }
+          return prev;
+        });
+      })
+      .catch(() => {
+        if (active) setCreateSlotsData(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [createOpen, createForm.appointmentDate, createServiceIdsKey]);
 
+  const editServiceIdsKey = editForm.serviceIds.join(',');
   useEffect(() => {
     if (!editTarget || !editForm.appointmentDate) return;
+    let active = true;
     void appointmentApi
-      .getAdminSlots(editForm.appointmentDate)
-      .then((res) => setEditSlotsData(res.data))
-      .catch(() => setEditSlotsData(null));
-  }, [editTarget, editForm.appointmentDate]);
+      .getAdminSlots(editForm.appointmentDate, editForm.serviceIds, editTarget.appointmentId)
+      .then((res) => {
+        if (!active) return;
+        setEditSlotsData(res.data);
+        setEditForm((prev) => {
+          if (!prev.slotStartTime || prev.capacityOverride) return prev;
+          const match = res.data.slots.find((s) => s.slotStartTime === prev.slotStartTime);
+          if (!match || match.status !== 'AVAILABLE') {
+            return { ...prev, slotStartTime: '' };
+          }
+          return prev;
+        });
+      })
+      .catch(() => {
+        if (active) setEditSlotsData(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [editTarget, editForm.appointmentDate, editServiceIdsKey]);
 
   useEffect(() => {
     if (!rescheduleTarget || !rescheduleDate) return;
+    const svcIds =
+      rescheduleTarget.serviceItems && rescheduleTarget.serviceItems.length > 0
+        ? rescheduleTarget.serviceItems.map((i) => i.serviceId)
+        : [rescheduleTarget.serviceId];
     void appointmentApi
-      .getAdminSlots(rescheduleDate)
+      .getAdminSlots(rescheduleDate, svcIds, rescheduleTarget.appointmentId)
       .then((res) => setRescheduleSlots(res.data))
       .catch(() => setRescheduleSlots(null));
   }, [rescheduleTarget, rescheduleDate]);
@@ -791,19 +1087,25 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
       .sort((a, b) => a.name.localeCompare(b.name));
   }, [services, unifiedServices, getUnifiedServiceById]);
 
-  const selectedCreateService = useMemo(
-    () => activeServices.find((s) => s.serviceId === createForm.serviceId) ?? null,
-    [activeServices, createForm.serviceId]
+  const resolveServicePrice = useCallback(
+    (s: ErpServiceItem): number => {
+      const live = getUnifiedServiceById(s.serviceId) ?? getUnifiedServiceById(s.serviceCode);
+      return Number(live?.price ?? s.totalCustomerCharge ?? s.customerCharge ?? 0);
+    },
+    [getUnifiedServiceById]
   );
 
-  const selectedEditService = useMemo(
-    () => activeServices.find((s) => s.serviceId === editForm.serviceId) ?? null,
-    [activeServices, editForm.serviceId]
+  const allowedCounters = useMemo(
+    () =>
+      (listData?.counters || []).filter(
+        (c) => c.counterCode === 'COUNTER-1' || c.counterCode === 'COUNTER-2'
+      ),
+    [listData?.counters]
   );
 
   const handleOpenCreateModal = (prefillSlot?: string) => {
     setCreateForm({
-      serviceId: activeServices[0]?.serviceId || '',
+      serviceIds: activeServices[0]?.serviceId ? [activeServices[0].serviceId] : [],
       customerName: '',
       fatherOrHusbandName: '',
       mobile: '',
@@ -821,9 +1123,15 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
   };
 
   const handleOpenEditModal = (apt: AppointmentRecord) => {
+    const initialIds =
+      Array.isArray(apt.serviceItems) && apt.serviceItems.length > 0
+        ? apt.serviceItems.map((item) => item.serviceId).filter(Boolean)
+        : apt.serviceId
+          ? [apt.serviceId]
+          : [];
     setEditTarget(apt);
     setEditForm({
-      serviceId: apt.serviceId,
+      serviceIds: initialIds,
       customerName: apt.customerName,
       fatherOrHusbandName: apt.fatherOrHusbandName || '',
       mobile: apt.mobile,
@@ -842,10 +1150,15 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
   const handleSaveEditAppointment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editTarget) return;
+    if (editForm.serviceIds.length === 0) {
+      onShowToast('error', 'Service Required', 'Select at least 1 service for this appointment.');
+      return;
+    }
     setSavingEdit(true);
     try {
       const res = await appointmentApi.updateAppointment(editTarget.appointmentId, {
-        serviceId: editForm.serviceId,
+        serviceIds: editForm.serviceIds,
+        serviceId: editForm.serviceIds[0],
         customerName: editForm.customerName.trim(),
         fatherOrHusbandName: editForm.fatherOrHusbandName.trim(),
         mobile: editForm.mobile.trim(),
@@ -878,10 +1191,15 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
 
   const handleCreateAdminAppointment = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (createForm.serviceIds.length === 0) {
+      onShowToast('error', 'Service Required', 'Select at least 1 service before confirming.');
+      return;
+    }
     setCreating(true);
     try {
       const res = await appointmentApi.createAdminAppointment({
-        serviceId: createForm.serviceId,
+        serviceIds: createForm.serviceIds,
+        serviceId: createForm.serviceIds[0],
         customerName: createForm.customerName.trim(),
         fatherOrHusbandName: createForm.fatherOrHusbandName.trim() || undefined,
         mobile: createForm.mobile.trim(),
@@ -1041,7 +1359,10 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
       if (sourceFilter !== 'ALL' && item.bookingSource !== sourceFilter) continue;
       if (searchQuery.trim()) {
         const q = searchQuery.trim().toLowerCase();
-        const hay = `${item.appointmentId} ${item.tokenNumber} ${item.customerName} ${item.mobile} ${item.serviceName} ${item.existingCustomerId || ''} ${item.referenceNumber || ''}`.toLowerCase();
+        const itemHay = (item.serviceItems || [])
+          .map((si) => `${si.serviceName} ${si.serviceCode}`)
+          .join(' ');
+        const hay = `${item.appointmentId} ${item.tokenNumber} ${item.customerName} ${item.mobile} ${item.serviceName} ${item.serviceCode} ${itemHay} ${item.existingCustomerId || ''} ${item.referenceNumber || ''}`.toLowerCase();
         if (!hay.includes(q)) continue;
       }
       byId.set(item.appointmentId, item);
@@ -1076,7 +1397,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
             Appointments &amp; Daily Queue Desk
           </h1>
           <p className="text-xs text-neutral-600 dark:text-neutral-400 mt-0.5">
-            Automatic confirmation · Shared capacity {summary?.dailyCapacity ?? 30}/day · Public online OTP bookings &amp; Admin bookings
+            Automatic confirmation · Shared capacity {summary?.dailyCapacity ?? 30} units/day · Public online OTP bookings &amp; Admin multi-service bookings
           </p>
         </div>
         <div className="flex items-center gap-2 flex-wrap shrink-0">
@@ -1112,12 +1433,12 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
       {/* KPI Metrics Row */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
         <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-3.5">
-          <div className="text-[11px] font-medium text-neutral-500">Booked / Daily Cap</div>
+          <div className="text-[11px] font-medium text-neutral-500">Units / Daily Cap</div>
           <div className="text-xl font-bold font-mono tabular-nums text-neutral-950 dark:text-white mt-1">
             {summary?.totalActiveForDate ?? 0} / {summary?.dailyCapacity ?? 30}
           </div>
           <div className="text-[11px] text-emerald-700 dark:text-emerald-400 mt-0.5">
-            {summary?.remainingForDate ?? 30} slots remaining ({formatAppointmentDateDDMMYYYY(selectedDate)})
+            {summary?.remainingForDate ?? 30} units remaining ({formatAppointmentDateDDMMYYYY(selectedDate)})
           </div>
         </div>
         <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-3.5">
@@ -1298,9 +1619,23 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
 
                   <div className="space-y-1 text-xs">
                     <div className="font-semibold text-neutral-950 dark:text-white">{apt.customerName}</div>
-                    <div className="text-neutral-600 dark:text-neutral-400 truncate">
-                      {apt.serviceName} <span className="font-mono text-[10px]">({apt.serviceCode})</span>
-                    </div>
+                    {(() => {
+                      const items = synthesizeAppointmentServiceItems(apt);
+                      const totalFee = apt.totalFee ?? apt.estimatedCharge;
+                      const totalDur = apt.totalDurationMinutes ?? apt.slotDurationMinutes;
+                      return (
+                        <div className="text-neutral-600 dark:text-neutral-400">
+                          <div className="truncate">
+                            {items.length > 1
+                              ? `${items.length} Services: ${items.map((i) => i.serviceName).join(' + ')}`
+                              : `${apt.serviceName} (${apt.serviceCode})`}
+                          </div>
+                          <div className="font-mono text-[10px] text-neutral-500">
+                            {formatINR(totalFee)} · {totalDur}m
+                          </div>
+                        </div>
+                      );
+                    })()}
                     <div className="font-mono text-neutral-600 dark:text-neutral-400">
                       {formatTimeIST(apt.slotStartTime)} · {apt.mobile}
                     </div>
@@ -1437,13 +1772,27 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
                           <History className="h-3 w-3" /> History
                         </button>
                       </td>
-                      <td className="py-2.5 pr-3 align-top max-w-[200px]">
-                        <div className="font-medium text-neutral-900 dark:text-neutral-100 truncate">
-                          {apt.serviceName}
-                        </div>
-                        <div className="text-[11px] text-neutral-500 font-mono">
-                          {apt.serviceCode} · {formatINR(apt.estimatedCharge)}
-                        </div>
+                      <td className="py-2.5 pr-3 align-top max-w-[220px]">
+                        {(() => {
+                          const items = synthesizeAppointmentServiceItems(apt);
+                          const totalFee = apt.totalFee ?? apt.estimatedCharge;
+                          const totalDur = apt.totalDurationMinutes ?? apt.slotDurationMinutes;
+                          return (
+                            <>
+                              <div className="font-medium text-neutral-900 dark:text-neutral-100 truncate">
+                                {items.length > 1
+                                  ? `${items.length} Services: ${items[0].serviceName} +${items.length - 1}`
+                                  : apt.serviceName}
+                              </div>
+                              <div className="text-[11px] text-neutral-500 font-mono truncate">
+                                {items.length > 1
+                                  ? items.map((i) => i.serviceCode).join(', ')
+                                  : apt.serviceCode}{' '}
+                                · {formatINR(totalFee)} · {totalDur}m
+                              </div>
+                            </>
+                          );
+                        })()}
                       </td>
                       <td className="py-2.5 pr-3 align-top space-y-1">
                         <div>
@@ -1535,31 +1884,19 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
         <form onSubmit={handleCreateAdminAppointment} className="space-y-4 text-xs">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="sm:col-span-2">
-              <label className="block font-semibold mb-1">Service *</label>
-              <select
-                required
-                value={createForm.serviceId}
-                onChange={(e) => setCreateForm({ ...createForm, serviceId: e.target.value })}
-                className="w-full h-9 px-3 bg-white dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 rounded-md"
-              >
-                {activeServices.map((s) => (
-                  <option key={s.serviceId} value={s.serviceId}>
-                    {s.name} ({s.serviceCode}) — {formatINR(s.customerCharge)}
-                  </option>
-                ))}
-              </select>
-              {selectedCreateService && (
-                <div className="mt-1.5 px-2.5 py-1.5 rounded bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
-                  <span className="text-neutral-600 dark:text-neutral-400">
-                    {selectedCreateService.serviceCode} · {selectedCreateService.categoryName} · SLA{' '}
-                    {getUnifiedServiceById(selectedCreateService.serviceId)?.slaSummary ||
-                      `${selectedCreateService.sla?.expectedDays ?? 3} day(s)`}
-                  </span>
-                  <span className="font-bold text-neutral-950 dark:text-white tabular-nums">
-                    Auto-filled Fee: {formatINR(selectedCreateService.customerCharge)}
-                  </span>
-                </div>
-              )}
+              <MultiServiceSelector
+                selectedServiceIds={createForm.serviceIds}
+                onChange={(nextIds) =>
+                  setCreateForm((prev) => ({
+                    ...prev,
+                    serviceIds: nextIds,
+                  }))
+                }
+                services={activeServices}
+                settings={settings}
+                slotsData={createSlotsData}
+                resolvePrice={resolveServicePrice}
+              />
             </div>
             <div>
               <label className="block font-semibold mb-1">Customer Full Name *</label>
@@ -1746,7 +2083,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
                 className="w-full h-9 px-3 bg-white dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 rounded-md"
               >
                 <option value="">Unassigned</option>
-                {(listData?.counters || []).map((c) => (
+                {allowedCounters.map((c) => (
                   <option key={c.counterCode} value={c.counterCode}>
                     {c.counterCode} — {c.name}
                   </option>
@@ -1835,31 +2172,19 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
           <form onSubmit={handleSaveEditAppointment} className="space-y-4 text-xs">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="sm:col-span-2">
-                <label className="block font-semibold mb-1">Service *</label>
-                <select
-                  required
-                  value={editForm.serviceId}
-                  onChange={(e) => setEditForm({ ...editForm, serviceId: e.target.value })}
-                  className="w-full h-9 px-3 bg-white dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 rounded-md"
-                >
-                  {activeServices.map((s) => (
-                    <option key={s.serviceId} value={s.serviceId}>
-                      {s.name} ({s.serviceCode}) — {formatINR(s.customerCharge)}
-                    </option>
-                  ))}
-                </select>
-                {selectedEditService && (
-                  <div className="mt-1.5 px-2.5 py-1.5 rounded bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
-                    <span className="text-neutral-600 dark:text-neutral-400">
-                      {selectedEditService.serviceCode} · {selectedEditService.categoryName} · SLA{' '}
-                      {getUnifiedServiceById(selectedEditService.serviceId)?.slaSummary ||
-                        `${selectedEditService.sla?.expectedDays ?? 3} day(s)`}
-                    </span>
-                    <span className="font-bold text-neutral-950 dark:text-white tabular-nums">
-                      Service Fee: {formatINR(selectedEditService.customerCharge)}
-                    </span>
-                  </div>
-                )}
+                <MultiServiceSelector
+                  selectedServiceIds={editForm.serviceIds}
+                  onChange={(nextIds) =>
+                    setEditForm((prev) => ({
+                      ...prev,
+                      serviceIds: nextIds,
+                    }))
+                  }
+                  services={activeServices}
+                  settings={settings}
+                  slotsData={editSlotsData}
+                  resolvePrice={resolveServicePrice}
+                />
               </div>
               <div>
                 <label className="block font-semibold mb-1">Customer Full Name *</label>
@@ -1999,11 +2324,17 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
                   className="w-full h-9 px-3 font-mono bg-white dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 rounded-md"
                 >
                   <option value="">Select slot...</option>
-                  {editForm.appointmentDate === editTarget.appointmentDate && editTarget.slotStartTime && (
-                    <option value={editTarget.slotStartTime}>
-                      {formatTimeIST(editTarget.slotStartTime)} (Current Slot)
-                    </option>
-                  )}
+                  {editForm.appointmentDate === editTarget.appointmentDate &&
+                    editTarget.slotStartTime &&
+                    (!editSlotsData ||
+                      editSlotsData.slots.some(
+                        (s) =>
+                          s.slotStartTime === editTarget.slotStartTime && s.status === 'AVAILABLE'
+                      )) && (
+                      <option value={editTarget.slotStartTime}>
+                        {formatTimeIST(editTarget.slotStartTime)} (Current Slot)
+                      </option>
+                    )}
                   {(editSlotsData?.slots || [])
                     .filter((s) => s.status === 'AVAILABLE' && s.slotStartTime !== editTarget.slotStartTime)
                     .map((s) => (
@@ -2023,7 +2354,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
                   className="w-full h-9 px-3 bg-white dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 rounded-md"
                 >
                   <option value="">Unassigned</option>
-                  {(listData?.counters || []).map((c) => (
+                  {allowedCounters.map((c) => (
                     <option key={c.counterCode} value={c.counterCode}>
                       {c.counterCode} — {c.name}
                     </option>
@@ -2248,7 +2579,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
               className="w-full h-9 px-3 bg-white dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 rounded-md"
             >
               <option value="">Unassigned</option>
-              {(listData?.counters || []).map((c) => (
+              {allowedCounters.map((c) => (
                 <option key={c.counterCode} value={c.counterCode}>
                   {c.counterCode} — {c.name}
                 </option>
@@ -2366,12 +2697,43 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
                   </div>
                   <div>{inspectTarget.bookingSource}</div>
                 </div>
-                <div className="col-span-2 p-2.5 rounded border border-neutral-200 dark:border-neutral-800">
-                  <div className="text-neutral-500">Service</div>
-                  <div className="font-semibold">
-                    {inspectTarget.serviceName} ({inspectTarget.serviceCode}) ·{' '}
-                    {formatINR(inspectTarget.estimatedCharge)}
-                  </div>
+                <div className="col-span-2 p-2.5 rounded border border-neutral-200 dark:border-neutral-800 space-y-1">
+                  {(() => {
+                    const items: AppointmentServiceItem[] = synthesizeAppointmentServiceItems(inspectTarget);
+                    const totalFee = inspectTarget.totalFee ?? inspectTarget.estimatedCharge;
+                    const totalDur =
+                      inspectTarget.totalDurationMinutes ?? inspectTarget.slotDurationMinutes;
+                    const totalUnits = inspectTarget.totalCapacityUnits ?? 1;
+                    return (
+                      <>
+                        <div className="flex items-center justify-between text-neutral-500">
+                          <span>Services ({items.length})</span>
+                          <span className="font-mono font-semibold text-neutral-900 dark:text-neutral-100">
+                            {totalDur} min · {totalUnits} unit{totalUnits === 1 ? '' : 's'} ·{' '}
+                            {formatINR(totalFee)}
+                          </span>
+                        </div>
+                        <div className="divide-y divide-neutral-100 dark:divide-neutral-800">
+                          {items.map((item, idx) => (
+                            <div
+                              key={item.itemId || `${item.serviceId}-${idx}`}
+                              className="py-1 flex items-center justify-between gap-2"
+                            >
+                              <span className="font-semibold">
+                                {idx + 1}. {item.serviceName}{' '}
+                                <span className="font-mono text-[10px] text-neutral-500">
+                                  ({item.serviceCode})
+                                </span>
+                              </span>
+                              <span className="font-mono text-[11px] text-neutral-600 dark:text-neutral-400 shrink-0">
+                                {item.durationSnapshot}m · {formatINR(item.feeSnapshot)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
               <div className="text-center p-3 border border-neutral-200 dark:border-neutral-800 rounded-lg">
@@ -2442,20 +2804,25 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
               )}
             </div>
             <div className="divide-y divide-neutral-200 dark:divide-neutral-800 max-h-72 overflow-y-auto">
-              {historyModal.appointments.map((a) => (
-                <div key={a.appointmentId} className="py-2.5 flex items-center justify-between gap-2">
-                  <div>
-                    <div className="font-mono font-bold">{a.appointmentId} ({a.tokenNumber})</div>
-                    <div className="text-neutral-600 dark:text-neutral-400">
-                      {a.serviceName} <span className="font-mono text-[10px]">({a.serviceCode})</span>
+              {historyModal.appointments.map((a) => {
+                const items = synthesizeAppointmentServiceItems(a);
+                return (
+                  <div key={a.appointmentId} className="py-2.5 flex items-center justify-between gap-2">
+                    <div>
+                      <div className="font-mono font-bold">{a.appointmentId} ({a.tokenNumber})</div>
+                      <div className="text-neutral-600 dark:text-neutral-400">
+                        {items.length > 1
+                          ? `${items.length} Services: ${items.map((i) => i.serviceName).join(', ')}`
+                          : `${a.serviceName} (${a.serviceCode})`}
+                      </div>
+                    </div>
+                    <div className="text-right font-mono">
+                      <div>{formatAppointmentDateDDMMYYYY(a.appointmentDate)} · {formatTimeIST(a.slotStartTime)}</div>
+                      <span className="text-[11px] font-semibold">{a.status}</span>
                     </div>
                   </div>
-                  <div className="text-right font-mono">
-                    <div>{formatAppointmentDateDDMMYYYY(a.appointmentDate)} · {formatTimeIST(a.slotStartTime)}</div>
-                    <span className="text-[11px] font-semibold">{a.status}</span>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}

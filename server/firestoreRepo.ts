@@ -2430,7 +2430,7 @@ async function batchGetDocsWithTimeout(
     const sliceLabel = `${context}[${i}:${i + slice.length}]`;
 
     if (typeof maybeGetAll === 'function') {
-      const snaps = await runWithReadTimeout(sliceLabel, () => maybeGetAll(...refs));
+      const snaps = await runWithReadTimeout(sliceLabel, () => maybeGetAll.call(firestore, ...refs));
       const snapByPath = new Map<string, (typeof snaps)[number]>();
       for (const s of snaps) {
         if (s && typeof s.ref?.path === 'string' && s.ref.path.length > 0) {
@@ -8095,7 +8095,7 @@ export async function claimCoordinatorAndIdempotency<T = Record<string, unknown>
       }
       auditedExpiredOpId = needsJournalAuditOpId;
       const jDocs = await readCollectionDocs(firestore, MULTI_BATCH_JOURNAL_COLLECTION).catch(
-        (): Array<{ id: string; data: Record<string, unknown> }> => []
+        () => [] as Array<{ id: string; data: Record<string, unknown> }>
       );
       journalEvidenceForExistingOp = jDocs.some(
         (j) => String(j.data?.operationId || '') === String(needsJournalAuditOpId)

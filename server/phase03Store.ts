@@ -29,11 +29,13 @@ import {
   BlockMunicipalityAuditEntry,
   BlockMunicipalityRecord,
   BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ,
+  BLOCK_MUNICIPALITY_SEED_TIMESTAMP,
   WardRecord,
   cloneDefaultBlockMunicipalitySeed,
   formatBlockIstTimestamp,
   formatBlockMunicipalityId,
   parseBlockMunicipalitySeq,
+  parseWardNumberValue,
   resolveBlockMunicipalityDisplay,
 } from '../shared/blockMunicipalityMaster.js';
 import { decryptSensitiveField, encryptSensitiveField, sha256 } from './crypto.js';
@@ -763,20 +765,27 @@ export class Phase03Store {
   }
 
   public ensureDomkalWardsSeeded(): void {
-    const existingDomkal = this.wardMaster.some((w) => w.municipalityId === 'BM-0005');
-    if (existingDomkal || this.wardMasterSeeded) return;
-    const now = '2026-04-01T00:00:00.000Z';
-    for (let i = 1; i <= 21; i++) {
-      this.wardMaster.push({
-        wardId: `WARD-BM-0005-${String(i).padStart(2, '0')}`,
-        municipalityId: 'BM-0005',
-        wardNo: i,
-        wardName: `Ward ${i}`,
-        status: 'Active',
-        createdAt: now,
-        updatedAt: now,
-        updatedBy: 'SYSTEM',
-      });
+    const domkalMId = 'BM-0005';
+    const hasAnyDomkal = this.wardMaster.some((w) => w.municipalityId === domkalMId);
+    if (!hasAnyDomkal) {
+      const now = BLOCK_MUNICIPALITY_SEED_TIMESTAMP;
+      for (let i = 1; i <= 21; i += 1) {
+        const exists = this.wardMaster.some(
+          (w) => w.municipalityId === domkalMId && parseWardNumberValue(w.wardNo) === i
+        );
+        if (!exists) {
+          this.wardMaster.push({
+            wardId: `WARD-${domkalMId}-${String(i).padStart(2, '0')}`,
+            municipalityId: domkalMId,
+            wardNo: i,
+            wardName: `Ward ${i}`,
+            status: 'Active',
+            createdAt: now,
+            updatedAt: now,
+            updatedBy: 'SYSTEM',
+          });
+        }
+      }
     }
     this.wardMasterSeeded = true;
   }

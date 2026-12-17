@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import { Calculator, History, Plus, Save, Upload } from 'lucide-react';
 import {
   AppointmentConfirmationMode,
-  AppointmentSettings,
   BranchItem,
   CompanyProfileSettings,
   CounterItem,
@@ -23,7 +22,12 @@ import { StatusText } from '../../components/StatusText';
 import { AmPmTimePicker } from '../../components/annapurna/AmPmTimePicker';
 import { formatINR, formatDateIST, getTodayIsoIST } from '../../services/formatters';
 import { securityRequest } from '../../services/securityApi';
-import { appointmentApi } from '../../services/appointmentApi';
+import { appointmentApi, AppointmentSettings } from '../../services/appointmentApi';
+import {
+  DEFAULT_MAX_SERVICES_PER_APPOINTMENT,
+  MAX_SERVICES_PER_APPOINTMENT,
+  MIN_SERVICES_PER_APPOINTMENT,
+} from '../../../shared/appointmentHelpers';
 import { saveDailyCashToFirestore } from '../../services/erpFirestore';
 import {
   saveBranchToFirestore,
@@ -635,8 +639,11 @@ export const GlobalLocalizationPanel: React.FC<{
         publicBookingEnabled: aptSettings.publicBookingEnabled,
         confirmationMode: aptSettings.confirmationMode,
         otpRequired: aptSettings.otpRequired,
+        publicSlotsRequireOtp: aptSettings.publicSlotsRequireOtp !== false,
         dailyCapacity: aptSettings.dailyCapacity,
         slotDurationMinutes: aptSettings.slotDurationMinutes,
+        maxServicesPerAppointment:
+          aptSettings.maxServicesPerAppointment ?? DEFAULT_MAX_SERVICES_PER_APPOINTMENT,
         startTime: aptSettings.startTime,
         endTime: aptSettings.endTime,
         advanceBookingDays: aptSettings.advanceBookingDays,
@@ -894,6 +901,22 @@ export const GlobalLocalizationPanel: React.FC<{
                   />
                 </label>
 
+                <label className="flex items-center justify-between p-3 rounded-md border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-950 cursor-pointer">
+                  <div>
+                    <div className="font-semibold text-neutral-900 dark:text-white">OTP Before Viewing Slots</div>
+                    <div className="text-[11px] text-neutral-500">Require mobile OTP before loading public slots</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    disabled={!isAdmin}
+                    checked={aptSettings.publicSlotsRequireOtp !== false}
+                    onChange={(e) =>
+                      setAptSettings({ ...aptSettings, publicSlotsRequireOtp: e.target.checked })
+                    }
+                    className="h-4 w-4 accent-blue-700"
+                  />
+                </label>
+
                 <div>
                   <label className={labelCls}>Confirmation Mode</label>
                   <select
@@ -985,6 +1008,34 @@ export const GlobalLocalizationPanel: React.FC<{
                       })
                     }
                     className={`${inputCls} font-mono tabular-nums`}
+                  />
+                </div>
+
+                <div>
+                  <label className={labelCls}>Max Services / Appointment</label>
+                  <input
+                    type="number"
+                    min={MIN_SERVICES_PER_APPOINTMENT}
+                    max={MAX_SERVICES_PER_APPOINTMENT}
+                    disabled={!isAdmin}
+                    value={
+                      aptSettings.maxServicesPerAppointment ?? DEFAULT_MAX_SERVICES_PER_APPOINTMENT
+                    }
+                    onChange={(e) => {
+                      const raw = Math.trunc(Number(e.target.value));
+                      const clamped = Number.isFinite(raw)
+                        ? Math.max(
+                            MIN_SERVICES_PER_APPOINTMENT,
+                            Math.min(MAX_SERVICES_PER_APPOINTMENT, raw)
+                          )
+                        : DEFAULT_MAX_SERVICES_PER_APPOINTMENT;
+                      setAptSettings({
+                        ...aptSettings,
+                        maxServicesPerAppointment: clamped,
+                      });
+                    }}
+                    className={`${inputCls} font-mono tabular-nums`}
+                    title={`Maximum number of services per Admin appointment (${MIN_SERVICES_PER_APPOINTMENT}–${MAX_SERVICES_PER_APPOINTMENT})`}
                   />
                 </div>
               </div>

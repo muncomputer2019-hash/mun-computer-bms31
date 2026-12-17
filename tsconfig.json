@@ -9,14 +9,16 @@
     "allowImportingTsExtensions": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
+    "moduleDetection": "force",
     "noEmit": true,
     "jsx": "react-jsx",
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
     "strict": false,
     "strictNullChecks": true,
-    "noUnusedLocals": false,
-    "noUnusedParameters": false,
-    "types": ["node", "vite/client"]
+    "strictBindCallApply": true,
+    "types": ["node"]
   },
-  "include": ["src", "frontend", "server", "shared", "server.ts", "vite.config.ts"],
-  "exclude": ["node_modules", "dist", ".backups", "tests"]
+  "include": ["src", "frontend", "shared", "server", "server.ts", "vite.config.ts"],
+  "exclude": ["node_modules", "dist", ".backups", "app"]
 }

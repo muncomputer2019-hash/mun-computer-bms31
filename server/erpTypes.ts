@@ -1,8 +1,15 @@
 import type {
   AppointmentHolidayRecord,
+  AppointmentServiceItem,
+  AppointmentServiceItemStatus,
   ServiceAppointmentSetting,
 } from '../shared/appointmentHelpers.js';
-export type { AppointmentHolidayRecord, ServiceAppointmentSetting };
+export type {
+  AppointmentHolidayRecord,
+  AppointmentServiceItem,
+  AppointmentServiceItemStatus,
+  ServiceAppointmentSetting,
+};
 export type {
   CanonicalPaymentStatus,
   PaymentStatusDisplay,
@@ -893,6 +900,7 @@ export interface AppointmentSettings {
   publicBookingEnabled: boolean;
   confirmationMode: AppointmentConfirmationMode;
   otpRequired: boolean;
+  publicSlotsRequireOtp?: boolean; // default true
   dailyCapacity: number;
   slotDurationMinutes: number;
   timezone: 'Asia/Kolkata';
@@ -906,6 +914,7 @@ export interface AppointmentSettings {
   minAdvanceBookingMinutes?: number; // default 30
   cancelCutoffMinutes?: number; // default 60
   maxCustomersPerSlot?: number; // default 1
+  maxServicesPerAppointment?: number; // default 4, min 1, max 20
   perServiceSettings?: Record<string, ServiceAppointmentSetting>;
   holidays?: AppointmentHolidayRecord[];
   updatedAt: string;
@@ -926,6 +935,11 @@ export interface AppointmentRecord {
   serviceName: string;
   categoryName: string;
   estimatedCharge: number;
+  serviceItems?: AppointmentServiceItem[];
+  totalServices?: number;
+  totalFee?: number;
+  totalDurationMinutes?: number;
+  totalCapacityUnits?: number;
   appointmentDate: string; // YYYY-MM-DD (IST)
   slotStartTime: string; // HH:mm (IST)
   slotEndTime: string; // HH:mm (IST)
@@ -965,6 +979,8 @@ export interface AppointmentSlotInfo {
   slotEndTime: string;
   slotStartTimeDisplay?: string;
   slotEndTimeDisplay?: string;
+  bookingEndTime?: string;
+  bookingEndTimeDisplay?: string;
   session?: 'MORNING' | 'AFTERNOON';
   label: string;
   status: 'AVAILABLE' | 'BOOKED' | 'PAST' | 'CLOSED';
@@ -973,6 +989,9 @@ export interface AppointmentSlotInfo {
   remainingSlotCapacity?: number;
   capacityRemainingForDay: number;
   dailyCapacity: number;
+  requiredDurationMinutes?: number;
+  requiredUnits?: number;
+  contiguousFit?: boolean;
   appointmentId?: string;
 }
 

@@ -1,14 +1,49 @@
 import {
-  AppointmentConfirmationSlip,
+  AppointmentConfirmationSlip as BaseAppointmentConfirmationSlip,
   AppointmentHolidayRecord,
-  AppointmentRecord,
-  AppointmentSettings,
-  AppointmentSlotInfo,
+  AppointmentRecord as BaseAppointmentRecord,
+  AppointmentSettings as BaseAppointmentSettings,
+  AppointmentSlotInfo as BaseAppointmentSlotInfo,
   AppointmentStatus,
   ServiceAppointmentSetting,
 } from '../modules/types';
+import type {
+  AppointmentServiceItem,
+  AppointmentServiceItemStatus,
+} from '../../shared/appointmentHelpers';
 import { apiRequest } from './apiClient';
 import { getAuthToken } from './securityApi';
+
+export type { AppointmentServiceItem, AppointmentServiceItemStatus };
+
+export interface AppointmentSettings extends BaseAppointmentSettings {
+  maxServicesPerAppointment?: number;
+  publicSlotsRequireOtp?: boolean;
+}
+
+export interface AppointmentRecord extends BaseAppointmentRecord {
+  serviceItems?: AppointmentServiceItem[];
+  totalServices?: number;
+  totalFee?: number;
+  totalDurationMinutes?: number;
+  totalCapacityUnits?: number;
+}
+
+export interface AppointmentSlotInfo extends BaseAppointmentSlotInfo {
+  bookingEndTime?: string;
+  bookingEndTimeDisplay?: string;
+  requiredDurationMinutes?: number;
+  requiredUnits?: number;
+  contiguousFit?: boolean;
+}
+
+export interface AppointmentConfirmationSlip extends BaseAppointmentConfirmationSlip {
+  serviceItems?: AppointmentServiceItem[];
+  totalServices?: number;
+  totalFee?: number;
+  totalDurationMinutes?: number;
+  totalCapacityUnits?: number;
+}
 
 export interface PublicAppointmentServiceItem {
   serviceId: string;
@@ -31,6 +66,7 @@ export interface PublicAppointmentConfig {
   publicBookingEnabled: boolean;
   confirmationMode: 'AUTOMATIC' | 'MANUAL';
   otpRequired: boolean;
+  publicSlotsRequireOtp?: boolean;
   dailyCapacity: number;
   slotDurationMinutes: number;
   timezone: 'Asia/Kolkata';
@@ -48,6 +84,7 @@ export interface PublicAppointmentConfig {
   minAdvanceBookingMinutes?: number;
   cancelCutoffMinutes?: number;
   maxCustomersPerSlot?: number;
+  maxServicesPerAppointment?: number;
   perServiceSettings?: Record<string, ServiceAppointmentSetting>;
   holidays?: AppointmentHolidayRecord[];
   appointmentPrefix: string;
@@ -96,6 +133,8 @@ export interface AppointmentSlotsResponse {
   lunchStartTimeDisplay?: string;
   lunchEndTimeDisplay?: string;
   slotDurationMinutes?: number;
+  requiredDurationMinutes?: number;
+  requiredUnits?: number;
   maxCustomersPerSlot?: number;
   minAdvanceBookingMinutes?: number;
   nextAvailableWorkingDate?: string | null;
@@ -218,7 +257,8 @@ export const appointmentApi = {
 
   sendPublicOtp: (payload: {
     mobile: string;
-    serviceId: string;
+    serviceId?: string;
+    serviceIds?: string[];
     bookingSessionId: string;
   }) =>
     parsePublicJson<{
@@ -241,6 +281,8 @@ export const appointmentApi = {
     parsePublicJson<{
       verified: boolean;
       bookingToken: string;
+      slotSessionToken?: string;
+      slotSessionExpiresInSeconds?: number;
       expiresInSeconds: number;
       mobile: string;
     }>('/api/public/appointments/otp/verify', {
@@ -248,16 +290,34 @@ export const appointmentApi = {
       body: JSON.stringify(payload),
     }),
 
-  getPublicSlots: (date: string, serviceId?: string) => {
+  getPublicSlots: (
+    date: string,
+    serviceIdOrIds?: string | string[],
+    opts?: { mobile?: string; slotSessionToken?: string }
+  ) => {
     const q = new URLSearchParams({ date });
-    if (serviceId) q.set('serviceId', serviceId);
+    if (Array.isArray(serviceIdOrIds)) {
+      const cleanIds = serviceIdOrIds.map((s) => s.trim()).filter(Boolean);
+      if (cleanIds.length > 0) q.set('serviceIds', cleanIds.join(','));
+    } else if (serviceIdOrIds && serviceIdOrIds.trim()) {
+      q.set('serviceId', serviceIdOrIds.trim());
+    }
+    if (opts?.mobile && opts.mobile.trim()) {
+      q.set('mobile', opts.mobile.trim());
+    }
+    const headers: Record<string, string> = {};
+    if (opts?.slotSessionToken && opts.slotSessionToken.trim()) {
+      headers['X-Slot-Session-Token'] = opts.slotSessionToken.trim();
+    }
     return parsePublicJson<AppointmentSlotsResponse>(
-      `/api/public/appointments/slots?${q.toString()}`
+      `/api/public/appointments/slots?${q.toString()}`,
+      { headers }
     );
   },
 
   bookPublicAppointment: (payload: {
-    serviceId: string;
+    serviceId?: string;
+    serviceIds?: string[];
     customerName: string;
     fatherOrHusbandName?: string;
     mobile: string;
@@ -330,11 +390,13 @@ export const appointmentApi = {
         fatherOrHusbandName: string;
       };
       settings: AppointmentSettings;
+      services?: PublicAppointmentServiceItem[];
       todayIst: string;
     }>('/api/appointments/my'),
 
   bookMyAppointment: (payload: {
-    serviceId: string;
+    serviceId?: string;
+    serviceIds?: string[];
     appointmentDate: string;
     slotStartTime: string;
     customerName?: string;
@@ -390,16 +452,29 @@ export const appointmentApi = {
     return apiRequest<AdminAppointmentsListResponse>(`/api/appointments${suffix}`);
   },
 
-  getAdminSlots: (date: string, serviceId?: string) => {
+  getAdminSlots: (
+    date: string,
+    serviceIdOrIds?: string | string[],
+    excludeAppointmentId?: string
+  ) => {
     const q = new URLSearchParams({ date });
-    if (serviceId) q.set('serviceId', serviceId);
+    if (Array.isArray(serviceIdOrIds)) {
+      const cleanIds = serviceIdOrIds.map((s) => s.trim()).filter(Boolean);
+      if (cleanIds.length > 0) q.set('serviceIds', cleanIds.join(','));
+    } else if (serviceIdOrIds && serviceIdOrIds.trim()) {
+      q.set('serviceId', serviceIdOrIds.trim());
+    }
+    if (excludeAppointmentId && excludeAppointmentId.trim()) {
+      q.set('excludeAppointmentId', excludeAppointmentId.trim());
+    }
     return apiRequest<AppointmentSlotsResponse & { settings: AppointmentSettings }>(
       `/api/appointments/slots?${q.toString()}`
     );
   },
 
   createAdminAppointment: (payload: {
-    serviceId: string;
+    serviceId?: string;
+    serviceIds?: string[];
     customerName: string;
     fatherOrHusbandName?: string;
     mobile: string;
@@ -426,6 +501,7 @@ export const appointmentApi = {
     appointmentId: string,
     payload: {
       serviceId?: string;
+      serviceIds?: string[];
       customerName?: string;
       fatherOrHusbandName?: string;
       mobile?: string;

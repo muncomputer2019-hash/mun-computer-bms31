@@ -5,7 +5,8 @@ import {
 } from '../shared/annapurnaTypes.js';
 import {
   AppointmentHolidayRecord,
-  formatSlotRange12h,
+  calculateDayBookedUnits,
+  evaluateSlotContiguousAvailability,
   formatTime12h,
   generateOperatingDaySlots,
   parseTimeToMinutes,
@@ -317,6 +318,9 @@ export class AnnapurnaCalendarEngine {
     ignoreAdvanceWindow?: boolean;
     caseFollowUpSlots?: AnnapurnaFollowUpSlotBookingRef[];
     excludeCaseId?: string;
+    requiredDurationMinutes?: number;
+    requiredUnits?: number;
+    excludeAppointmentId?: string;
   }) {
     const now = params.now || new Date();
     const todayIst = this.getTodayIstDate(now);
@@ -332,18 +336,15 @@ export class AnnapurnaCalendarEngine {
       (a) =>
         a.appointmentDate === params.dateStr &&
         a.status !== 'Cancelled' &&
-        a.status !== 'Rescheduled'
+        a.status !== 'Rescheduled' &&
+        (!params.excludeAppointmentId || a.appointmentId !== params.excludeAppointmentId)
     );
-    const bySlot = new Map<string, AppointmentRecord[]>();
-    const slotBookingCounts = new Map<string, number>();
-    for (const appt of activeDayAppointments) {
-      const arr = bySlot.get(appt.slotStartTime);
-      if (arr) arr.push(appt);
-      else bySlot.set(appt.slotStartTime, [appt]);
-      slotBookingCounts.set(appt.slotStartTime, (slotBookingCounts.get(appt.slotStartTime) ?? 0) + 1);
-    }
 
-    const bookedCount = activeDayAppointments.length;
+    const bookedCount = calculateDayBookedUnits(
+      activeDayAppointments,
+      params.dateStr,
+      params.excludeAppointmentId
+    );
     const remainingCapacity = Math.max(0, schedule.dailyCapacity - bookedCount);
 
     const rawSlots = schedule.isClosed
@@ -368,38 +369,36 @@ export class AnnapurnaCalendarEngine {
       ? !isPastDate
       : !isPastDate && params.dateStr <= maxAdvanceDate;
 
-    const slots: Array<AppointmentSlotInfo & { slotId: string }> = rawSlots.map((raw) => {
-      const slotBookings = bySlot.get(raw.slotStartTime) ?? [];
-      const slotBookedCount = slotBookingCounts.get(raw.slotStartTime) ?? 0;
-      const startMin = parseTimeToMinutes(raw.slotStartTime);
-      const remainingSlotCapacity = Math.max(0, schedule.maxCustomersPerSlot - slotBookedCount);
-
-      let status: AppointmentSlotInfo['status'] = 'AVAILABLE';
-      if (isPastDate || (params.dateStr === todayIst && startMin < nowMinutesIst + minAdvance)) {
-        status = 'PAST';
-      } else if (schedule.isClosed || !schedule.isWorkingDay || !isWithinWindow) {
-        status = 'CLOSED';
-      } else if (slotBookedCount >= schedule.maxCustomersPerSlot || remainingCapacity <= 0) {
-        status = 'BOOKED';
-      }
-
-      return {
-        slotId: raw.slotStartTime,
-        slotStartTime: raw.slotStartTime,
-        slotEndTime: raw.slotEndTime,
-        slotStartTimeDisplay: formatTime12h(raw.slotStartTime),
-        slotEndTimeDisplay: formatTime12h(raw.slotEndTime),
-        session: raw.session,
-        label: formatSlotRange12h(raw.slotStartTime, raw.slotEndTime),
-        status,
-        bookedCount: slotBookedCount,
-        maxCustomersPerSlot: schedule.maxCustomersPerSlot,
-        remainingSlotCapacity: status === 'AVAILABLE' ? remainingSlotCapacity : 0,
-        capacityRemainingForDay: remainingCapacity,
-        dailyCapacity: schedule.dailyCapacity,
-        ...(slotBookings[0] ? { appointmentId: slotBookings[0].appointmentId } : {}),
-      };
+    const evaluated = evaluateSlotContiguousAvailability({
+      rawSlots,
+      dayAppointments: activeDayAppointments,
+      excludeAppointmentId: params.excludeAppointmentId,
+      baseSlotMinutes: schedule.slotDurationMinutes,
+      requiredDurationMinutes: params.requiredDurationMinutes ?? schedule.slotDurationMinutes,
+      requiredUnits: params.requiredUnits ?? 1,
+      dailyCapacity: schedule.dailyCapacity,
+      bookedUnitsForDay: bookedCount,
+      maxCustomersPerSlot: schedule.maxCustomersPerSlot,
+      dayStartTime: schedule.startTime,
+      dayEndTime: schedule.endTime,
+      lunchBreakEnabled: schedule.tiffinEnabled,
+      lunchStartTime: schedule.tiffinStartTime,
+      lunchEndTime: schedule.tiffinEndTime,
+      isClosed: schedule.isClosed,
+      isWorkingDay: schedule.isWorkingDay,
+      bookingEnabled: true,
+      isPastDate,
+      isWithinWindow,
+      dateStr: params.dateStr,
+      todayIst,
+      nowMinutesIst,
+      minAdvanceBookingMinutes: minAdvance,
     });
+
+    const slots: Array<AppointmentSlotInfo & { slotId: string }> = evaluated.map((slot) => ({
+      slotId: slot.slotStartTime,
+      ...slot,
+    }));
 
     return {
       ...schedule,

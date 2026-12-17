@@ -200,16 +200,16 @@ export interface AnnapurnaCaseAuditEntry {
   actorRole: string;
   action: string;
   caseId?: string;
-  customerId?: string;
-  date?: string;
-  slot?: string;
-  window?: number;
   fromStatus?: string;
   toStatus?: string;
   reason?: string;
   beforeValues?: Record<string, unknown> | null;
   afterValues?: Record<string, unknown> | null;
   note?: string;
+  customerId?: string;
+  date?: string;
+  slot?: string;
+  window?: number;
 }
 
 export interface AnnapurnaStatusHistoryEntry {
@@ -301,6 +301,12 @@ export interface AnnapurnaCaseReference {
 }
 
 export type AnnapurnaFollowUpStatus = 'Open' | 'Completed' | 'Auto-Closed' | 'Rescheduled';
+
+export type AnnapurnaFollowUpSlotStatus =
+  | 'CONFIRMED'
+  | 'PENDING_SLOT_ALLOCATION'
+  | 'NOT_BOOKED'
+  | string;
 
 export interface AnnapurnaFollowUpTask {
   followUpId: string;
@@ -422,7 +428,7 @@ export interface AnnapurnaPermissionMatrix {
   viewFullRationCard: AnnapurnaRoleKey[];
   viewFamilyDetails: AnnapurnaRoleKey[];
   bookAppointment: AnnapurnaRoleKey[];
-  advanceBooking: AnnapurnaRoleKey[];
+  advanceBooking?: AnnapurnaRoleKey[];
   viewAuditLogs: AnnapurnaRoleKey[];
 }
 
@@ -451,8 +457,6 @@ export interface AnnapurnaModuleSettings {
   updatedAt: string;
   updatedBy: string;
 }
-
-export type AnnapurnaFollowUpSlotStatus = 'PENDING_SLOT_ALLOCATION' | 'CONFIRMED';
 
 export interface AnnapurnaCaseRecord {
   id: number;
@@ -846,7 +850,7 @@ export function createDefaultAnnapurnaSettings(): AnnapurnaModuleSettings {
       viewFullRationCard: ['ADMIN', 'MANAGER'],
       viewFamilyDetails: ['ADMIN', 'MANAGER', 'STAFF'],
       bookAppointment: ['ADMIN', 'MANAGER', 'STAFF'],
-      advanceBooking: ['ADMIN'],
+      advanceBooking: ['ADMIN', 'MANAGER'],
       viewAuditLogs: ['ADMIN', 'MANAGER', 'AUDITOR'],
     },
     updatedAt: now,

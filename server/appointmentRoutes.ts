@@ -19,6 +19,7 @@ import {
   sha256,
   verifyTimingSafeHex,
 } from './crypto.js';
+import { getServerSecret } from './captchaCrypto.js';
 import {
   isFast2SmsConfigured,
   resolveFast2SmsTemplateId,
@@ -57,20 +58,36 @@ import {
 import { assertValidPdfBuffer } from './reports/pdfExportService.js';
 import {
   AppointmentHolidayRecord,
+  AppointmentServiceItem,
   DEFAULT_LUNCH_END_TIME,
   DEFAULT_LUNCH_START_TIME,
+  DEFAULT_MAX_SERVICES_PER_APPOINTMENT,
   DEFAULT_OFFICE_END_TIME,
   DEFAULT_OFFICE_START_TIME,
   DEFAULT_SLOT_DURATION_MINUTES,
+  MAX_SERVICES_PER_APPOINTMENT,
+  MIN_SERVICES_PER_APPOINTMENT,
   ServiceAppointmentSetting,
+  calculateCapacityUnits,
+  calculateDayBookedUnits,
+  evaluateSlotContiguousAvailability,
   formatDateTime12hIST,
   formatMinutesToHHMM,
   formatSlotRange12h,
   formatTime12h,
   generateOperatingDaySlots,
+  getAppointmentCapacityUnits,
+  getAppointmentEffectiveDurationMinutes,
+  mapParentStatusToServiceItemStatus,
   normalizeTimeTo24h,
   parseTimeToMinutes,
+  resolveBaseSlotMinutes,
+  resolveMaxServicesPerAppointment,
+  resolvePublicSlotsRequireOtp,
+  resolveServiceDurationMinutes,
+  synthesizeAppointmentServiceItems,
 } from '../shared/appointmentHelpers.js';
+import { COUNTER_1_KIOSK, COUNTER_2_SHOP } from './finance/counterMigration.js';
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -105,8 +122,74 @@ const OTP_TTL_MS = 5 * 60 * 1000;
 const OTP_RESEND_COOLDOWN_MS = 45 * 1000;
 const OTP_MAX_ATTEMPTS = 3;
 const BOOKING_TOKEN_TTL_MS = 15 * 60 * 1000;
+const SLOT_SESSION_TTL_MS = 15 * 60 * 1000;
 const MOBILE_SEND_WINDOW_MS = 10 * 60 * 1000;
 const MOBILE_MAX_SENDS_PER_WINDOW = 5;
+
+interface SignedSlotSessionPayload {
+  v: 1;
+  purpose: 'PUBLIC_APPT_SLOTS';
+  mobile: string;
+  iat: number;
+  exp: number;
+}
+
+function createSignedSlotSessionToken(mobile: string, ttlMs = SLOT_SESSION_TTL_MS): string {
+  const now = Date.now();
+  const payload: SignedSlotSessionPayload = {
+    v: 1,
+    purpose: 'PUBLIC_APPT_SLOTS',
+    mobile,
+    iat: now,
+    exp: now + ttlMs,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sigHex = crypto
+    .createHmac('sha256', getServerSecret())
+    .update(payloadB64)
+    .digest('hex');
+  return `aptslot_${payloadB64}.${sigHex}`;
+}
+
+function verifySignedSlotSessionToken(
+  rawToken: unknown
+): { valid: true; mobile: string; exp: number } | { valid: false; reason: 'MISSING' | 'EXPIRED' | 'INVALID' } {
+  const token = String(rawToken || '').trim();
+  if (!token) return { valid: false, reason: 'MISSING' };
+  if (!token.startsWith('aptslot_')) return { valid: false, reason: 'INVALID' };
+  const body = token.slice('aptslot_'.length);
+  const dotIdx = body.lastIndexOf('.');
+  if (dotIdx <= 0 || dotIdx >= body.length - 1) return { valid: false, reason: 'INVALID' };
+  const payloadB64 = body.slice(0, dotIdx);
+  const sigHex = body.slice(dotIdx + 1);
+  if (!/^[a-f0-9]+$/i.test(sigHex)) return { valid: false, reason: 'INVALID' };
+  try {
+    const expectedHex = crypto
+      .createHmac('sha256', getServerSecret())
+      .update(payloadB64)
+      .digest('hex');
+    if (!verifyTimingSafeHex(sigHex.toLowerCase(), expectedHex)) {
+      return { valid: false, reason: 'INVALID' };
+    }
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as Partial<SignedSlotSessionPayload>;
+    if (
+      parsed?.v !== 1 ||
+      parsed?.purpose !== 'PUBLIC_APPT_SLOTS' ||
+      typeof parsed.mobile !== 'string' ||
+      !/^[6-9]\d{9}$/.test(parsed.mobile) ||
+      typeof parsed.exp !== 'number' ||
+      !Number.isFinite(parsed.exp)
+    ) {
+      return { valid: false, reason: 'INVALID' };
+    }
+    if (Date.now() > parsed.exp) {
+      return { valid: false, reason: 'EXPIRED' };
+    }
+    return { valid: true, mobile: parsed.mobile, exp: parsed.exp };
+  } catch {
+    return { valid: false, reason: 'INVALID' };
+  }
+}
 
 function ok(res: Response, data: unknown, message = 'OK', status = 200) {
   return res.status(status).json({
@@ -247,6 +330,46 @@ function sanitizeAppointmentForResponse(record: AppointmentRecord) {
   };
 }
 
+function sanitizeCustomerFacingAppointment(record: AppointmentRecord) {
+  const {
+    trackingTokenHash: _omitHash,
+    capacityOverrideReason: _omitOverrideReason,
+    capacityOverride: _omitOverrideFlag,
+    assignedStaffId: _omitStaffId,
+    otpChallengeId: _omitOtpChallenge,
+    auditHistory: _omitAuditHistory,
+    ...safe
+  } = record as AppointmentRecord & { staffRemarks?: unknown };
+  delete (safe as Record<string, unknown>).staffRemarks;
+  const items = synthesizeAppointmentServiceItems(record);
+  const totalFee =
+    typeof record.totalFee === 'number' && Number.isFinite(record.totalFee)
+      ? record.totalFee
+      : items.reduce((sum, item) => sum + Number(item.feeSnapshot || 0), 0);
+  const totalDurationMinutes =
+    typeof record.totalDurationMinutes === 'number' && Number.isFinite(record.totalDurationMinutes)
+      ? record.totalDurationMinutes
+      : record.slotDurationMinutes;
+  const totalCapacityUnits =
+    typeof record.totalCapacityUnits === 'number' && Number.isFinite(record.totalCapacityUnits)
+      ? record.totalCapacityUnits
+      : getAppointmentCapacityUnits(record);
+
+  return {
+    ...safe,
+    serviceItems: items,
+    totalServices: record.totalServices ?? items.length,
+    totalFee,
+    totalDurationMinutes,
+    totalCapacityUnits,
+    assignedStaffName: null,
+    auditHistory: [] as AppointmentRecord['auditHistory'],
+    slotStartTimeDisplay: formatTime12h(safe.slotStartTime),
+    slotEndTimeDisplay: formatTime12h(safe.slotEndTime),
+    slotLabelDisplay: formatSlotRange12h(safe.slotStartTime, safe.slotEndTime),
+  };
+}
+
 function formatDateDdMmYyyy(isoDate: string): string {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate);
   return m ? `${m[3]}-${m[2]}-${m[1]}` : isoDate;
@@ -288,25 +411,68 @@ function resolveLinkedCustomer(
   return undefined;
 }
 
+const ALLOWED_APPOINTMENT_COUNTERS = new Set<string>([COUNTER_1_KIOSK, COUNTER_2_SHOP]);
+
 function findDuplicateActiveAppointment(
   erp: ErpStore,
   params: {
     mobile: string;
-    serviceId: string;
+    serviceId?: string;
+    serviceIds?: string[];
     appointmentDate: string;
     excludeAppointmentId?: string;
   }
-) {
-  return erp.appointments.find(
-    (a) =>
-      a.appointmentId !== params.excludeAppointmentId &&
-      a.mobile === params.mobile &&
-      a.serviceId === params.serviceId &&
-      a.appointmentDate === params.appointmentDate &&
-      !INACTIVE_SLOT_STATUSES.has(a.status) &&
-      a.status !== 'Completed' &&
-      a.status !== 'No Show'
+): AppointmentRecord | undefined {
+  const targetIds = new Set(
+    (params.serviceIds && params.serviceIds.length > 0
+      ? params.serviceIds
+      : params.serviceId
+        ? [params.serviceId]
+        : []
+    ).filter(Boolean)
   );
+  if (targetIds.size === 0) return undefined;
+
+  return erp.appointments.find((a) => {
+    if (a.appointmentId === params.excludeAppointmentId) return false;
+    if (a.mobile !== params.mobile || a.appointmentDate !== params.appointmentDate) return false;
+    if (INACTIVE_SLOT_STATUSES.has(a.status) || a.status === 'Completed' || a.status === 'No Show') {
+      return false;
+    }
+    const existingIds =
+      Array.isArray(a.serviceItems) && a.serviceItems.length > 0
+        ? a.serviceItems.filter((i) => i.serviceStatus !== 'Cancelled').map((i) => i.serviceId)
+        : [a.serviceId];
+    return existingIds.some((id) => targetIds.has(id));
+  });
+}
+
+function findDuplicateServiceConflictDetail(
+  erp: ErpStore,
+  params: {
+    mobile: string;
+    serviceIds: string[];
+    appointmentDate: string;
+    excludeAppointmentId?: string;
+  }
+): { appointment: AppointmentRecord; serviceId: string } | null {
+  const targetSet = new Set(params.serviceIds.filter(Boolean));
+  for (const a of erp.appointments) {
+    if (a.appointmentId === params.excludeAppointmentId) continue;
+    if (a.mobile !== params.mobile || a.appointmentDate !== params.appointmentDate) continue;
+    if (INACTIVE_SLOT_STATUSES.has(a.status) || a.status === 'Completed' || a.status === 'No Show') {
+      continue;
+    }
+    const existingIds =
+      Array.isArray(a.serviceItems) && a.serviceItems.length > 0
+        ? a.serviceItems.filter((i) => i.serviceStatus !== 'Cancelled').map((i) => i.serviceId)
+        : [a.serviceId];
+    const matchedId = existingIds.find((id) => targetSet.has(id));
+    if (matchedId) {
+      return { appointment: a, serviceId: matchedId };
+    }
+  }
+  return null;
 }
 
 function buildConfirmationSlip(
@@ -322,6 +488,21 @@ function buildConfirmationSlip(
     cp.stateName,
     cp.pinCode ? `PIN: ${cp.pinCode}` : '',
   ].filter(Boolean);
+
+  const items = synthesizeAppointmentServiceItems(record);
+  const totalServices = record.totalServices ?? items.length;
+  const totalFee =
+    typeof record.totalFee === 'number' && Number.isFinite(record.totalFee)
+      ? record.totalFee
+      : items.reduce((sum, i) => sum + Number(i.feeSnapshot || 0), 0);
+  const totalDurationMinutes =
+    typeof record.totalDurationMinutes === 'number' && Number.isFinite(record.totalDurationMinutes)
+      ? record.totalDurationMinutes
+      : record.slotDurationMinutes;
+  const totalCapacityUnits =
+    typeof record.totalCapacityUnits === 'number' && Number.isFinite(record.totalCapacityUnits)
+      ? record.totalCapacityUnits
+      : getAppointmentCapacityUnits(record);
 
   return {
     appointmentId: record.appointmentId,
@@ -343,6 +524,11 @@ function buildConfirmationSlip(
     serviceName: record.serviceName,
     categoryName: record.categoryName,
     estimatedCharge: record.estimatedCharge,
+    serviceItems: items,
+    totalServices,
+    totalFee,
+    totalDurationMinutes,
+    totalCapacityUnits,
     customerName: record.customerName,
     fatherOrHusbandName: record.fatherOrHusbandName || '',
     mobile: record.mobile,
@@ -372,13 +558,63 @@ function buildConfirmationSlip(
   };
 }
 
+export type ScheduleServiceFilterRef =
+  | string
+  | string[]
+  | {
+      serviceId?: string;
+      serviceIds?: string[];
+      requiredDurationMinutes?: number;
+      requiredUnits?: number;
+      excludeAppointmentId?: string;
+    };
+
+function normalizeScheduleFilterRef(serviceRef?: ScheduleServiceFilterRef): {
+  serviceIds: string[];
+  requiredDurationOverride?: number;
+  requiredUnitsOverride?: number;
+  excludeAppointmentId?: string;
+} {
+  if (!serviceRef) return { serviceIds: [] };
+  if (typeof serviceRef === 'string') {
+    const clean = serviceRef.trim();
+    return { serviceIds: clean ? [clean] : [] };
+  }
+  if (Array.isArray(serviceRef)) {
+    return {
+      serviceIds: serviceRef.map((s) => String(s || '').trim()).filter(Boolean),
+    };
+  }
+  const ids =
+    Array.isArray(serviceRef.serviceIds) && serviceRef.serviceIds.length > 0
+      ? serviceRef.serviceIds.map((s) => String(s || '').trim()).filter(Boolean)
+      : serviceRef.serviceId
+        ? [String(serviceRef.serviceId).trim()].filter(Boolean)
+        : [];
+  return {
+    serviceIds: ids,
+    requiredDurationOverride: serviceRef.requiredDurationMinutes,
+    requiredUnitsOverride: serviceRef.requiredUnits,
+    excludeAppointmentId: serviceRef.excludeAppointmentId,
+  };
+}
+
 export function resolveEffectiveDaySchedule(
   settings: AppointmentSettings,
   dateStr: string,
-  serviceId?: string
+  serviceRef?: ScheduleServiceFilterRef
 ) {
-  const svcSetting = serviceId ? settings.perServiceSettings?.[serviceId] : undefined;
-  const bookingEnabled = svcSetting ? svcSetting.bookingEnabled : true;
+  const {
+    serviceIds,
+    requiredDurationOverride,
+    requiredUnitsOverride,
+  } = normalizeScheduleFilterRef(serviceRef);
+  const svcSetting =
+    serviceIds.length === 1 ? settings.perServiceSettings?.[serviceIds[0]] : undefined;
+  const bookingEnabled =
+    serviceIds.length > 0
+      ? serviceIds.every((id) => settings.perServiceSettings?.[id]?.bookingEnabled !== false)
+      : true;
   let startTime = svcSetting?.startTime || settings.startTime || DEFAULT_OFFICE_START_TIME;
   let endTime = svcSetting?.endTime || settings.endTime || DEFAULT_OFFICE_END_TIME;
   const lunchBreakEnabled =
@@ -387,10 +623,33 @@ export function resolveEffectiveDaySchedule(
       : settings.lunchBreakEnabled !== false;
   let lunchStartTime = svcSetting?.lunchStartTime || settings.lunchStartTime || DEFAULT_LUNCH_START_TIME;
   let lunchEndTime = svcSetting?.lunchEndTime || settings.lunchEndTime || DEFAULT_LUNCH_END_TIME;
-  const slotDurationMinutes = Math.max(
-    5,
-    Math.min(120, Math.round(Number(svcSetting?.slotDurationMinutes || settings.slotDurationMinutes || DEFAULT_SLOT_DURATION_MINUTES)))
-  );
+  const slotDurationMinutes = resolveBaseSlotMinutes(settings);
+
+  const computedDurationMinutes =
+    serviceIds.length > 0
+      ? serviceIds.reduce((sum, id) => sum + resolveServiceDurationMinutes(id, settings), 0)
+      : slotDurationMinutes;
+  const requiredDurationMinutes =
+    typeof requiredDurationOverride === 'number' &&
+    Number.isFinite(requiredDurationOverride) &&
+    requiredDurationOverride > 0
+      ? Math.round(requiredDurationOverride)
+      : computedDurationMinutes;
+  const computedUnits =
+    serviceIds.length > 0
+      ? serviceIds.reduce(
+          (sum, id) =>
+            sum + calculateCapacityUnits(resolveServiceDurationMinutes(id, settings), slotDurationMinutes),
+          0
+        )
+      : 1;
+  const requiredUnits =
+    typeof requiredUnitsOverride === 'number' &&
+    Number.isFinite(requiredUnitsOverride) &&
+    requiredUnitsOverride > 0
+      ? Math.trunc(requiredUnitsOverride)
+      : computedUnits;
+
   const workingDays =
     svcSetting?.workingDays && svcSetting.workingDays.length > 0
       ? svcSetting.workingDays
@@ -478,7 +737,6 @@ export function resolveEffectiveDaySchedule(
     svcSetting &&
       (svcSetting.startTime ||
         svcSetting.endTime ||
-        svcSetting.slotDurationMinutes ||
         svcSetting.lunchBreakEnabled !== undefined ||
         svcSetting.maxCustomersPerSlot)
   );
@@ -499,6 +757,8 @@ export function resolveEffectiveDaySchedule(
     lunchStartTime,
     lunchEndTime,
     slotDurationMinutes,
+    requiredDurationMinutes,
+    requiredUnits,
     workingDays,
     maxCustomersPerSlot,
     advanceBookingDays,
@@ -530,9 +790,10 @@ export function generateSlotsForDate(
   erp: ErpStore,
   dateStr: string,
   now = new Date(),
-  serviceId?: string,
+  serviceRef?: ScheduleServiceFilterRef,
   includeNextLookup = true,
-  preGroupedByDate?: Map<string, AppointmentRecord[]>
+  preGroupedByDate?: Map<string, AppointmentRecord[]>,
+  options?: { excludeAppointmentId?: string }
 ): {
   date: string;
   isWorkingDay: boolean;
@@ -547,6 +808,8 @@ export function generateSlotsForDate(
   dailyCapacity: number;
   bookedCount: number;
   remainingCapacity: number;
+  requiredDurationMinutes: number;
+  requiredUnits: number;
   startTime: string;
   endTime: string;
   startTimeDisplay: string;
@@ -564,7 +827,10 @@ export function generateSlotsForDate(
   slots: AppointmentSlotInfo[];
 } {
   const settings = erp.appointmentSettings;
-  const eff = resolveEffectiveDaySchedule(settings, dateStr, serviceId);
+  const normalizedRef = normalizeScheduleFilterRef(serviceRef);
+  const excludeAppointmentId =
+    options?.excludeAppointmentId || normalizedRef.excludeAppointmentId;
+  const eff = resolveEffectiveDaySchedule(settings, dateStr, serviceRef);
   const todayIst = getTodayIstDate(now);
   const nowMinutesIst = getCurrentIstMinutes(now);
   const maxDateIst = addDaysIstDate(todayIst, Math.max(1, eff.advanceBookingDays));
@@ -573,47 +839,33 @@ export function generateSlotsForDate(
 
   const dateIndex = preGroupedByDate ?? groupActiveAppointmentsByDate(erp);
   const dayAppointments = dateIndex.get(dateStr) ?? [];
-  const bookingsBySlot = new Map<string, AppointmentRecord[]>();
-  for (const a of dayAppointments) {
-    const arr = bookingsBySlot.get(a.slotStartTime);
-    if (arr) arr.push(a);
-    else bookingsBySlot.set(a.slotStartTime, [a]);
-  }
-  const bookedCount = dayAppointments.length;
+  const bookedCount = calculateDayBookedUnits(dayAppointments, dateStr, excludeAppointmentId);
   const remainingCapacity = Math.max(0, eff.dailyCapacity - bookedCount);
 
-  const slots: AppointmentSlotInfo[] = eff.rawSlots.map((raw) => {
-    const slotBookings = bookingsBySlot.get(raw.slotStartTime) ?? [];
-    const slotBookedCount = slotBookings.length;
-    const cursor = parseTimeToMinutes(raw.slotStartTime);
-    const remainingSlotCap = Math.max(0, eff.maxCustomersPerSlot - slotBookedCount);
-
-    let status: AppointmentSlotInfo['status'] = 'AVAILABLE';
-    if (!eff.bookingEnabled) {
-      status = 'CLOSED';
-    } else if (isPastDate || (dateStr === todayIst && cursor < nowMinutesIst + eff.minAdvanceBookingMinutes)) {
-      status = 'PAST';
-    } else if (!eff.isWorkingDay || eff.isClosed || !isWithinWindow) {
-      status = 'CLOSED';
-    } else if (slotBookedCount >= eff.maxCustomersPerSlot || remainingCapacity <= 0) {
-      status = 'BOOKED';
-    }
-
-    return {
-      slotStartTime: raw.slotStartTime,
-      slotEndTime: raw.slotEndTime,
-      slotStartTimeDisplay: formatTime12h(raw.slotStartTime),
-      slotEndTimeDisplay: formatTime12h(raw.slotEndTime),
-      session: raw.session,
-      label: raw.label,
-      status,
-      bookedCount: slotBookedCount,
-      maxCustomersPerSlot: eff.maxCustomersPerSlot,
-      remainingSlotCapacity: status === 'AVAILABLE' ? remainingSlotCap : 0,
-      capacityRemainingForDay: remainingCapacity,
-      dailyCapacity: eff.dailyCapacity,
-      ...(slotBookings[0] ? { appointmentId: slotBookings[0].appointmentId } : {}),
-    };
+  const slots: AppointmentSlotInfo[] = evaluateSlotContiguousAvailability({
+    rawSlots: eff.rawSlots,
+    dayAppointments,
+    excludeAppointmentId,
+    baseSlotMinutes: eff.slotDurationMinutes,
+    requiredDurationMinutes: eff.requiredDurationMinutes,
+    requiredUnits: eff.requiredUnits,
+    dailyCapacity: eff.dailyCapacity,
+    bookedUnitsForDay: bookedCount,
+    maxCustomersPerSlot: eff.maxCustomersPerSlot,
+    dayStartTime: eff.startTime,
+    dayEndTime: eff.endTime,
+    lunchBreakEnabled: eff.lunchBreakEnabled,
+    lunchStartTime: eff.lunchStartTime,
+    lunchEndTime: eff.lunchEndTime,
+    isClosed: eff.isClosed,
+    isWorkingDay: eff.isWorkingDay,
+    bookingEnabled: eff.bookingEnabled,
+    isPastDate,
+    isWithinWindow,
+    dateStr,
+    todayIst,
+    nowMinutesIst,
+    minAdvanceBookingMinutes: eff.minAdvanceBookingMinutes,
   });
 
   let nextAvailableWorkingDate: string | null = null;
@@ -624,7 +876,7 @@ export function generateSlotsForDate(
       eff.isWorkingDay &&
       !eff.isClosed &&
       isWithinWindow &&
-      remainingCapacity > 0 &&
+      remainingCapacity >= eff.requiredUnits &&
       slots.some((s) => s.status === 'AVAILABLE');
     if (hasOpenToday) {
       const firstOpen = slots.find((s) => s.status === 'AVAILABLE');
@@ -633,9 +885,23 @@ export function generateSlotsForDate(
     } else {
       for (let i = 1; i <= Math.max(14, eff.advanceBookingDays); i += 1) {
         const candDate = addDaysIstDate(dateStr < todayIst ? todayIst : dateStr, i);
-        const candInfo = generateSlotsForDate(erp, candDate, now, serviceId, false, dateIndex);
+        const candInfo = generateSlotsForDate(
+          erp,
+          candDate,
+          now,
+          serviceRef,
+          false,
+          dateIndex,
+          options
+        );
         const firstOpen = candInfo.slots.find((s) => s.status === 'AVAILABLE');
-        if (candInfo.bookingEnabled && candInfo.isWorkingDay && !candInfo.isClosed && candInfo.isWithinWindow && firstOpen) {
+        if (
+          candInfo.bookingEnabled &&
+          candInfo.isWorkingDay &&
+          !candInfo.isClosed &&
+          candInfo.isWithinWindow &&
+          firstOpen
+        ) {
           nextAvailableWorkingDate = candDate;
           nextAvailableSlot = firstOpen.label;
           break;
@@ -658,6 +924,8 @@ export function generateSlotsForDate(
     dailyCapacity: eff.dailyCapacity,
     bookedCount,
     remainingCapacity,
+    requiredDurationMinutes: eff.requiredDurationMinutes,
+    requiredUnits: eff.requiredUnits,
     startTime: eff.startTime,
     endTime: eff.endTime,
     startTimeDisplay: formatTime12h(eff.startTime),
@@ -675,19 +943,24 @@ export function generateSlotsForDate(
   };
 }
 
-function getNextAvailableDates(erp: ErpStore, startDate: string, now = new Date(), serviceId?: string): string[] {
+function getNextAvailableDates(
+  erp: ErpStore,
+  startDate: string,
+  now = new Date(),
+  serviceRef?: ScheduleServiceFilterRef
+): string[] {
   const out: string[] = [];
   const maxDays = Math.max(7, erp.appointmentSettings.advanceBookingDays);
   const dateIndex = groupActiveAppointmentsByDate(erp);
   for (let i = 1; i <= maxDays; i += 1) {
     const d = addDaysIstDate(startDate, i);
-    const info = generateSlotsForDate(erp, d, now, serviceId, false, dateIndex);
+    const info = generateSlotsForDate(erp, d, now, serviceRef, false, dateIndex);
     if (
       info.bookingEnabled &&
       info.isWorkingDay &&
       !info.isClosed &&
       info.isWithinWindow &&
-      info.remainingCapacity > 0 &&
+      info.remainingCapacity >= info.requiredUnits &&
       info.slots.some((s) => s.status === 'AVAILABLE')
     ) {
       out.push(d);
@@ -794,19 +1067,35 @@ async function generateAppointmentSlipPdfBuffer(
       .font('Helvetica')
       .fontSize(9)
       .fillColor('#334155')
-      .text(`Duration: ${slip.slotDurationMinutes} mins`, 365, 170);
+      .text(`Duration: ${slip.totalDurationMinutes || slip.slotDurationMinutes} mins`, 365, 170);
 
     // Citizen & Service Details + QR
     const detailsTop = 218;
+    const isMultiServiceSlip = slip.serviceItems.length > 1;
     const rows: Array<[string, string]> = [
       ['Appointment ID', slip.appointmentId],
       ['Booking Mode', `${slip.confirmationMode} Confirmation (${slip.bookingSource})`],
       ['Applicant Name', slip.customerName],
       ['Father / Husband', slip.fatherOrHusbandName || 'Not Provided'],
       ['Mobile Number', `${slip.mobile}${record.otpVerified ? ' (OTP Verified)' : ''}`],
-      ['Service Selected', `${slip.serviceName} (${slip.serviceCode})`],
-      ['Service Category', slip.categoryName || 'General Service'],
-      ['Estimated Charge', `INR ${Number(slip.estimatedCharge || 0).toFixed(2)}`],
+      ...(isMultiServiceSlip
+        ? ([
+            [
+              `Services (${slip.totalServices})`,
+              slip.serviceItems
+                .map(
+                  (item, idx) =>
+                    `${idx + 1}. ${item.serviceName} (${item.serviceCode}) - INR ${Number(item.feeSnapshot || 0).toFixed(2)} · ${item.durationSnapshot}m`
+                )
+                .join('\n'),
+            ],
+            ['Total Service Fee', `INR ${Number(slip.totalFee || 0).toFixed(2)}`],
+          ] as Array<[string, string]>)
+        : ([
+            ['Service Selected', `${slip.serviceName} (${slip.serviceCode})`],
+            ['Service Category', slip.categoryName || 'General Service'],
+            ['Estimated Charge', `INR ${Number(slip.estimatedCharge || 0).toFixed(2)}`],
+          ] as Array<[string, string]>)),
       ['Existing Customer ID', slip.existingCustomerId || 'Walk-In / New Visitor'],
       ['Reference No', slip.referenceNumber || 'N/A'],
       ['Counter / Staff', `${slip.assignedCounterCode} · ${slip.assignedStaffName}`],
@@ -817,7 +1106,8 @@ async function generateAppointmentSlipPdfBuffer(
     for (const [label, value] of rows) {
       doc.font('Helvetica-Bold').fontSize(9).fillColor('#475569').text(label, 40, y, { width: 135 });
       doc.font('Helvetica').fontSize(9.5).fillColor('#0f172a').text(value, 180, y, { width: 235 });
-      y += 20;
+      const textHeight = doc.font('Helvetica').fontSize(9.5).heightOfString(value, { width: 235 });
+      y += Math.max(20, Math.ceil(textHeight) + 6);
     }
 
     // QR Code Block on right
@@ -835,7 +1125,11 @@ async function generateAppointmentSlipPdfBuffer(
       .text(slip.appointmentId, 435, detailsTop + 132, { width: 115, align: 'center' });
 
     // Instructions
-    const instY = Math.max(y + 18, detailsTop + 178);
+    let instY = Math.max(y + 18, detailsTop + 178);
+    if (instY > 685) {
+      doc.addPage();
+      instY = 44;
+    }
     doc.moveTo(40, instY).lineTo(555, instY).strokeColor('#e2e8f0').stroke();
     doc
       .font('Helvetica-Bold')
@@ -1128,30 +1422,27 @@ export function registerAppointmentRoutes(
     }
   };
 
-  // =========================================================================
-  // PUBLIC ONLINE APPOINTMENT BOOKING & TRACKING ROUTES
-  // =========================================================================
-
-  app.get('/api/public/appointments/config', (req, res) => {
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    const cp = p3.companyProfile;
-    const settings = erp.appointmentSettings;
+  const buildPublicServicesList = (req: Request, settings: AppointmentSettings) => {
     const perSvc = settings.perServiceSettings || {};
     const unifiedStore = req.app?.locals?.unifiedServicesStore;
-    const activeServices = erp.services
+    return erp.services
       .filter((s) => s.status === 'Active' && s.availability === 'Available' && !s.deletedAt)
       .sort((a, b) => (a.displayOrder ?? 9999) - (b.displayOrder ?? 9999))
       .map((s) => {
-        const override = perSvc[s.serviceId];
-        const unified = unifiedStore?.getServiceById?.(s.serviceId) ?? unifiedStore?.getServiceById?.(s.serviceCode);
+        const unified =
+          unifiedStore?.getServiceById?.(s.serviceId) ??
+          unifiedStore?.getServiceById?.(s.serviceCode);
         const resolvedPrice = Number(
           unified?.price ??
             (Number(s.totalCustomerCharge ?? 0) > 0
               ? s.totalCustomerCharge
               : Number(s.customerCharge ?? 0) > 0
                 ? s.customerCharge
-                : Number(s.serviceCharge ?? 0) + Number(s.govtFee ?? 0) + Number(s.additionalCharges ?? 0))
+                : Number(s.serviceCharge ?? 0) +
+                  Number(s.govtFee ?? 0) +
+                  Number(s.additionalCharges ?? 0))
         );
+        const override = perSvc[s.serviceId];
         return {
           serviceId: s.serviceId,
           serviceCode: s.serviceCode,
@@ -1170,11 +1461,205 @@ export function registerAppointmentRoutes(
           appointmentSettings: override ?? null,
         };
       });
+  };
+
+  const resolveAppointmentServices = (
+    req: Request,
+    settings: AppointmentSettings,
+    rawBody: Record<string, unknown> | undefined,
+    opts?: {
+      existingItems?: AppointmentServiceItem[];
+      requireActiveAndAvailable?: boolean;
+    }
+  ):
+    | {
+        ok: true;
+        serviceIds: string[];
+        items: AppointmentServiceItem[];
+        totalServices: number;
+        totalFee: number;
+        totalDurationMinutes: number;
+        totalCapacityUnits: number;
+        serviceListSummary: string;
+        primaryService: ErpStore['services'][number];
+      }
+    | { ok: false; errorStatus: number; errorMessage: string } => {
+    let parsedIds: string[] = [];
+    if (rawBody?.serviceIds !== undefined) {
+      if (!Array.isArray(rawBody.serviceIds)) {
+        return {
+          ok: false,
+          errorStatus: 400,
+          errorMessage: 'serviceIds must be an array of service IDs.',
+        };
+      }
+      parsedIds = rawBody.serviceIds.map((id) => sanitizeText(String(id || ''))).filter(Boolean);
+      if (parsedIds.length === 0 || parsedIds.length !== rawBody.serviceIds.length) {
+        return {
+          ok: false,
+          errorStatus: 400,
+          errorMessage: 'Select at least one valid service.',
+        };
+      }
+    } else if (rawBody?.serviceId !== undefined) {
+      const single = sanitizeText(String(rawBody.serviceId || ''));
+      if (!single) {
+        return { ok: false, errorStatus: 400, errorMessage: 'Service selection is required.' };
+      }
+      parsedIds = [single];
+    } else if (opts?.existingItems && opts.existingItems.length > 0) {
+      parsedIds = opts.existingItems.map((item) => item.serviceId).filter(Boolean);
+    }
+
+    if (parsedIds.length === 0) {
+      return { ok: false, errorStatus: 400, errorMessage: 'Service selection is required.' };
+    }
+
+    const seenIds = new Set<string>();
+    for (const id of parsedIds) {
+      if (seenIds.has(id)) {
+        return {
+          ok: false,
+          errorStatus: 400,
+          errorMessage: 'Duplicate service selection is not allowed within a single appointment.',
+        };
+      }
+      seenIds.add(id);
+    }
+
+    const maxAllowed = resolveMaxServicesPerAppointment(settings);
+    if (parsedIds.length > maxAllowed) {
+      return {
+        ok: false,
+        errorStatus: 400,
+        errorMessage: `Maximum ${maxAllowed} service(s) allowed per appointment.`,
+      };
+    }
+
+    const baseSlotMinutes = resolveBaseSlotMinutes(settings);
+    const items: AppointmentServiceItem[] = [];
+    let primaryService: ErpStore['services'][number] | null = null;
+    const existingByServiceId = new Map<string, AppointmentServiceItem>(
+      (opts?.existingItems || []).map((item) => [item.serviceId, item])
+    );
+
+    for (const id of parsedIds) {
+      const service = erp.services.find((s) => s.serviceId === id && !s.deletedAt);
+      if (!service) {
+        return {
+          ok: false,
+          errorStatus: opts?.requireActiveAndAvailable ? 400 : 404,
+          errorMessage: opts?.requireActiveAndAvailable
+            ? 'Selected service is inactive or unavailable.'
+            : `Selected service (${id}) not found.`,
+        };
+      }
+      if (
+        opts?.requireActiveAndAvailable &&
+        (service.status !== 'Active' || service.availability !== 'Available')
+      ) {
+        return {
+          ok: false,
+          errorStatus: 400,
+          errorMessage: 'Selected service is inactive or unavailable.',
+        };
+      }
+      if (!primaryService) primaryService = service;
+
+      // Always resolve fee and duration server-side; ignore client-sent fee/duration.
+      const unified =
+        req.app?.locals?.unifiedServicesStore?.getServiceById?.(service.serviceId) ??
+        req.app?.locals?.unifiedServicesStore?.getServiceById?.(service.serviceCode);
+      const feeSnapshot = Number(
+        unified?.price ??
+          (Number(service.totalCustomerCharge ?? 0) > 0
+            ? service.totalCustomerCharge
+            : Number(service.customerCharge ?? 0) > 0
+              ? service.customerCharge
+              : Number(service.serviceCharge ?? 0) +
+                Number(service.govtFee ?? 0) +
+                Number(service.additionalCharges ?? 0))
+      );
+      const durationSnapshot = resolveServiceDurationMinutes(service.serviceId, settings);
+      const capacityUnits = calculateCapacityUnits(durationSnapshot, baseSlotMinutes);
+      const prevItem = existingByServiceId.get(service.serviceId);
+
+      items.push({
+        itemId: prevItem?.itemId || `ASI-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+        serviceId: service.serviceId,
+        serviceCode: service.serviceCode,
+        serviceName: service.name,
+        categoryName: service.categoryName,
+        feeSnapshot,
+        durationSnapshot,
+        capacityUnits,
+        serviceStatus: prevItem?.serviceStatus || 'Pending',
+      });
+    }
+
+    const totalServices = items.length;
+    const totalFee = items.reduce((sum, item) => sum + Number(item.feeSnapshot || 0), 0);
+    const totalDurationMinutes = items.reduce(
+      (sum, item) => sum + Number(item.durationSnapshot || 0),
+      0
+    );
+    const totalCapacityUnits = items.reduce(
+      (sum, item) => sum + Number(item.capacityUnits || 1),
+      0
+    );
+    const serviceListSummary = items
+      .map((item) => `${item.serviceName} (${item.serviceCode})`)
+      .join(', ');
+
+    return {
+      ok: true,
+      serviceIds: parsedIds,
+      items,
+      totalServices,
+      totalFee,
+      totalDurationMinutes,
+      totalCapacityUnits,
+      serviceListSummary,
+      primaryService: primaryService!,
+    };
+  };
+
+  const parseQueryServiceIds = (req: Request): string[] => {
+    const rawServiceIdsParam = req.query.serviceIds;
+    if (Array.isArray(rawServiceIdsParam)) {
+      return rawServiceIdsParam
+        .flatMap((v) => String(v || '').split(','))
+        .map((s) => sanitizeText(s))
+        .filter(Boolean);
+    }
+    if (typeof rawServiceIdsParam === 'string' && rawServiceIdsParam.trim()) {
+      return rawServiceIdsParam
+        .split(',')
+        .map((s) => sanitizeText(s))
+        .filter(Boolean);
+    }
+    if (typeof req.query.serviceId === 'string' && req.query.serviceId.trim()) {
+      return [sanitizeText(req.query.serviceId)].filter(Boolean);
+    }
+    return [];
+  };
+
+  // =========================================================================
+  // PUBLIC ONLINE APPOINTMENT BOOKING & TRACKING ROUTES
+  // =========================================================================
+
+  app.get('/api/public/appointments/config', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const cp = p3.companyProfile;
+    const settings = erp.appointmentSettings;
+    const perSvc = settings.perServiceSettings || {};
+    const activeServices = buildPublicServicesList(req, settings);
 
     return ok(res, {
       publicBookingEnabled: settings.publicBookingEnabled,
       confirmationMode: settings.confirmationMode,
       otpRequired: settings.otpRequired,
+      publicSlotsRequireOtp: resolvePublicSlotsRequireOtp(settings),
       dailyCapacity: settings.dailyCapacity,
       slotDurationMinutes: settings.slotDurationMinutes,
       timezone: settings.timezone,
@@ -1192,6 +1677,7 @@ export function registerAppointmentRoutes(
       minAdvanceBookingMinutes: settings.minAdvanceBookingMinutes ?? 30,
       cancelCutoffMinutes: settings.cancelCutoffMinutes ?? 60,
       maxCustomersPerSlot: settings.maxCustomersPerSlot ?? 1,
+      maxServicesPerAppointment: resolveMaxServicesPerAppointment(settings),
       perServiceSettings: perSvc,
       holidays: settings.holidays || [],
       appointmentPrefix: p3.globalConfig.prefixes.APPOINTMENT || 'MAP',
@@ -1243,25 +1729,21 @@ export function registerAppointmentRoutes(
       }
     }
 
-    const serviceId = sanitizeText(String(req.body?.serviceId || ''));
     const bookingSessionId = sanitizeText(String(req.body?.bookingSessionId || ''));
     const mobCheck = normalizeAppointmentMobile(req.body?.mobile);
 
     if (!mobCheck.valid) {
       return fail(res, mobCheck.message || 'Valid 10-digit mobile number is required.', 400);
     }
-    if (!serviceId) {
-      return fail(res, 'Please select a service before requesting OTP.', 400);
-    }
-    const service = erp.services.find(
-      (s) =>
-        s.serviceId === serviceId &&
-        s.status === 'Active' &&
-        s.availability === 'Available' &&
-        !s.deletedAt
-    );
-    if (!service) {
-      return fail(res, 'Selected service is not available for appointment booking.', 400);
+    const svcSel = resolveAppointmentServices(req, erp.appointmentSettings, req.body, {
+      requireActiveAndAvailable: true,
+    });
+    if (!svcSel.ok) {
+      return fail(
+        res,
+        svcSel.errorMessage,
+        svcSel.errorStatus === 404 ? 400 : svcSel.errorStatus
+      );
     }
     if (!bookingSessionId || bookingSessionId.length < 8 || bookingSessionId.length > 120) {
       return fail(res, 'Invalid booking session identifier. Please refresh and try again.', 400);
@@ -1543,11 +2025,14 @@ export function registerAppointmentRoutes(
         if (!txResult.ok) {
           return fail(res, txResult.message, txResult.status);
         }
+        const slotSessionToken = createSignedSlotSessionToken(txResult.mobile);
         return ok(
           res,
           {
             verified: true,
             bookingToken: txResult.bookingToken,
+            slotSessionToken,
+            slotSessionExpiresInSeconds: Math.round(SLOT_SESSION_TTL_MS / 1000),
             expiresInSeconds: Math.round(BOOKING_TOKEN_TTL_MS / 1000),
             mobile: txResult.mobile,
           },
@@ -1607,11 +2092,14 @@ export function registerAppointmentRoutes(
       consumed: false,
     });
 
+    const slotSessionToken = createSignedSlotSessionToken(ch.mobile);
     return ok(
       res,
       {
         verified: true,
         bookingToken,
+        slotSessionToken,
+        slotSessionExpiresInSeconds: Math.round(SLOT_SESSION_TTL_MS / 1000),
         expiresInSeconds: Math.round(BOOKING_TOKEN_TTL_MS / 1000),
         mobile: ch.mobile,
       },
@@ -1620,24 +2108,85 @@ export function registerAppointmentRoutes(
   });
 
   app.get('/api/public/appointments/slots', (req, res) => {
+    const settings = erp.appointmentSettings;
+    if (resolvePublicSlotsRequireOtp(settings)) {
+      const authHeader = String(req.headers.authorization || '').trim();
+      const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+        ? authHeader.slice(7).trim()
+        : '';
+      const rawSlotToken =
+        (typeof req.headers['x-slot-session-token'] === 'string'
+          ? req.headers['x-slot-session-token']
+          : '') ||
+        bearerToken ||
+        (typeof req.query.slotSessionToken === 'string' ? req.query.slotSessionToken : '');
+
+      if (!rawSlotToken.trim()) {
+        return fail(res, 'Verify your mobile number first', 401);
+      }
+
+      const tokenCheck = verifySignedSlotSessionToken(rawSlotToken);
+      if (!tokenCheck.valid) {
+        return fail(
+          res,
+          tokenCheck.reason === 'EXPIRED'
+            ? 'Slot verification session expired. Verify your mobile number first'
+            : 'Verify your mobile number first',
+          401
+        );
+      }
+
+      const rawSuppliedMobile =
+        (typeof req.query.mobile === 'string' ? req.query.mobile.trim() : '') ||
+        (typeof req.headers['x-slot-mobile'] === 'string'
+          ? req.headers['x-slot-mobile'].trim()
+          : '') ||
+        (typeof req.headers['x-mobile'] === 'string' ? req.headers['x-mobile'].trim() : '');
+      if (rawSuppliedMobile) {
+        const mobCheck = normalizeAppointmentMobile(rawSuppliedMobile);
+        if (!mobCheck.valid || mobCheck.mobile !== tokenCheck.mobile) {
+          return fail(
+            res,
+            'Slot verification token belongs to a different mobile number.',
+            403
+          );
+        }
+      }
+    }
+
     const requestedDate =
       typeof req.query.date === 'string' && req.query.date.trim()
         ? req.query.date.trim()
         : getTodayIstDate();
-    const serviceId =
-      typeof req.query.serviceId === 'string' && req.query.serviceId.trim()
-        ? req.query.serviceId.trim()
-        : undefined;
 
     if (!isValidIsoDate(requestedDate)) {
       return fail(res, 'Invalid date format. Use YYYY-MM-DD.', 400);
     }
 
-    const slotInfo = generateSlotsForDate(erp, requestedDate, new Date(), serviceId, true);
+    const parsedServiceIds = parseQueryServiceIds(req);
+    let scheduleFilter: ScheduleServiceFilterRef | undefined;
+    if (parsedServiceIds.length > 0) {
+      const svcSel = resolveAppointmentServices(
+        req,
+        settings,
+        { serviceIds: parsedServiceIds },
+        { requireActiveAndAvailable: true }
+      );
+      if (!svcSel.ok) {
+        return fail(res, svcSel.errorMessage, svcSel.errorStatus);
+      }
+      scheduleFilter = {
+        serviceIds: svcSel.serviceIds,
+        requiredDurationMinutes: svcSel.totalDurationMinutes,
+        requiredUnits: svcSel.totalCapacityUnits,
+      };
+    }
+
+    const slotInfo = generateSlotsForDate(erp, requestedDate, new Date(), scheduleFilter, true);
     return ok(res, {
       ...slotInfo,
-      publicBookingEnabled: erp.appointmentSettings.publicBookingEnabled,
-      timezone: erp.appointmentSettings.timezone,
+      publicBookingEnabled: settings.publicBookingEnabled,
+      timezone: settings.timezone,
     });
   });
 
@@ -1653,7 +2202,6 @@ export function registerAppointmentRoutes(
     const existingCustomerId = sanitizeText(String(req.body?.existingCustomerId || ''));
     const referenceNumber = sanitizeText(String(req.body?.referenceNumber || ''));
     const remarks = sanitizeText(String(req.body?.remarks || '')).slice(0, 400);
-    const serviceId = sanitizeText(String(req.body?.serviceId || ''));
     const appointmentDate = String(req.body?.appointmentDate || '').trim();
     const rawSlotStart = String(req.body?.slotStartTime || '').trim();
     const slotStartTime = normalizeTimeTo24h(rawSlotStart) || rawSlotStart;
@@ -1667,18 +2215,11 @@ export function registerAppointmentRoutes(
     if (!mobCheck.valid) {
       return fail(res, mobCheck.message || 'Valid 10-digit mobile number is required.', 400);
     }
-    if (!serviceId) {
-      return fail(res, 'Service selection is required.', 400);
-    }
-    const service = erp.services.find(
-      (s) =>
-        s.serviceId === serviceId &&
-        s.status === 'Active' &&
-        s.availability === 'Available' &&
-        !s.deletedAt
-    );
-    if (!service) {
-      return fail(res, 'Selected service is inactive or unavailable.', 400);
+    const svcSel = resolveAppointmentServices(req, settings, req.body, {
+      requireActiveAndAvailable: true,
+    });
+    if (!svcSel.ok) {
+      return fail(res, svcSel.errorMessage, svcSel.errorStatus);
     }
     if (!isValidIsoDate(appointmentDate)) {
       return fail(res, 'Valid appointment date (YYYY-MM-DD) is required.', 400);
@@ -1740,15 +2281,28 @@ export function registerAppointmentRoutes(
     }
 
     const atomicResult = await erp.runAppointmentAtomic(async () => {
-      if (settings.otpRequired && (!tokenRecord || tokenRecord.consumed)) {
+      const liveSettings = erp.appointmentSettings;
+      if (liveSettings.otpRequired && (!tokenRecord || tokenRecord.consumed)) {
         return { errorStatus: 401, errorMessage: 'OTP verification token was already consumed.' };
       }
 
-      const dayInfo = generateSlotsForDate(erp, appointmentDate, new Date(), service.serviceId, true);
+      const liveSvcSel = resolveAppointmentServices(req, liveSettings, req.body, {
+        requireActiveAndAvailable: true,
+      });
+      if (!liveSvcSel.ok) {
+        return { errorStatus: liveSvcSel.errorStatus, errorMessage: liveSvcSel.errorMessage };
+      }
+
+      const svcFilter: ScheduleServiceFilterRef = {
+        serviceIds: liveSvcSel.serviceIds,
+        requiredDurationMinutes: liveSvcSel.totalDurationMinutes,
+        requiredUnits: liveSvcSel.totalCapacityUnits,
+      };
+      const dayInfo = generateSlotsForDate(erp, appointmentDate, new Date(), svcFilter, true);
       if (!dayInfo.bookingEnabled) {
         return {
           errorStatus: 400,
-          errorMessage: `Appointment booking is currently disabled for ${service.name}.`,
+          errorMessage: `Appointment booking is currently disabled for ${liveSvcSel.primaryService.name}.`,
         };
       }
       if (dayInfo.isPastDate) {
@@ -1763,14 +2317,14 @@ export function registerAppointmentRoutes(
             closedReason: dayInfo.closedReason,
             nextAvailableWorkingDate: dayInfo.nextAvailableWorkingDate,
             nextAvailableSlot: dayInfo.nextAvailableSlot,
-            alternativeDates: getNextAvailableDates(erp, appointmentDate, new Date(), service.serviceId),
+            alternativeDates: getNextAvailableDates(erp, appointmentDate, new Date(), svcFilter),
           },
         };
       }
       if (!dayInfo.isWithinWindow) {
         return {
           errorStatus: 400,
-          errorMessage: `Appointments can only be booked up to ${settings.advanceBookingDays} days in advance.`,
+          errorMessage: `Appointments can only be booked up to ${liveSettings.advanceBookingDays} days in advance.`,
         };
       }
 
@@ -1793,36 +2347,43 @@ export function registerAppointmentRoutes(
           errorMessage: 'Selected time slot has already passed or is within the minimum advance booking cutoff. Choose an upcoming slot.',
         };
       }
-      if (dayInfo.bookedCount >= dayInfo.dailyCapacity) {
+      if (dayInfo.bookedCount + liveSvcSel.totalCapacityUnits > dayInfo.dailyCapacity) {
         return {
           errorStatus: 409,
-          errorMessage: `Daily booking limit (${dayInfo.dailyCapacity}/${dayInfo.dailyCapacity}) is full for ${formatDateDdMmYyyy(appointmentDate)}.`,
+          errorMessage: `Daily booking limit (${dayInfo.bookedCount}/${dayInfo.dailyCapacity} units used, ${liveSvcSel.totalCapacityUnits} units needed) is exceeded for ${formatDateDdMmYyyy(appointmentDate)}.`,
           extraData: {
-            alternativeDates: getNextAvailableDates(erp, appointmentDate, new Date(), service.serviceId),
+            alternativeDates: getNextAvailableDates(erp, appointmentDate, new Date(), svcFilter),
             nextAvailableWorkingDate: dayInfo.nextAvailableWorkingDate,
             nextAvailableSlot: dayInfo.nextAvailableSlot,
           },
         };
       }
+      if (requestedSlot.contiguousFit === false) {
+        return {
+          errorStatus: 400,
+          errorMessage: `Selected slot ${formatTime12h(slotStartTime)} does not have ${liveSvcSel.totalDurationMinutes} contiguous minutes available before lunch break or closing time.`,
+        };
+      }
       if (requestedSlot.status === 'BOOKED') {
         return {
           errorStatus: 409,
-          errorMessage: 'Selected time slot was just booked. Please select another available slot.',
+          errorMessage: 'Selected time slot was just booked or overlaps another reservation. Please select another available slot.',
           extraData: {
             alternativeSlots: dayInfo.slots.filter((s) => s.status === 'AVAILABLE').slice(0, 8),
           },
         };
       }
 
-      const duplicateBooking = findDuplicateActiveAppointment(erp, {
+      const dupConflict = findDuplicateServiceConflictDetail(erp, {
         mobile: mobCheck.mobile,
-        serviceId: service.serviceId,
+        serviceIds: liveSvcSel.serviceIds,
         appointmentDate,
       });
-      if (duplicateBooking) {
+      if (dupConflict) {
+        const conflictItem = liveSvcSel.items.find((i) => i.serviceId === dupConflict.serviceId);
         return {
           errorStatus: 409,
-          errorMessage: `Duplicate booking prevented: Mobile ${mobCheck.mobile} already has an active appointment (${duplicateBooking.appointmentId} · Token ${duplicateBooking.tokenNumber}) for ${service.name} on ${formatDateDdMmYyyy(appointmentDate)}.`,
+          errorMessage: `Duplicate booking prevented: Mobile ${mobCheck.mobile} already has an active appointment (${dupConflict.appointment.appointmentId} · Token ${dupConflict.appointment.tokenNumber}) for ${conflictItem?.serviceName || dupConflict.serviceId} on ${formatDateDdMmYyyy(appointmentDate)}.`,
         };
       }
 
@@ -1831,7 +2392,8 @@ export function registerAppointmentRoutes(
         tokenRecord.consumed = true;
       }
 
-      const prevDocSeq = structuredClone(p3.docSequence.exportState());
+      const prevDocSeq = p3.docSequence.exportState();
+      const prevTokenSeq = erp.getAppointmentTokenSequence(appointmentDate);
       const prefix = p3.globalConfig.prefixes.APPOINTMENT || 'MAP';
       const formattedAppointmentId = await p3.docSequence.allocateNext('APPOINTMENT', prefix);
       const financialYear = p3.docSequence.getCurrentFinancialYear();
@@ -1849,6 +2411,10 @@ export function registerAppointmentRoutes(
         referenceNumber || (matchedCustomer ? getCustomerReferenceNo(matchedCustomer) : undefined);
 
       const qrPayload = `?trackAppointment=${encodeURIComponent(formattedAppointmentId)}&token=${encodeURIComponent(trackingToken)}`;
+      const firstItem = liveSvcSel.items[0];
+      const slotEndTime =
+        requestedSlot.bookingEndTime ||
+        formatMinutesToHhMm(parseHhMmToMinutes(requestedSlot.slotStartTime) + liveSvcSel.totalDurationMinutes);
 
       const record: AppointmentRecord = {
         id: erp.nextNumericId('appointment'),
@@ -1857,29 +2423,29 @@ export function registerAppointmentRoutes(
         tokenNumber: tokenAlloc.tokenNumber,
         tokenSequence: tokenAlloc.tokenSequence,
         bookingSource: 'Public Online Booking',
-        confirmationMode: settings.confirmationMode,
+        confirmationMode: liveSettings.confirmationMode,
         status: 'Confirmed',
-        serviceId: service.serviceId,
-        serviceCode: service.serviceCode,
-        serviceName: service.name,
-        categoryName: service.categoryName,
-        estimatedCharge: Number(
-          req.app?.locals?.unifiedServicesStore?.getServiceById?.(service.serviceId)?.price ??
-            service.totalCustomerCharge ??
-            service.customerCharge ??
-            0
-        ),
+        serviceId: firstItem.serviceId,
+        serviceCode: firstItem.serviceCode,
+        serviceName: firstItem.serviceName,
+        categoryName: firstItem.categoryName,
+        estimatedCharge: firstItem.feeSnapshot,
+        serviceItems: liveSvcSel.items,
+        totalServices: liveSvcSel.totalServices,
+        totalFee: liveSvcSel.totalFee,
+        totalDurationMinutes: liveSvcSel.totalDurationMinutes,
+        totalCapacityUnits: liveSvcSel.totalCapacityUnits,
         appointmentDate,
         slotStartTime: requestedSlot.slotStartTime,
-        slotEndTime: requestedSlot.slotEndTime,
-        slotDurationMinutes: settings.slotDurationMinutes,
+        slotEndTime,
+        slotDurationMinutes: liveSvcSel.totalDurationMinutes,
         customerName,
         fatherOrHusbandName: fatherOrHusbandName || undefined,
         mobile: mobCheck.mobile,
         existingCustomerId: resolvedCustomerId,
         referenceNumber: resolvedReferenceNo,
         remarks: remarks || undefined,
-        otpVerified: Boolean(settings.otpRequired),
+        otpVerified: Boolean(liveSettings.otpRequired),
         otpVerifiedAt: tokenRecord?.verifiedAt ?? null,
         otpChallengeId: tokenRecord?.challengeId ?? null,
         assignedStaffId: null,
@@ -1896,7 +2462,7 @@ export function registerAppointmentRoutes(
             actorRole: 'PUBLIC',
             action: 'BOOKED',
             newValue: `${formatDateDdMmYyyy(appointmentDate)} ${formatTime12h(requestedSlot.slotStartTime)} IST (${tokenAlloc.tokenNumber})`,
-            notes: `Automatic confirmation via Public Online Booking (${mobCheck.mobile})`,
+            notes: `Automatic confirmation via Public Online Booking (${mobCheck.mobile}) · Services (${liveSvcSel.totalServices}): ${liveSvcSel.serviceListSummary}`,
           },
         ],
         createdBy: 'PUBLIC_PORTAL',
@@ -1906,7 +2472,7 @@ export function registerAppointmentRoutes(
 
       erp.appointments.unshift(record);
       try {
-        if (otpDb && settings.otpRequired && tokenHash) {
+        if (otpDb && liveSettings.otpRequired && tokenHash) {
           const safeAppId = sanitizeKey(record.appointmentId);
           const { trackingTokenHash: _omitHash, ...safeAppointmentPayload } = record;
           await runCoordinatorProtectedDirectWrite({
@@ -1952,7 +2518,8 @@ export function registerAppointmentRoutes(
         if (!hasContextDurableOrUncertainWrites(opCtx) && !isFirestoreTimeoutError(err)) {
           const idx = erp.appointments.indexOf(record);
           if (idx >= 0) erp.appointments.splice(idx, 1);
-          p3.docSequence.hydrateState(prevDocSeq);
+          p3.docSequence.restoreState(prevDocSeq);
+          erp.restoreAppointmentTokenSequence(appointmentDate, prevTokenSeq);
           if (tokenRecord && !otpDb) tokenRecord.consumed = false;
         }
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
@@ -1965,14 +2532,15 @@ export function registerAppointmentRoutes(
           record,
           eventKey: 'APPOINTMENT_CONFIRMED',
           actorUserId: 'PUBLIC_PORTAL',
-          messagePreview: `Appointment ${record.appointmentId} (${record.tokenNumber}) confirmed for ${record.customerName} on ${formatDateDdMmYyyy(record.appointmentDate)} ${requestedSlot.label}.`,
+          messagePreview: `Appointment ${record.appointmentId} (${record.tokenNumber}) confirmed for ${record.customerName} on ${formatDateDdMmYyyy(record.appointmentDate)} ${formatSlotLabel(record.slotStartTime, record.slotEndTime)}.`,
         });
       } catch (err) {
         const opCtx = operationContextStorage.getStore();
         if (!hasContextDurableOrUncertainWrites(opCtx) && !isFirestoreTimeoutError(err)) {
           const idx = erp.appointments.indexOf(record);
           if (idx >= 0) erp.appointments.splice(idx, 1);
-          p3.docSequence.hydrateState(prevDocSeq);
+          p3.docSequence.restoreState(prevDocSeq);
+          erp.restoreAppointmentTokenSequence(appointmentDate, prevTokenSeq);
           if (tokenRecord && !otpDb) tokenRecord.consumed = false;
         }
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
@@ -2005,7 +2573,7 @@ export function registerAppointmentRoutes(
     return ok(
       res,
       {
-        appointment: sanitizeAppointmentForResponse(record),
+        appointment: sanitizeCustomerFacingAppointment(record),
         trackingToken,
         slip: buildConfirmationSlip(record, p3),
       },
@@ -2050,7 +2618,7 @@ export function registerAppointmentRoutes(
     }
 
     return ok(res, {
-      appointment: sanitizeAppointmentForResponse(record),
+      appointment: sanitizeCustomerFacingAppointment(record),
       slip: buildConfirmationSlip(record, p3),
     });
   });
@@ -2169,6 +2737,10 @@ export function registerAppointmentRoutes(
       req.body?.maxCustomersPerSlot !== undefined
         ? Math.trunc(Number(req.body.maxCustomersPerSlot))
         : cur.maxCustomersPerSlot ?? 1;
+    const nextMaxServices =
+      req.body?.maxServicesPerAppointment !== undefined
+        ? Math.trunc(Number(req.body.maxServicesPerAppointment))
+        : cur.maxServicesPerAppointment ?? DEFAULT_MAX_SERVICES_PER_APPOINTMENT;
 
     if (!Number.isFinite(nextSlotDuration) || nextSlotDuration < 5 || nextSlotDuration > 120) {
       return fail(res, 'Slot duration must be between 5 and 120 minutes.', 400);
@@ -2184,6 +2756,17 @@ export function registerAppointmentRoutes(
     }
     if (!Number.isFinite(nextMaxPerSlot) || nextMaxPerSlot < 1 || nextMaxPerSlot > 20) {
       return fail(res, 'Max customers per slot must be between 1 and 20.', 400);
+    }
+    if (
+      !Number.isFinite(nextMaxServices) ||
+      nextMaxServices < MIN_SERVICES_PER_APPOINTMENT ||
+      nextMaxServices > MAX_SERVICES_PER_APPOINTMENT
+    ) {
+      return fail(
+        res,
+        `Max services per appointment must be between ${MIN_SERVICES_PER_APPOINTMENT} and ${MAX_SERVICES_PER_APPOINTMENT}.`,
+        400
+      );
     }
     const startMin = parseHhMmToMinutes(nextStartTime);
     const endMin = parseHhMmToMinutes(nextEndTime);
@@ -2247,6 +2830,10 @@ export function registerAppointmentRoutes(
         req.body?.confirmationMode === 'MANUAL' ? 'MANUAL' : cur.confirmationMode === 'MANUAL' && req.body?.confirmationMode === undefined ? 'MANUAL' : 'AUTOMATIC',
       otpRequired:
         typeof req.body?.otpRequired === 'boolean' ? req.body.otpRequired : cur.otpRequired,
+      publicSlotsRequireOtp:
+        typeof req.body?.publicSlotsRequireOtp === 'boolean'
+          ? req.body.publicSlotsRequireOtp
+          : (cur.publicSlotsRequireOtp ?? true),
       dailyCapacity: nextDailyCapacity,
       slotDurationMinutes: nextSlotDuration,
       timezone: 'Asia/Kolkata',
@@ -2260,6 +2847,7 @@ export function registerAppointmentRoutes(
       minAdvanceBookingMinutes: nextMinAdvance,
       cancelCutoffMinutes: nextCancelCutoff,
       maxCustomersPerSlot: nextMaxPerSlot,
+      maxServicesPerAppointment: nextMaxServices,
       perServiceSettings: cur.perServiceSettings || {},
       holidays: cur.holidays || [],
       updatedAt: new Date().toISOString(),
@@ -2301,7 +2889,7 @@ export function registerAppointmentRoutes(
       result: 'SUCCESS',
       ipAddress: getClientIp(req),
       deviceInfo: String(req.headers['user-agent'] || 'Web'),
-      summary: `Updated Appointment Booking Settings (publicEnabled=${updated.publicBookingEnabled}, capacity=${updated.dailyCapacity}/day, otpRequired=${updated.otpRequired}).`,
+      summary: `Updated Appointment Booking Settings (publicEnabled=${updated.publicBookingEnabled}, capacity=${updated.dailyCapacity}/day, maxServices=${updated.maxServicesPerAppointment}, otpRequired=${updated.otpRequired}, publicSlotsRequireOtp=${resolvePublicSlotsRequireOtp(updated)}).`,
     });
 
     onPersistRuntime?.();
@@ -2752,16 +3340,44 @@ export function registerAppointmentRoutes(
       typeof req.query.date === 'string' && req.query.date.trim()
         ? req.query.date.trim()
         : getTodayIstDate();
-    const serviceId =
-      typeof req.query.serviceId === 'string' && req.query.serviceId.trim()
-        ? req.query.serviceId.trim()
+
+    const rawServiceIdsParam = req.query.serviceIds;
+    let parsedServiceIds: string[] = [];
+    if (Array.isArray(rawServiceIdsParam)) {
+      parsedServiceIds = rawServiceIdsParam
+        .flatMap((v) => String(v || '').split(','))
+        .map((s) => sanitizeText(s))
+        .filter(Boolean);
+    } else if (typeof rawServiceIdsParam === 'string' && rawServiceIdsParam.trim()) {
+      parsedServiceIds = rawServiceIdsParam
+        .split(',')
+        .map((s) => sanitizeText(s))
+        .filter(Boolean);
+    } else if (typeof req.query.serviceId === 'string' && req.query.serviceId.trim()) {
+      parsedServiceIds = [sanitizeText(req.query.serviceId)];
+    }
+
+    const excludeAppointmentId =
+      typeof req.query.excludeAppointmentId === 'string' && req.query.excludeAppointmentId.trim()
+        ? sanitizeText(req.query.excludeAppointmentId).toUpperCase()
         : undefined;
 
     if (!isValidIsoDate(requestedDate)) {
       return fail(res, 'Invalid date format. Use YYYY-MM-DD.', 400);
     }
 
-    const slotInfo = generateSlotsForDate(erp, requestedDate, new Date(), serviceId, true);
+    const slotInfo = generateSlotsForDate(
+      erp,
+      requestedDate,
+      new Date(),
+      parsedServiceIds.length > 0 || excludeAppointmentId
+        ? {
+            ...(parsedServiceIds.length > 0 ? { serviceIds: parsedServiceIds } : {}),
+            ...(excludeAppointmentId ? { excludeAppointmentId } : {}),
+          }
+        : undefined,
+      true
+    );
     return ok(res, {
       ...slotInfo,
       settings: erp.appointmentSettings,
@@ -2841,8 +3457,16 @@ export function registerAppointmentRoutes(
         if (dateFilter && dateFilter !== 'ALL' && a.appointmentDate !== dateFilter) return false;
         if (statusFilter && statusFilter !== 'ALL' && a.status !== statusFilter) return false;
         if (sourceFilter && sourceFilter !== 'ALL' && a.bookingSource !== sourceFilter) return false;
-        if (serviceFilter && serviceFilter !== 'ALL' && a.serviceId !== serviceFilter) return false;
+        if (serviceFilter && serviceFilter !== 'ALL') {
+          const matchesService =
+            a.serviceId === serviceFilter ||
+            (Array.isArray(a.serviceItems) && a.serviceItems.some((item) => item.serviceId === serviceFilter));
+          if (!matchesService) return false;
+        }
         if (q) {
+          const itemHay = (a.serviceItems || [])
+            .map((item) => `${item.serviceName} ${item.serviceCode}`)
+            .join(' ');
           const hay = [
             a.appointmentId,
             a.tokenNumber,
@@ -2850,6 +3474,7 @@ export function registerAppointmentRoutes(
             a.mobile,
             a.serviceName,
             a.serviceCode,
+            itemHay,
             a.existingCustomerId || '',
             a.referenceNumber || '',
           ]
@@ -2870,6 +3495,7 @@ export function registerAppointmentRoutes(
     const targetSummaryDate = dateFilter && dateFilter !== 'ALL' ? dateFilter : todayIst;
     const dateRecords = erp.appointments.filter((a) => a.appointmentDate === targetSummaryDate);
     const activeOnDate = dateRecords.filter((a) => !INACTIVE_SLOT_STATUSES.has(a.status));
+    const totalActiveUnitsForDate = calculateDayBookedUnits(dateRecords, targetSummaryDate);
 
     const staffList = securityStore.users
       .filter((u) => u.status === 'ACTIVE' && ['ADMIN', 'MANAGER', 'STAFF', 'EMPLOYEE'].includes(u.role))
@@ -2880,9 +3506,9 @@ export function registerAppointmentRoutes(
       todayIst,
       summaryDate: targetSummaryDate,
       summary: {
-        totalActiveForDate: activeOnDate.length,
+        totalActiveForDate: totalActiveUnitsForDate,
         dailyCapacity: erp.appointmentSettings.dailyCapacity,
-        remainingForDate: Math.max(0, erp.appointmentSettings.dailyCapacity - activeOnDate.length),
+        remainingForDate: Math.max(0, erp.appointmentSettings.dailyCapacity - totalActiveUnitsForDate),
         confirmedCount: dateRecords.filter((a) => a.status === 'Confirmed').length,
         checkedInCount: dateRecords.filter((a) => a.status === 'Checked In').length,
         waitingCount: dateRecords.filter((a) => a.status === 'Waiting').length,
@@ -2897,7 +3523,9 @@ export function registerAppointmentRoutes(
       },
       settings: erp.appointmentSettings,
       staffDirectory: staffList,
-      counters: p3.counters.filter((c) => c.status === 'active'),
+      counters: p3.counters.filter(
+        (c) => c.status === 'active' && ALLOWED_APPOINTMENT_COUNTERS.has(c.counterCode)
+      ),
     });
   });
 
@@ -2910,7 +3538,6 @@ export function registerAppointmentRoutes(
     const existingCustomerId = sanitizeText(String(req.body?.existingCustomerId || ''));
     const referenceNumber = sanitizeText(String(req.body?.referenceNumber || ''));
     const remarks = sanitizeText(String(req.body?.remarks || '')).slice(0, 400);
-    const serviceId = sanitizeText(String(req.body?.serviceId || ''));
     const appointmentDate = String(req.body?.appointmentDate || '').trim();
     const rawSlotStart = String(req.body?.slotStartTime || '').trim();
     const slotStartTime = normalizeTimeTo24h(rawSlotStart) || rawSlotStart;
@@ -2926,13 +3553,19 @@ export function registerAppointmentRoutes(
     if (!mobCheck.valid) {
       return fail(res, mobCheck.message || 'Valid 10-digit mobile number is required.', 400);
     }
-    if (!serviceId) {
-      return fail(res, 'Service selection is required.', 400);
+    if (assignedCounterCode && !ALLOWED_APPOINTMENT_COUNTERS.has(assignedCounterCode)) {
+      return fail(
+        res,
+        'Invalid counter code. Only COUNTER-1 (Kiosk) and COUNTER-2 (Shop) are allowed.',
+        400
+      );
     }
-    const service = erp.services.find((s) => s.serviceId === serviceId && !s.deletedAt);
-    if (!service) {
-      return fail(res, 'Selected service not found.', 404);
+
+    const svcSel = resolveAppointmentServices(req, settings, req.body);
+    if (!svcSel.ok) {
+      return fail(res, svcSel.errorMessage, svcSel.errorStatus);
     }
+
     if (!isValidIsoDate(appointmentDate)) {
       return fail(res, 'Valid appointment date (YYYY-MM-DD) is required.', 400);
     }
@@ -2971,12 +3604,31 @@ export function registerAppointmentRoutes(
     }
 
     const atomicRes = await erp.runAppointmentAtomic(async () => {
-      const dayInfo = generateSlotsForDate(erp, appointmentDate, new Date(), service.serviceId, true);
+      const liveSettings = erp.appointmentSettings;
+      const liveSvcSel = resolveAppointmentServices(req, liveSettings, req.body);
+      if (!liveSvcSel.ok) {
+        return { errorStatus: liveSvcSel.errorStatus, errorMessage: liveSvcSel.errorMessage };
+      }
+
+      const dayInfo = generateSlotsForDate(
+        erp,
+        appointmentDate,
+        new Date(),
+        {
+          serviceIds: liveSvcSel.serviceIds,
+          requiredDurationMinutes: liveSvcSel.totalDurationMinutes,
+          requiredUnits: liveSvcSel.totalCapacityUnits,
+        },
+        true
+      );
       if (dayInfo.isPastDate) {
         return { errorStatus: 400, errorMessage: 'Cannot create appointments on a past date.' };
       }
       if (!dayInfo.bookingEnabled && !capacityOverride) {
-        return { errorStatus: 400, errorMessage: `Appointment booking is disabled for ${service.name}.` };
+        return {
+          errorStatus: 400,
+          errorMessage: `Appointment booking is disabled for ${liveSvcSel.primaryService.name}.`,
+        };
       }
       if ((dayInfo.isClosed || !dayInfo.isWorkingDay) && !capacityOverride) {
         return {
@@ -3002,37 +3654,45 @@ export function registerAppointmentRoutes(
         return { errorStatus: 400, errorMessage: 'Selected slot has already passed in IST.' };
       }
 
-      const slotBookings = erp.appointments.filter(
-        (a) =>
-          a.appointmentDate === appointmentDate &&
-          a.slotStartTime === slotStartTime &&
-          !INACTIVE_SLOT_STATUSES.has(a.status)
-      );
-      if (slotBookings.length >= dayInfo.maxCustomersPerSlot && !capacityOverride) {
+      if (
+        dayInfo.bookedCount + liveSvcSel.totalCapacityUnits > dayInfo.dailyCapacity &&
+        !capacityOverride
+      ) {
         return {
           errorStatus: 409,
-          errorMessage: `Slot ${formatTime12h(slotStartTime)} on ${formatDateDdMmYyyy(appointmentDate)} has reached max slot capacity (${slotBookings.length}/${dayInfo.maxCustomersPerSlot}).`,
+          errorMessage: `Daily capacity (${dayInfo.bookedCount}/${dayInfo.dailyCapacity} units used, ${liveSvcSel.totalCapacityUnits} units needed) is exceeded for ${formatDateDdMmYyyy(appointmentDate)}. Enable Admin Capacity Override with reason if urgent.`,
         };
       }
 
-      if (dayInfo.bookedCount >= dayInfo.dailyCapacity && !capacityOverride) {
+      if (matchingSlot && matchingSlot.contiguousFit === false && !capacityOverride) {
         return {
-          errorStatus: 409,
-          errorMessage: `Daily capacity (${dayInfo.dailyCapacity}/${dayInfo.dailyCapacity}) is reached for ${formatDateDdMmYyyy(appointmentDate)}. Enable Admin Capacity Override with reason if urgent.`,
+          errorStatus: 400,
+          errorMessage: `Selected slot ${formatTime12h(slotStartTime)} does not have ${liveSvcSel.totalDurationMinutes} contiguous minutes available before lunch break or closing time.`,
         };
       }
 
-      const duplicateBooking = findDuplicateActiveAppointment(erp, {
+      if (matchingSlot && matchingSlot.status === 'BOOKED' && !capacityOverride) {
+        return {
+          errorStatus: 409,
+          errorMessage: `Slot ${formatTime12h(slotStartTime)} (${liveSvcSel.totalDurationMinutes} min) on ${formatDateDdMmYyyy(appointmentDate)} conflicts with an occupied slot or reached max slot capacity (${matchingSlot.bookedCount}/${dayInfo.maxCustomersPerSlot}).`,
+        };
+      }
+
+      const dupConflict = findDuplicateServiceConflictDetail(erp, {
         mobile: mobCheck.mobile,
-        serviceId: service.serviceId,
+        serviceIds: liveSvcSel.serviceIds,
         appointmentDate,
       });
-      if (duplicateBooking) {
+      if (dupConflict) {
+        const conflictItem = liveSvcSel.items.find((i) => i.serviceId === dupConflict.serviceId);
         return {
           errorStatus: 409,
-          errorMessage: `Duplicate booking prevented: Mobile ${mobCheck.mobile} already has an active appointment (${duplicateBooking.appointmentId} · Token ${duplicateBooking.tokenNumber}) for ${service.name} on ${formatDateDdMmYyyy(appointmentDate)}.`,
+          errorMessage: `Duplicate booking prevented: Mobile ${mobCheck.mobile} already has an active appointment (${dupConflict.appointment.appointmentId} · Token ${dupConflict.appointment.tokenNumber}) for ${conflictItem?.serviceName || dupConflict.serviceId} on ${formatDateDdMmYyyy(appointmentDate)}.`,
         };
       }
+
+      const prevDocSeq = p3.docSequence.exportState();
+      const prevTokenSeq = erp.getAppointmentTokenSequence(appointmentDate);
 
       const prefix = p3.globalConfig.prefixes.APPOINTMENT || 'MAP';
       const formattedAppointmentId = await p3.docSequence.allocateNext('APPOINTMENT', prefix);
@@ -3056,8 +3716,8 @@ export function registerAppointmentRoutes(
         : undefined;
 
       const slotEndTime =
-        matchingSlot?.slotEndTime ||
-        formatMinutesToHhMm(slotMins + Math.max(5, dayInfo.slotDurationMinutes || settings.slotDurationMinutes || 10));
+        matchingSlot?.bookingEndTime ||
+        formatMinutesToHhMm(slotMins + Math.max(5, liveSvcSel.totalDurationMinutes));
 
       const auditHistory: AppointmentRecord['auditHistory'] = [
         {
@@ -3066,7 +3726,7 @@ export function registerAppointmentRoutes(
           actorRole: actor.role,
           action: 'BOOKED',
           newValue: `${formatDateDdMmYyyy(appointmentDate)} ${formatTime12h(slotStartTime)} IST (${tokenAlloc.tokenNumber})`,
-          notes: `Admin Created Booking by ${actor.userId}`,
+          notes: `Admin Created Booking by ${actor.userId} · Services (${liveSvcSel.totalServices}): ${liveSvcSel.serviceListSummary}`,
         },
       ];
 
@@ -3076,10 +3736,10 @@ export function registerAppointmentRoutes(
           actorUserId: actor.userId,
           actorRole: actor.role,
           action: 'CAPACITY_OVERRIDE',
-          previousValue: `${dayInfo.bookedCount}/${settings.dailyCapacity}`,
-          newValue: `${dayInfo.bookedCount + 1}/${settings.dailyCapacity}`,
+          previousValue: `${dayInfo.bookedCount}/${liveSettings.dailyCapacity} units`,
+          newValue: `${dayInfo.bookedCount + liveSvcSel.totalCapacityUnits}/${liveSettings.dailyCapacity} units`,
           reason: overrideReason,
-          notes: `Admin capacity/schedule override applied on ${formatDateDdMmYyyy(appointmentDate)} ${formatTime12h(slotStartTime)} IST`,
+          notes: `Admin capacity/schedule override applied on ${formatDateDdMmYyyy(appointmentDate)} ${formatTime12h(slotStartTime)} IST (${liveSvcSel.totalCapacityUnits} unit(s))`,
         });
         securityStore.addSecurityLog({
           actorUserId: actor.userId,
@@ -3091,6 +3751,7 @@ export function registerAppointmentRoutes(
         });
       }
 
+      const firstItem = liveSvcSel.items[0];
       const record: AppointmentRecord = {
         id: erp.nextNumericId('appointment'),
         appointmentId: formattedAppointmentId,
@@ -3098,22 +3759,22 @@ export function registerAppointmentRoutes(
         tokenNumber: tokenAlloc.tokenNumber,
         tokenSequence: tokenAlloc.tokenSequence,
         bookingSource: 'Admin Created Booking',
-        confirmationMode: settings.confirmationMode,
+        confirmationMode: liveSettings.confirmationMode,
         status: 'Confirmed',
-        serviceId: service.serviceId,
-        serviceCode: service.serviceCode,
-        serviceName: service.name,
-        categoryName: service.categoryName,
-        estimatedCharge: Number(
-          req.app?.locals?.unifiedServicesStore?.getServiceById?.(service.serviceId)?.price ??
-            service.totalCustomerCharge ??
-            service.customerCharge ??
-            0
-        ),
+        serviceId: firstItem.serviceId,
+        serviceCode: firstItem.serviceCode,
+        serviceName: firstItem.serviceName,
+        categoryName: firstItem.categoryName,
+        estimatedCharge: firstItem.feeSnapshot,
+        serviceItems: liveSvcSel.items,
+        totalServices: liveSvcSel.totalServices,
+        totalFee: liveSvcSel.totalFee,
+        totalDurationMinutes: liveSvcSel.totalDurationMinutes,
+        totalCapacityUnits: liveSvcSel.totalCapacityUnits,
         appointmentDate,
         slotStartTime,
         slotEndTime,
-        slotDurationMinutes: settings.slotDurationMinutes,
+        slotDurationMinutes: liveSvcSel.totalDurationMinutes,
         customerName,
         fatherOrHusbandName: fatherOrHusbandName || undefined,
         mobile: mobCheck.mobile,
@@ -3150,6 +3811,8 @@ export function registerAppointmentRoutes(
         if (!hasContextDurableOrUncertainWrites(opCtx) && !isFirestoreTimeoutError(err)) {
           const idx = erp.appointments.indexOf(record);
           if (idx >= 0) erp.appointments.splice(idx, 1);
+          p3.docSequence.restoreState(prevDocSeq);
+          erp.restoreAppointmentTokenSequence(appointmentDate, prevTokenSeq);
         }
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist appointment to Cloud Firestore.';
@@ -3168,6 +3831,8 @@ export function registerAppointmentRoutes(
         if (!hasContextDurableOrUncertainWrites(opCtx) && !isFirestoreTimeoutError(err)) {
           const idx = erp.appointments.indexOf(record);
           if (idx >= 0) erp.appointments.splice(idx, 1);
+          p3.docSequence.restoreState(prevDocSeq);
+          erp.restoreAppointmentTokenSequence(appointmentDate, prevTokenSeq);
         }
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist appointment notification to Cloud Firestore.';
@@ -3225,6 +3890,7 @@ export function registerAppointmentRoutes(
       }
       const prevRecordSnapshot = {
         ...record,
+        serviceItems: record.serviceItems ? record.serviceItems.map((i) => ({ ...i })) : undefined,
         auditHistory: [...record.auditHistory],
       };
       if (record.status === 'Completed' || record.status === 'Cancelled') {
@@ -3253,14 +3919,60 @@ export function registerAppointmentRoutes(
         };
       }
 
-      const nextServiceId =
-        req.body?.serviceId !== undefined
-          ? sanitizeText(String(req.body.serviceId || ''))
-          : record.serviceId;
-      const nextService = erp.services.find((s) => s.serviceId === nextServiceId && !s.deletedAt);
-      if (!nextService) {
-        return { errorStatus: 404, errorMessage: 'Selected service not found.' };
+      const existingSynthesized = synthesizeAppointmentServiceItems(record);
+      const servicesFieldSent =
+        req.body?.serviceIds !== undefined || req.body?.serviceId !== undefined;
+      let nextServiceIds: string[] = existingSynthesized.map((i) => i.serviceId);
+      let nextServiceItems: AppointmentServiceItem[] | undefined = record.serviceItems
+        ? record.serviceItems.map((i) => ({ ...i }))
+        : undefined;
+      let nextTotalServices = record.totalServices ?? existingSynthesized.length;
+      let nextTotalFee = record.totalFee ?? Number(record.estimatedCharge || 0);
+      let nextTotalDurationMinutes = getAppointmentEffectiveDurationMinutes(
+        record,
+        resolveBaseSlotMinutes(erp.appointmentSettings)
+      );
+      let nextTotalCapacityUnits = getAppointmentCapacityUnits(record);
+      let nextPrimaryService = {
+        serviceId: record.serviceId,
+        serviceCode: record.serviceCode,
+        name: record.serviceName,
+        categoryName: record.categoryName,
+        estimatedCharge: record.estimatedCharge,
+      };
+      let nextServiceListSummary = existingSynthesized
+        .map((i) => `${i.serviceName} (${i.serviceCode})`)
+        .join(', ');
+
+      if (servicesFieldSent) {
+        const svcSel = resolveAppointmentServices(
+          req,
+          erp.appointmentSettings,
+          req.body,
+          { existingItems: existingSynthesized }
+        );
+        if (!svcSel.ok) {
+          return { errorStatus: svcSel.errorStatus, errorMessage: svcSel.errorMessage };
+        }
+        nextServiceIds = svcSel.serviceIds;
+        nextServiceItems = svcSel.items;
+        nextTotalServices = svcSel.totalServices;
+        nextTotalFee = svcSel.totalFee;
+        nextTotalDurationMinutes = svcSel.totalDurationMinutes;
+        nextTotalCapacityUnits = svcSel.totalCapacityUnits;
+        nextPrimaryService = {
+          serviceId: svcSel.items[0].serviceId,
+          serviceCode: svcSel.items[0].serviceCode,
+          name: svcSel.items[0].serviceName,
+          categoryName: svcSel.items[0].categoryName,
+          estimatedCharge: svcSel.items[0].feeSnapshot,
+        };
+        nextServiceListSummary = svcSel.serviceListSummary;
       }
+
+      const prevServiceSignature = existingSynthesized.map((i) => i.serviceId).join('|');
+      const nextServiceSignature = nextServiceIds.join('|');
+      const servicesChanged = prevServiceSignature !== nextServiceSignature;
 
       const nextDate =
         req.body?.appointmentDate !== undefined
@@ -3283,9 +3995,21 @@ export function registerAppointmentRoutes(
       const scheduleChanged = nextDate !== record.appointmentDate || nextSlotStart !== record.slotStartTime;
       const dateChanged = nextDate !== record.appointmentDate;
       let resolvedSlotEnd = record.slotEndTime;
+      let resolvedSlotDuration = record.slotDurationMinutes;
 
-      if (scheduleChanged) {
-        const dayInfo = generateSlotsForDate(erp, nextDate, new Date(), nextService.serviceId, true);
+      if (scheduleChanged || servicesChanged) {
+        const dayInfo = generateSlotsForDate(
+          erp,
+          nextDate,
+          new Date(),
+          {
+            serviceIds: nextServiceIds,
+            requiredDurationMinutes: nextTotalDurationMinutes,
+            requiredUnits: nextTotalCapacityUnits,
+            excludeAppointmentId: record.appointmentId,
+          },
+          true
+        );
         if (dayInfo.isPastDate) {
           return { errorStatus: 400, errorMessage: 'Cannot move appointment to a past date.' };
         }
@@ -3304,42 +4028,46 @@ export function registerAppointmentRoutes(
         if (matchingSlot?.status === 'PAST' && !capacityOverride) {
           return { errorStatus: 400, errorMessage: 'Target time slot has already passed in IST.' };
         }
-        const slotBookings = erp.appointments.filter(
-          (a) =>
-            a.appointmentId !== record.appointmentId &&
-            a.appointmentDate === nextDate &&
-            a.slotStartTime === nextSlotStart &&
-            !INACTIVE_SLOT_STATUSES.has(a.status)
-        );
-        if (slotBookings.length >= dayInfo.maxCustomersPerSlot && !capacityOverride) {
+        if (
+          dayInfo.bookedCount + nextTotalCapacityUnits > dayInfo.dailyCapacity &&
+          !capacityOverride
+        ) {
           return {
             errorStatus: 409,
-            errorMessage: `Slot ${formatTime12h(nextSlotStart)} IST on ${formatDateDdMmYyyy(nextDate)} is already full (${slotBookings.length}/${dayInfo.maxCustomersPerSlot}).`,
+            errorMessage: `Daily capacity (${dayInfo.bookedCount}/${dayInfo.dailyCapacity} units used, ${nextTotalCapacityUnits} units needed) exceeded on ${formatDateDdMmYyyy(nextDate)}.`,
           };
         }
-        if (dateChanged && dayInfo.bookedCount >= dayInfo.dailyCapacity && !capacityOverride) {
+        if (matchingSlot && matchingSlot.contiguousFit === false && !capacityOverride) {
+          return {
+            errorStatus: 400,
+            errorMessage: `Slot ${formatTime12h(nextSlotStart)} IST does not have ${nextTotalDurationMinutes} contiguous minutes available before lunch break or closing time.`,
+          };
+        }
+        if (matchingSlot && matchingSlot.status === 'BOOKED' && !capacityOverride) {
           return {
             errorStatus: 409,
-            errorMessage: `Daily capacity (${dayInfo.dailyCapacity}) reached on ${formatDateDdMmYyyy(nextDate)}.`,
+            errorMessage: `Slot ${formatTime12h(nextSlotStart)} IST on ${formatDateDdMmYyyy(nextDate)} conflicts with an occupied slot or is already full (${matchingSlot.bookedCount}/${dayInfo.maxCustomersPerSlot}).`,
           };
         }
+        resolvedSlotDuration = nextTotalDurationMinutes;
         resolvedSlotEnd =
-          matchingSlot?.slotEndTime ||
-          formatMinutesToHhMm(
-            slotMins + Math.max(5, dayInfo.slotDurationMinutes || erp.appointmentSettings.slotDurationMinutes || 10)
-          );
+          matchingSlot?.bookingEndTime ||
+          formatMinutesToHhMm(slotMins + Math.max(5, nextTotalDurationMinutes));
       }
 
-      const duplicateBooking = findDuplicateActiveAppointment(erp, {
+      const dupConflict = findDuplicateServiceConflictDetail(erp, {
         mobile: nextMobileCheck.mobile,
-        serviceId: nextService.serviceId,
+        serviceIds: nextServiceIds,
         appointmentDate: nextDate,
         excludeAppointmentId: record.appointmentId,
       });
-      if (duplicateBooking) {
+      if (dupConflict) {
+        const conflictItem = (nextServiceItems || existingSynthesized).find(
+          (i) => i.serviceId === dupConflict.serviceId
+        );
         return {
           errorStatus: 409,
-          errorMessage: `Duplicate booking prevented: Mobile ${nextMobileCheck.mobile} already has ${duplicateBooking.appointmentId} for ${nextService.name} on ${formatDateDdMmYyyy(nextDate)}.`,
+          errorMessage: `Duplicate booking prevented: Mobile ${nextMobileCheck.mobile} already has ${dupConflict.appointment.appointmentId} for ${conflictItem?.serviceName || dupConflict.serviceId} on ${formatDateDdMmYyyy(nextDate)}.`,
         };
       }
 
@@ -3409,6 +4137,16 @@ export function registerAppointmentRoutes(
         req.body?.assignedCounterCode !== undefined
           ? sanitizeText(String(req.body.assignedCounterCode || '')) || null
           : record.assignedCounterCode ?? null;
+      if (
+        nextCounterCode &&
+        nextCounterCode !== (record.assignedCounterCode ?? null) &&
+        !ALLOWED_APPOINTMENT_COUNTERS.has(nextCounterCode)
+      ) {
+        return {
+          errorStatus: 400,
+          errorMessage: 'Invalid counter code. Only COUNTER-1 (Kiosk) and COUNTER-2 (Shop) are allowed.',
+        };
+      }
       if (!canAssignOthers && nextCounterCode !== (record.assignedCounterCode ?? null)) {
         return {
           errorStatus: 403,
@@ -3419,15 +4157,20 @@ export function registerAppointmentRoutes(
       const changedFields: string[] = [];
       if (nextCustomerName !== record.customerName) changedFields.push('customerName');
       if (nextMobileCheck.mobile !== record.mobile) changedFields.push('mobile');
-      if (nextService.serviceId !== record.serviceId) changedFields.push('service');
+      if (servicesChanged || nextPrimaryService.serviceId !== record.serviceId) {
+        changedFields.push('services');
+      }
       if ((resolvedCustomerId || '') !== (record.existingCustomerId || '')) changedFields.push('customerId');
       if ((resolvedRefNo || '') !== (record.referenceNumber || '')) changedFields.push('referenceNumber');
       if (scheduleChanged) changedFields.push('schedule');
       if ((nextCounterCode || '') !== (record.assignedCounterCode || '')) changedFields.push('counter');
       if ((nextStaffId || '') !== (record.assignedStaffId || '')) changedFields.push('staff');
 
-      const prevSummary = `${record.customerName} (${record.mobile}) · ${record.serviceCode} · ${formatDateDdMmYyyy(record.appointmentDate)} ${formatTime12h(record.slotStartTime)} IST`;
+      const prevSummary = `${record.customerName} (${record.mobile}) · ${existingSynthesized.map((i) => i.serviceCode).join('+')} · ${formatDateDdMmYyyy(record.appointmentDate)} ${formatTime12h(record.slotStartTime)} IST`;
 
+      const prevNextDateTokenSeq = dateChanged
+        ? erp.getAppointmentTokenSequence(nextDate)
+        : undefined;
       if (dateChanged) {
         const nextTok = erp.allocateNextDailyToken(nextDate);
         record.tokenNumber = nextTok.tokenNumber;
@@ -3440,26 +4183,29 @@ export function registerAppointmentRoutes(
       record.mobile = nextMobileCheck.mobile;
       record.existingCustomerId = resolvedCustomerId;
       record.referenceNumber = resolvedRefNo;
-      record.serviceId = nextService.serviceId;
-      record.serviceCode = nextService.serviceCode;
-      record.serviceName = nextService.name;
-      record.categoryName = nextService.categoryName;
-      record.estimatedCharge = Number(
-        req.app?.locals?.unifiedServicesStore?.getServiceById?.(nextService.serviceId)?.price ??
-          nextService.totalCustomerCharge ??
-          nextService.customerCharge ??
-          0
-      );
+      record.serviceId = nextPrimaryService.serviceId;
+      record.serviceCode = nextPrimaryService.serviceCode;
+      record.serviceName = nextPrimaryService.name;
+      record.categoryName = nextPrimaryService.categoryName;
+      record.estimatedCharge = nextPrimaryService.estimatedCharge;
+      if (nextServiceItems) {
+        record.serviceItems = nextServiceItems;
+        record.totalServices = nextTotalServices;
+        record.totalFee = nextTotalFee;
+        record.totalDurationMinutes = nextTotalDurationMinutes;
+        record.totalCapacityUnits = nextTotalCapacityUnits;
+      }
       record.appointmentDate = nextDate;
       record.slotStartTime = nextSlotStart;
       record.slotEndTime = resolvedSlotEnd;
+      record.slotDurationMinutes = resolvedSlotDuration;
       record.remarks = nextRemarks;
       record.assignedStaffId = nextStaffId;
       record.assignedStaffName = nextStaffName;
       record.assignedCounterCode = nextCounterCode;
       record.updatedAt = nowIso;
 
-      const newSummary = `${record.customerName} (${record.mobile}) · ${record.serviceCode} · ${formatDateDdMmYyyy(record.appointmentDate)} ${formatTime12h(record.slotStartTime)} IST (${record.tokenNumber})`;
+      const newSummary = `${record.customerName} (${record.mobile}) · ${nextServiceIds.length} service(s) · ${formatDateDdMmYyyy(record.appointmentDate)} ${formatTime12h(record.slotStartTime)} IST (${record.tokenNumber})`;
       const reason = sanitizeText(String(req.body?.reason || ''));
       record.auditHistory.push({
         at: nowIso,
@@ -3469,10 +4215,11 @@ export function registerAppointmentRoutes(
         previousValue: prevSummary,
         newValue: newSummary,
         reason: reason || undefined,
-        notes:
+        notes: `${
           changedFields.length > 0
             ? `Updated fields: ${changedFields.join(', ')}`
-            : 'Appointment details saved',
+            : 'Appointment details saved'
+        } · Services (${nextTotalServices}): ${nextServiceListSummary}`,
       });
 
       try {
@@ -3487,6 +4234,9 @@ export function registerAppointmentRoutes(
         const opCtx = operationContextStorage.getStore();
         if (!hasContextDurableOrUncertainWrites(opCtx) && !isFirestoreTimeoutError(err)) {
           Object.assign(record, prevRecordSnapshot);
+          if (dateChanged && prevNextDateTokenSeq !== undefined) {
+            erp.restoreAppointmentTokenSequence(nextDate, prevNextDateTokenSeq);
+          }
         }
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist appointment edit to Cloud Firestore.';
@@ -3553,7 +4303,28 @@ export function registerAppointmentRoutes(
         };
       }
 
-      const dayInfo = generateSlotsForDate(erp, newDate, new Date(), record.serviceId, true);
+      const effectiveServiceIds =
+        Array.isArray(record.serviceItems) && record.serviceItems.length > 0
+          ? record.serviceItems.map((i) => i.serviceId).filter(Boolean)
+          : [record.serviceId].filter(Boolean);
+      const effectiveDurationMinutes = getAppointmentEffectiveDurationMinutes(
+        record,
+        resolveBaseSlotMinutes(erp.appointmentSettings)
+      );
+      const effectiveUnits = getAppointmentCapacityUnits(record);
+
+      const dayInfo = generateSlotsForDate(
+        erp,
+        newDate,
+        new Date(),
+        {
+          serviceIds: effectiveServiceIds,
+          requiredDurationMinutes: effectiveDurationMinutes,
+          requiredUnits: effectiveUnits,
+          excludeAppointmentId: record.appointmentId,
+        },
+        true
+      );
       if (dayInfo.isPastDate) {
         return { errorStatus: 400, errorMessage: 'Cannot reschedule into a past date.' };
       }
@@ -3574,29 +4345,27 @@ export function registerAppointmentRoutes(
         return { errorStatus: 400, errorMessage: 'Target time slot has already passed in IST.' };
       }
 
-      const slotBookings = erp.appointments.filter(
-        (a) =>
-          a.appointmentId !== record.appointmentId &&
-          a.appointmentDate === newDate &&
-          a.slotStartTime === newSlotStart &&
-          !INACTIVE_SLOT_STATUSES.has(a.status)
-      );
-      if (slotBookings.length >= dayInfo.maxCustomersPerSlot && !capacityOverride) {
-        return {
-          errorStatus: 409,
-          errorMessage: `Target slot ${formatTime12h(newSlotStart)} on ${formatDateDdMmYyyy(newDate)} has reached max slot capacity (${slotBookings.length}/${dayInfo.maxCustomersPerSlot}).`,
-        };
-      }
-
-      const sameDayMove = record.appointmentDate === newDate;
       if (
-        !sameDayMove &&
-        dayInfo.bookedCount >= dayInfo.dailyCapacity &&
+        dayInfo.bookedCount + effectiveUnits > dayInfo.dailyCapacity &&
         !capacityOverride
       ) {
         return {
           errorStatus: 409,
-          errorMessage: `Target date ${formatDateDdMmYyyy(newDate)} has reached daily capacity (${dayInfo.dailyCapacity}).`,
+          errorMessage: `Target date ${formatDateDdMmYyyy(newDate)} has reached daily capacity (${dayInfo.bookedCount}/${dayInfo.dailyCapacity} units).`,
+        };
+      }
+
+      if (matchingSlot && matchingSlot.contiguousFit === false && !capacityOverride) {
+        return {
+          errorStatus: 400,
+          errorMessage: `Target slot ${formatTime12h(newSlotStart)} does not have ${effectiveDurationMinutes} contiguous minutes available before lunch break or closing time.`,
+        };
+      }
+
+      if (matchingSlot && matchingSlot.status === 'BOOKED' && !capacityOverride) {
+        return {
+          errorStatus: 409,
+          errorMessage: `Target slot ${formatTime12h(newSlotStart)} on ${formatDateDdMmYyyy(newDate)} conflicts with an occupied slot or has reached max slot capacity (${matchingSlot.bookedCount}/${dayInfo.maxCustomersPerSlot}).`,
         };
       }
 
@@ -3611,6 +4380,11 @@ export function registerAppointmentRoutes(
       const prevStatusVal = record.status;
       const prevUpdatedVal = record.updatedAt;
       const prevAuditLen = record.auditHistory.length;
+
+      const sameDayMove = record.appointmentDate === newDate;
+      const prevNewDateTokenSeq = !sameDayMove
+        ? erp.getAppointmentTokenSequence(newDate)
+        : undefined;
 
       const prevDate = record.appointmentDate;
       const prevSlot = record.slotStartTime;
@@ -3627,12 +4401,9 @@ export function registerAppointmentRoutes(
       record.appointmentDate = newDate;
       record.slotStartTime = newSlotStart;
       record.slotEndTime =
-        matchingSlot?.slotEndTime ||
-        formatMinutesToHhMm(
-          parseHhMmToMinutes(newSlotStart) +
-            Math.max(5, dayInfo.slotDurationMinutes || erp.appointmentSettings.slotDurationMinutes || 15)
-        );
-      record.slotDurationMinutes = dayInfo.slotDurationMinutes;
+        matchingSlot?.bookingEndTime ||
+        formatMinutesToHhMm(parseHhMmToMinutes(newSlotStart) + Math.max(5, effectiveDurationMinutes));
+      record.slotDurationMinutes = effectiveDurationMinutes;
       record.status = 'Confirmed';
       record.updatedAt = nowIso;
       record.auditHistory.push({
@@ -3667,6 +4438,9 @@ export function registerAppointmentRoutes(
           record.status = prevStatusVal;
           record.updatedAt = prevUpdatedVal;
           record.auditHistory.length = prevAuditLen;
+          if (!sameDayMove && prevNewDateTokenSeq !== undefined) {
+            erp.restoreAppointmentTokenSequence(newDate, prevNewDateTokenSeq);
+          }
         }
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist reschedule to Cloud Firestore.';
@@ -3694,6 +4468,9 @@ export function registerAppointmentRoutes(
           record.status = prevStatusVal;
           record.updatedAt = prevUpdatedVal;
           record.auditHistory.length = prevAuditLen;
+          if (!sameDayMove && prevNewDateTokenSeq !== undefined) {
+            erp.restoreAppointmentTokenSequence(newDate, prevNewDateTokenSeq);
+          }
         }
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist reschedule notification to Cloud Firestore.';
@@ -3846,6 +4623,14 @@ export function registerAppointmentRoutes(
     const assignedCounterCode = sanitizeText(String(req.body?.assignedCounterCode || '')) || null;
     const notes = sanitizeText(String(req.body?.notes || ''));
 
+    if (assignedCounterCode && !ALLOWED_APPOINTMENT_COUNTERS.has(assignedCounterCode)) {
+      return fail(
+        res,
+        'Invalid counter code. Only COUNTER-1 (Kiosk) and COUNTER-2 (Shop) are allowed.',
+        400
+      );
+    }
+
     const result = await erp.runAppointmentAtomic(async () => {
       const record = erp.appointments.find(
         (a) => a.appointmentId.toUpperCase() === appointmentId
@@ -3981,7 +4766,12 @@ export function registerAppointmentRoutes(
     const matched = erp.appointments.filter((a) => {
       if (dateFrom && a.appointmentDate < dateFrom) return false;
       if (dateTo && a.appointmentDate > dateTo) return false;
-      if (serviceFilter && serviceFilter !== 'ALL' && a.serviceId !== serviceFilter) return false;
+      if (serviceFilter && serviceFilter !== 'ALL') {
+        const matchesService =
+          a.serviceId === serviceFilter ||
+          (Array.isArray(a.serviceItems) && a.serviceItems.some((item) => item.serviceId === serviceFilter));
+        if (!matchesService) return false;
+      }
       if (statusFilter && statusFilter !== 'ALL' && a.status !== statusFilter) return false;
       return true;
     });
@@ -4053,34 +4843,52 @@ export function registerAppointmentRoutes(
       else if (a.bookingSource === 'Customer Portal Booking') sourceBreakdown.customerPortal += 1;
       else if (a.bookingSource === 'Admin Created Booking') sourceBreakdown.adminDesk += 1;
 
-      const sEntry = serviceMap.get(a.serviceId) ?? {
-        serviceId: a.serviceId,
-        serviceName: a.serviceName,
-        total: 0,
-        completed: 0,
-        cancelled: 0,
-        noShow: 0,
-        upcoming: 0,
-        estimatedRevenue: 0,
-      };
-      sEntry.total += 1;
-      if (a.status === 'Completed') sEntry.completed += 1;
-      if (a.status === 'Cancelled') sEntry.cancelled += 1;
-      if (a.status === 'No Show') sEntry.noShow += 1;
-      if (a.appointmentDate >= todayIst && !INACTIVE_SLOT_STATUSES.has(a.status) && a.status !== 'Completed' && a.status !== 'No Show') {
-        sEntry.upcoming += 1;
+      const items = synthesizeAppointmentServiceItems(a);
+      for (const item of items) {
+        if (serviceFilter && serviceFilter !== 'ALL' && item.serviceId !== serviceFilter) continue;
+        const sEntry = serviceMap.get(item.serviceId) ?? {
+          serviceId: item.serviceId,
+          serviceName: item.serviceName,
+          total: 0,
+          completed: 0,
+          cancelled: 0,
+          noShow: 0,
+          upcoming: 0,
+          estimatedRevenue: 0,
+        };
+        sEntry.total += 1;
+        if (a.status === 'Completed' || item.serviceStatus === 'Completed') sEntry.completed += 1;
+        if (a.status === 'Cancelled' || item.serviceStatus === 'Cancelled') sEntry.cancelled += 1;
+        if (a.status === 'No Show') sEntry.noShow += 1;
+        if (
+          a.appointmentDate >= todayIst &&
+          !INACTIVE_SLOT_STATUSES.has(a.status) &&
+          a.status !== 'Completed' &&
+          a.status !== 'No Show' &&
+          item.serviceStatus !== 'Cancelled'
+        ) {
+          sEntry.upcoming += 1;
+        }
+        if (
+          !INACTIVE_SLOT_STATUSES.has(a.status) &&
+          a.status !== 'No Show' &&
+          item.serviceStatus !== 'Cancelled'
+        ) {
+          sEntry.estimatedRevenue += Number(item.feeSnapshot || 0);
+        }
+        serviceMap.set(item.serviceId, sEntry);
       }
-      if (!INACTIVE_SLOT_STATUSES.has(a.status) && a.status !== 'No Show') {
-        sEntry.estimatedRevenue += Number(a.estimatedCharge || 0);
-      }
-      serviceMap.set(a.serviceId, sEntry);
 
       let dEntry = dateMap.get(a.appointmentDate);
       if (!dEntry) {
-        const cacheKey = `${a.appointmentDate}|${a.serviceId || ''}`;
+        const cacheKey = `${a.appointmentDate}|${serviceFilter && serviceFilter !== 'ALL' ? serviceFilter : ''}`;
         let dInfo = scheduleCache.get(cacheKey);
         if (!dInfo) {
-          dInfo = resolveEffectiveDaySchedule(erp.appointmentSettings, a.appointmentDate, a.serviceId);
+          dInfo = resolveEffectiveDaySchedule(
+            erp.appointmentSettings,
+            a.appointmentDate,
+            serviceFilter && serviceFilter !== 'ALL' ? serviceFilter : undefined
+          );
           scheduleCache.set(cacheKey, dInfo);
         }
         dEntry = {
@@ -4098,7 +4906,7 @@ export function registerAppointmentRoutes(
         dateMap.set(a.appointmentDate, dEntry);
       }
       dEntry.totalBooked += 1;
-      if (!INACTIVE_SLOT_STATUSES.has(a.status)) dEntry.activeCount += 1;
+      dEntry.activeCount += getAppointmentCapacityUnits(a);
       if (a.status === 'Completed') dEntry.completed += 1;
       if (a.status === 'Cancelled') dEntry.cancelled += 1;
       if (a.status === 'No Show') dEntry.noShow += 1;
@@ -4199,7 +5007,7 @@ export function registerAppointmentRoutes(
         if (a.appointmentDate !== b.appointmentDate) return b.appointmentDate.localeCompare(a.appointmentDate);
         return b.slotStartTime.localeCompare(a.slotStartTime);
       })
-      .map(sanitizeAppointmentForResponse);
+      .map(sanitizeCustomerFacingAppointment);
 
     return ok(res, {
       appointments: mine,
@@ -4210,7 +5018,12 @@ export function registerAppointmentRoutes(
         referenceNumber: prof.resolvedReferenceNo || '',
         fatherOrHusbandName: prof.matchedCust?.fatherOrHusbandName || '',
       },
-      settings: erp.appointmentSettings,
+      settings: {
+        ...erp.appointmentSettings,
+        publicSlotsRequireOtp: resolvePublicSlotsRequireOtp(erp.appointmentSettings),
+        maxServicesPerAppointment: resolveMaxServicesPerAppointment(erp.appointmentSettings),
+      },
+      services: buildPublicServicesList(req, erp.appointmentSettings),
       todayIst: getTodayIstDate(),
     });
   });
@@ -4220,14 +5033,25 @@ export function registerAppointmentRoutes(
     const prof = resolvePortalActorProfile(actor);
     const settings = erp.appointmentSettings;
 
-    const serviceId = sanitizeText(String(req.body?.serviceId || ''));
     const appointmentDate = String(req.body?.appointmentDate || '').trim();
     const rawSlotStart = String(req.body?.slotStartTime || '').trim();
     const slotStartTime = normalizeTimeTo24h(rawSlotStart) || rawSlotStart;
     const remarks = sanitizeText(String(req.body?.remarks || '')).slice(0, 400);
     const customerName = sanitizeText(String(req.body?.customerName || prof.resolvedName || ''));
     const fatherOrHusbandName = sanitizeText(String(req.body?.fatherOrHusbandName || prof.matchedCust?.fatherOrHusbandName || ''));
-    const mobCheck = normalizeAppointmentMobile(req.body?.mobile || prof.resolvedMobile);
+
+    if (actor.role === 'CUSTOMER' && prof.resolvedMobile && req.body?.mobile !== undefined && String(req.body.mobile).trim() !== '') {
+      const requestedMobCheck = normalizeAppointmentMobile(req.body.mobile);
+      if (!requestedMobCheck.valid || requestedMobCheck.mobile !== prof.resolvedMobile) {
+        return fail(res, 'Forbidden: You can only book appointments for your registered mobile number.', 403);
+      }
+    }
+
+    const mobCheck = normalizeAppointmentMobile(
+      actor.role === 'CUSTOMER' && prof.resolvedMobile
+        ? prof.resolvedMobile
+        : req.body?.mobile || prof.resolvedMobile
+    );
 
     if (!customerName || customerName.length < 2) {
       return fail(res, 'Customer full name is required (minimum 2 characters).', 400);
@@ -4235,14 +5059,11 @@ export function registerAppointmentRoutes(
     if (!mobCheck.valid) {
       return fail(res, mobCheck.message || 'Valid 10-digit mobile number is required on your profile.', 400);
     }
-    if (!serviceId) {
-      return fail(res, 'Please select a service.', 400);
-    }
-    const service = erp.services.find(
-      (s) => s.serviceId === serviceId && s.status === 'Active' && s.availability === 'Available' && !s.deletedAt
-    );
-    if (!service) {
-      return fail(res, 'Selected service is unavailable for booking.', 404);
+    const svcSel = resolveAppointmentServices(req, settings, req.body, {
+      requireActiveAndAvailable: true,
+    });
+    if (!svcSel.ok) {
+      return fail(res, svcSel.errorMessage, svcSel.errorStatus);
     }
     if (!isValidIsoDate(appointmentDate)) {
       return fail(res, 'Valid appointment date (YYYY-MM-DD) is required.', 400);
@@ -4252,17 +5073,30 @@ export function registerAppointmentRoutes(
     }
 
     const atomicRes = await erp.runAppointmentAtomic(async () => {
-      const dayInfo = generateSlotsForDate(erp, appointmentDate, new Date(), service.serviceId, true);
+      const liveSettings = erp.appointmentSettings;
+      const liveSvcSel = resolveAppointmentServices(req, liveSettings, req.body, {
+        requireActiveAndAvailable: true,
+      });
+      if (!liveSvcSel.ok) {
+        return { errorStatus: liveSvcSel.errorStatus, errorMessage: liveSvcSel.errorMessage };
+      }
+
+      const svcFilter: ScheduleServiceFilterRef = {
+        serviceIds: liveSvcSel.serviceIds,
+        requiredDurationMinutes: liveSvcSel.totalDurationMinutes,
+        requiredUnits: liveSvcSel.totalCapacityUnits,
+      };
+      const dayInfo = generateSlotsForDate(erp, appointmentDate, new Date(), svcFilter, true);
       if (dayInfo.isPastDate) {
         return { errorStatus: 400, errorMessage: 'Past dates cannot be booked.' };
       }
       if (!dayInfo.bookingEnabled) {
-        return { errorStatus: 400, errorMessage: `Online appointment booking is disabled for ${service.name}.` };
+        return { errorStatus: 400, errorMessage: `Online appointment booking is disabled for ${liveSvcSel.primaryService.name}.` };
       }
       if (!dayInfo.isWithinWindow) {
         return {
           errorStatus: 400,
-          errorMessage: `Appointments can only be booked up to ${dayInfo.minAdvanceBookingMinutes >= 0 ? settings.advanceBookingDays : 7} days in advance.`,
+          errorMessage: `Appointments can only be booked up to ${liveSettings.advanceBookingDays} days in advance.`,
         };
       }
       if (dayInfo.isClosed || !dayInfo.isWorkingDay) {
@@ -4287,35 +5121,44 @@ export function registerAppointmentRoutes(
       if (requestedSlot.status === 'PAST') {
         return { errorStatus: 400, errorMessage: 'Selected slot has already passed in IST or is within minimum advance notice.' };
       }
-      if (dayInfo.remainingCapacity <= 0) {
+      if (dayInfo.bookedCount + liveSvcSel.totalCapacityUnits > dayInfo.dailyCapacity) {
         return {
           errorStatus: 409,
-          errorMessage: `All ${dayInfo.dailyCapacity} appointment slots for ${formatDateDdMmYyyy(appointmentDate)} are booked.`,
+          errorMessage: `Daily capacity (${dayInfo.bookedCount}/${dayInfo.dailyCapacity} units used, ${liveSvcSel.totalCapacityUnits} units needed) is exceeded for ${formatDateDdMmYyyy(appointmentDate)}.`,
           extraData: {
             nextAvailableWorkingDate: dayInfo.nextAvailableWorkingDate || null,
             nextAvailableSlot: dayInfo.nextAvailableSlot || null,
           },
         };
       }
+      if (requestedSlot.contiguousFit === false) {
+        return {
+          errorStatus: 400,
+          errorMessage: `Selected slot ${formatTime12h(slotStartTime)} does not have ${liveSvcSel.totalDurationMinutes} contiguous minutes available before lunch break or closing time.`,
+        };
+      }
       if (requestedSlot.status !== 'AVAILABLE') {
         return {
           errorStatus: 409,
-          errorMessage: `Slot ${requestedSlot.label} on ${formatDateDdMmYyyy(appointmentDate)} is already full. Please select another slot.`,
+          errorMessage: `Slot ${requestedSlot.label} on ${formatDateDdMmYyyy(appointmentDate)} is already full or overlaps another reservation. Please select another slot.`,
         };
       }
 
-      const duplicateBooking = findDuplicateActiveAppointment(erp, {
+      const dupConflict = findDuplicateServiceConflictDetail(erp, {
         mobile: mobCheck.mobile,
-        serviceId: service.serviceId,
+        serviceIds: liveSvcSel.serviceIds,
         appointmentDate,
       });
-      if (duplicateBooking) {
+      if (dupConflict) {
+        const conflictItem = liveSvcSel.items.find((i) => i.serviceId === dupConflict.serviceId);
         return {
           errorStatus: 409,
-          errorMessage: `Duplicate booking prevented: You already have an active appointment (${duplicateBooking.appointmentId} · Token ${duplicateBooking.tokenNumber}) for ${service.name} on ${formatDateDdMmYyyy(appointmentDate)}.`,
+          errorMessage: `Duplicate booking prevented: You already have an active appointment (${dupConflict.appointment.appointmentId} · Token ${dupConflict.appointment.tokenNumber}) for ${conflictItem?.serviceName || dupConflict.serviceId} on ${formatDateDdMmYyyy(appointmentDate)}.`,
         };
       }
 
+      const prevDocSeq = p3.docSequence.exportState();
+      const prevTokenSeq = erp.getAppointmentTokenSequence(appointmentDate);
       const prefix = p3.globalConfig.prefixes.APPOINTMENT || 'MAP';
       const formattedAppointmentId = await p3.docSequence.allocateNext('APPOINTMENT', prefix);
       const financialYear = p3.docSequence.getCurrentFinancialYear();
@@ -4323,6 +5166,10 @@ export function registerAppointmentRoutes(
       const trackingToken = generateToken(18);
       const trackingTokenHash = sha256(trackingToken);
       const nowIso = new Date().toISOString();
+      const firstItem = liveSvcSel.items[0];
+      const slotEndTime =
+        requestedSlot.bookingEndTime ||
+        formatMinutesToHhMm(parseHhMmToMinutes(requestedSlot.slotStartTime) + liveSvcSel.totalDurationMinutes);
 
       const record: AppointmentRecord = {
         id: erp.nextNumericId('appointment'),
@@ -4333,20 +5180,20 @@ export function registerAppointmentRoutes(
         bookingSource: 'Customer Portal Booking',
         confirmationMode: 'AUTOMATIC',
         status: 'Confirmed',
-        serviceId: service.serviceId,
-        serviceCode: service.serviceCode,
-        serviceName: service.name,
-        categoryName: service.categoryName,
-        estimatedCharge: Number(
-          req.app?.locals?.unifiedServicesStore?.getServiceById?.(service.serviceId)?.price ??
-            service.totalCustomerCharge ??
-            service.customerCharge ??
-            0
-        ),
+        serviceId: firstItem.serviceId,
+        serviceCode: firstItem.serviceCode,
+        serviceName: firstItem.serviceName,
+        categoryName: firstItem.categoryName,
+        estimatedCharge: firstItem.feeSnapshot,
+        serviceItems: liveSvcSel.items,
+        totalServices: liveSvcSel.totalServices,
+        totalFee: liveSvcSel.totalFee,
+        totalDurationMinutes: liveSvcSel.totalDurationMinutes,
+        totalCapacityUnits: liveSvcSel.totalCapacityUnits,
         appointmentDate,
         slotStartTime: requestedSlot.slotStartTime,
-        slotEndTime: requestedSlot.slotEndTime,
-        slotDurationMinutes: dayInfo.slotDurationMinutes,
+        slotEndTime,
+        slotDurationMinutes: liveSvcSel.totalDurationMinutes,
         customerName,
         fatherOrHusbandName: fatherOrHusbandName || undefined,
         mobile: mobCheck.mobile,
@@ -4370,7 +5217,7 @@ export function registerAppointmentRoutes(
             actorRole: actor.role,
             action: 'BOOKED',
             newValue: `${formatDateDdMmYyyy(appointmentDate)} ${formatTime12h(requestedSlot.slotStartTime)} IST (${tokenAlloc.tokenNumber})`,
-            notes: `Booked via logged-in Customer Portal (${mobCheck.mobile})`,
+            notes: `Booked via logged-in Customer Portal (${mobCheck.mobile}) · Services (${liveSvcSel.totalServices}): ${liveSvcSel.serviceListSummary}`,
           },
         ],
         createdBy: actor.userId,
@@ -4392,6 +5239,8 @@ export function registerAppointmentRoutes(
         if (!hasContextDurableOrUncertainWrites(opCtx) && !isFirestoreTimeoutError(err)) {
           const idx = erp.appointments.indexOf(record);
           if (idx >= 0) erp.appointments.splice(idx, 1);
+          p3.docSequence.restoreState(prevDocSeq);
+          erp.restoreAppointmentTokenSequence(appointmentDate, prevTokenSeq);
         }
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist appointment to Cloud Firestore.';
@@ -4403,13 +5252,15 @@ export function registerAppointmentRoutes(
           record,
           eventKey: 'APPOINTMENT_CONFIRMED',
           actorUserId: actor.userId,
-          messagePreview: `Appointment ${record.appointmentId} (${record.tokenNumber}) confirmed via Customer Portal for ${formatDateDdMmYyyy(record.appointmentDate)} ${requestedSlot.label}.`,
+          messagePreview: `Appointment ${record.appointmentId} (${record.tokenNumber}) confirmed via Customer Portal for ${formatDateDdMmYyyy(record.appointmentDate)} ${formatSlotLabel(record.slotStartTime, record.slotEndTime)}.`,
         });
       } catch (err) {
         const opCtx = operationContextStorage.getStore();
         if (!hasContextDurableOrUncertainWrites(opCtx) && !isFirestoreTimeoutError(err)) {
           const idx = erp.appointments.indexOf(record);
           if (idx >= 0) erp.appointments.splice(idx, 1);
+          p3.docSequence.restoreState(prevDocSeq);
+          erp.restoreAppointmentTokenSequence(appointmentDate, prevTokenSeq);
         }
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist appointment notification to Cloud Firestore.';
@@ -4429,7 +5280,7 @@ export function registerAppointmentRoutes(
     return ok(
       res,
       {
-        appointment: sanitizeAppointmentForResponse(record),
+        appointment: sanitizeCustomerFacingAppointment(record),
         trackingToken,
         slip: buildConfirmationSlip(record, p3),
       },
@@ -4461,10 +5312,17 @@ export function registerAppointmentRoutes(
       const prevCancelReason = record.cancelReason;
       const prevUpdatedAt = record.updatedAt;
       const prevAuditLen = record.auditHistory.length;
+      const prevServiceItems = record.serviceItems ? structuredClone(record.serviceItems) : undefined;
       const nowIso = new Date().toISOString();
       record.status = 'Cancelled';
       record.cancelReason = reason;
       record.updatedAt = nowIso;
+      if (Array.isArray(record.serviceItems) && record.serviceItems.length > 0) {
+        record.serviceItems = record.serviceItems.map((item) => ({
+          ...item,
+          serviceStatus: item.serviceStatus === 'Completed' ? item.serviceStatus : 'Cancelled',
+        }));
+      }
       record.auditHistory.push({
         at: nowIso,
         actorUserId: actor.userId,
@@ -4490,6 +5348,7 @@ export function registerAppointmentRoutes(
           record.status = prevStatus;
           record.cancelReason = prevCancelReason;
           record.updatedAt = prevUpdatedAt;
+          record.serviceItems = prevServiceItems;
           record.auditHistory.length = prevAuditLen;
         }
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
@@ -4510,6 +5369,7 @@ export function registerAppointmentRoutes(
           record.status = prevStatus;
           record.cancelReason = prevCancelReason;
           record.updatedAt = prevUpdatedAt;
+          record.serviceItems = prevServiceItems;
           record.auditHistory.length = prevAuditLen;
         }
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
@@ -4525,7 +5385,7 @@ export function registerAppointmentRoutes(
       return fail(res, result.errorMessage, result.errorStatus);
     }
     const { record } = result as { record: AppointmentRecord };
-    return ok(res, { appointment: sanitizeAppointmentForResponse(record) }, `Appointment ${record.appointmentId} cancelled.`);
+    return ok(res, { appointment: sanitizeCustomerFacingAppointment(record) }, `Appointment ${record.appointmentId} cancelled.`);
   });
 
   app.patch('/api/appointments/my/:appointmentId/reschedule', requireAuth, async (req: AuthedRequest, res) => {
@@ -4554,9 +5414,38 @@ export function registerAppointmentRoutes(
         return { errorStatus: 400, errorMessage: cutoff.message! };
       }
 
-      const dayInfo = generateSlotsForDate(erp, newDate, new Date(), record.serviceId, true);
+      const settings = erp.appointmentSettings;
+      const baseSlot = resolveBaseSlotMinutes(settings);
+      const activeItems = synthesizeAppointmentServiceItems(record, settings).filter(
+        (item) => item.serviceStatus !== 'Cancelled'
+      );
+      const reqServiceIds = activeItems.map((item) => item.serviceId).filter(Boolean);
+      const effectiveDurationMinutes = getAppointmentEffectiveDurationMinutes(record, baseSlot);
+      const effectiveUnits = getAppointmentCapacityUnits(record) || 1;
+
+      const dayInfo = generateSlotsForDate(
+        erp,
+        newDate,
+        new Date(),
+        {
+          serviceIds: reqServiceIds,
+          requiredDurationMinutes: effectiveDurationMinutes,
+          requiredUnits: effectiveUnits,
+          excludeAppointmentId: record.appointmentId,
+        },
+        true
+      );
       if (dayInfo.isPastDate) {
         return { errorStatus: 400, errorMessage: 'Cannot reschedule into a past date.' };
+      }
+      if (!dayInfo.bookingEnabled) {
+        return { errorStatus: 400, errorMessage: 'Booking is currently disabled for one or more selected services.' };
+      }
+      if (!dayInfo.isWithinWindow) {
+        return {
+          errorStatus: 400,
+          errorMessage: `Appointments can only be scheduled up to ${settings.advanceBookingDays} days in advance.`,
+        };
       }
       if (dayInfo.isClosed || !dayInfo.isWorkingDay) {
         return {
@@ -4571,13 +5460,24 @@ export function registerAppointmentRoutes(
       if (matchingSlot.status === 'PAST') {
         return { errorStatus: 400, errorMessage: 'Target time slot has already passed in IST.' };
       }
-      if (matchingSlot.status !== 'AVAILABLE') {
-        return { errorStatus: 409, errorMessage: `Target slot ${matchingSlot.label} on ${formatDateDdMmYyyy(newDate)} is already full.` };
-      }
-
       const sameDayMove = record.appointmentDate === newDate;
-      if (!sameDayMove && dayInfo.remainingCapacity <= 0) {
-        return { errorStatus: 409, errorMessage: `Target date ${formatDateDdMmYyyy(newDate)} has reached daily capacity.` };
+      if (!sameDayMove && dayInfo.bookedCount + effectiveUnits > dayInfo.dailyCapacity) {
+        return {
+          errorStatus: 409,
+          errorMessage: `Target date ${formatDateDdMmYyyy(newDate)} has reached daily capacity (${dayInfo.bookedCount}/${dayInfo.dailyCapacity} units).`,
+        };
+      }
+      if (matchingSlot.contiguousFit === false) {
+        return {
+          errorStatus: 400,
+          errorMessage: `Target slot ${formatTime12h(newSlotStart)} does not have ${effectiveDurationMinutes} contiguous minutes available before lunch break or closing time.`,
+        };
+      }
+      if (matchingSlot.status !== 'AVAILABLE') {
+        return {
+          errorStatus: 409,
+          errorMessage: `Target slot ${matchingSlot.label} on ${formatDateDdMmYyyy(newDate)} is already full or overlaps another booking.`,
+        };
       }
 
       const prevReschDate = record.rescheduledFromDate;
@@ -4589,6 +5489,9 @@ export function registerAppointmentRoutes(
       const prevTokenSeq = record.tokenSequence;
       const prevUpdatedVal = record.updatedAt;
       const prevAuditLen = record.auditHistory.length;
+      const prevNewDateTokenSeq = !sameDayMove
+        ? erp.getAppointmentTokenSequence(newDate)
+        : undefined;
 
       const prevDate = record.appointmentDate;
       const prevSlot = record.slotStartTime;
@@ -4603,8 +5506,10 @@ export function registerAppointmentRoutes(
       record.rescheduledFromSlot = prevSlot;
       record.appointmentDate = newDate;
       record.slotStartTime = newSlotStart;
-      record.slotEndTime = matchingSlot.slotEndTime;
-      record.slotDurationMinutes = dayInfo.slotDurationMinutes;
+      record.slotEndTime =
+        matchingSlot.bookingEndTime ||
+        formatMinutesToHhMm(parseHhMmToMinutes(newSlotStart) + Math.max(5, effectiveDurationMinutes));
+      record.slotDurationMinutes = effectiveDurationMinutes;
       record.status = 'Confirmed';
       record.updatedAt = nowIso;
       record.auditHistory.push({
@@ -4640,6 +5545,9 @@ export function registerAppointmentRoutes(
           record.tokenSequence = prevTokenSeq;
           record.updatedAt = prevUpdatedVal;
           record.auditHistory.length = prevAuditLen;
+          if (!sameDayMove && prevNewDateTokenSeq !== undefined) {
+            erp.restoreAppointmentTokenSequence(newDate, prevNewDateTokenSeq);
+          }
         }
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist reschedule to Cloud Firestore.';
@@ -4651,7 +5559,7 @@ export function registerAppointmentRoutes(
           record,
           eventKey: 'APPOINTMENT_RESCHEDULED',
           actorUserId: actor.userId,
-          messagePreview: `Appointment ${record.appointmentId} rescheduled via Customer Portal to ${formatDateDdMmYyyy(record.appointmentDate)} ${matchingSlot.label}.`,
+          messagePreview: `Appointment ${record.appointmentId} rescheduled via Customer Portal to ${formatDateDdMmYyyy(record.appointmentDate)} ${formatSlotLabel(record.slotStartTime, record.slotEndTime)}.`,
         });
       } catch (err) {
         const opCtx = operationContextStorage.getStore();
@@ -4667,6 +5575,9 @@ export function registerAppointmentRoutes(
           record.tokenSequence = prevTokenSeq;
           record.updatedAt = prevUpdatedVal;
           record.auditHistory.length = prevAuditLen;
+          if (!sameDayMove && prevNewDateTokenSeq !== undefined) {
+            erp.restoreAppointmentTokenSequence(newDate, prevNewDateTokenSeq);
+          }
         }
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist reschedule notification to Cloud Firestore.';
@@ -4684,7 +5595,7 @@ export function registerAppointmentRoutes(
     return ok(
       res,
       {
-        appointment: sanitizeAppointmentForResponse(record),
+        appointment: sanitizeCustomerFacingAppointment(record),
         slip: buildConfirmationSlip(record, p3),
       },
       `Appointment ${record.appointmentId} rescheduled to ${formatDateDdMmYyyy(record.appointmentDate)}.`

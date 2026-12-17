@@ -497,24 +497,6 @@ test('SL-004 (AUD-P1-01): Multi-instance public appointment OTP verify & single-
     assert.equal(cfgA.status, 200);
     const serviceId = cfgA.body.data.services[0].serviceId as string;
 
-    // Also find next bookable date
-    const today = getTodayIstDate();
-    let targetDate = '';
-    let slotTime = '';
-    for (let i = 1; i <= 12; i += 1) {
-      const d = addDaysIstDate(today, i);
-      const slotsRes = await httpJson(baseUrlA, 'GET', `/api/public/appointments/slots?date=${d}`);
-      if (slotsRes.status === 200 && slotsRes.body.data.isWorkingDay) {
-        const avail = slotsRes.body.data.slots.filter((s: any) => s.status === 'AVAILABLE');
-        if (avail.length > 0) {
-          targetDate = d;
-          slotTime = avail[0].slotStartTime;
-          break;
-        }
-      }
-    }
-    assert.ok(targetDate && slotTime);
-
     const bookingSessionId = 'multi_inst_session_123';
     // Step 1: Send OTP on Instance A
     const sendRes = await httpJson(baseUrlA, 'POST', '/api/public/appointments/otp/send', {
@@ -528,7 +510,7 @@ test('SL-004 (AUD-P1-01): Multi-instance public appointment OTP verify & single-
     assert.ok(challengeId && otp);
     assert.ok(docsByCol.appointment_otp_challenges?.has(challengeId), 'Challenge must be stored in Firestore');
 
-    // Step 2: Verify OTP on Instance B (different serverless instance!)
+    // Step 2: Verify OTP on Instance B (different serverless instance!) -> returns bookingToken + slotSessionToken
     const verifyRes = await httpJson(baseUrlB, 'POST', '/api/public/appointments/otp/verify', {
       challengeId,
       mobile: '9832998877',
@@ -537,8 +519,32 @@ test('SL-004 (AUD-P1-01): Multi-instance public appointment OTP verify & single-
     });
     assert.equal(verifyRes.status, 200, `Multi-instance verify failed: ${JSON.stringify(verifyRes.body)}`);
     const bookingToken = verifyRes.body.data.bookingToken as string;
+    const slotSessionToken = verifyRes.body.data.slotSessionToken as string;
     assert.ok(bookingToken);
+    assert.ok(slotSessionToken && slotSessionToken.startsWith('aptslot_'));
     assert.equal(docsByCol.appointment_otp_challenges?.get(challengeId)?.consumed, true);
+
+    // Find next bookable date on Instance A using the slotSessionToken minted on Instance B
+    const today = getTodayIstDate();
+    let targetDate = '';
+    let slotTime = '';
+    for (let i = 1; i <= 12; i += 1) {
+      const d = addDaysIstDate(today, i);
+      const slotsRes = await httpJson(
+        baseUrlA,
+        'GET',
+        `/api/public/appointments/slots?date=${d}&slotSessionToken=${encodeURIComponent(slotSessionToken)}&mobile=9832998877`
+      );
+      if (slotsRes.status === 200 && slotsRes.body.data.isWorkingDay) {
+        const avail = slotsRes.body.data.slots.filter((s: any) => s.status === 'AVAILABLE');
+        if (avail.length > 0) {
+          targetDate = d;
+          slotTime = avail[0].slotStartTime;
+          break;
+        }
+      }
+    }
+    assert.ok(targetDate && slotTime);
 
     // Step 3: Warm Instance A books appointment using token minted by Instance B
     const bookRes = await httpJson(baseUrlA, 'POST', '/api/public/appointments/book', {
@@ -605,7 +611,7 @@ test('SL-004 (AUD-P1-02 & AUD-P1-03): /api/erp/services commits both erp+phase03
     let targetDate = '';
     for (let i = 2; i <= 15; i += 1) {
       const candidate = addDaysIstDate(today, i);
-      const slotsRes = await httpJson(baseUrl, 'GET', `/api/public/appointments/slots?date=${candidate}`);
+      const slotsRes = await httpJson(baseUrl, 'GET', `/api/appointments/slots?date=${candidate}`, undefined, adminLogin.cookies);
       if (slotsRes.status === 200 && slotsRes.body.data.isWorkingDay) {
         const avail = slotsRes.body.data.slots.find((s: any) => s.status === 'AVAILABLE');
         if (avail) {
