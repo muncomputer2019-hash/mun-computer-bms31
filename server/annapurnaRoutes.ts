@@ -11,6 +11,7 @@ import {
   AnnapurnaHolidayCategory,
   AnnapurnaHolidayEntry,
   AnnapurnaPermissionMatrix,
+  AnnapurnaPortalReference,
   AnnapurnaReferenceStatus,
   AnnapurnaRoleKey,
   AnnapurnaStatusConfig,
@@ -36,7 +37,7 @@ import { getClientIp } from './clientIp.js';
 import { generateToken, maskAadhaar, sanitizeText, sha256 } from './crypto.js';
 import { assertNoForbiddenSensitiveFields, CscStore } from './cscStore.js';
 import { ErpStore } from './erpStore.js';
-import { AppointmentRecord, ErpCustomer } from './erpTypes.js';
+import { AppointmentRecord, AppointmentSettings, ErpCustomer } from './erpTypes.js';
 import {
   FirestorePersistenceError,
   getFirebaseAdminFirestore,
@@ -423,19 +424,64 @@ export function registerAnnapurnaRoutes(
   const checkUniqueDepartmentReference = (
     departmentCode: string,
     referenceNumber: string,
-    excludeRefId?: string
-  ): AnnapurnaCaseReference | undefined => {
-    const dept = departmentCode.trim().toUpperCase();
-    const refNo = referenceNumber.trim().toUpperCase();
+    excludeRefId?: string,
+    excludeCaseId?: string
+  ): { caseId: string; referenceId?: string } | undefined => {
+    const dept = sanitizeText(departmentCode).trim().toUpperCase();
+    const refNo = sanitizeText(referenceNumber).trim().toUpperCase();
     if (!dept || !refNo) return undefined;
-    return annapurnaStore.references.find(
+
+    const existingRef = annapurnaStore.references.find(
       (r) =>
         !r.isArchived &&
         r.referenceId !== excludeRefId &&
-        r.departmentCode.toUpperCase() === dept &&
+        (!excludeCaseId || r.caseId !== excludeCaseId) &&
+        r.departmentCode.trim().toUpperCase() === dept &&
         r.referenceNumber.trim().toUpperCase() === refNo
     );
+    if (existingRef) return existingRef;
+
+    const existingCase = annapurnaStore.cases.find((c) => {
+      if (c.isArchived) return false;
+      if (excludeCaseId && c.caseId === excludeCaseId) return false;
+      const legacyMatch =
+        Boolean(c.portalClaimRefNo) &&
+        c.portalClaimRefNo!.trim().toUpperCase() === refNo &&
+        String(c.portalClaimDepartmentCode || 'CITIZEN_PORTAL').trim().toUpperCase() === dept;
+      if (legacyMatch) return true;
+      if (Array.isArray(c.portalReferences)) {
+        return c.portalReferences.some(
+          (pr) =>
+            String(pr.scope || '').trim().toUpperCase() === dept &&
+            String(pr.refNo || '').trim().toUpperCase() === refNo
+        );
+      }
+      return false;
+    });
+    if (existingCase) {
+      return { caseId: existingCase.caseId };
+    }
+    return undefined;
   };
+
+  const getEffectiveSchedulerSettings = (): AppointmentSettings =>
+    erpStore?.appointmentSettings ?? {
+      publicBookingEnabled: true,
+      confirmationMode: 'AUTOMATIC',
+      otpRequired: false,
+      dailyCapacity: 30,
+      slotDurationMinutes: 15,
+      timezone: 'Asia/Kolkata',
+      workingDays: [1, 2, 3, 4, 5, 6],
+      startTime: '09:30',
+      endTime: '16:00',
+      lunchBreakEnabled: true,
+      lunchStartTime: '13:00',
+      lunchEndTime: '14:00',
+      advanceBookingDays: 14,
+      updatedAt: new Date().toISOString(),
+      updatedBy: 'SYSTEM',
+    };
 
   const persistAuxSettingsIfPossible = async () => {
     if (isTestRuntimeWithoutEmulator()) return;
@@ -456,6 +502,170 @@ export function registerAnnapurnaRoutes(
           auditLogs: snap.auditLogs || [],
         }) as Record<string, unknown>
       );
+  };
+
+  const ensureWbsedclDepartmentMigrated = (persistIfChanged = false): boolean => {
+    if (annapurnaStore.settings.wbsedclDepartmentMigrated) return false;
+    if (!Array.isArray(annapurnaStore.settings.departments)) {
+      annapurnaStore.settings.departments = [];
+    }
+    const hasWbsedcl = annapurnaStore.settings.departments.some(
+      (d) => String(d.code || '').trim().toUpperCase() === 'WBSEDCL'
+    );
+    if (!hasWbsedcl) {
+      const maxOrder = annapurnaStore.settings.departments.reduce(
+        (max, d) => Math.max(max, Number(d.displayOrder) || 0),
+        0
+      );
+      annapurnaStore.settings.departments.push({
+        code: 'WBSEDCL',
+        name: 'WBSEDCL',
+        contactMethods: ['WBSEDCL Online Portal', 'Electricity Office Desk', 'Official Email'],
+        defaultFollowUpIntervalDays: 7,
+        active: true,
+        displayOrder: maxOrder + 1,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    annapurnaStore.settings.wbsedclDepartmentMigrated = true;
+    if (!hasWbsedcl && persistIfChanged) {
+      void persistAuxSettingsIfPossible().catch(() => {});
+      onPersistRuntime?.();
+    }
+    return !hasWbsedcl;
+  };
+
+  // Run additive WBSEDCL migration once on route initialization
+  ensureWbsedclDepartmentMigrated(false);
+
+  const validatePortalReferencesInput = (
+    rawInput: unknown,
+    options?: {
+      fallbackRefNo?: unknown;
+      fallbackScope?: unknown;
+      excludeCaseId?: string;
+    }
+  ):
+    | { ok: true; portalReferences: AnnapurnaPortalReference[] }
+    | { ok: false; status: number; code: string; message: string } => {
+    ensureWbsedclDepartmentMigrated(false);
+    const activeDeptCodes = new Set(
+      (annapurnaStore.settings.departments || [])
+        .filter((d) => d.active && !d.archivedAt)
+        .map((d) => String(d.code || '').trim().toUpperCase())
+        .filter(Boolean)
+    );
+    const isValidScope = (scope: string): boolean => {
+      if (!scope || scope === 'GEN' || scope === 'NONE') return false;
+      return scope === 'CITIZEN_PORTAL' || activeDeptCodes.has(scope);
+    };
+
+    const result: AnnapurnaPortalReference[] = [];
+    const seenPairs = new Set<string>();
+
+    if (Array.isArray(rawInput)) {
+      for (const item of rawInput) {
+        if (!item || typeof item !== 'object') continue;
+        const row = item as Record<string, unknown>;
+        const scope = sanitizeText(String(row.scope ?? '')).trim().toUpperCase().slice(0, 40);
+        const refNo = sanitizeText(String(row.refNo ?? '')).trim().slice(0, 80);
+        const consumerNo =
+          row.consumerNo !== undefined && row.consumerNo !== null
+            ? sanitizeText(String(row.consumerNo)).trim().slice(0, 80)
+            : '';
+
+        if (!scope && !refNo && !consumerNo) {
+          continue; // ignore fully empty row
+        }
+        if (refNo && !scope) {
+          return {
+            ok: false,
+            status: 422,
+            code: 'PORTAL_SCOPE_REQUIRED',
+            message: `Portal / Dept Scope is required for Reference Number "${refNo}".`,
+          };
+        }
+        if (!refNo && !consumerNo) {
+          continue; // empty optional row with no refNo or consumerNo
+        }
+        if (!refNo && consumerNo) {
+          return {
+            ok: false,
+            status: 422,
+            code: 'PORTAL_REF_REQUIRED',
+            message: 'Reference Number is required when Consumer Number is entered.',
+          };
+        }
+        if (!isValidScope(scope)) {
+          return {
+            ok: false,
+            status: 422,
+            code: 'INVALID_PORTAL_SCOPE',
+            message: `Invalid or archived Portal / Dept Scope "${scope}".`,
+          };
+        }
+        const pairKey = `${scope}::${refNo.toUpperCase()}`;
+        if (seenPairs.has(pairKey)) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_REFERENCE_NO',
+            message: `Duplicate Portal / Department Reference Number "${refNo}" under ${scope} in the same submission.`,
+          };
+        }
+        seenPairs.add(pairKey);
+
+        const conflict = checkUniqueDepartmentReference(scope, refNo, undefined, options?.excludeCaseId);
+        if (conflict) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_REFERENCE_NO',
+            message: `Duplicate Citizen Portal / Department Reference Number "${refNo}" under ${scope} (Case ${conflict.caseId}).`,
+          };
+        }
+
+        result.push({
+          scope,
+          refNo,
+          ...(scope === 'WBSEDCL' && consumerNo ? { consumerNo } : {}),
+        });
+      }
+      return { ok: true, portalReferences: result };
+    }
+
+    const legacyRefNo = options?.fallbackRefNo
+      ? sanitizeText(String(options.fallbackRefNo)).trim().slice(0, 80)
+      : '';
+    const legacyScope = options?.fallbackScope
+      ? sanitizeText(String(options.fallbackScope)).trim().toUpperCase().slice(0, 40)
+      : 'CITIZEN_PORTAL';
+    if (legacyRefNo) {
+      if (!isValidScope(legacyScope)) {
+        return {
+          ok: false,
+          status: 422,
+          code: 'INVALID_PORTAL_SCOPE',
+          message: `Invalid or archived Portal / Dept Scope "${legacyScope}".`,
+        };
+      }
+      const conflict = checkUniqueDepartmentReference(
+        legacyScope,
+        legacyRefNo,
+        undefined,
+        options?.excludeCaseId
+      );
+      if (conflict) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'DUPLICATE_REFERENCE_NO',
+          message: `Duplicate Citizen Portal / Department Reference Number "${legacyRefNo}" under ${legacyScope} (Case ${conflict.caseId}).`,
+        };
+      }
+      result.push({ scope: legacyScope, refNo: legacyRefNo });
+    }
+    return { ok: true, portalReferences: result };
   };
 
   // =========================================================================
@@ -506,7 +716,14 @@ export function registerAnnapurnaRoutes(
           c.rationCardNumber.toLowerCase().includes(q) ||
           c.mobile.toLowerCase().includes(q) ||
           (c.customerId || '').toLowerCase().includes(q) ||
-          (c.portalClaimRefNo || '').toLowerCase().includes(q)
+          (c.portalClaimRefNo || '').toLowerCase().includes(q) ||
+          (Array.isArray(c.portalReferences) &&
+            c.portalReferences.some(
+              (pr) =>
+                String(pr.refNo || '').toLowerCase().includes(q) ||
+                String(pr.scope || '').toLowerCase().includes(q) ||
+                String(pr.consumerNo || '').toLowerCase().includes(q)
+            ))
       )
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .map((c) => projectCaseForActor(c, actor));
@@ -728,30 +945,88 @@ export function registerAnnapurnaRoutes(
         ? 'PHH'
         : 'Annapurna';
 
-    const portalClaimRefNo = body.portalClaimRefNo
-      ? sanitizeText(String(body.portalClaimRefNo)).trim().slice(0, 80)
-      : undefined;
-    const portalClaimDepartmentCode = body.portalClaimDepartmentCode
-      ? sanitizeText(String(body.portalClaimDepartmentCode)).trim().toUpperCase().slice(0, 40)
-      : 'CITIZEN_PORTAL';
+    const portalValidation = validatePortalReferencesInput(body.portalReferences, {
+      fallbackRefNo: body.portalClaimRefNo,
+      fallbackScope: body.portalClaimDepartmentCode,
+    });
+    if (!portalValidation.ok) {
+      return fail(res, portalValidation.message, portalValidation.status, portalValidation.code);
+    }
+    const validatedPortalRefs = portalValidation.portalReferences;
+    const latestPortalRef =
+      validatedPortalRefs.length > 0
+        ? validatedPortalRefs[validatedPortalRefs.length - 1]
+        : undefined;
+    const portalClaimRefNo = latestPortalRef?.refNo;
+    const portalClaimDepartmentCode = latestPortalRef?.scope;
 
-    if (portalClaimRefNo) {
-      const existingCaseRefConflict = annapurnaStore.cases.find(
-        (c) =>
-          !c.isArchived &&
-          c.portalClaimRefNo &&
-          c.portalClaimRefNo.trim().toUpperCase() === portalClaimRefNo.toUpperCase() &&
-          String(c.portalClaimDepartmentCode || 'CITIZEN_PORTAL').toUpperCase() === portalClaimDepartmentCode
-      );
-      const existingRefConflict = checkUniqueDepartmentReference(portalClaimDepartmentCode, portalClaimRefNo);
-      if (existingCaseRefConflict || existingRefConflict) {
-        return fail(
-          res,
-          `Duplicate Citizen Portal / Department Reference Number "${portalClaimRefNo}" under ${portalClaimDepartmentCode}.`,
-          409,
-          'DUPLICATE_REFERENCE_NO'
-        );
+    const todayIstForFollowUp = AnnapurnaCalendarEngine.getTodayIstDate();
+    const hasIntervalInput =
+      body.followUpIntervalDays !== undefined &&
+      body.followUpIntervalDays !== null &&
+      body.followUpIntervalDays !== '';
+    const manualFollowUpDateRaw =
+      typeof body.nextFollowUpDate === 'string' ? sanitizeText(body.nextFollowUpDate).trim() : '';
+    const followUpStartAnchor =
+      typeof body.followUpStartingDate === 'string' &&
+      /^\d{4}-\d{2}-\d{2}$/.test(body.followUpStartingDate.trim())
+        ? body.followUpStartingDate.trim()
+        : todayIstForFollowUp;
+
+    let resolvedFollowUpIntervalDays: number | null | undefined = undefined;
+    let resolvedNextFollowUpDate: string | null | undefined = undefined;
+    let pendingFollowUpCalc:
+      | {
+          startingDate: string;
+          intervalDays: number;
+          scheduledDate: string;
+          originalComputedDate: string;
+          shiftReason: string | null;
+        }
+      | null = null;
+
+    if (hasIntervalInput) {
+      const intervalNum = Number(body.followUpIntervalDays);
+      if (!Number.isFinite(intervalNum) || !Number.isInteger(intervalNum) || intervalNum < 0 || intervalNum > 3650) {
+        return fail(res, 'Follow-up interval days must be a valid non-negative integer.', 422);
       }
+      const calc = AnnapurnaCalendarEngine.computeNextWorkingFollowUpDate(
+        followUpStartAnchor,
+        intervalNum,
+        getEffectiveSchedulerSettings(),
+        annapurnaStore.settings.calendar
+      );
+      resolvedFollowUpIntervalDays = intervalNum;
+      resolvedNextFollowUpDate = calc.scheduledDate;
+      pendingFollowUpCalc = {
+        startingDate: followUpStartAnchor,
+        intervalDays: intervalNum,
+        scheduledDate: calc.scheduledDate,
+        originalComputedDate: calc.originalComputedDate,
+        shiftReason: calc.shiftReason,
+      };
+    } else if (manualFollowUpDateRaw) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(manualFollowUpDateRaw)) {
+        return fail(res, 'Next Follow-up Date must be YYYY-MM-DD.', 422);
+      }
+      if (manualFollowUpDateRaw < todayIstForFollowUp) {
+        return fail(res, 'Next Follow-up Date cannot be in the past.', 422, 'PAST_FOLLOWUP_DATE');
+      }
+      const calc = AnnapurnaCalendarEngine.computeNextWorkingFollowUpDate(
+        manualFollowUpDateRaw,
+        0,
+        getEffectiveSchedulerSettings(),
+        annapurnaStore.settings.calendar
+      );
+      resolvedFollowUpIntervalDays = null;
+      resolvedNextFollowUpDate = calc.scheduledDate;
+      pendingFollowUpCalc = {
+        startingDate: manualFollowUpDateRaw,
+        intervalDays: 0,
+        scheduledDate: calc.scheduledDate,
+        originalComputedDate: calc.originalComputedDate,
+        shiftReason: calc.shiftReason,
+      };
     }
 
     const requestedStatusRaw = String(
@@ -977,6 +1252,13 @@ export function registerAnnapurnaRoutes(
                 paidAmount,
                 portalClaimRefNo,
                 portalClaimDepartmentCode: portalClaimRefNo ? portalClaimDepartmentCode : undefined,
+                ...(validatedPortalRefs.length > 0 ? { portalReferences: validatedPortalRefs } : {}),
+                ...(resolvedFollowUpIntervalDays !== undefined
+                  ? { followUpIntervalDays: resolvedFollowUpIntervalDays }
+                  : {}),
+                ...(resolvedNextFollowUpDate !== undefined
+                  ? { nextFollowUpDate: resolvedNextFollowUpDate }
+                  : {}),
                 smsConsentGranted,
                 whatsappConsentGranted,
                 status: requestedStatusRaw,
@@ -1082,6 +1364,41 @@ export function registerAnnapurnaRoutes(
               annapurnaStore.appendAuditLog(entry);
             }
 
+            if (pendingFollowUpCalc) {
+              const fupTask: AnnapurnaFollowUpTask = {
+                followUpId: `FUP-${Date.now()}-${annapurnaStore.followUps.length + 1}`,
+                caseId: record!.caseId,
+                customerId: record!.customerId,
+                beneficiaryName: record!.beneficiaryName,
+                mobile: record!.mobile,
+                referenceId: null,
+                ...(latestPortalRef ? { departmentCode: latestPortalRef.scope, referenceNumber: latestPortalRef.refNo } : {}),
+                startingDate: pendingFollowUpCalc.startingDate,
+                intervalDays: pendingFollowUpCalc.intervalDays,
+                scheduledDate: pendingFollowUpCalc.scheduledDate,
+                originalComputedDate: pendingFollowUpCalc.originalComputedDate,
+                shiftReason: pendingFollowUpCalc.shiftReason,
+                status: 'Open',
+                notes:
+                  pendingFollowUpCalc.intervalDays > 0 || resolvedFollowUpIntervalDays !== null
+                    ? `Scheduled case follow-up (${pendingFollowUpCalc.intervalDays}d interval)`
+                    : 'Scheduled case follow-up (manual date)',
+                createdBy: actor.userId,
+                createdAt: now,
+                updatedAt: now,
+              };
+              annapurnaStore.followUps.unshift(fupTask);
+              annapurnaStore.appendAuditLog({
+                timestamp: now,
+                actorUserId: actor.userId,
+                actorRole: actor.role,
+                action: 'FOLLOWUP_CREATED',
+                caseId: record!.caseId,
+                note: `Initial follow-up scheduled for ${fupTask.scheduledDate}${pendingFollowUpCalc.shiftReason ? ` (shifted: ${pendingFollowUpCalc.shiftReason})` : ''}`,
+              });
+              await persistAuxSettingsIfPossible();
+            }
+
             return record!;
           }),
       });
@@ -1102,6 +1419,7 @@ export function registerAnnapurnaRoutes(
       }
       if (record && !hasContextDurableOrUncertainWrites(operationContextStorage.getStore())) {
         annapurnaStore.cases = annapurnaStore.cases.filter((c) => c.caseId !== record!.caseId);
+        annapurnaStore.followUps = annapurnaStore.followUps.filter((f) => f.caseId !== record!.caseId);
       }
       logSafeFirestoreSyncError(`POST /api/annapurna/cases`, err);
       if (err instanceof FirestorePersistenceError) {
@@ -1901,22 +2219,32 @@ export function registerAnnapurnaRoutes(
       if (p && !/^\d{6}$/.test(p)) return fail(res, 'PIN Code must be 6 digits.', 422);
       target.pinCode = p;
     }
-    if (typeof body.portalClaimRefNo === 'string') {
+    if (Array.isArray(body.portalReferences)) {
+      const portalValidation = validatePortalReferencesInput(body.portalReferences, {
+        excludeCaseId: target.caseId,
+      });
+      if (!portalValidation.ok) {
+        return fail(res, portalValidation.message, portalValidation.status, portalValidation.code);
+      }
+      target.portalReferences = portalValidation.portalReferences;
+      const latest =
+        portalValidation.portalReferences.length > 0
+          ? portalValidation.portalReferences[portalValidation.portalReferences.length - 1]
+          : undefined;
+      target.portalClaimRefNo = latest?.refNo || undefined;
+      target.portalClaimDepartmentCode = latest ? latest.scope : undefined;
+    } else if (typeof body.portalClaimRefNo === 'string') {
       const refNo = sanitizeText(body.portalClaimRefNo).trim().slice(0, 80);
       const dept = sanitizeText(
         String(body.portalClaimDepartmentCode || target.portalClaimDepartmentCode || 'CITIZEN_PORTAL')
       )
         .trim()
         .toUpperCase();
+      if (dept === 'GEN' || dept === 'NONE') {
+        return fail(res, 'Invalid Portal / Dept Scope.', 422);
+      }
       if (refNo) {
-        const dupCase = annapurnaStore.cases.find(
-          (c) =>
-            c.caseId !== target.caseId &&
-            !c.isArchived &&
-            c.portalClaimRefNo?.trim().toUpperCase() === refNo.toUpperCase() &&
-            String(c.portalClaimDepartmentCode || 'CITIZEN_PORTAL').toUpperCase() === dept
-        );
-        if (dupCase || checkUniqueDepartmentReference(dept, refNo)) {
+        if (checkUniqueDepartmentReference(dept, refNo, undefined, target.caseId)) {
           return fail(res, `Reference Number "${refNo}" already exists under ${dept}.`, 409, 'DUPLICATE_REFERENCE_NO');
         }
       }
@@ -2305,6 +2633,70 @@ export function registerAnnapurnaRoutes(
     });
   });
 
+  app.get('/api/annapurna/follow-ups/preview', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (!canAccessAnnapurna(actor, 'VIEW') || actor.role === 'CUSTOMER') {
+      return fail(res, 'Forbidden.', 403);
+    }
+    const todayIst = AnnapurnaCalendarEngine.getTodayIstDate();
+    const startingDate =
+      typeof req.query.startingDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.startingDate.trim())
+        ? req.query.startingDate.trim()
+        : todayIst;
+    const manualDate =
+      typeof req.query.manualDate === 'string' ? sanitizeText(req.query.manualDate).trim() : '';
+    const hasInterval =
+      typeof req.query.intervalDays === 'string' && req.query.intervalDays.trim() !== '';
+
+    const schedulerSettings = getEffectiveSchedulerSettings();
+
+    if (manualDate) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(manualDate)) {
+        return fail(res, 'manualDate must be YYYY-MM-DD.', 422);
+      }
+      if (manualDate < todayIst) {
+        return fail(res, 'Next Follow-up Date cannot be in the past.', 422, 'PAST_FOLLOWUP_DATE');
+      }
+      const calc = AnnapurnaCalendarEngine.computeNextWorkingFollowUpDate(
+        manualDate,
+        0,
+        schedulerSettings,
+        annapurnaStore.settings.calendar
+      );
+      return ok(res, {
+        todayIst,
+        mode: 'manual' as const,
+        intervalDays: null,
+        originalComputedDate: calc.originalComputedDate,
+        scheduledDate: calc.scheduledDate,
+        shiftReason: calc.shiftReason,
+      });
+    }
+
+    if (hasInterval) {
+      const intervalNum = Number(req.query.intervalDays);
+      if (!Number.isFinite(intervalNum) || !Number.isInteger(intervalNum) || intervalNum < 0 || intervalNum > 3650) {
+        return fail(res, 'intervalDays must be a valid non-negative integer.', 422);
+      }
+      const calc = AnnapurnaCalendarEngine.computeNextWorkingFollowUpDate(
+        startingDate,
+        intervalNum,
+        schedulerSettings,
+        annapurnaStore.settings.calendar
+      );
+      return ok(res, {
+        todayIst,
+        mode: 'interval' as const,
+        intervalDays: intervalNum,
+        originalComputedDate: calc.originalComputedDate,
+        scheduledDate: calc.scheduledDate,
+        shiftReason: calc.shiftReason,
+      });
+    }
+
+    return fail(res, 'Provide intervalDays or manualDate to calculate follow-up date.', 422);
+  });
+
   app.post('/api/annapurna/follow-ups', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (actor.role === 'CUSTOMER' || actor.role === 'AUDITOR' || !hasMatrixPermission(actor, 'createFollowUp')) {
@@ -2416,6 +2808,7 @@ export function registerAnnapurnaRoutes(
   app.get('/api/annapurna/settings', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (!canAccessAnnapurna(actor, 'VIEW')) return fail(res, 'Forbidden.', 403);
+    ensureWbsedclDepartmentMigrated(true);
     const schedulerSettings = erpStore?.appointmentSettings;
     const todayIst = AnnapurnaCalendarEngine.getTodayIstDate();
     const daySchedule = schedulerSettings
@@ -2541,6 +2934,7 @@ export function registerAnnapurnaRoutes(
       });
     }
     annapurnaStore.settings.departments = cleaned;
+    annapurnaStore.settings.wbsedclDepartmentMigrated = true;
     annapurnaStore.settings.updatedAt = now;
     annapurnaStore.settings.updatedBy = actor.userId;
 

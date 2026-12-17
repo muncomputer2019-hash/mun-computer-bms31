@@ -132,7 +132,12 @@ export type RationCardCategory =
   | 'Annapurna'
   | 'BPL';
 
-export type CaseManagementRationCategory = 'PHH' | 'AAY' | 'SPHH' | 'RKSY-I' | 'RKSY-II';
+export type CaseManagementRationCategory =
+  | 'PHH'
+  | 'AAY'
+  | 'SPHH'
+  | 'RKSY-I'
+  | 'RKSY-II';
 
 export const CASE_MANAGEMENT_RATION_CATEGORIES: CaseManagementRationCategory[] = [
   'PHH',
@@ -143,11 +148,11 @@ export const CASE_MANAGEMENT_RATION_CATEGORIES: CaseManagementRationCategory[] =
 ];
 
 export const CASE_MANAGEMENT_RATION_CATEGORY_LABELS: Record<CaseManagementRationCategory, string> = {
-  PHH: 'PHH — Priority Household',
-  AAY: 'AAY — Antyodaya Anna Yojana',
-  SPHH: 'SPHH — Special Priority Household',
-  'RKSY-I': 'RKSY-I — Rajya Khadya Suraksha Yojana I',
-  'RKSY-II': 'RKSY-II — Rajya Khadya Suraksha Yojana II',
+  PHH: 'PHH (Priority Household)',
+  AAY: 'AAY (Antyodaya Anna Yojana)',
+  SPHH: 'SPHH (Special Priority Household)',
+  'RKSY-I': 'RKSY-I (Rajya Khadya Suraksha Yojana I)',
+  'RKSY-II': 'RKSY-II (Rajya Khadya Suraksha Yojana II)',
 };
 
 export const RATION_CARD_CATEGORIES: RationCardCategory[] = [
@@ -406,11 +411,18 @@ export interface AnnapurnaPermissionMatrix {
   viewAuditLogs: AnnapurnaRoleKey[];
 }
 
+export interface AnnapurnaPortalReference {
+  scope: string;
+  refNo: string;
+  consumerNo?: string;
+}
+
 export interface AnnapurnaModuleSettings {
   rationCardMode: RationCardFieldMode;
   defaultServiceCharge: number | null;
   defaultGovtFee: number | null;
   departments: AnnapurnaDepartmentConfig[];
+  wbsedclDepartmentMigrated?: boolean;
   statuses: AnnapurnaStatusConfig[];
   calendar: AnnapurnaCalendarSettings;
   permissionMatrix: AnnapurnaPermissionMatrix;
@@ -457,6 +469,9 @@ export interface AnnapurnaCaseRecord {
   paidAmount: number;
   portalClaimRefNo?: string;
   portalClaimDepartmentCode?: string;
+  portalReferences?: AnnapurnaPortalReference[];
+  followUpIntervalDays?: number | null;
+  nextFollowUpDate?: string | null;
   smsConsentGranted?: boolean;
   whatsappConsentGranted?: boolean;
   status: AnnapurnaCaseStatus;
@@ -568,6 +583,15 @@ export function createDefaultAnnapurnaDepartments(): AnnapurnaDepartmentConfig[]
       otherSubOptions: ['BDO Office Desk', 'SDO Office Desk', 'DM Grievance Cell', 'Food & Supplies Inspector'],
       active: true,
       displayOrder: 7,
+      updatedAt: now,
+    },
+    {
+      code: 'WBSEDCL',
+      name: 'WBSEDCL',
+      contactMethods: ['WBSEDCL Online Portal', 'Electricity Office Desk', 'Official Email'],
+      defaultFollowUpIntervalDays: 7,
+      active: true,
+      displayOrder: 8,
       updatedAt: now,
     },
   ];

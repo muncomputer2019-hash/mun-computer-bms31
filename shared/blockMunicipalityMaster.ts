@@ -18,6 +18,19 @@ export interface BlockMunicipalityUsageCounts {
 
 export interface BlockMunicipalityWithUsage extends BlockMunicipalityRecord, BlockMunicipalityUsageCounts {}
 
+export type WardStatus = 'Active' | 'Inactive';
+
+export interface WardRecord {
+  wardId: string;
+  municipalityId: string;
+  wardNo: number | string;
+  wardName: string;
+  status: WardStatus;
+  createdAt: string;
+  updatedAt: string;
+  updatedBy?: string;
+}
+
 export type BlockMunicipalityAuditAction =
   | 'ADD'
   | 'EDIT'
@@ -28,6 +41,7 @@ export type BlockMunicipalityAuditAction =
   | 'WARD_ADD'
   | 'WARD_RANGE_ADD'
   | 'WARD_EDIT'
+  | 'WARD_DELETE'
   | 'DOMKAL_WARD_SEED';
 
 export interface BlockMunicipalityAuditEntry {
@@ -37,15 +51,15 @@ export interface BlockMunicipalityAuditEntry {
   recordName?: string;
   areaType?: BlockAreaType;
   actorUserId?: string;
+  actorId?: string;
   actorName?: string;
   actorRole?: string;
   oldValue?: string;
   newValue?: string;
+  details?: string;
+  timestamp?: string;
   timestampIso?: string;
   timestampIst?: string;
-  details?: string;
-  actorId?: string;
-  timestamp?: string;
 }
 
 export interface BlockMunicipalityDropdownOption {
@@ -350,32 +364,34 @@ export function getBlockMunicipalityDropdownOptions(
   return options;
 }
 
-export interface WardRecord {
-  wardId: string;
-  municipalityId: string;
-  wardNo: number | string;
-  wardName: string;
-  status: 'Active' | 'Inactive';
-  createdAt: string;
-  updatedAt: string;
-  updatedBy: string;
-}
-
-export function parseWardNumberValue(input: unknown): number | null {
-  if (typeof input === 'number') {
-    return Number.isInteger(input) && input > 0 ? input : null;
+export function parseWardNumberValue(value: unknown): number | null {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null;
+    const n = Math.trunc(value);
+    return n > 0 ? n : null;
   }
-  const raw = String(input ?? '').trim();
+  const raw = String(value ?? '').trim();
   if (!raw) return null;
-  const match = /^(?:ward\s*[-:#.]?\s*)?0*(\d+)$/i.exec(raw);
-  if (!match) return null;
-  const num = Number(match[1]);
-  return Number.isSafeInteger(num) && num > 0 ? num : null;
+  const direct = /^\d+$/.exec(raw);
+  if (direct) {
+    const n = Number(direct[0]);
+    return Number.isFinite(n) && n > 0 ? Math.trunc(n) : null;
+  }
+  const prefixed = /^ward\s*[-#:]?\s*(\d+)(?:\b.*)?$/i.exec(raw);
+  if (prefixed) {
+    const n = Number(prefixed[1]);
+    return Number.isFinite(n) && n > 0 ? Math.trunc(n) : null;
+  }
+  return null;
 }
 
-export function formatWardLabel(wardNo: number | string, wardName?: string): string {
-  const cleanName = String(wardName ?? '').trim();
-  if (cleanName) return cleanName;
+export function formatWardLabel(wardNo: unknown, wardName?: unknown): string {
   const num = parseWardNumberValue(wardNo);
-  return num !== null ? `Ward ${num}` : String(wardNo ?? '').trim();
+  const numLabel = num !== null ? `Ward ${num}` : String(wardNo ?? '').trim();
+  const cleanName = sanitizeBlockMunicipalityName(wardName ?? '');
+  if (!cleanName || cleanName.toLowerCase() === numLabel.toLowerCase()) {
+    return numLabel || cleanName;
+  }
+  return `${numLabel} — ${cleanName}`;
 }
+

@@ -4328,7 +4328,14 @@ export function registerErpRoutes(
       run: async () => {
         const prevDocSeqState = fastCloneSnapshotValue(p3.docSequence.exportState());
         const prevCustomersLen = erp.customers.length;
-        const preview = [];
+        const preview: Array<{
+          rowNumber: number;
+          fullName: string;
+          mobile: string;
+          village: string;
+          valid: boolean;
+          errors: string[];
+        }> = [];
         const createdIds: string[] = [];
         const createdRecords: ErpCustomer[] = [];
 

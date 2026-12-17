@@ -685,8 +685,41 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
                 </div>
               )}
               <div>
-                <span className="text-neutral-500">Citizen Portal Ref:</span>{' '}
-                <span className="font-mono font-semibold">{caseItem.portalClaimRefNo || '—'}</span>
+                <span className="text-neutral-500">Portal / Dept References:</span>{' '}
+                {Array.isArray(caseItem.portalReferences) && caseItem.portalReferences.length > 0 ? (
+                  <span className="inline-flex flex-wrap gap-1 ml-1">
+                    {caseItem.portalReferences.map((pr, idx) => (
+                      <span
+                        key={`${pr.scope}-${pr.refNo}-${idx}`}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 font-mono text-[11px] font-semibold"
+                      >
+                        <span>
+                          {pr.scope}: {pr.refNo}
+                        </span>
+                        {pr.consumerNo && (
+                          <span className="text-[10px] font-normal text-neutral-500">
+                            (Cons: {pr.consumerNo})
+                          </span>
+                        )}
+                      </span>
+                    ))}
+                  </span>
+                ) : (
+                  <span className="font-mono font-semibold">
+                    {caseItem.portalClaimRefNo
+                      ? `${caseItem.portalClaimDepartmentCode ? `${caseItem.portalClaimDepartmentCode}: ` : ''}${caseItem.portalClaimRefNo}`
+                      : '—'}
+                  </span>
+                )}
+              </div>
+              <div>
+                <span className="text-neutral-500">Next Follow-up Date:</span>{' '}
+                <span className="font-mono font-semibold">
+                  {caseItem.nextFollowUpDate ? formatDateIST(caseItem.nextFollowUpDate) : '—'}
+                  {caseItem.followUpIntervalDays !== null && caseItem.followUpIntervalDays !== undefined
+                    ? ` (${caseItem.followUpIntervalDays}d)`
+                    : ''}
+                </span>
               </div>
               <div>
                 <span className="text-neutral-500">Communication Consent:</span>{' '}

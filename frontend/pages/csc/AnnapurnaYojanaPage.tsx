@@ -6,10 +6,12 @@ import {
   ClipboardCheck,
   Clock,
   FilePlus2,
+  Plus,
   RefreshCw,
   Search,
   Settings,
   ShieldCheck,
+  Trash2,
   UserCheck,
 } from 'lucide-react';
 import {
@@ -17,6 +19,7 @@ import {
   AnnapurnaCaseRecord,
   AnnapurnaFollowUpTask,
   AnnapurnaModuleSettings,
+  AnnapurnaPortalReference,
   AnnapurnaRoleKey,
   CASE_MANAGEMENT_RATION_CATEGORIES,
   CASE_MANAGEMENT_RATION_CATEGORY_LABELS,
@@ -43,7 +46,7 @@ import {
 } from '../../services/annapurnaFirestore';
 import { useCloudSync } from '../../services/cloudSync';
 import { extractFriendlyErrorMessage } from '../../services/firebase';
-import { formatDateIST, formatINR, getCurrentFyLabelIST } from '../../services/formatters';
+import { formatDateIST, formatINR, getCurrentFyLabelIST, getTodayIsoIST } from '../../services/formatters';
 import {
   BlockAreaType,
   getBlockMunicipalityDropdownOptions,
@@ -134,7 +137,17 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
   const [govtFee, setGovtFee] = useState('');
   const [portalClaimRefNo, setPortalClaimRefNo] = useState('');
   const [portalClaimDepartmentCode, setPortalClaimDepartmentCode] = useState('CITIZEN_PORTAL');
+  const [portalReferences, setPortalReferences] = useState<AnnapurnaPortalReference[]>([
+    { scope: 'CITIZEN_PORTAL', refNo: '', consumerNo: '' },
+  ]);
   const [initialStatus, setInitialStatus] = useState('New Application');
+  const [followUpIntervalDays, setFollowUpIntervalDays] = useState<number | null>(null);
+  const [followUpCustomDaysInput, setFollowUpCustomDaysInput] = useState('');
+  const [followUpManualDateInput, setFollowUpManualDateInput] = useState('');
+  const [nextFollowUpDate, setNextFollowUpDate] = useState('');
+  const [followUpShiftReason, setFollowUpShiftReason] = useState<string | null>(null);
+  const [followUpPreviewError, setFollowUpPreviewError] = useState<string | null>(null);
+  const [loadingFollowUpPreview, setLoadingFollowUpPreview] = useState(false);
   const [remarks, setRemarks] = useState('');
   const [smsConsentGranted, setSmsConsentGranted] = useState(false);
   const [whatsappConsentGranted, setWhatsappConsentGranted] = useState(false);
@@ -313,6 +326,15 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
         : ''
     );
     setPortalClaimRefNo('');
+    setPortalClaimDepartmentCode('CITIZEN_PORTAL');
+    setPortalReferences([{ scope: 'CITIZEN_PORTAL', refNo: '', consumerNo: '' }]);
+    setFollowUpIntervalDays(null);
+    setFollowUpCustomDaysInput('');
+    setFollowUpManualDateInput('');
+    setNextFollowUpDate('');
+    setFollowUpShiftReason(null);
+    setFollowUpPreviewError(null);
+    setLoadingFollowUpPreview(false);
     setRemarks('');
     setSmsConsentGranted(false);
     setWhatsappConsentGranted(false);
@@ -325,6 +347,110 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
     resetCreateForm();
     setCreateOpen(true);
   }, [resetCreateForm]);
+
+  const syncPortalReferencesState = useCallback((nextRows: AnnapurnaPortalReference[]) => {
+    setPortalReferences(nextRows);
+    const latestValid = [...nextRows].reverse().find((r) => r.refNo.trim() !== '');
+    setPortalClaimRefNo(latestValid ? latestValid.refNo.trim() : '');
+    setPortalClaimDepartmentCode(
+      latestValid ? (latestValid.scope || 'CITIZEN_PORTAL').trim().toUpperCase() : 'CITIZEN_PORTAL'
+    );
+  }, []);
+
+  const previewFollowUpReqIdRef = React.useRef(0);
+
+  const runFollowUpPreview = useCallback(
+    async (opts: { intervalDays?: number; manualDate?: string }) => {
+      const reqId = ++previewFollowUpReqIdRef.current;
+      setLoadingFollowUpPreview(true);
+      setFollowUpPreviewError(null);
+      try {
+        const res = await annapurnaApi.previewFollowUpDate(opts);
+        if (previewFollowUpReqIdRef.current !== reqId) return;
+        setNextFollowUpDate(res.data.scheduledDate);
+        setFollowUpShiftReason(res.data.shiftReason || null);
+      } catch (err) {
+        if (previewFollowUpReqIdRef.current !== reqId) return;
+        setNextFollowUpDate('');
+        setFollowUpShiftReason(null);
+        setFollowUpPreviewError(extractFriendlyErrorMessage(err));
+      } finally {
+        if (previewFollowUpReqIdRef.current === reqId) {
+          setLoadingFollowUpPreview(false);
+        }
+      }
+    },
+    []
+  );
+
+  const handleSelectQuickFollowUpDays = useCallback(
+    (days: number) => {
+      setFollowUpManualDateInput('');
+      setFollowUpCustomDaysInput('');
+      setFollowUpIntervalDays(days);
+      void runFollowUpPreview({ intervalDays: days });
+    },
+    [runFollowUpPreview]
+  );
+
+  const handleCustomFollowUpDaysChange = useCallback(
+    (raw: string) => {
+      const cleaned = raw.replace(/\D/g, '');
+      setFollowUpCustomDaysInput(cleaned);
+      setFollowUpManualDateInput('');
+      if (!cleaned) {
+        previewFollowUpReqIdRef.current += 1;
+        setFollowUpIntervalDays(null);
+        setNextFollowUpDate('');
+        setFollowUpShiftReason(null);
+        setFollowUpPreviewError(null);
+        setLoadingFollowUpPreview(false);
+        return;
+      }
+      const parsed = Math.min(3650, Math.max(0, Number(cleaned)));
+      setFollowUpIntervalDays(parsed);
+      void runFollowUpPreview({ intervalDays: parsed });
+    },
+    [runFollowUpPreview]
+  );
+
+  const handleManualFollowUpDateChange = useCallback(
+    (val: string) => {
+      setFollowUpIntervalDays(null);
+      setFollowUpCustomDaysInput('');
+      setFollowUpManualDateInput(val);
+      if (!val) {
+        previewFollowUpReqIdRef.current += 1;
+        setNextFollowUpDate('');
+        setFollowUpShiftReason(null);
+        setFollowUpPreviewError(null);
+        setLoadingFollowUpPreview(false);
+        return;
+      }
+      const todayIst = getTodayIsoIST();
+      if (val < todayIst) {
+        previewFollowUpReqIdRef.current += 1;
+        setNextFollowUpDate('');
+        setFollowUpShiftReason(null);
+        setFollowUpPreviewError('Past dates are not allowed. Choose today or a future date.');
+        setLoadingFollowUpPreview(false);
+        return;
+      }
+      void runFollowUpPreview({ manualDate: val });
+    },
+    [runFollowUpPreview]
+  );
+
+  const handleClearFollowUpSelection = useCallback(() => {
+    previewFollowUpReqIdRef.current += 1;
+    setFollowUpIntervalDays(null);
+    setFollowUpCustomDaysInput('');
+    setFollowUpManualDateInput('');
+    setNextFollowUpDate('');
+    setFollowUpShiftReason(null);
+    setFollowUpPreviewError(null);
+    setLoadingFollowUpPreview(false);
+  }, []);
 
   useEffect(() => {
     if (!autoOpenCreate || loading) return;
@@ -355,6 +481,48 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
       return;
     }
 
+    const cleanedPortalRefs: AnnapurnaPortalReference[] = [];
+    const seenPairs = new Set<string>();
+    for (const row of portalReferences) {
+      const scope = String(row.scope || '').trim().toUpperCase();
+      const refNo = String(row.refNo || '').trim();
+      const consumerNo = String(row.consumerNo || '').trim();
+      if (!scope && !refNo && !consumerNo) continue;
+      if (refNo && !scope) {
+        onShowToast('error', 'Portal Scope Required', `Select a Portal / Dept Scope for Reference "${refNo}".`);
+        return;
+      }
+      if (!refNo && consumerNo) {
+        onShowToast('error', 'Reference No Required', 'Enter a Reference No when WBSEDCL Consumer Number is provided.');
+        return;
+      }
+      if (!refNo) continue;
+      const pairKey = `${scope}::${refNo.toUpperCase()}`;
+      if (seenPairs.has(pairKey)) {
+        onShowToast('error', 'Duplicate Reference', `Same scope + ref no (${scope}: ${refNo}) cannot repeat.`);
+        return;
+      }
+      seenPairs.add(pairKey);
+      cleanedPortalRefs.push({
+        scope,
+        refNo,
+        ...(scope === 'WBSEDCL' && consumerNo ? { consumerNo } : {}),
+      });
+    }
+
+    const todayIst = getTodayIsoIST();
+    if (followUpManualDateInput && followUpManualDateInput < todayIst) {
+      onShowToast('error', 'Invalid Follow-up Date', 'Next Follow-up Date cannot be in the past.');
+      return;
+    }
+    if (followUpPreviewError) {
+      onShowToast('error', 'Invalid Follow-up Date', followUpPreviewError);
+      return;
+    }
+
+    const latestPortalRow =
+      cleanedPortalRefs.length > 0 ? cleanedPortalRefs[cleanedPortalRefs.length - 1] : undefined;
+
     setSavingCreate(true);
     try {
       const res = await annapurnaApi.createCase({
@@ -376,8 +544,15 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
         aadhaarLast4: aadhaarLast4 || undefined,
         serviceCharge: scNum,
         govtFee: gfNum,
-        portalClaimRefNo: portalClaimRefNo || undefined,
-        portalClaimDepartmentCode: portalClaimRefNo ? portalClaimDepartmentCode : undefined,
+        portalClaimRefNo: latestPortalRow?.refNo || portalClaimRefNo || undefined,
+        portalClaimDepartmentCode: latestPortalRow
+          ? latestPortalRow.scope
+          : portalClaimRefNo
+            ? portalClaimDepartmentCode
+            : undefined,
+        ...(cleanedPortalRefs.length > 0 ? { portalReferences: cleanedPortalRefs } : {}),
+        ...(followUpIntervalDays !== null ? { followUpIntervalDays } : {}),
+        ...(nextFollowUpDate ? { nextFollowUpDate } : {}),
         status: initialStatus,
         remarks,
         smsConsentGranted,
@@ -388,6 +563,14 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
       });
       await saveAnnapurnaCaseToFirestore(res.data);
       setBaseCases((prev) => [res.data, ...prev]);
+      if (followUpIntervalDays !== null || nextFollowUpDate) {
+        annapurnaApi
+          .listFollowUps()
+          .then((fRes) => {
+            if (fRes?.data) setFollowUpsData(fRes.data);
+          })
+          .catch(() => {});
+      }
       setCreateOpen(false);
       resetCreateForm();
       onShowToast(
@@ -426,7 +609,14 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
         c.rationCardNumber.toLowerCase().includes(q) ||
         c.mobile.toLowerCase().includes(q) ||
         c.village.toLowerCase().includes(q) ||
-        (c.portalClaimRefNo || '').toLowerCase().includes(q)
+        (c.portalClaimRefNo || '').toLowerCase().includes(q) ||
+        (Array.isArray(c.portalReferences) &&
+          c.portalReferences.some(
+            (pr) =>
+              String(pr.refNo || '').toLowerCase().includes(q) ||
+              String(pr.scope || '').toLowerCase().includes(q) ||
+              String(pr.consumerNo || '').toLowerCase().includes(q)
+          ))
       );
     });
   }, [cases, showArchived, statusFilter, categoryFilter, search]);
@@ -472,6 +662,17 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
   const activeStatuses = useMemo(
     () => settings.statuses.filter((s) => s.active && !s.archivedAt),
     [settings.statuses]
+  );
+
+  const activeDepartmentsForDropdown = useMemo(
+    () =>
+      settings.departments
+        .filter((d) => d.active && !d.archivedAt)
+        .filter((d) => {
+          const code = String(d.code || '').trim().toUpperCase();
+          return code !== 'GEN' && code !== 'NONE';
+        }),
+    [settings.departments]
   );
 
   return (
@@ -777,9 +978,31 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                           </div>
                         </td>
                         <td className="px-4 py-3 font-mono">
-                          <div>{c.portalClaimRefNo || '—'}</div>
+                          {Array.isArray(c.portalReferences) && c.portalReferences.length > 0 ? (
+                            <div className="flex flex-wrap gap-1">
+                              {c.portalReferences.map((pr, idx) => (
+                                <span
+                                  key={`${pr.scope}-${pr.refNo}-${idx}`}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-[11px] font-semibold text-neutral-900 dark:text-neutral-100"
+                                >
+                                  <span>{pr.scope}: {pr.refNo}</span>
+                                  {pr.consumerNo && (
+                                    <span className="text-[10px] font-normal text-neutral-500">
+                                      ({pr.consumerNo})
+                                    </span>
+                                  )}
+                                </span>
+                              ))}
+                            </div>
+                          ) : c.portalClaimRefNo ? (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-[11px] font-semibold">
+                              {c.portalClaimDepartmentCode || 'CITIZEN_PORTAL'}: {c.portalClaimRefNo}
+                            </span>
+                          ) : (
+                            <div>—</div>
+                          )}
                           {c.references && c.references.length > 0 && (
-                            <div className="text-[11px] text-blue-700 dark:text-blue-400">
+                            <div className="text-[11px] text-blue-700 dark:text-blue-400 mt-0.5">
                               +{c.references.length} Ref(s)
                             </div>
                           )}
@@ -1261,49 +1484,245 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                 className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
               />
             </div>
-            <div>
-              <label className="block font-medium mb-1">15. Citizen Portal Claim / Ref No</label>
-              <input
-                value={portalClaimRefNo}
-                onChange={(e) => setPortalClaimRefNo(e.target.value)}
-                placeholder="Department-unique Reference"
-                className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              />
+          </div>
+
+          {/* SECTION 4: Portal / Department References */}
+          <div className="p-3.5 rounded-md bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-2.5">
+            <div className="font-semibold text-neutral-950 dark:text-white">
+              Portal / Department References
             </div>
-            <div>
-              <label className="block font-medium mb-1">Portal / Dept Scope</label>
-              <select
-                value={portalClaimDepartmentCode}
-                onChange={(e) => setPortalClaimDepartmentCode(e.target.value)}
-                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+            <div className="space-y-2.5">
+              {portalReferences.map((row, idx) => (
+                <div
+                  key={idx}
+                  className="p-2.5 rounded bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 space-y-2"
+                >
+                  {idx === 0 && (
+                    <div className="text-[11px] font-semibold text-blue-700 dark:text-blue-400 uppercase tracking-wide">
+                      Primary
+                    </div>
+                  )}
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                    <div className="sm:w-56 shrink-0">
+                      <select
+                        aria-label={`Portal / Dept Scope ${idx === 0 ? 'Primary' : idx + 1}`}
+                        value={row.scope}
+                        onChange={(e) => {
+                          const nextScope = e.target.value;
+                          const nextRows = portalReferences.map((item, i) =>
+                            i === idx
+                              ? {
+                                  ...item,
+                                  scope: nextScope,
+                                  consumerNo: nextScope === 'WBSEDCL' ? item.consumerNo || '' : '',
+                                }
+                              : item
+                          );
+                          syncPortalReferencesState(nextRows);
+                        }}
+                        className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                      >
+                        <option value="CITIZEN_PORTAL">Citizen Portal</option>
+                        {activeDepartmentsForDropdown.map((d) => (
+                          <option key={d.code} value={d.code}>
+                            {d.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="flex-1">
+                      <input
+                        aria-label={`Reference No ${idx === 0 ? 'Primary' : idx + 1}`}
+                        value={row.refNo}
+                        onChange={(e) => {
+                          const nextRefNo = e.target.value;
+                          const nextRows = portalReferences.map((item, i) =>
+                            i === idx ? { ...item, refNo: nextRefNo } : item
+                          );
+                          syncPortalReferencesState(nextRows);
+                        }}
+                        placeholder="Reference No (unique per scope)"
+                        className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                      />
+                    </div>
+                    {row.scope === 'WBSEDCL' && (
+                      <div className="sm:w-48 shrink-0">
+                        <input
+                          aria-label={`Consumer Number ${idx === 0 ? 'Primary' : idx + 1}`}
+                          value={row.consumerNo || ''}
+                          onChange={(e) => {
+                            const nextCons = e.target.value;
+                            const nextRows = portalReferences.map((item, i) =>
+                              i === idx ? { ...item, consumerNo: nextCons } : item
+                            );
+                            syncPortalReferencesState(nextRows);
+                          }}
+                          placeholder="Consumer Number (Optional)"
+                          className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                        />
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={`Remove Reference Row ${idx + 1}`}
+                      onClick={() => {
+                        if (portalReferences.length === 1) {
+                          syncPortalReferencesState([
+                            { scope: 'CITIZEN_PORTAL', refNo: '', consumerNo: '' },
+                          ]);
+                        } else {
+                          syncPortalReferencesState(portalReferences.filter((_, i) => i !== idx));
+                        }
+                      }}
+                      className="h-9 px-2.5 inline-flex items-center justify-center rounded-md border border-neutral-200 dark:border-neutral-700 text-neutral-500 hover:text-red-600 hover:border-red-300 dark:hover:border-red-800 cursor-pointer shrink-0"
+                      title={portalReferences.length === 1 ? 'Clear row' : 'Remove row'}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  syncPortalReferencesState([
+                    ...portalReferences,
+                    { scope: 'CITIZEN_PORTAL', refNo: '', consumerNo: '' },
+                  ])
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 font-medium text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
               >
-                <option value="CITIZEN_PORTAL">Citizen Portal</option>
-                {settings.departments
-                  .filter((d) => d.active && !d.archivedAt)
-                  .map((d) => (
-                    <option key={d.code} value={d.code}>
-                      {d.name}
+                <Plus className="h-3.5 w-3.5" />
+                <span>+ Add Another Portal / Reference</span>
+              </button>
+            </div>
+            <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+              Dropdown list comes from Admin Settings departments. Same scope + ref no cannot repeat.
+            </p>
+          </div>
+
+          {/* SECTION 5: Application Status and Follow-up */}
+          <div className="p-3.5 rounded-md bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-3">
+            <div className="font-semibold text-neutral-950 dark:text-white">
+              Application Status and Follow-up
+            </div>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-medium mb-1">19. Initial Application Status *</label>
+                <select
+                  value={initialStatus}
+                  onChange={(e) => setInitialStatus(e.target.value)}
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                >
+                  {activeStatuses.map((s) => (
+                    <option key={s.code} value={s.label}>
+                      {s.label}
                     </option>
                   ))}
-              </select>
+                </select>
+              </div>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block font-medium">20. Next Follow-up Date</label>
+                  {(followUpIntervalDays !== null || nextFollowUpDate || followUpManualDateInput) && (
+                    <button
+                      type="button"
+                      onClick={handleClearFollowUpSelection}
+                      className="text-[11px] text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 underline cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[7, 14, 16, 30, 35, 45].map((days) => {
+                    const isActiveQuick =
+                      followUpIntervalDays === days &&
+                      followUpCustomDaysInput === '' &&
+                      !followUpManualDateInput;
+                    return (
+                      <button
+                        key={days}
+                        type="button"
+                        onClick={() => handleSelectQuickFollowUpDays(days)}
+                        className={`px-2.5 py-1 rounded border font-mono text-[11px] cursor-pointer ${
+                          isActiveQuick
+                            ? 'bg-blue-900 text-white border-blue-900'
+                            : 'bg-white dark:bg-neutral-900 border-neutral-300 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                        }`}
+                      >
+                        {days} days
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] text-neutral-500 mb-1">Custom days</label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="3650"
+                      aria-label="Custom days"
+                      value={followUpCustomDaysInput}
+                      onChange={(e) => handleCustomFollowUpDaysChange(e.target.value)}
+                      placeholder="Custom days"
+                      className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-neutral-500 mb-1">Or pick date manually</label>
+                    <input
+                      type="date"
+                      aria-label="Or pick date manually"
+                      min={getTodayIsoIST()}
+                      value={followUpManualDateInput}
+                      onChange={(e) => handleManualFollowUpDateChange(e.target.value)}
+                      className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                    />
+                  </div>
+                </div>
+                {loadingFollowUpPreview && (
+                  <div className="text-[11px] text-neutral-500">Calculating working follow-up date...</div>
+                )}
+                {followUpPreviewError && (
+                  <div className="text-[11px] text-red-700 dark:text-red-400 font-medium">
+                    {followUpPreviewError}
+                  </div>
+                )}
+                {nextFollowUpDate && !followUpPreviewError && (
+                  <div className="px-2.5 py-1.5 rounded bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-[11px] text-blue-900 dark:text-blue-200 space-y-0.5">
+                    <div>
+                      Scheduled Date:{' '}
+                      <span className="font-mono font-semibold">
+                        {formatDateIST(nextFollowUpDate)} ({nextFollowUpDate})
+                      </span>
+                      {followUpIntervalDays !== null ? ` · ${followUpIntervalDays}d interval` : ' · Manual date'}
+                    </div>
+                    {followUpShiftReason && (
+                      <div className="text-amber-800 dark:text-amber-300">
+                        Shifted to next working day: {followUpShiftReason}
+                      </div>
+                    )}
+                  </div>
+                )}
+                <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                  Date follows calendar rules: Sunday or holiday moves to the next working day, with the reason shown.
+                </p>
+              </div>
             </div>
-            <div>
-              <label className="block font-medium mb-1">16. Initial Application Status *</label>
-              <select
-                value={initialStatus}
-                onChange={(e) => setInitialStatus(e.target.value)}
-                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-              >
-                {activeStatuses.map((s) => (
-                  <option key={s.code} value={s.label}>
-                    {s.label}
-                  </option>
-                ))}
-              </select>
+          </div>
+
+          {/* SECTION 6: Aadhaar and Remarks */}
+          <div className="p-3.5 rounded-md bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-3">
+            <div className="font-semibold text-neutral-950 dark:text-white">
+              Aadhaar and Remarks
             </div>
             <div>
               <label className="block font-medium mb-1">
-                Aadhaar Last 4 Digits (Optional, Masked Only)
+                21. Aadhaar Last 4 Digits (Optional, Masked Only)
                 {aadhaarLast4.length === 4 && (
                   <span className="ml-1.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-400">
                     XXXX-XXXX-{aadhaarLast4}
@@ -1315,20 +1734,20 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                 value={aadhaarLast4}
                 onChange={(e) => setAadhaarLast4(e.target.value.replace(/\D/g, '').slice(0, 4))}
                 placeholder="Last 4 digits only"
-                className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
               />
             </div>
-          </div>
 
-          <div>
-            <label className="block font-medium mb-1">17. Case Remarks / Intake Notes</label>
-            <textarea
-              rows={2}
-              value={remarks}
-              onChange={(e) => setRemarks(e.target.value)}
-              placeholder="Document remarks, citizen portal notes, or special instructions..."
-              className="w-full p-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-            />
+            <div>
+              <label className="block font-medium mb-1">22. Case Remarks / Intake Notes</label>
+              <textarea
+                rows={2}
+                value={remarks}
+                onChange={(e) => setRemarks(e.target.value)}
+                placeholder="Document remarks, citizen portal notes, or special instructions..."
+                className="w-full p-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              />
+            </div>
           </div>
 
           <div className="flex flex-wrap gap-4 p-2.5 rounded bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800">

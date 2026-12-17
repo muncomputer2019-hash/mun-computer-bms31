@@ -79,6 +79,15 @@ export interface AnnapurnaFollowUpsResponse {
   all: AnnapurnaFollowUpTask[];
 }
 
+export interface AnnapurnaFollowUpPreviewResponse {
+  todayIst: string;
+  mode: 'interval' | 'manual';
+  intervalDays: number | null;
+  originalComputedDate: string;
+  scheduledDate: string;
+  shiftReason: string | null;
+}
+
 export interface AnnapurnaSchedulerSnapshot {
   dailyCapacity: number;
   slotDurationMinutes: number;
@@ -395,6 +404,26 @@ export const annapurnaApi = {
     securityRequest<AnnapurnaFollowUpsResponse>(
       `/api/annapurna/follow-ups${caseId ? `?caseId=${encodeURIComponent(caseId)}` : ''}`
     ),
+
+  previewFollowUpDate: (params: {
+    intervalDays?: number;
+    manualDate?: string;
+    startingDate?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.intervalDays !== undefined && params.intervalDays !== null) {
+      qs.set('intervalDays', String(params.intervalDays));
+    }
+    if (params.manualDate) {
+      qs.set('manualDate', params.manualDate);
+    }
+    if (params.startingDate) {
+      qs.set('startingDate', params.startingDate);
+    }
+    return securityRequest<AnnapurnaFollowUpPreviewResponse>(
+      `/api/annapurna/follow-ups/preview?${qs.toString()}`
+    );
+  },
 
   createFollowUp: (payload: {
     caseId: string;

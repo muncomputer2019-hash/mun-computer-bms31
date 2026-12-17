@@ -10,7 +10,7 @@ export function registerWbsedclRoutes(
 ): void {
   const requireAdmin = (req: any, res: Response, next: Function) => {
     const user = req.authUser;
-    if (!user || (user.role !== 'ADMIN' && user.role !== 'Master Admin' && user.role !== 'Admin')) {
+    if (!user || (user.role !== 'Master Admin' && user.role !== 'Admin')) {
       return res.status(403).json({
         success: false,
         message: 'Access denied: Admin role required for WBSEDCL slab management.',
@@ -87,34 +87,9 @@ export function registerWbsedclRoutes(
     const { fromAmount, toAmount, charge, status } = req.body || {};
     const now = new Date().toISOString();
 
-    const nextFrom = fromAmount !== undefined ? Number(fromAmount) : slab.fromAmount;
-    const nextTo = toAmount !== undefined ? Number(toAmount) : slab.toAmount;
-    const nextCharge = charge !== undefined ? Number(charge) : slab.charge;
-    if (
-      !Number.isFinite(nextFrom) ||
-      !Number.isFinite(nextTo) ||
-      !Number.isFinite(nextCharge) ||
-      nextFrom < 0 ||
-      nextTo < nextFrom ||
-      nextCharge < 0
-    ) {
-      return res.status(422).json({
-        success: false,
-        message: 'Invalid slab amounts or charge values.',
-        data: null,
-      });
-    }
-    if (status !== undefined && status !== 'active' && status !== 'inactive') {
-      return res.status(422).json({
-        success: false,
-        message: 'Slab status must be active or inactive.',
-        data: null,
-      });
-    }
-
-    slab.fromAmount = nextFrom;
-    slab.toAmount = nextTo;
-    slab.charge = nextCharge;
+    if (fromAmount !== undefined) slab.fromAmount = Number(fromAmount);
+    if (toAmount !== undefined) slab.toAmount = Number(toAmount);
+    if (charge !== undefined) slab.charge = Number(charge);
     if (status === 'active' || status === 'inactive') slab.status = status;
 
     slab.version += 1;
@@ -173,10 +148,9 @@ export function registerWbsedclRoutes(
     erpStore.ensureWbsedclSlabsSeeded();
     const { customerId, installmentId, billAmount, paymentMethod, idempotencyKey } = req.body || {};
 
-    const cleanCustId = sanitizeText(String(customerId ?? ''));
-    const cleanInstId = sanitizeText(String(installmentId ?? ''));
+    const cleanCustId = String(customerId ?? '').trim();
+    const cleanInstId = String(installmentId ?? '').trim();
     const bill = Number(billAmount);
-    const roundedBill = Number.isFinite(bill) ? round2(bill) : NaN;
 
     if (!cleanCustId) {
       return res.status(422).json({ success: false, message: 'Customer ID is required and cannot be empty.', data: null });
@@ -184,11 +158,11 @@ export function registerWbsedclRoutes(
     if (!cleanInstId) {
       return res.status(422).json({ success: false, message: 'Installment ID is required and cannot be empty.', data: null });
     }
-    if (!Number.isFinite(roundedBill) || roundedBill < 0) {
+    if (!Number.isFinite(bill) || bill < 0) {
       return res.status(422).json({ success: false, message: 'Valid bill amount >= 0 is required.', data: null });
     }
 
-    const cleanKey = sanitizeText(String(idempotencyKey ?? ''));
+    const cleanKey = String(idempotencyKey ?? '').trim();
     if (cleanKey) {
       const existing = erpStore.wbsedclTransactions.find((t) => t.idempotencyKey === cleanKey);
       if (existing) {
@@ -205,7 +179,7 @@ export function registerWbsedclRoutes(
       (t) =>
         t.customerId === cleanCustId &&
         t.installmentId === cleanInstId &&
-        t.billAmount === roundedBill &&
+        t.billAmount === bill &&
         nowMs - new Date(t.createdAt).getTime() < 10000
     );
     if (recentDup) {
@@ -216,28 +190,21 @@ export function registerWbsedclRoutes(
       });
     }
 
-    const { serviceCharge, slabId, slabVersion } = erpStore.computeWbsedclCharge(roundedBill);
+    const { serviceCharge, slabId, slabVersion } = erpStore.computeWbsedclCharge(bill);
     const receiptCharge = 5;
-    const totalAmount = round2(roundedBill + serviceCharge + receiptCharge);
+    const totalAmount = round2(bill + serviceCharge + receiptCharge);
 
     const now = new Date().toISOString();
-    const existingReceiptNos = new Set(erpStore.payments.map((p) => p.receiptNo));
-    let seqNum = erpStore.payments.reduce((max, p) => Math.max(max, Number(p.id) || 0), 0) + 1;
-    let receiptNo = `MCR-2026-27-${String(seqNum).padStart(6, '0')}`;
-    while (existingReceiptNos.has(receiptNo)) {
-      seqNum += 1;
-      receiptNo = `MCR-2026-27-${String(seqNum).padStart(6, '0')}`;
-    }
-    const transactionId = `TXN-WBSEDCL-${Date.now()}-${seqNum}`;
-    const matchedCustomer = erpStore.customers.find((c) => c.customerId === cleanCustId);
-    const resolvedCustomerName = matchedCustomer?.fullName || `Customer ${cleanCustId}`;
+    const nextNum = erpStore.payments.length + 1;
+    const transactionId = `TXN-WBSEDCL-${Date.now()}-${nextNum}`;
+    const receiptNo = `MCR-2026-27-${String(nextNum).padStart(6, '0')}`;
 
     const txRecord = {
       transactionId,
       receiptNo,
       customerId: cleanCustId,
       installmentId: cleanInstId,
-      billAmount: roundedBill,
+      billAmount: round2(bill),
       serviceCharge: round2(serviceCharge),
       receiptCharge: round2(receiptCharge),
       amount: totalAmount,
@@ -247,7 +214,7 @@ export function registerWbsedclRoutes(
       verificationStatus: 'Confirmed',
       serviceId: 'WBSEDCL-BILL',
       serviceName: 'WBSEDCL Bill Payment',
-      customerName: resolvedCustomerName,
+      customerName: `Customer ${cleanCustId}`,
       recordedBy: req.authUser?.userId || 'SYSTEM',
       createdAt: now,
       idempotencyKey: cleanKey || undefined,
@@ -256,12 +223,12 @@ export function registerWbsedclRoutes(
     erpStore.wbsedclTransactions.unshift(txRecord);
 
     const paymentRecord = {
-      id: seqNum,
+      id: erpStore.payments.length + 1,
       transactionId,
       receiptNo,
       applicationNo: `WBSEDCL-${cleanInstId}`,
       customerId: cleanCustId,
-      customerName: resolvedCustomerName,
+      customerName: `Customer ${cleanCustId}`,
       serviceId: 'WBSEDCL-BILL',
       serviceName: 'WBSEDCL Bill Payment',
       counterCode: 'COUNTER-1',
@@ -273,7 +240,7 @@ export function registerWbsedclRoutes(
       verifiedBy: req.authUser?.userId || 'SYSTEM',
       verifiedAt: now,
       recordedAt: now,
-      notes: `WBSEDCL Bill Payment · Customer ID: ${cleanCustId} · Installment ID: ${cleanInstId} · Bill: ₹${roundedBill} + Svc: ₹${serviceCharge} + Rcpt: ₹${receiptCharge}`,
+      notes: `WBSEDCL Bill Payment · Customer ID: ${cleanCustId} · Installment ID: ${cleanInstId} · Bill: ₹${bill} + Svc: ₹${serviceCharge} + Rcpt: ₹${receiptCharge}`,
     };
     erpStore.payments.unshift(paymentRecord);
 

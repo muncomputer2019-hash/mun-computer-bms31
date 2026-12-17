@@ -4,7 +4,7 @@ import { ErpStore } from './erpStore.js';
 import { ErpService, ServiceCategory } from './erpTypes.js';
 import { Phase03Store } from './phase03Store.js';
 import { CscCategory, CscService, UnitType } from '../shared/cscTypes.js';
-import { normalizeServiceName, dedupeServicesByNormalizedName } from '../shared/serviceDedupe.js';
+import { normalizeServiceName } from '../shared/serviceDedupe.js';
 import {
   UnifiedCatalogStats,
   UnifiedCategory,
@@ -263,14 +263,12 @@ export class UnifiedServicesStore {
 
   public listServices(filter: UnifiedServicesFilter = {}): UnifiedService[] {
     const cscLookups = this.buildCscLookups();
-    let rawList = this.erp.services
+    let list = this.erp.services
       .filter((s) => !s.deletedAt)
       .sort((a, b) => (a.displayOrder ?? a.id) - (b.displayOrder ?? b.id) || a.id - b.id)
       .map((s) =>
         this.toUnifiedService(s, { includeInternalCost: filter.includeInternalCost }, cscLookups)
       );
-
-    let list = dedupeServicesByNormalizedName(rawList).masters;
 
     if (filter.activeOnly) {
       list = list.filter((s) => s.active);

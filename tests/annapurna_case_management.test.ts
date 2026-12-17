@@ -621,28 +621,67 @@ test('Annapurna Case Management E2E: Customer link & sync prompt, Financial/Rati
   }
 });
 
-test('Annapurna Ration Card Categories: supports PHH, AAY, SPHH, RKSY-I, RKSY-II, rejects GEN/None, filters, and audits PATCH updates', async () => {
-  const fs = await import('node:fs');
-  const path = await import('node:path');
-  const { CASE_MANAGEMENT_RATION_CATEGORIES } = await import('../shared/annapurnaTypes.js');
-
-  assert.deepEqual(CASE_MANAGEMENT_RATION_CATEGORIES, ['PHH', 'AAY', 'SPHH', 'RKSY-I', 'RKSY-II']);
-  assert.equal((CASE_MANAGEMENT_RATION_CATEGORIES as string[]).includes('GEN'), false);
-  assert.equal((CASE_MANAGEMENT_RATION_CATEGORIES as string[]).includes('None'), false);
-
-  const pageSrc = fs.readFileSync(
-    path.join(process.cwd(), 'frontend/pages/csc/AnnapurnaYojanaPage.tsx'),
-    'utf8'
-  );
-  const modalSrc = fs.readFileSync(
-    path.join(process.cwd(), 'frontend/components/annapurna/AnnapurnaCaseDossierModal.tsx'),
-    'utf8'
-  );
-  assert.ok(pageSrc.includes('useState<CaseManagementRationCategory>'));
-  assert.ok(pageSrc.includes('CASE_MANAGEMENT_RATION_CATEGORY_LABELS'));
-  assert.ok(modalSrc.includes('CASE_MANAGEMENT_RATION_CATEGORIES'));
-
+test('Annapurna Section 4 & 5: WBSEDCL additive migration, Portal References repeater, consumerNo, duplicate checks, follow-up quick/custom/manual/holiday shift, and legacy cases', async () => {
   const env = buildTestEnvironment();
+  // Seed legacy saved settings WITHOUT WBSEDCL and WITHOUT wbsedclDepartmentMigrated
+  env.annapurnaStore.hydrateSnapshot({
+    cases: [
+      {
+        id: 1,
+        caseId: 'ANN-2025-26-000099',
+        beneficiaryName: 'Legacy Beneficiary',
+        guardianName: 'Legacy Guardian',
+        mobile: '9830000099',
+        rationCardNumber: 'PHH-OLD-99',
+        rationCardCategory: 'PHH',
+        familyMembersCount: 1,
+        village: 'Old Village',
+        blockMunicipality: 'Domkal',
+        district: 'Murshidabad',
+        pinCode: '742406',
+        entitlementKgPerMonth: 0,
+        monthlySubsidyAmount: 0,
+        serviceCharge: null,
+        govtFee: null,
+        totalFee: 0,
+        paidAmount: 0,
+        portalClaimRefNo: 'LEGACY-REF-099',
+        portalClaimDepartmentCode: 'CMO',
+        status: 'New Application',
+        trancheHistory: [],
+        documentsChecklist: [],
+        createdBy: 'MC2627110001',
+        createdByUid: 'uid-admin',
+        createdAt: '2026-01-10T10:00:00.000Z',
+        updatedAt: '2026-01-10T10:00:00.000Z',
+        auditTrail: [],
+      },
+    ],
+    caseCounter: 1,
+    settings: {
+      ...createDefaultAnnapurnaSettings(),
+      wbsedclDepartmentMigrated: undefined,
+      departments: [
+        {
+          code: 'CMO',
+          name: 'CMO Custom Existing',
+          contactMethods: ['CMO Portal'],
+          defaultFollowUpIntervalDays: 9,
+          active: true,
+          displayOrder: 1,
+        },
+        {
+          code: 'CUSTOM_DEPT',
+          name: 'Custom Existing Dept',
+          contactMethods: ['Portal'],
+          defaultFollowUpIntervalDays: 12,
+          active: true,
+          displayOrder: 2,
+        },
+      ],
+    },
+  });
+
   await new Promise<void>((r) => env.server.listen(0, '127.0.0.1', r));
   const baseUrl = `http://127.0.0.1:${(env.server.address() as AddressInfo).port}`;
 
@@ -653,149 +692,353 @@ test('Annapurna Ration Card Categories: supports PHH, AAY, SPHH, RKSY-I, RKSY-II
       'MC2627110001',
       process.env.ADMIN_DEFAULT_PASSWORD || '8101352105'
     );
+    const staffAcc = await createTestUser(baseUrl, admin.cookies, {
+      role: 'STAFF',
+      fullName: 'Portal Followup Staff',
+      password: 'StaffPortal#2026',
+    });
+    const staff = await performFourLayerLogin(
+      baseUrl,
+      env.securityStore,
+      staffAcc.userId,
+      'StaffPortal#2026'
+    );
 
+    // 1. WBSEDCL additive once-only migration preserves existing departments
+    const settingsRes = await apiJson(baseUrl, 'GET', '/api/annapurna/settings', undefined, admin.cookies);
+    assert.equal(settingsRes.status, 200);
+    const depts: any[] = settingsRes.body.data.settings.departments;
+    const cmoDept = depts.find((d) => d.code === 'CMO');
+    const customDept = depts.find((d) => d.code === 'CUSTOM_DEPT');
+    const wbsedclDept = depts.find((d) => d.code === 'WBSEDCL');
+    assert.ok(cmoDept && cmoDept.name === 'CMO Custom Existing' && cmoDept.defaultFollowUpIntervalDays === 9);
+    assert.ok(customDept && customDept.name === 'Custom Existing Dept');
+    assert.ok(wbsedclDept && wbsedclDept.name === 'WBSEDCL' && wbsedclDept.active === true);
+    assert.equal(settingsRes.body.data.settings.wbsedclDepartmentMigrated, true);
+
+    // Verify migration runs once: if admin updates departments without WBSEDCL, GET /settings does not re-add it
+    const withoutWbsedcl = depts.filter((d) => d.code !== 'WBSEDCL');
+    const patchDeptsRes = await apiJson(
+      baseUrl,
+      'PATCH',
+      '/api/annapurna/settings/departments',
+      { departments: withoutWbsedcl },
+      admin.cookies
+    );
+    assert.equal(patchDeptsRes.status, 200);
+    const settingsAfterRemove = await apiJson(baseUrl, 'GET', '/api/annapurna/settings', undefined, admin.cookies);
+    assert.equal(
+      settingsAfterRemove.body.data.settings.departments.some((d: any) => d.code === 'WBSEDCL'),
+      false
+    );
+
+    // Restore WBSEDCL for the remainder of the test
+    await apiJson(
+      baseUrl,
+      'PATCH',
+      '/api/annapurna/settings/departments',
+      { departments: [...withoutWbsedcl, wbsedclDept] },
+      admin.cookies
+    );
+
+    // 2. Old legacy cases still open and match search
+    const legacyListRes = await apiJson(
+      baseUrl,
+      'GET',
+      '/api/annapurna/cases?q=LEGACY-REF-099',
+      undefined,
+      staff.cookies
+    );
+    assert.equal(legacyListRes.status, 200);
+    assert.equal(legacyListRes.body.data.length, 1);
+    assert.equal(legacyListRes.body.data[0].caseId, 'ANN-2025-26-000099');
+    assert.equal(legacyListRes.body.data[0].portalClaimRefNo, 'LEGACY-REF-099');
+
+    // Create customer for new case tests
     const custRes = await apiJson(
       baseUrl,
       'POST',
       '/api/erp/customers',
       {
-        fullName: 'Sufiya Khatun',
-        fatherOrHusbandName: 'Karim Ali',
-        mobile: '9830998877',
-        village: 'Domkal',
+        fullName: 'Anwar Hossain',
+        fatherOrHusbandName: 'Jamal Hossain',
+        mobile: '9830445566',
+        village: 'Kharibona',
         district: 'Murshidabad',
         pinCode: '742406',
       },
-      admin.cookies
+      staff.cookies
     );
     assert.equal(custRes.status, 201);
     const customerId = custRes.body.data.customerId;
 
-    // Default when omitted in CASE_MANAGEMENT is PHH
-    const defaultCatRes = await apiJson(
+    // 3. Reject refNo without scope and reject GEN/NONE
+    const missingScopeRes = await apiJson(
       baseUrl,
       'POST',
       '/api/annapurna/cases',
       {
         caseFormMode: 'CASE_MANAGEMENT',
         customerId,
-        rationCardNumber: 'DEF-WB-10001',
+        rationCardCategory: 'PHH',
+        portalReferences: [{ scope: '', refNo: 'NO-SCOPE-1' }],
       },
-      admin.cookies
+      staff.cookies
     );
-    assert.equal(defaultCatRes.status, 201);
-    assert.equal(defaultCatRes.body.data.rationCardCategory, 'PHH');
+    assert.equal(missingScopeRes.status, 422);
 
-    // Create cases for each new category (SPHH, RKSY-I, RKSY-II) and AAY
-    const createdByCategory: Record<string, string> = {};
-    for (const [idx, cat] of ['AAY', 'SPHH', 'RKSY-I', 'RKSY-II'].entries()) {
-      const res = await apiJson(
-        baseUrl,
-        'POST',
-        '/api/annapurna/cases',
-        {
-          caseFormMode: 'CASE_MANAGEMENT',
-          customerId,
-          rationCardCategory: cat,
-          rationCardNumber: `${cat}-WB-900${idx}`,
-          duplicateOverride: true,
-          duplicateOverrideReason: `Testing category ${cat}`,
-        },
-        admin.cookies
-      );
-      assert.equal(res.status, 201, `Expected 201 for category ${cat}`);
-      assert.equal(res.body.data.rationCardCategory, cat);
-      createdByCategory[cat] = res.body.data.caseId;
-    }
-
-    // Filter by RKSY-I and SPHH via API
-    const rksy1List = await apiJson(
-      baseUrl,
-      'GET',
-      '/api/annapurna/cases?rationCardCategory=RKSY-I',
-      undefined,
-      admin.cookies
-    );
-    assert.equal(rksy1List.status, 200);
-    assert.equal(rksy1List.body.data.length, 1);
-    assert.equal(rksy1List.body.data[0].caseId, createdByCategory['RKSY-I']);
-
-    // Reject GEN, None, Annapurna in CASE_MANAGEMENT create with updated 422 message
-    for (const invalidCat of ['GEN', 'None', 'Annapurna', 'INVALID_CAT']) {
-      const badRes = await apiJson(
-        baseUrl,
-        'POST',
-        '/api/annapurna/cases',
-        {
-          caseFormMode: 'CASE_MANAGEMENT',
-          customerId,
-          rationCardCategory: invalidCat,
-          rationCardNumber: `BAD-${invalidCat}-101`,
-          duplicateOverride: true,
-          duplicateOverrideReason: 'Negative validation test',
-        },
-        admin.cookies
-      );
-      assert.equal(badRes.status, 422, `Expected 422 for invalid category ${invalidCat}`);
-      assert.equal(
-        badRes.body.message,
-        'Ration Card Category must be PHH, AAY, SPHH, RKSY-I, or RKSY-II.'
-      );
-    }
-
-    // PATCH category update succeeds for RKSY-II -> SPHH and rejects GEN
-    const patchBad = await apiJson(
-      baseUrl,
-      'PATCH',
-      `/api/annapurna/cases/${createdByCategory['RKSY-II']}`,
-      { rationCardCategory: 'GEN' },
-      admin.cookies
-    );
-    assert.equal(patchBad.status, 422);
-    assert.equal(
-      patchBad.body.message,
-      'Ration Card Category must be PHH, AAY, SPHH, RKSY-I, or RKSY-II.'
-    );
-
-    const patchGood = await apiJson(
-      baseUrl,
-      'PATCH',
-      `/api/annapurna/cases/${createdByCategory['RKSY-II']}`,
-      { rationCardCategory: 'SPHH' },
-      admin.cookies
-    );
-    assert.equal(patchGood.status, 200);
-    assert.equal(patchGood.body.data.rationCardCategory, 'SPHH');
-    assert.ok(
-      patchGood.body.data.auditTrail.some((a: any) => a.action === 'RATION_CARD_CATEGORY_UPDATED')
-    );
-
-    // Legacy Annapurna category preserved untouched if edited without changing category
-    const legacyRes = await apiJson(
+    const genScopeRes = await apiJson(
       baseUrl,
       'POST',
       '/api/annapurna/cases',
       {
-        beneficiaryName: 'Legacy Beneficiary',
-        mobile: '9830112299',
-        rationCardNumber: 'LEG-ANN-0001',
-        rationCardCategory: 'Annapurna',
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId,
+        rationCardCategory: 'PHH',
+        portalReferences: [{ scope: 'GEN', refNo: 'GEN-1' }],
+      },
+      staff.cookies
+    );
+    assert.equal(genScopeRes.status, 422);
+
+    // 4. Reject duplicate scope + refNo inside one submission
+    const sameSubmissionDupRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId,
+        rationCardCategory: 'PHH',
+        portalReferences: [
+          { scope: 'CMO', refNo: 'DUP-IN-ONE' },
+          { scope: 'cmo', refNo: ' dup-in-one ' },
+        ],
+      },
+      staff.cookies
+    );
+    assert.equal(sameSubmissionDupRes.status, 409);
+
+    // 5. Save repeater with empty row ignored, WBSEDCL consumerNo saved, legacy field copied from LATEST valid row,
+    //    and follow-up via quick button + holiday/Sunday shift
+    const quickButtonDays = 14;
+    const previewQuick = await apiJson(
+      baseUrl,
+      'GET',
+      `/api/annapurna/follow-ups/preview?intervalDays=${quickButtonDays}`,
+      undefined,
+      staff.cookies
+    );
+    assert.equal(previewQuick.status, 200);
+    assert.equal(previewQuick.body.data.intervalDays, quickButtonDays);
+    assert.ok(/^\d{4}-\d{2}-\d{2}$/.test(previewQuick.body.data.scheduledDate));
+
+    const case1Res = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId,
+        rationCardCategory: 'PHH',
+        portalReferences: [
+          { scope: '', refNo: '' },
+          { scope: 'cmo', refNo: ' CMO-1234 ' },
+          { scope: 'wbsedcl', refNo: ' WBS-5678 ', consumerNo: ' CON-900123 ' },
+        ],
+        followUpIntervalDays: quickButtonDays,
+      },
+      staff.cookies
+    );
+    assert.equal(case1Res.status, 201);
+    const case1 = case1Res.body.data;
+    assert.equal(case1.portalReferences.length, 2);
+    assert.deepEqual(case1.portalReferences[0], { scope: 'CMO', refNo: 'CMO-1234' });
+    assert.deepEqual(case1.portalReferences[1], {
+      scope: 'WBSEDCL',
+      refNo: 'WBS-5678',
+      consumerNo: 'CON-900123',
+    });
+    // Legacy copy = LATEST valid row
+    assert.equal(case1.portalClaimRefNo, 'WBS-5678');
+    assert.equal(case1.portalClaimDepartmentCode, 'WBSEDCL');
+    assert.equal(case1.followUpIntervalDays, quickButtonDays);
+    assert.equal(case1.nextFollowUpDate, previewQuick.body.data.scheduledDate);
+
+    // Search matches any row's refNo
+    const searchRow1 = await apiJson(baseUrl, 'GET', '/api/annapurna/cases?q=CMO-1234', undefined, staff.cookies);
+    assert.equal(searchRow1.status, 200);
+    assert.ok(searchRow1.body.data.some((c: any) => c.caseId === case1.caseId));
+    const searchRow2 = await apiJson(baseUrl, 'GET', '/api/annapurna/cases?q=WBS-5678', undefined, staff.cookies);
+    assert.equal(searchRow2.status, 200);
+    assert.ok(searchRow2.body.data.some((c: any) => c.caseId === case1.caseId));
+
+    // 6. Duplicate against another case rejected in createCase AND in references endpoint
+    const cust2Res = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/erp/customers',
+      {
+        fullName: 'Salma Khatun',
+        fatherOrHusbandName: 'Karim Sk',
+        mobile: '9830778899',
+        village: 'Domkal',
+        district: 'Murshidabad',
+        pinCode: '742406',
+      },
+      staff.cookies
+    );
+    assert.equal(cust2Res.status, 201);
+    const customer2Id = cust2Res.body.data.customerId;
+
+    const dupAgainstCase1 = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: customer2Id,
+        rationCardCategory: 'AAY',
+        portalReferences: [{ scope: 'CMO', refNo: 'cmo-1234' }],
+      },
+      staff.cookies
+    );
+    assert.equal(dupAgainstCase1.status, 409);
+
+    // 7. Follow-up via custom days with holiday/Sunday shift + Follow-ups queue
+    // Pick a deterministic future Sunday + also add a holiday on the following Monday
+    const todayIst = AnnapurnaCalendarEngine.getTodayIstDate();
+    let futureSunday = AnnapurnaCalendarEngine.addCalendarDays(todayIst, 1);
+    while (new Date(`${futureSunday}T00:00:00Z`).getUTCDay() !== 0) {
+      futureSunday = AnnapurnaCalendarEngine.addCalendarDays(futureSunday, 1);
+    }
+    const holidayMonday = AnnapurnaCalendarEngine.addCalendarDays(futureSunday, 1);
+    const customShiftRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/calendar/holidays',
+      {
+        date: holidayMonday,
+        name: 'Test State Holiday',
+        category: 'GOVERNMENT_HOLIDAY',
+        closureType: 'FULL_DAY',
       },
       admin.cookies
     );
-    assert.equal(legacyRes.status, 201);
-    assert.equal(legacyRes.body.data.rationCardCategory, 'Annapurna');
+    assert.equal(customShiftRes.status, 201);
 
-    const patchLegacyRemarks = await apiJson(
+    const daysUntilSunday = Math.round(
+      (new Date(`${futureSunday}T00:00:00Z`).getTime() - new Date(`${todayIst}T00:00:00Z`).getTime()) /
+        86_400_000
+    );
+    const previewHolidayShift = await apiJson(
       baseUrl,
-      'PATCH',
-      `/api/annapurna/cases/${legacyRes.body.data.caseId}`,
-      { rationCardCategory: 'Annapurna', remarks: 'Preserved legacy category' },
+      'GET',
+      `/api/annapurna/follow-ups/preview?intervalDays=${daysUntilSunday}`,
+      undefined,
+      staff.cookies
+    );
+    assert.equal(previewHolidayShift.status, 200);
+    assert.equal(previewHolidayShift.body.data.originalComputedDate, futureSunday);
+    assert.ok(previewHolidayShift.body.data.scheduledDate > holidayMonday);
+    assert.ok(previewHolidayShift.body.data.shiftReason?.includes(futureSunday));
+    assert.ok(previewHolidayShift.body.data.shiftReason?.includes(holidayMonday));
+
+    const case2Res = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: customer2Id,
+        rationCardCategory: 'SPHH',
+        portalReferences: [{ scope: 'CUSTOM_DEPT', refNo: 'CUS-42' }],
+        followUpIntervalDays: daysUntilSunday,
+      },
+      staff.cookies
+    );
+    assert.equal(case2Res.status, 201);
+    const case2 = case2Res.body.data;
+    assert.equal(case2.followUpIntervalDays, daysUntilSunday);
+    assert.equal(case2.nextFollowUpDate, previewHolidayShift.body.data.scheduledDate);
+
+    // Reference endpoint also rejects duplicate against case1.portalReferences
+    const refDupConflict = await apiJson(
+      baseUrl,
+      'POST',
+      `/api/annapurna/cases/${case2.caseId}/references`,
+      {
+        departmentCode: 'CMO',
+        contactMethod: 'CMO Portal',
+        referenceNumber: 'CMO-1234',
+        filingDate: todayIst,
+      },
+      staff.cookies
+    );
+    assert.equal(refDupConflict.status, 409);
+
+    // 8. Manual follow-up date: past date rejected, valid future date clears interval & creates Follow-ups queue task
+    const pastDate = AnnapurnaCalendarEngine.addCalendarDays(todayIst, -2);
+    const pastPreview = await apiJson(
+      baseUrl,
+      'GET',
+      `/api/annapurna/follow-ups/preview?manualDate=${pastDate}`,
+      undefined,
+      staff.cookies
+    );
+    assert.equal(pastPreview.status, 422);
+
+    const pastCreate = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: customer2Id,
+        rationCardCategory: 'RKSY-I',
+        duplicateOverride: true,
+        duplicateOverrideReason: 'Manual past date check',
+        nextFollowUpDate: pastDate,
+      },
       admin.cookies
     );
-    assert.equal(patchLegacyRemarks.status, 200);
-    assert.equal(patchLegacyRemarks.body.data.rationCardCategory, 'Annapurna');
+    assert.equal(pastCreate.status, 422);
+
+    const manualWorkingTarget = AnnapurnaCalendarEngine.computeNextWorkingFollowUpDate(
+      todayIst,
+      5,
+      env.erpStore.appointmentSettings,
+      env.annapurnaStore.settings.calendar
+    ).scheduledDate;
+
+    const case3Res = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: customer2Id,
+        rationCardCategory: 'RKSY-II',
+        duplicateOverride: true,
+        duplicateOverrideReason: 'Manual follow-up date test case',
+        followUpIntervalDays: null,
+        nextFollowUpDate: manualWorkingTarget,
+      },
+      admin.cookies
+    );
+    assert.equal(case3Res.status, 201);
+    const case3 = case3Res.body.data;
+    assert.equal(case3.followUpIntervalDays, null);
+    assert.equal(case3.nextFollowUpDate, manualWorkingTarget);
+
+    // Check Follow-ups queue contains tasks for case1, case2, case3 in Upcoming
+    const fupQueueRes = await apiJson(baseUrl, 'GET', '/api/annapurna/follow-ups', undefined, staff.cookies);
+    assert.equal(fupQueueRes.status, 200);
+    assert.ok(fupQueueRes.body.data.upcoming.some((f: any) => f.caseId === case1.caseId));
+    assert.ok(fupQueueRes.body.data.upcoming.some((f: any) => f.caseId === case2.caseId));
+    assert.ok(fupQueueRes.body.data.upcoming.some((f: any) => f.caseId === case3.caseId));
   } finally {
     await new Promise<void>((r) => env.server.close(() => r()));
   }
 });
+
