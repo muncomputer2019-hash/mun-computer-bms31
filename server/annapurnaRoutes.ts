@@ -16,6 +16,7 @@ import {
   AnnapurnaStatusConfig,
   AnnapurnaTrancheRecord,
   CASE_MANAGEMENT_RATION_CATEGORIES,
+  CaseManagementRationCategory,
   DEFAULT_ANNAPURNA_CHECKLIST,
   RATION_CARD_CATEGORIES,
   RationCardCategory,
@@ -717,9 +718,9 @@ export function registerAnnapurnaRoutes(
     ).trim() as RationCardCategory;
     if (
       isCaseManagementMode &&
-      !CASE_MANAGEMENT_RATION_CATEGORIES.includes(categoryRaw as 'PHH' | 'AAY')
+      !CASE_MANAGEMENT_RATION_CATEGORIES.includes(categoryRaw as CaseManagementRationCategory)
     ) {
-      return fail(res, 'Ration Card Category must be PHH or AAY.', 422);
+      return fail(res, 'Ration Card Category must be PHH, AAY, SPHH, RKSY-I, or RKSY-II.', 422);
     }
     const rationCardCategory: RationCardCategory = RATION_CARD_CATEGORIES.includes(categoryRaw)
       ? categoryRaw
@@ -1813,6 +1814,26 @@ export function registerAnnapurnaRoutes(
     }
     if (typeof body.headOfFamilyName === 'string') {
       target.headOfFamilyName = sanitizeText(body.headOfFamilyName).trim().slice(0, 120);
+    }
+    if (body.rationCardCategory !== undefined) {
+      const nextCat = sanitizeText(String(body.rationCardCategory || '')).trim() as RationCardCategory;
+      if (nextCat !== target.rationCardCategory) {
+        if (!CASE_MANAGEMENT_RATION_CATEGORIES.includes(nextCat as CaseManagementRationCategory)) {
+          return fail(res, 'Ration Card Category must be PHH, AAY, SPHH, RKSY-I, or RKSY-II.', 422);
+        }
+        const catAudit = annapurnaStore.appendAuditLog({
+          timestamp: now,
+          actorUserId: actor.userId,
+          actorRole: actor.role,
+          action: 'RATION_CARD_CATEGORY_UPDATED',
+          caseId: target.caseId,
+          beforeValues: { rationCardCategory: target.rationCardCategory },
+          afterValues: { rationCardCategory: nextCat },
+          note: `Ration Card Category updated from ${target.rationCardCategory} to ${nextCat}`,
+        });
+        target.auditTrail.push(catAudit);
+        target.rationCardCategory = nextCat;
+      }
     }
     if (typeof body.village === 'string') {
       target.village = sanitizeText(body.village).slice(0, 120);

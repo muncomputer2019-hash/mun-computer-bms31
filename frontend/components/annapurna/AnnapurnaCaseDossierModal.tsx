@@ -22,6 +22,10 @@ import {
   AnnapurnaModuleSettings,
   AnnapurnaReferenceStatus,
   AnnapurnaRoleKey,
+  CASE_MANAGEMENT_RATION_CATEGORIES,
+  CASE_MANAGEMENT_RATION_CATEGORY_LABELS,
+  CaseManagementRationCategory,
+  RationCardCategory,
 } from '../../../shared/annapurnaTypes';
 import { formatTime12h } from '../../../shared/appointmentHelpers';
 import {
@@ -115,6 +119,9 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
   const [feeChangeReason, setFeeChangeReason] = useState('');
   const [editGuardianName, setEditGuardianName] = useState(caseItem.guardianName || '');
   const [editHeadOfFamily, setEditHeadOfFamily] = useState(caseItem.headOfFamilyName || '');
+  const [editRationCardCategory, setEditRationCardCategory] = useState<RationCardCategory>(
+    caseItem.rationCardCategory || 'PHH'
+  );
   const [editPortalRefNo, setEditPortalRefNo] = useState(caseItem.portalClaimRefNo || '');
   const [editAreaType, setEditAreaType] = useState<'' | BlockAreaType>(
     resolvedCaseBlock.areaType || ''
@@ -213,6 +220,7 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
     );
     setEditGuardianName(caseItem.guardianName || '');
     setEditHeadOfFamily(caseItem.headOfFamilyName || '');
+    setEditRationCardCategory(caseItem.rationCardCategory || 'PHH');
     setEditPortalRefNo(caseItem.portalClaimRefNo || '');
     setEditRemarks(caseItem.remarks || '');
     setApptSmsConsent(Boolean(caseItem.smsConsentGranted));
@@ -317,6 +325,7 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
         feeChangeReason: feeChangeReason || undefined,
         guardianName: editGuardianName,
         headOfFamilyName: editHeadOfFamily,
+        rationCardCategory: editRationCardCategory,
         portalClaimRefNo: editPortalRefNo,
         areaType: editAreaType || undefined,
         blockMunicipalityId: editBlockId || undefined,
@@ -714,6 +723,28 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
                       onChange={(e) => setEditHeadOfFamily(e.target.value)}
                       className="w-full h-8 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
                     />
+                  </div>
+                  <div>
+                    <label className="block font-medium mb-1">Ration Card Category</label>
+                    <select
+                      aria-label="Edit Ration Card Category"
+                      value={editRationCardCategory}
+                      onChange={(e) => setEditRationCardCategory(e.target.value as RationCardCategory)}
+                      className="w-full h-8 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
+                    >
+                      {!CASE_MANAGEMENT_RATION_CATEGORIES.includes(
+                        caseItem.rationCardCategory as CaseManagementRationCategory
+                      ) && (
+                        <option value={caseItem.rationCardCategory}>
+                          {caseItem.rationCardCategory} (Legacy)
+                        </option>
+                      )}
+                      {CASE_MANAGEMENT_RATION_CATEGORIES.map((cat) => (
+                        <option key={cat} value={cat}>
+                          {CASE_MANAGEMENT_RATION_CATEGORY_LABELS[cat]}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                   <div>
                     <label className="block font-medium mb-1">Citizen Portal Claim / Ref No</label>

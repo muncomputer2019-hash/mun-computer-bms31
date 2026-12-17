@@ -104,4 +104,66 @@ test('Screen brightness overlay, header control, Master Settings, and print isol
   assert.ok(controlTsx.includes('pointer-events-none'));
   assert.ok(controlTsx.includes('type="range"'));
   assert.ok(controlTsx.includes('createPortal(overlay, document.body)'));
+
+  const dashboardLayoutTsx = fs.readFileSync(
+    path.join(ROOT, 'frontend/layouts/DashboardLayout.tsx'),
+    'utf8'
+  );
+  assert.ok(dashboardLayoutTsx.includes('<ScreenBrightnessOverlay />'));
+  assert.ok(dashboardLayoutTsx.includes('useScreenBrightness()'));
+  assert.ok(dashboardLayoutTsx.includes("backdropFilter = 'none'"));
+  assert.ok(dashboardLayoutTsx.includes('dim-scrim'));
+  assert.ok(dashboardLayoutTsx.includes('brighten-screen'));
+  assert.ok(dashboardLayoutTsx.includes("mixBlendMode = 'screen'"));
+});
+
+test('Screen brightness persists across simulated browser reload via mun_screen_brightness localStorage key', () => {
+  const storageMap = new Map<string, string>();
+  const styleProps = new Map<string, string>();
+  const attrs = new Map<string, string>();
+
+  const prevWindow = (globalThis as any).window;
+  const prevDocument = (globalThis as any).document;
+
+  const installMockDom = () => {
+    (globalThis as any).window = {
+      localStorage: {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => storageMap.set(k, v),
+      },
+      dispatchEvent: () => true,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    (globalThis as any).document = {
+      documentElement: {
+        style: {
+          setProperty: (k: string, v: string) => styleProps.set(k, v),
+        },
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+      },
+    };
+  };
+
+  try {
+    installMockDom();
+    saveScreenBrightness(70);
+    assert.equal(storageMap.get(SCREEN_BRIGHTNESS_STORAGE_KEY), '70');
+
+    // Simulate fresh page reload with clean DOM attrs/styles while localStorage survives
+    styleProps.clear();
+    attrs.clear();
+    installMockDom();
+    const reloaded = getSavedScreenBrightness();
+    assert.equal(reloaded, 70);
+
+    saveScreenBrightness(130);
+    styleProps.clear();
+    attrs.clear();
+    installMockDom();
+    assert.equal(getSavedScreenBrightness(), 130);
+  } finally {
+    (globalThis as any).window = prevWindow;
+    (globalThis as any).document = prevDocument;
+  }
 });

@@ -19,6 +19,8 @@ import {
   AnnapurnaModuleSettings,
   AnnapurnaRoleKey,
   CASE_MANAGEMENT_RATION_CATEGORIES,
+  CASE_MANAGEMENT_RATION_CATEGORY_LABELS,
+  CaseManagementRationCategory,
   DEFAULT_ANNAPURNA_CHECKLIST,
   createDefaultAnnapurnaSettings,
 } from '../../../shared/annapurnaTypes';
@@ -126,7 +128,7 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
   const [pinCode, setPinCode] = useState('');
   const [headOfFamilyName, setHeadOfFamilyName] = useState('');
   const [rationCardNumber, setRationCardNumber] = useState('');
-  const [rationCardCategory, setRationCardCategory] = useState<'PHH' | 'AAY'>('PHH');
+  const [rationCardCategory, setRationCardCategory] = useState<CaseManagementRationCategory>('PHH');
   const [aadhaarLast4, setAadhaarLast4] = useState('');
   const [serviceCharge, setServiceCharge] = useState('');
   const [govtFee, setGovtFee] = useState('');
@@ -694,6 +696,7 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
               ))}
             </select>
             <select
+              aria-label="Filter by Ration Card Category"
               value={categoryFilter}
               onChange={(e) => setCategoryFilter(e.target.value)}
               className="h-9 px-3 bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
@@ -701,7 +704,7 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
               <option value="ALL">All Categories</option>
               {CASE_MANAGEMENT_RATION_CATEGORIES.map((cat) => (
                 <option key={cat} value={cat}>
-                  {cat}
+                  {CASE_MANAGEMENT_RATION_CATEGORY_LABELS[cat]}
                 </option>
               ))}
             </select>
@@ -1222,13 +1225,14 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
             <div>
               <label className="block font-medium mb-1">12. Ration Card Category *</label>
               <select
+                aria-label="Ration Card Category"
                 value={rationCardCategory}
-                onChange={(e) => setRationCardCategory(e.target.value as 'PHH' | 'AAY')}
+                onChange={(e) => setRationCardCategory(e.target.value as CaseManagementRationCategory)}
                 className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
               >
                 {CASE_MANAGEMENT_RATION_CATEGORIES.map((cat) => (
                   <option key={cat} value={cat}>
-                    {cat}
+                    {CASE_MANAGEMENT_RATION_CATEGORY_LABELS[cat]}
                   </option>
                 ))}
               </select>

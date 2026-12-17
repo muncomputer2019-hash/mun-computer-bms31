@@ -1,3 +1,4 @@
+"use strict";
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -38861,104 +38862,105 @@ var ErpStore = class {
   constructor(securityStore, phase03Store) {
     this.securityStore = securityStore;
     this.phase03Store = phase03Store;
-    this.customers = [];
-    this.serviceCategories = [];
-    this.serviceSubcategories = [];
-    this.services = [];
-    this.wbsedclChargeSlabs = [];
-    this.wbsedclTransactions = [];
-    this.referenceFields = [];
-    this.applications = [];
-    this.documents = [];
-    this.reassignmentRequests = [];
-    this.followUps = [];
-    this.notes = [];
-    this.deliveries = [];
-    this.cancellationRequests = [];
-    this.payments = [];
-    this.paymentCorrections = [];
-    this.refunds = [];
-    this.expenses = [];
-    this.incomeVouchers = [];
-    this.feedbacks = [];
-    this.notifications = [];
-    this.activities = [];
-    this.exportLogs = [];
-    this.appointments = [];
-    this.appointmentSettings = {
-      publicBookingEnabled: true,
-      confirmationMode: "AUTOMATIC",
-      otpRequired: true,
-      dailyCapacity: 30,
-      slotDurationMinutes: DEFAULT_SLOT_DURATION_MINUTES,
-      timezone: "Asia/Kolkata",
-      workingDays: [1, 2, 3, 4, 5, 6],
-      startTime: DEFAULT_OFFICE_START_TIME,
-      endTime: DEFAULT_OFFICE_END_TIME,
-      lunchBreakEnabled: true,
-      lunchStartTime: DEFAULT_LUNCH_START_TIME,
-      lunchEndTime: DEFAULT_LUNCH_END_TIME,
-      advanceBookingDays: 14,
-      minAdvanceBookingMinutes: DEFAULT_MIN_ADVANCE_MINUTES,
-      cancelCutoffMinutes: 60,
-      maxCustomersPerSlot: DEFAULT_MAX_CUSTOMERS_PER_SLOT,
-      perServiceSettings: {},
-      holidays: createSeededWbOfficialHolidays("MC2627110001"),
-      updatedAt: "2026-11-16T09:00:00.000Z",
-      updatedBy: "MC2627110001"
-    };
-    this.appointmentTokenSequences = {};
-    this.appointmentMutex = Promise.resolve();
-    this.rewardCampaignSettings = createDefaultRewardCampaignSettings();
-    this.scratchCards = [];
-    this.rewardLedger = [];
-    this.referralEarnings = [];
-    this.campaignAuditLogs = [];
-    this.customerPromises = [];
-    this.recoveryFollowUps = [];
-    this.reminderEvents = [];
-    this.paymentAuditLogs = [];
-    this.rewardMutex = Promise.resolve();
-    this.serviceCodeSequences = {};
-    this.issuedServiceCodes = /* @__PURE__ */ new Set();
-    this.serviceCodeMutex = Promise.resolve();
-    this.deletedServiceIds = /* @__PURE__ */ new Set();
-    this.deletedServiceCodes = /* @__PURE__ */ new Set();
-    this.deletedServiceNames = /* @__PURE__ */ new Set();
-    this.deletedCategoryCodes = /* @__PURE__ */ new Set();
-    this.deletedSubcategoryCodes = /* @__PURE__ */ new Set();
-    this.deletedCustomerIds = /* @__PURE__ */ new Set();
-    this.deletedApplicationNos = /* @__PURE__ */ new Set();
-    this.nextIds = {
-      customer: 1,
-      category: 1,
-      subcategory: 1,
-      service: 1,
-      refField: 1,
-      appRef: 1,
-      app: 1,
-      doc: 1,
-      assign: 1,
-      reassignReq: 1,
-      statusEvt: 1,
-      followUp: 1,
-      note: 1,
-      delivery: 1,
-      cancelReq: 1,
-      payment: 1,
-      paymentCorrection: 1,
-      refund: 1,
-      expense: 1,
-      income: 1,
-      feedback: 1,
-      notif: 1,
-      activity: 1,
-      exportLog: 1,
-      appointment: 1
-    };
-    this.slaDueMsCache = /* @__PURE__ */ new Map();
     this.seedEnterpriseBaseline();
   }
+  securityStore;
+  phase03Store;
+  customers = [];
+  serviceCategories = [];
+  serviceSubcategories = [];
+  services = [];
+  wbsedclChargeSlabs = [];
+  wbsedclTransactions = [];
+  referenceFields = [];
+  applications = [];
+  documents = [];
+  reassignmentRequests = [];
+  followUps = [];
+  notes = [];
+  deliveries = [];
+  cancellationRequests = [];
+  payments = [];
+  paymentCorrections = [];
+  refunds = [];
+  expenses = [];
+  incomeVouchers = [];
+  feedbacks = [];
+  notifications = [];
+  activities = [];
+  exportLogs = [];
+  appointments = [];
+  appointmentSettings = {
+    publicBookingEnabled: true,
+    confirmationMode: "AUTOMATIC",
+    otpRequired: true,
+    dailyCapacity: 30,
+    slotDurationMinutes: DEFAULT_SLOT_DURATION_MINUTES,
+    timezone: "Asia/Kolkata",
+    workingDays: [1, 2, 3, 4, 5, 6],
+    startTime: DEFAULT_OFFICE_START_TIME,
+    endTime: DEFAULT_OFFICE_END_TIME,
+    lunchBreakEnabled: true,
+    lunchStartTime: DEFAULT_LUNCH_START_TIME,
+    lunchEndTime: DEFAULT_LUNCH_END_TIME,
+    advanceBookingDays: 14,
+    minAdvanceBookingMinutes: DEFAULT_MIN_ADVANCE_MINUTES,
+    cancelCutoffMinutes: 60,
+    maxCustomersPerSlot: DEFAULT_MAX_CUSTOMERS_PER_SLOT,
+    perServiceSettings: {},
+    holidays: createSeededWbOfficialHolidays("MC2627110001"),
+    updatedAt: "2026-11-16T09:00:00.000Z",
+    updatedBy: "MC2627110001"
+  };
+  appointmentTokenSequences = {};
+  appointmentMutex = Promise.resolve();
+  rewardCampaignSettings = createDefaultRewardCampaignSettings();
+  scratchCards = [];
+  rewardLedger = [];
+  referralEarnings = [];
+  campaignAuditLogs = [];
+  customerPromises = [];
+  recoveryFollowUps = [];
+  reminderEvents = [];
+  paymentAuditLogs = [];
+  rewardMutex = Promise.resolve();
+  serviceCodeSequences = {};
+  issuedServiceCodes = /* @__PURE__ */ new Set();
+  serviceCodeMutex = Promise.resolve();
+  deletedServiceIds = /* @__PURE__ */ new Set();
+  deletedServiceCodes = /* @__PURE__ */ new Set();
+  deletedServiceNames = /* @__PURE__ */ new Set();
+  deletedCategoryCodes = /* @__PURE__ */ new Set();
+  deletedSubcategoryCodes = /* @__PURE__ */ new Set();
+  deletedCustomerIds = /* @__PURE__ */ new Set();
+  deletedApplicationNos = /* @__PURE__ */ new Set();
+  nextIds = {
+    customer: 1,
+    category: 1,
+    subcategory: 1,
+    service: 1,
+    refField: 1,
+    appRef: 1,
+    app: 1,
+    doc: 1,
+    assign: 1,
+    reassignReq: 1,
+    statusEvt: 1,
+    followUp: 1,
+    note: 1,
+    delivery: 1,
+    cancelReq: 1,
+    payment: 1,
+    paymentCorrection: 1,
+    refund: 1,
+    expense: 1,
+    income: 1,
+    feedback: 1,
+    notif: 1,
+    activity: 1,
+    exportLog: 1,
+    appointment: 1
+  };
   nextNumericId(key) {
     return this.nextIds[key]++;
   }
@@ -39798,6 +39800,7 @@ var ErpStore = class {
       isSubmissionReady: missingRequiredLabels.length === 0 || Boolean(app.mandatoryDocExceptionReason?.trim())
     };
   }
+  slaDueMsCache = /* @__PURE__ */ new Map();
   computeSlaStatus(app) {
     if (app.status === "Cancelled" || app.status === "Rejected") {
       return { label: "Closed", badge: "neutral" };
@@ -40545,6 +40548,8 @@ var SINGLE_DESIGNATED_MANAGER_NAME = "MAMUN REJA";
 var SINGLE_DESIGNATED_MANAGER_MOBILE = "+918101352105";
 var SINGLE_DESIGNATED_ADDRESS = "Vill Mamudpur, PO Juginda, PS Domkal, Dist Murshidabad, State West Bengal, Pin Code 742406";
 var FirestorePersistenceError = class extends Error {
+  statusCode;
+  code;
   constructor(message2, statusCode = 503, code = "FIRESTORE_PERSISTENCE_ERROR") {
     super(message2);
     this.name = "FirestorePersistenceError";
@@ -43624,8 +43629,9 @@ function resolveRateLimitPolicies(baseAuthMaxPerMin = 40, captchaMaxPerMin) {
   };
 }
 var BoundedMemoryRateLimitBackend = class {
+  name = "bounded-memory";
+  buckets;
   constructor(backingMap) {
-    this.name = "bounded-memory";
     this.buckets = backingMap ?? /* @__PURE__ */ new Map();
   }
   pruneExpired(nowMs = Date.now()) {
@@ -43670,10 +43676,12 @@ var FirestoreCleanupCoordinator = class {
   constructor(cleanupIntervalMs = CLEANUP_INTERVAL_MS, batchLimit = CLEANUP_BATCH_LIMIT) {
     this.cleanupIntervalMs = cleanupIntervalMs;
     this.batchLimit = batchLimit;
-    // Keyed by Firestore instance via WeakMap so a runtime's Firestore client shares
-    // one interval/concurrency throttle without retaining stale test instances in memory.
-    this.stateByDb = /* @__PURE__ */ new WeakMap();
   }
+  cleanupIntervalMs;
+  batchLimit;
+  // Keyed by Firestore instance via WeakMap so a runtime's Firestore client shares
+  // one interval/concurrency throttle without retaining stale test instances in memory.
+  stateByDb = /* @__PURE__ */ new WeakMap();
   maybeCleanupExpired(db, nowMs) {
     const dbKey = db;
     let state = this.stateByDb.get(dbKey);
@@ -43713,10 +43721,13 @@ var FirestoreCleanupCoordinator = class {
 var FirestoreRateLimitBackend = class {
   constructor(getFirestoreFn, options = {}) {
     this.getFirestoreFn = getFirestoreFn;
-    this.name = "firestore-transactional";
     this.opTimeoutMs = typeof options.opTimeoutMs === "number" && Number.isFinite(options.opTimeoutMs) && options.opTimeoutMs > 0 ? Math.floor(options.opTimeoutMs) : FIRESTORE_OP_TIMEOUT_MS;
     this.cleanupCoordinator = options.cleanupCoordinator ?? getSharedFirestoreCleanupCoordinator();
   }
+  getFirestoreFn;
+  name = "firestore-transactional";
+  opTimeoutMs;
+  cleanupCoordinator;
   async consume(params) {
     const nowMs = params.nowMs ?? Date.now();
     const docId = buildRateLimitBucketKey(params.scope, params.identity);
@@ -43930,12 +43941,13 @@ function getIstYearMonth(date = /* @__PURE__ */ new Date()) {
 var UserIdSequenceService = class {
   constructor(config = DEFAULT_CONFIG) {
     this.config = config;
-    this.sequences = /* @__PURE__ */ new Map();
-    this.issuedIds = /* @__PURE__ */ new Set();
-    this.idGenerationHistory = [];
-    this.lockQueue = Promise.resolve();
-    this.nextHistId = 1;
   }
+  config;
+  sequences = /* @__PURE__ */ new Map();
+  issuedIds = /* @__PURE__ */ new Set();
+  idGenerationHistory = [];
+  lockQueue = Promise.resolve();
+  nextHistId = 1;
   getPrefixPreview(_role, year, month) {
     const ist = getIstYearMonth();
     const targetYear = year ?? ist.year;
@@ -44479,36 +44491,43 @@ var DEFAULT_REPORT_PERMISSION_MATRIX = {
   }
 };
 var SecurityStore = class {
+  sequenceService = new UserIdSequenceService({
+    companyPrefix: "MC",
+    serialPadding: 4
+  });
+  users = [];
+  sessions = /* @__PURE__ */ new Map();
+  // keyed by tokenHash
+  revokedTokenHashes = /* @__PURE__ */ new Set();
+  otpChallenges = /* @__PURE__ */ new Map();
+  captchaChallenges = /* @__PURE__ */ new Map();
+  usedCaptchaNonces = /* @__PURE__ */ new Set();
+  authChallenges = /* @__PURE__ */ new Map();
+  otpStep1Cooldowns = /* @__PURE__ */ new Map();
+  registrationRequests = [];
+  securityLogs = [];
+  auditLogs = [];
+  permissionHistory = [];
+  rateLimitBuckets = /* @__PURE__ */ new Map();
+  // Phase 02 Final Master: Departments & 3-Tier Service RBAC
+  departments = [];
+  managerServiceAssignments = [];
+  staffServiceRequests = [];
+  staffServicePermissions = [];
+  serviceApprovalLogs = [];
+  phase02Notifications = [];
+  sessionTtlMs;
+  rememberMeTtlMs;
+  otpTtlMs;
+  otpResendCooldownMs;
+  maxFailedAttempts;
+  lockDurationMs;
+  persistencePath;
+  nextUserNumericId = 1;
+  nextRequestNumericId = 1;
+  nextLogId = 1;
+  nextSvcSeq = 1;
   constructor(options = {}) {
-    this.sequenceService = new UserIdSequenceService({
-      companyPrefix: "MC",
-      serialPadding: 4
-    });
-    this.users = [];
-    this.sessions = /* @__PURE__ */ new Map();
-    // keyed by tokenHash
-    this.revokedTokenHashes = /* @__PURE__ */ new Set();
-    this.otpChallenges = /* @__PURE__ */ new Map();
-    this.captchaChallenges = /* @__PURE__ */ new Map();
-    this.usedCaptchaNonces = /* @__PURE__ */ new Set();
-    this.authChallenges = /* @__PURE__ */ new Map();
-    this.otpStep1Cooldowns = /* @__PURE__ */ new Map();
-    this.registrationRequests = [];
-    this.securityLogs = [];
-    this.auditLogs = [];
-    this.permissionHistory = [];
-    this.rateLimitBuckets = /* @__PURE__ */ new Map();
-    // Phase 02 Final Master: Departments & 3-Tier Service RBAC
-    this.departments = [];
-    this.managerServiceAssignments = [];
-    this.staffServiceRequests = [];
-    this.staffServicePermissions = [];
-    this.serviceApprovalLogs = [];
-    this.phase02Notifications = [];
-    this.nextUserNumericId = 1;
-    this.nextRequestNumericId = 1;
-    this.nextLogId = 1;
-    this.nextSvcSeq = 1;
     this.sessionTtlMs = options.sessionTtlMs ?? 60 * 60 * 1e3;
     this.rememberMeTtlMs = Math.min(
       options.rememberMeTtlMs ?? MAX_REMEMBER_ME_MS,
@@ -44804,6 +44823,7 @@ var SecurityStore = class {
       { skipFirebaseSync: true }
     );
   }
+  externalPermissionResolver;
   setExternalPermissionResolver(resolver) {
     this.externalPermissionResolver = resolver;
   }
@@ -58173,29 +58193,29 @@ function resolveBlockMunicipalityDisplay(records, input) {
     masterStatus: void 0
   };
 }
-function formatWardLabel(wardNo, wardName) {
-  const numStr = String(wardNo).trim();
-  const cleanNo = numStr.toLowerCase().startsWith("ward") ? numStr : `Ward ${numStr}`;
-  const cleanName = sanitizeBlockMunicipalityName(wardName);
-  if (cleanName && cleanName.toLowerCase() !== cleanNo.toLowerCase()) {
-    return `${cleanNo} - ${cleanName}`;
+function parseWardNumberValue(input) {
+  if (typeof input === "number") {
+    return Number.isInteger(input) && input > 0 ? input : null;
   }
-  return cleanNo;
+  const raw = String(input ?? "").trim();
+  if (!raw) return null;
+  const match = /^(?:ward\s*[-:#.]?\s*)?0*(\d+)$/i.exec(raw);
+  if (!match) return null;
+  const num = Number(match[1]);
+  return Number.isSafeInteger(num) && num > 0 ? num : null;
 }
-function parseWardNumberValue(value) {
-  const num = Number(value);
-  if (Number.isFinite(num)) return Math.trunc(num);
-  const match = /(\d+)/.exec(String(value ?? ""));
-  return match ? Number(match[1]) : 0;
+function formatWardLabel(wardNo, wardName) {
+  const cleanName = String(wardName ?? "").trim();
+  if (cleanName) return cleanName;
+  const num = parseWardNumberValue(wardNo);
+  return num !== null ? `Ward ${num}` : String(wardNo ?? "").trim();
 }
 
 // server/phase03Store.ts
 var DocumentSequenceGenerator = class {
-  constructor() {
-    this.counters = /* @__PURE__ */ new Map();
-    this.issued = /* @__PURE__ */ new Set();
-    this.lock = Promise.resolve();
-  }
+  counters = /* @__PURE__ */ new Map();
+  issued = /* @__PURE__ */ new Set();
+  lock = Promise.resolve();
   getCurrentFinancialYear(date = /* @__PURE__ */ new Date()) {
     const istOffsetMs = 330 * 6e4;
     const ist = new Date(date.getTime() + istOffsetMs);
@@ -58294,483 +58314,482 @@ var DocumentSequenceGenerator = class {
   }
 };
 var Phase03Store = class {
-  constructor() {
-    this.docSequence = new DocumentSequenceGenerator();
-    this.companyProfile = {
-      companyName: "MUN COMPUTER",
-      addressLine: "Village Mamudpur (Chowmatha More)",
-      postOffice: "Juginda",
-      policeStation: "Domkal",
-      district: "Murshidabad",
-      stateName: "West Bengal",
-      countryName: "India",
+  docSequence = new DocumentSequenceGenerator();
+  companyProfile = {
+    companyName: "MUN COMPUTER",
+    addressLine: "Village Mamudpur (Chowmatha More)",
+    postOffice: "Juginda",
+    policeStation: "Domkal",
+    district: "Murshidabad",
+    stateName: "West Bengal",
+    countryName: "India",
+    pinCode: "742406",
+    mobile: "+91 8101352105",
+    whatsapp: "+91 8101352105",
+    email: "MUNCOMPUTER2019@GMAIL.COM",
+    website: "",
+    gstNumber: "",
+    panNumber: "",
+    upiId: "8101352105-10@ybl",
+    bankDetails: "",
+    logoUrl: "/assets/aistudio/MUN_COMPUTER_Gmail_Profile_1024_32358fab.png",
+    signatureUrl: "",
+    stampUrl: "",
+    updatedAt: "2026-11-16T10:00:00.000Z"
+  };
+  serviceRates = [
+    {
+      id: 1,
+      serviceCode: "MC2627SRV-001",
+      serviceName: "Lakshmir Bhandar Application",
+      category: "Government Scheme Services",
+      customerCharge: 500,
+      serviceCost: 150,
+      profitAmount: 350,
+      currentVersion: 1,
+      effectiveDate: "2026-04-01",
+      status: "active",
+      versions: [
+        {
+          versionNo: 1,
+          customerCharge: 500,
+          serviceCost: 150,
+          profitAmount: 350,
+          effectiveDate: "2026-04-01",
+          changeReason: "FY 2026-27 Base Schedule",
+          approvalStatus: "Approved",
+          proposedBy: "MC2627110001",
+          approvedBy: "MC2627110001",
+          createdAt: "2026-04-01T09:00:00.000Z"
+        }
+      ]
+    },
+    {
+      id: 2,
+      serviceCode: "MC2627SRV-002",
+      serviceName: "Swasthya Sathi Card Application",
+      category: "Government Scheme Services",
+      customerCharge: 1200,
+      serviceCost: 400,
+      profitAmount: 800,
+      currentVersion: 1,
+      effectiveDate: "2026-04-01",
+      status: "active",
+      versions: [
+        {
+          versionNo: 1,
+          customerCharge: 1200,
+          serviceCost: 400,
+          profitAmount: 800,
+          effectiveDate: "2026-04-01",
+          changeReason: "FY 2026-27 Base Schedule",
+          approvalStatus: "Approved",
+          proposedBy: "MC2627110001",
+          approvedBy: "MC2627110001",
+          createdAt: "2026-04-01T09:00:00.000Z"
+        }
+      ]
+    },
+    {
+      id: 3,
+      serviceCode: "MC2627SRV-003",
+      serviceName: "Krishak Bandhu Registration",
+      category: "Government Scheme Services",
+      customerCharge: 3200,
+      serviceCost: 2400,
+      profitAmount: 800,
+      currentVersion: 1,
+      effectiveDate: "2026-04-01",
+      status: "active",
+      versions: [
+        {
+          versionNo: 1,
+          customerCharge: 3200,
+          serviceCost: 2400,
+          profitAmount: 800,
+          effectiveDate: "2026-04-01",
+          changeReason: "FY 2026-27 Base Schedule",
+          approvalStatus: "Approved",
+          proposedBy: "MC2627110001",
+          approvedBy: "MC2627110001",
+          createdAt: "2026-04-01T09:00:00.000Z"
+        }
+      ]
+    }
+  ];
+  // Completed transaction snapshots remain IMMUTABLE even when service rates change
+  completedRateSnapshots = [];
+  globalConfig = {
+    financialYearLabel: "April to March",
+    financialYearStartMonth: 4,
+    financialYearEndMonth: 3,
+    timezone: "Asia/Kolkata",
+    defaultLanguage: "en",
+    dateFormat: "DD/MM/YYYY",
+    currencyCode: "INR",
+    currencySymbol: "\u20B9",
+    maxDiscountPercent: 100,
+    prefixes: {
+      RECEIPT: "MCR",
+      INVOICE: "MCI",
+      APPLICATION: "MCA",
+      APPOINTMENT: "MAP"
+    }
+  };
+  notificationTemplates = [
+    {
+      eventKey: "PAYMENT_RECEIVED",
+      eventLabel: "Payment Received",
+      smsEnabled: false,
+      emailEnabled: false,
+      whatsappEnabled: false,
+      dashboardEnabled: true,
+      subject: "MUN COMPUTER \u2014 Payment Receipt {{receipt_no}}",
+      body: "Dear {{customer_name}}, we received \u20B9{{amount}} for {{service_name}} ({{receipt_no}}). Thank you \u2014 MUN COMPUTER."
+    },
+    {
+      eventKey: "PAYMENT_PENDING",
+      eventLabel: "Payment Pending",
+      smsEnabled: false,
+      emailEnabled: false,
+      whatsappEnabled: false,
+      dashboardEnabled: true,
+      subject: "MUN COMPUTER \u2014 Payment Reminder {{application_no}}",
+      body: "Dear {{customer_name}}, balance \u20B9{{balance_due}} is pending for {{application_no}}."
+    },
+    {
+      eventKey: "APPLICATION_STATUS_UPDATE",
+      eventLabel: "Application Status Update",
+      smsEnabled: false,
+      emailEnabled: false,
+      whatsappEnabled: false,
+      dashboardEnabled: true,
+      subject: "Application {{application_no}} Status: {{status}}",
+      body: "Hello {{customer_name}}, your application {{application_no}} status is now {{status}}."
+    },
+    {
+      eventKey: "SERVICE_COMPLETED",
+      eventLabel: "Service Completed",
+      smsEnabled: false,
+      emailEnabled: false,
+      whatsappEnabled: false,
+      dashboardEnabled: true,
+      subject: "Service Completed \u2014 {{application_no}}",
+      body: "Dear {{customer_name}}, your service {{service_name}} is completed and ready for delivery at MUN COMPUTER."
+    },
+    {
+      eventKey: "SECURE_LOGIN_OTP",
+      eventLabel: "Secure Login OTP",
+      smsEnabled: false,
+      emailEnabled: false,
+      whatsappEnabled: false,
+      dashboardEnabled: true,
+      subject: "MUN COMPUTER Login Verification OTP",
+      body: "Your one-time verification code is {{otp}}. Valid for 5 minutes. Never share this code."
+    },
+    {
+      eventKey: "PASSWORD_RESET_OTP",
+      eventLabel: "Password Reset OTP",
+      smsEnabled: false,
+      emailEnabled: false,
+      whatsappEnabled: false,
+      dashboardEnabled: true,
+      subject: "MUN COMPUTER Password Reset OTP",
+      body: "Use code {{otp}} to reset your MUN COMPUTER password. Valid for 5 minutes."
+    },
+    {
+      eventKey: "SERVICE_THANK_YOU",
+      eventLabel: "Service Thank You",
+      smsEnabled: false,
+      emailEnabled: false,
+      whatsappEnabled: false,
+      dashboardEnabled: true,
+      subject: "Thank You for Visiting MUN COMPUTER",
+      body: "Thank you {{customer_name}} for choosing MUN COMPUTER, Mamudpur, Domkal. Call +91 8101352105 for assistance."
+    },
+    {
+      eventKey: "APPOINTMENT_CONFIRMED",
+      eventLabel: "Appointment Confirmed",
+      smsEnabled: true,
+      emailEnabled: false,
+      whatsappEnabled: false,
+      dashboardEnabled: true,
+      subject: "Appointment Confirmed \u2014 {{appointment_id}} (Token {{token_number}})",
+      body: "Dear {{customer_name}}, your appointment {{appointment_id}} (Token {{token_number}}) for {{service_name}} is confirmed on {{appointment_date}} at {{slot_time}} IST \u2014 MUN COMPUTER."
+    },
+    {
+      eventKey: "APPOINTMENT_RESCHEDULED",
+      eventLabel: "Appointment Rescheduled",
+      smsEnabled: true,
+      emailEnabled: false,
+      whatsappEnabled: false,
+      dashboardEnabled: true,
+      subject: "Appointment Rescheduled \u2014 {{appointment_id}}",
+      body: "Dear {{customer_name}}, your appointment {{appointment_id}} (Token {{token_number}}) has been rescheduled to {{appointment_date}} at {{slot_time}} IST \u2014 MUN COMPUTER."
+    },
+    {
+      eventKey: "APPOINTMENT_CANCELLED",
+      eventLabel: "Appointment Cancelled",
+      smsEnabled: true,
+      emailEnabled: false,
+      whatsappEnabled: false,
+      dashboardEnabled: true,
+      subject: "Appointment Cancelled \u2014 {{appointment_id}}",
+      body: "Dear {{customer_name}}, your appointment {{appointment_id}} scheduled for {{appointment_date}} at {{slot_time}} has been cancelled. Reason: {{reason}} \u2014 MUN COMPUTER."
+    }
+  ];
+  printSettings = {
+    paperSize: "A4",
+    printMode: "Print Preview then Print",
+    includeLogo: true,
+    includeDigitalSignature: true,
+    includeCompanyStamp: true,
+    defaultCopies: 1
+  };
+  documentTemplates = [
+    {
+      id: 1,
+      docType: "RECEIPT",
+      designVariant: "Simple Professional",
+      termsAndConditions: "1. All receipts are valid subject to realization of payment. 2. Original receipt required for hardware pickup.",
+      disclaimer: "MUN COMPUTER is not responsible for customer-supplied external storage media beyond 30 days.",
+      showQr: true,
+      versionNo: 1,
+      updatedAt: "2026-04-01T09:00:00.000Z",
+      snapshots: [
+        {
+          versionNo: 1,
+          designVariant: "Simple Professional",
+          termsAndConditions: "1. All receipts are valid subject to realization of payment. 2. Original receipt required for hardware pickup.",
+          disclaimer: "MUN COMPUTER is not responsible for customer-supplied external storage media beyond 30 days.",
+          savedAt: "2026-04-01T09:00:00.000Z"
+        }
+      ]
+    },
+    {
+      id: 2,
+      docType: "INVOICE",
+      designVariant: "Detailed Professional",
+      termsAndConditions: "1. Payment due upon delivery unless corporate credit is approved. 2. Subject to Murshidabad jurisdiction.",
+      disclaimer: "Computer-generated invoice verified by MUN COMPUTER authorized counter.",
+      showQr: true,
+      versionNo: 1,
+      updatedAt: "2026-04-01T09:00:00.000Z",
+      snapshots: [
+        {
+          versionNo: 1,
+          designVariant: "Detailed Professional",
+          termsAndConditions: "1. Payment due upon delivery unless corporate credit is approved. 2. Subject to Murshidabad jurisdiction.",
+          disclaimer: "Computer-generated invoice verified by MUN COMPUTER authorized counter.",
+          savedAt: "2026-04-01T09:00:00.000Z"
+        }
+      ]
+    }
+  ];
+  paymentQrSettings = {
+    cashEnabled: true,
+    upiEnabled: true,
+    otherEnabled: true,
+    qrType: "Dynamic QR",
+    qrOnReceipt: true,
+    qrOnInvoice: true,
+    qrOnAcknowledgement: true,
+    manualVerificationRequired: true,
+    upiId: "8101352105-10@ybl",
+    payeeName: "MAMUN REJA",
+    staticQrPreviewUrl: "/assets/aistudio/WhatsApp_Image_2026-11-24_at_5.41.45_PM_2269e4e5.jpeg",
+    qrAmountSource: "BALANCE_DUE",
+    hideQrWhenZeroDue: false,
+    dynamicQrProviderConfigured: false
+  };
+  securityPolicy = {
+    masterSettingsAccess: "ADMIN_ONLY",
+    userCreationAuthority: "ADMIN_ONLY",
+    approvalAuthority: "ADMIN_ONLY",
+    sessionDurationMinutes: 60,
+    inactivityAutoLogoutMinutes: 60,
+    passwordPolicy: "Strong",
+    failedLoginAttemptsLimit: 5,
+    accountLockoutMinutes: 3,
+    twoFactorRequiredRoles: ["ADMIN", "MANAGER", "STAFF"]
+  };
+  settingsProposals = [];
+  settingsHistory = [
+    {
+      id: 1,
+      settingModule: "Global Configuration",
+      settingName: "Financial Year & Timezone",
+      oldValue: "Default",
+      newValue: "April\u2013March \xB7 Asia/Kolkata \xB7 INR \u20B9",
+      changeReason: "Phase 03 Initial Regional Configuration",
+      changedBy: "MC2627110001",
+      approvedBy: "MC2627110001",
+      createdAt: "2026-04-01T09:00:00.000Z"
+    }
+  ];
+  branches = [
+    {
+      id: 1,
+      branchCode: "BR-01",
+      name: "Single Branch \u2013 MUN COMPUTER",
+      address: "Village Mamudpur (Chowmatha More), P.O. Juginda, P.S. Domkal, Murshidabad, WB - 742406",
       pinCode: "742406",
-      mobile: "+91 8101352105",
-      whatsapp: "+91 8101352105",
-      email: "MUNCOMPUTER2019@GMAIL.COM",
-      website: "",
-      gstNumber: "",
-      panNumber: "",
-      upiId: "8101352105-10@ybl",
-      bankDetails: "",
-      logoUrl: "/assets/aistudio/MUN_COMPUTER_Gmail_Profile_1024_32358fab.png",
-      signatureUrl: "",
-      stampUrl: "",
-      updatedAt: "2026-11-16T10:00:00.000Z"
-    };
-    this.serviceRates = [
-      {
-        id: 1,
-        serviceCode: "MC2627SRV-001",
-        serviceName: "Lakshmir Bhandar Application",
-        category: "Government Scheme Services",
-        customerCharge: 500,
-        serviceCost: 150,
-        profitAmount: 350,
-        currentVersion: 1,
-        effectiveDate: "2026-04-01",
-        status: "active",
-        versions: [
-          {
-            versionNo: 1,
-            customerCharge: 500,
-            serviceCost: 150,
-            profitAmount: 350,
-            effectiveDate: "2026-04-01",
-            changeReason: "FY 2026-27 Base Schedule",
-            approvalStatus: "Approved",
-            proposedBy: "MC2627110001",
-            approvedBy: "MC2627110001",
-            createdAt: "2026-04-01T09:00:00.000Z"
-          }
-        ]
-      },
-      {
-        id: 2,
-        serviceCode: "MC2627SRV-002",
-        serviceName: "Swasthya Sathi Card Application",
-        category: "Government Scheme Services",
-        customerCharge: 1200,
-        serviceCost: 400,
-        profitAmount: 800,
-        currentVersion: 1,
-        effectiveDate: "2026-04-01",
-        status: "active",
-        versions: [
-          {
-            versionNo: 1,
-            customerCharge: 1200,
-            serviceCost: 400,
-            profitAmount: 800,
-            effectiveDate: "2026-04-01",
-            changeReason: "FY 2026-27 Base Schedule",
-            approvalStatus: "Approved",
-            proposedBy: "MC2627110001",
-            approvedBy: "MC2627110001",
-            createdAt: "2026-04-01T09:00:00.000Z"
-          }
-        ]
-      },
-      {
-        id: 3,
-        serviceCode: "MC2627SRV-003",
-        serviceName: "Krishak Bandhu Registration",
-        category: "Government Scheme Services",
-        customerCharge: 3200,
-        serviceCost: 2400,
-        profitAmount: 800,
-        currentVersion: 1,
-        effectiveDate: "2026-04-01",
-        status: "active",
-        versions: [
-          {
-            versionNo: 1,
-            customerCharge: 3200,
-            serviceCost: 2400,
-            profitAmount: 800,
-            effectiveDate: "2026-04-01",
-            changeReason: "FY 2026-27 Base Schedule",
-            approvalStatus: "Approved",
-            proposedBy: "MC2627110001",
-            approvedBy: "MC2627110001",
-            createdAt: "2026-04-01T09:00:00.000Z"
-          }
-        ]
-      }
-    ];
-    // Completed transaction snapshots remain IMMUTABLE even when service rates change
-    this.completedRateSnapshots = [];
-    this.globalConfig = {
-      financialYearLabel: "April to March",
-      financialYearStartMonth: 4,
-      financialYearEndMonth: 3,
-      timezone: "Asia/Kolkata",
-      defaultLanguage: "en",
-      dateFormat: "DD/MM/YYYY",
-      currencyCode: "INR",
-      currencySymbol: "\u20B9",
-      maxDiscountPercent: 100,
-      prefixes: {
-        RECEIPT: "MCR",
-        INVOICE: "MCI",
-        APPLICATION: "MCA",
-        APPOINTMENT: "MAP"
-      }
-    };
-    this.notificationTemplates = [
-      {
-        eventKey: "PAYMENT_RECEIVED",
-        eventLabel: "Payment Received",
-        smsEnabled: false,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "MUN COMPUTER \u2014 Payment Receipt {{receipt_no}}",
-        body: "Dear {{customer_name}}, we received \u20B9{{amount}} for {{service_name}} ({{receipt_no}}). Thank you \u2014 MUN COMPUTER."
-      },
-      {
-        eventKey: "PAYMENT_PENDING",
-        eventLabel: "Payment Pending",
-        smsEnabled: false,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "MUN COMPUTER \u2014 Payment Reminder {{application_no}}",
-        body: "Dear {{customer_name}}, balance \u20B9{{balance_due}} is pending for {{application_no}}."
-      },
-      {
-        eventKey: "APPLICATION_STATUS_UPDATE",
-        eventLabel: "Application Status Update",
-        smsEnabled: false,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "Application {{application_no}} Status: {{status}}",
-        body: "Hello {{customer_name}}, your application {{application_no}} status is now {{status}}."
-      },
-      {
-        eventKey: "SERVICE_COMPLETED",
-        eventLabel: "Service Completed",
-        smsEnabled: false,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "Service Completed \u2014 {{application_no}}",
-        body: "Dear {{customer_name}}, your service {{service_name}} is completed and ready for delivery at MUN COMPUTER."
-      },
-      {
-        eventKey: "SECURE_LOGIN_OTP",
-        eventLabel: "Secure Login OTP",
-        smsEnabled: false,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "MUN COMPUTER Login Verification OTP",
-        body: "Your one-time verification code is {{otp}}. Valid for 5 minutes. Never share this code."
-      },
-      {
-        eventKey: "PASSWORD_RESET_OTP",
-        eventLabel: "Password Reset OTP",
-        smsEnabled: false,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "MUN COMPUTER Password Reset OTP",
-        body: "Use code {{otp}} to reset your MUN COMPUTER password. Valid for 5 minutes."
-      },
-      {
-        eventKey: "SERVICE_THANK_YOU",
-        eventLabel: "Service Thank You",
-        smsEnabled: false,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "Thank You for Visiting MUN COMPUTER",
-        body: "Thank you {{customer_name}} for choosing MUN COMPUTER, Mamudpur, Domkal. Call +91 8101352105 for assistance."
-      },
-      {
-        eventKey: "APPOINTMENT_CONFIRMED",
-        eventLabel: "Appointment Confirmed",
-        smsEnabled: true,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "Appointment Confirmed \u2014 {{appointment_id}} (Token {{token_number}})",
-        body: "Dear {{customer_name}}, your appointment {{appointment_id}} (Token {{token_number}}) for {{service_name}} is confirmed on {{appointment_date}} at {{slot_time}} IST \u2014 MUN COMPUTER."
-      },
-      {
-        eventKey: "APPOINTMENT_RESCHEDULED",
-        eventLabel: "Appointment Rescheduled",
-        smsEnabled: true,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "Appointment Rescheduled \u2014 {{appointment_id}}",
-        body: "Dear {{customer_name}}, your appointment {{appointment_id}} (Token {{token_number}}) has been rescheduled to {{appointment_date}} at {{slot_time}} IST \u2014 MUN COMPUTER."
-      },
-      {
-        eventKey: "APPOINTMENT_CANCELLED",
-        eventLabel: "Appointment Cancelled",
-        smsEnabled: true,
-        emailEnabled: false,
-        whatsappEnabled: false,
-        dashboardEnabled: true,
-        subject: "Appointment Cancelled \u2014 {{appointment_id}}",
-        body: "Dear {{customer_name}}, your appointment {{appointment_id}} scheduled for {{appointment_date}} at {{slot_time}} has been cancelled. Reason: {{reason}} \u2014 MUN COMPUTER."
-      }
-    ];
-    this.printSettings = {
-      paperSize: "A4",
-      printMode: "Print Preview then Print",
-      includeLogo: true,
-      includeDigitalSignature: true,
-      includeCompanyStamp: true,
-      defaultCopies: 1
-    };
-    this.documentTemplates = [
-      {
-        id: 1,
-        docType: "RECEIPT",
-        designVariant: "Simple Professional",
-        termsAndConditions: "1. All receipts are valid subject to realization of payment. 2. Original receipt required for hardware pickup.",
-        disclaimer: "MUN COMPUTER is not responsible for customer-supplied external storage media beyond 30 days.",
-        showQr: true,
-        versionNo: 1,
-        updatedAt: "2026-04-01T09:00:00.000Z",
-        snapshots: [
-          {
-            versionNo: 1,
-            designVariant: "Simple Professional",
-            termsAndConditions: "1. All receipts are valid subject to realization of payment. 2. Original receipt required for hardware pickup.",
-            disclaimer: "MUN COMPUTER is not responsible for customer-supplied external storage media beyond 30 days.",
-            savedAt: "2026-04-01T09:00:00.000Z"
-          }
-        ]
-      },
-      {
-        id: 2,
-        docType: "INVOICE",
-        designVariant: "Detailed Professional",
-        termsAndConditions: "1. Payment due upon delivery unless corporate credit is approved. 2. Subject to Murshidabad jurisdiction.",
-        disclaimer: "Computer-generated invoice verified by MUN COMPUTER authorized counter.",
-        showQr: true,
-        versionNo: 1,
-        updatedAt: "2026-04-01T09:00:00.000Z",
-        snapshots: [
-          {
-            versionNo: 1,
-            designVariant: "Detailed Professional",
-            termsAndConditions: "1. Payment due upon delivery unless corporate credit is approved. 2. Subject to Murshidabad jurisdiction.",
-            disclaimer: "Computer-generated invoice verified by MUN COMPUTER authorized counter.",
-            savedAt: "2026-04-01T09:00:00.000Z"
-          }
-        ]
-      }
-    ];
-    this.paymentQrSettings = {
-      cashEnabled: true,
-      upiEnabled: true,
-      otherEnabled: true,
-      qrType: "Dynamic QR",
-      qrOnReceipt: true,
-      qrOnInvoice: true,
-      qrOnAcknowledgement: true,
-      manualVerificationRequired: true,
-      upiId: "8101352105-10@ybl",
-      payeeName: "MAMUN REJA",
-      staticQrPreviewUrl: "/assets/aistudio/WhatsApp_Image_2026-11-24_at_5.41.45_PM_2269e4e5.jpeg",
-      qrAmountSource: "BALANCE_DUE",
-      hideQrWhenZeroDue: false,
-      dynamicQrProviderConfigured: false
-    };
-    this.securityPolicy = {
-      masterSettingsAccess: "ADMIN_ONLY",
-      userCreationAuthority: "ADMIN_ONLY",
-      approvalAuthority: "ADMIN_ONLY",
-      sessionDurationMinutes: 60,
-      inactivityAutoLogoutMinutes: 60,
-      passwordPolicy: "Strong",
-      failedLoginAttemptsLimit: 5,
-      accountLockoutMinutes: 3,
-      twoFactorRequiredRoles: ["ADMIN", "MANAGER", "STAFF"]
-    };
-    this.settingsProposals = [];
-    this.settingsHistory = [
-      {
-        id: 1,
-        settingModule: "Global Configuration",
-        settingName: "Financial Year & Timezone",
-        oldValue: "Default",
-        newValue: "April\u2013March \xB7 Asia/Kolkata \xB7 INR \u20B9",
-        changeReason: "Phase 03 Initial Regional Configuration",
-        changedBy: "MC2627110001",
-        approvedBy: "MC2627110001",
-        createdAt: "2026-04-01T09:00:00.000Z"
-      }
-    ];
-    this.branches = [
-      {
-        id: 1,
-        branchCode: "BR-01",
-        name: "Single Branch \u2013 MUN COMPUTER",
-        address: "Village Mamudpur (Chowmatha More), P.O. Juginda, P.S. Domkal, Murshidabad, WB - 742406",
-        pinCode: "742406",
-        isDefault: true,
-        status: "active"
-      }
-    ];
-    this.counters = [
-      {
-        id: 1,
-        branchId: 1,
-        counterCode: "COUNTER-1",
-        name: "Counter 1 \u2013 Kiosk Banking / PNB CSP",
-        assignedUserId: "MC2627110001",
-        status: "active"
-      },
-      {
-        id: 2,
-        branchId: 1,
-        counterCode: "COUNTER-2",
-        name: "Counter 2 \u2013 Shop Cash Drawer",
-        assignedUserId: "MC2627110002",
-        status: "active"
-      }
-    ];
-    this.dailyCashClosings = [];
-    this.customerPrivacy = {
-      duplicateCheckMobile: true,
-      duplicateCheckAadhaar: true,
-      consentMandatory: true,
-      maskAadhaarByDefault: true,
-      dataExportAdminOnly: true,
-      retentionPolicy: "Long-term retention subject to applicable Indian law",
-      declarationModes: ["Digital", "Printed"],
-      termsEditableByAdmin: "Customer information is collected solely for requested services at MUN COMPUTER with explicit consent."
-    };
-    this.uploadedDocuments = [];
-    // Secrets are stored encrypted in `integrationSecrets` and NEVER sent to the frontend!
-    this.integrationSecrets = /* @__PURE__ */ new Map();
-    this.apiIntegrations = [
-      {
-        channel: "SMS",
-        providerName: "Fast2SMS API Gateway",
-        endpointOrHost: "https://www.fast2sms.com/dev/bulkV2",
-        senderOrFrom: process.env.FAST2SMS_SENDER_ID || process.env.SMS_SENDER_ID || "MUNCMP",
-        smsRoute: ["dlt", "dlt_manual", "otp", "q"].includes(
-          (process.env.FAST2SMS_ROUTE || "").trim().toLowerCase()
-        ) ? (process.env.FAST2SMS_ROUTE || "").trim().toLowerCase() : "dlt",
-        dltTemplateId: resolveFast2SmsEnvDefaultTemplateId(),
-        dltTemplates: this.buildMergedDltTemplates(),
-        isConfigured: Boolean(
-          cleanFast2SmsApiKey(
-            process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
-          )
-        ),
-        hasSecret: Boolean(
-          cleanFast2SmsApiKey(
-            process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
-          )
-        ),
-        lastTestedAt: null,
-        lastTestStatus: cleanFast2SmsApiKey(
+      isDefault: true,
+      status: "active"
+    }
+  ];
+  counters = [
+    {
+      id: 1,
+      branchId: 1,
+      counterCode: "COUNTER-1",
+      name: "Counter 1 \u2013 Kiosk Banking / PNB CSP",
+      assignedUserId: "MC2627110001",
+      status: "active"
+    },
+    {
+      id: 2,
+      branchId: 1,
+      counterCode: "COUNTER-2",
+      name: "Counter 2 \u2013 Shop Cash Drawer",
+      assignedUserId: "MC2627110002",
+      status: "active"
+    }
+  ];
+  dailyCashClosings = [];
+  customerPrivacy = {
+    duplicateCheckMobile: true,
+    duplicateCheckAadhaar: true,
+    consentMandatory: true,
+    maskAadhaarByDefault: true,
+    dataExportAdminOnly: true,
+    retentionPolicy: "Long-term retention subject to applicable Indian law",
+    declarationModes: ["Digital", "Printed"],
+    termsEditableByAdmin: "Customer information is collected solely for requested services at MUN COMPUTER with explicit consent."
+  };
+  uploadedDocuments = [];
+  // Secrets are stored encrypted in `integrationSecrets` and NEVER sent to the frontend!
+  integrationSecrets = /* @__PURE__ */ new Map();
+  apiIntegrations = [
+    {
+      channel: "SMS",
+      providerName: "Fast2SMS API Gateway",
+      endpointOrHost: "https://www.fast2sms.com/dev/bulkV2",
+      senderOrFrom: process.env.FAST2SMS_SENDER_ID || process.env.SMS_SENDER_ID || "MUNCMP",
+      smsRoute: ["dlt", "dlt_manual", "otp", "q"].includes(
+        (process.env.FAST2SMS_ROUTE || "").trim().toLowerCase()
+      ) ? (process.env.FAST2SMS_ROUTE || "").trim().toLowerCase() : "dlt",
+      dltTemplateId: resolveFast2SmsEnvDefaultTemplateId(),
+      dltTemplates: this.buildMergedDltTemplates(),
+      isConfigured: Boolean(
+        cleanFast2SmsApiKey(
           process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
-        ) ? "Connected" : "Not Tested"
-      },
-      {
-        channel: "EMAIL_SMTP",
-        providerName: "SMTP (Gmail / Custom)",
-        endpointOrHost: process.env.SMTP_HOST || "",
-        senderOrFrom: "MUNCOMPUTER2019@GMAIL.COM",
-        isConfigured: Boolean(process.env.SMTP_HOST && process.env.SMTP_USER),
-        hasSecret: Boolean(process.env.SMTP_PASS),
-        lastTestedAt: null,
-        lastTestStatus: "Not Tested"
-      },
-      {
-        channel: "WHATSAPP",
-        providerName: "Official WhatsApp Business API",
-        endpointOrHost: "",
-        senderOrFrom: "+91 8101352105",
-        isConfigured: false,
-        hasSecret: false,
-        lastTestedAt: null,
-        lastTestStatus: "Not Tested"
-      }
-    ];
-    this.dashboardPreferences = {
-      ADMIN: {
-        role: "ADMIN",
-        defaultPeriod: "Today",
-        enabledWidgets: [
-          "Total Customers",
-          "Total Applications",
-          "Today Collection",
-          "Pending Payments",
-          "Total Expenses",
-          "Today Profit",
-          "Recent Activities",
-          "Pending Approvals",
-          "Service-wise Reports",
-          "Monthly Collection"
-        ]
-      },
-      MANAGER: {
-        role: "MANAGER",
-        defaultPeriod: "Today",
-        enabledWidgets: [
-          "Total Customers",
-          "Total Applications",
-          "Today Collection",
-          "Pending Payments",
-          "Recent Activities",
-          "Pending Approvals",
-          "Service-wise Reports"
-        ]
-      },
-      STAFF: {
-        role: "STAFF",
-        defaultPeriod: "Today",
-        enabledWidgets: [
-          "Total Customers",
-          "Total Applications",
-          "Today Collection",
-          "Pending Payments",
-          "Recent Activities"
-        ]
-      }
-    };
-    this.reportSettings = {
-      defaultExportFormat: "PDF",
-      autoDailyReportEnabled: false,
-      autoReportTime: "21:00"
-    };
-    this.appearanceTheme = "light";
-    this.userLanguagePrefs = /* @__PURE__ */ new Map();
-    this.userUiPrefs = /* @__PURE__ */ new Map();
-    this.maintenanceSettings = {
-      maintenanceMode: false,
-      maintenanceMessage: "MUN COMPUTER is undergoing scheduled maintenance.",
-      debugMode: false,
-      errorAlertAdmin: true,
-      errorAlertManager: true,
-      lastHealthCheckAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
-    this.backupLogs = [];
-    this.lastSuccessfulBackupAt = null;
-    this.nextScheduledBackupNote = "Requires server Cron Job (daily at 23:30 IST) \u2014 automatic server cron is not active in preview sandbox.";
-    this.blockMunicipalityMaster = cloneDefaultBlockMunicipalitySeed();
-    this.blockMunicipalityMasterSeeded = true;
-    this.blockMunicipalityAuditLogs = [];
-    this.blockMunicipalityNextSeq = BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ;
-    this.wardMaster = [];
-    this.wardMasterSeeded = false;
-    this.nextHistoryId = 2;
-    this.nextProposalNum = 1;
-    this.nextRateId = 4;
-    this.nextBackupId = 1;
-    this.nextClosingId = 1;
-    this._domkalAuditLogged = false;
+        )
+      ),
+      hasSecret: Boolean(
+        cleanFast2SmsApiKey(
+          process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
+        )
+      ),
+      lastTestedAt: null,
+      lastTestStatus: cleanFast2SmsApiKey(
+        process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
+      ) ? "Connected" : "Not Tested"
+    },
+    {
+      channel: "EMAIL_SMTP",
+      providerName: "SMTP (Gmail / Custom)",
+      endpointOrHost: process.env.SMTP_HOST || "",
+      senderOrFrom: "MUNCOMPUTER2019@GMAIL.COM",
+      isConfigured: Boolean(process.env.SMTP_HOST && process.env.SMTP_USER),
+      hasSecret: Boolean(process.env.SMTP_PASS),
+      lastTestedAt: null,
+      lastTestStatus: "Not Tested"
+    },
+    {
+      channel: "WHATSAPP",
+      providerName: "Official WhatsApp Business API",
+      endpointOrHost: "",
+      senderOrFrom: "+91 8101352105",
+      isConfigured: false,
+      hasSecret: false,
+      lastTestedAt: null,
+      lastTestStatus: "Not Tested"
+    }
+  ];
+  dashboardPreferences = {
+    ADMIN: {
+      role: "ADMIN",
+      defaultPeriod: "Today",
+      enabledWidgets: [
+        "Total Customers",
+        "Total Applications",
+        "Today Collection",
+        "Pending Payments",
+        "Total Expenses",
+        "Today Profit",
+        "Recent Activities",
+        "Pending Approvals",
+        "Service-wise Reports",
+        "Monthly Collection"
+      ]
+    },
+    MANAGER: {
+      role: "MANAGER",
+      defaultPeriod: "Today",
+      enabledWidgets: [
+        "Total Customers",
+        "Total Applications",
+        "Today Collection",
+        "Pending Payments",
+        "Recent Activities",
+        "Pending Approvals",
+        "Service-wise Reports"
+      ]
+    },
+    STAFF: {
+      role: "STAFF",
+      defaultPeriod: "Today",
+      enabledWidgets: [
+        "Total Customers",
+        "Total Applications",
+        "Today Collection",
+        "Pending Payments",
+        "Recent Activities"
+      ]
+    }
+  };
+  reportSettings = {
+    defaultExportFormat: "PDF",
+    autoDailyReportEnabled: false,
+    autoReportTime: "21:00"
+  };
+  appearanceTheme = "light";
+  userLanguagePrefs = /* @__PURE__ */ new Map();
+  userUiPrefs = /* @__PURE__ */ new Map();
+  maintenanceSettings = {
+    maintenanceMode: false,
+    maintenanceMessage: "MUN COMPUTER is undergoing scheduled maintenance.",
+    debugMode: false,
+    errorAlertAdmin: true,
+    errorAlertManager: true,
+    lastHealthCheckAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  backupLogs = [];
+  lastSuccessfulBackupAt = null;
+  nextScheduledBackupNote = "Requires server Cron Job (daily at 23:30 IST) \u2014 automatic server cron is not active in preview sandbox.";
+  blockMunicipalityMaster = cloneDefaultBlockMunicipalitySeed();
+  blockMunicipalityMasterSeeded = true;
+  blockMunicipalityAuditLogs = [];
+  blockMunicipalityNextSeq = BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ;
+  wardMaster = [];
+  wardMasterSeeded = false;
+  nextHistoryId = 2;
+  nextProposalNum = 1;
+  nextRateId = 4;
+  nextBackupId = 1;
+  nextClosingId = 1;
+  constructor() {
     this.docSequence.seed("RECEIPT", "MCR", "2026-27", 0);
     this.docSequence.seed("INVOICE", "MCI", "2026-27", 0);
     this.docSequence.seed("APPLICATION", "MCA", "2026-27", 0);
@@ -58822,6 +58841,7 @@ var Phase03Store = class {
       });
     }
   }
+  _domkalAuditLogged = false;
   addHistory(entry) {
     const rec = {
       id: this.nextHistoryId++,
@@ -65162,6 +65182,8 @@ function round23(n) {
   return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 }
 var HttpValidationError = class extends Error {
+  statusCode;
+  code;
   constructor(message2, statusCode = 422, code) {
     super(message2);
     this.statusCode = statusCode;
@@ -76057,7 +76079,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
 function registerWbsedclRoutes(app, erpStore, requireAuth) {
   const requireAdmin = (req, res, next) => {
     const user = req.authUser;
-    if (!user || user.role !== "ADMIN" && user.role !== "Admin" && user.role !== "Master Admin" && !user.isMasterAdmin) {
+    if (!user || user.role !== "Master Admin" && user.role !== "Admin") {
       return res.status(403).json({
         success: false,
         message: "Access denied: Admin role required for WBSEDCL slab management.",
@@ -76101,12 +76123,14 @@ function registerWbsedclRoutes(app, erpStore, requireAuth) {
       updatedBy: req.authUser?.userId || "ADMIN"
     };
     erpStore.wbsedclChargeSlabs.push(newSlab);
-    erpStore.addActivity({
+    erpStore.activities.unshift({
+      id: erpStore.nextNumericId("activity"),
       actorUserId: req.authUser?.userId || "ADMIN",
       actorRole: req.authUser?.role || "ADMIN",
       action: "WBSEDCL_SLAB_ADD",
-      reason: `Added WBSEDCL slab ${newSlab.slabId} (${from}-${to} -> \u20B9${chg})`,
-      ipAddress: req.ip || "127.0.0.1"
+      newValue: `Added WBSEDCL slab ${newSlab.slabId} (${from}-${to} -> \u20B9${chg})`,
+      ipAddress: req.ip || "127.0.0.1",
+      createdAt: now
     });
     return res.status(201).json({
       success: true,
@@ -76130,12 +76154,14 @@ function registerWbsedclRoutes(app, erpStore, requireAuth) {
     slab.version += 1;
     slab.updatedAt = now;
     slab.updatedBy = req.authUser?.userId || "ADMIN";
-    erpStore.addActivity({
+    erpStore.activities.unshift({
+      id: erpStore.nextNumericId("activity"),
       actorUserId: req.authUser?.userId || "ADMIN",
       actorRole: req.authUser?.role || "ADMIN",
       action: "WBSEDCL_SLAB_EDIT",
-      reason: `Edited WBSEDCL slab ${slab.slabId} (v${slab.version})`,
-      ipAddress: req.ip || "127.0.0.1"
+      newValue: `Edited WBSEDCL slab ${slab.slabId} (v${slab.version})`,
+      ipAddress: req.ip || "127.0.0.1",
+      createdAt: now
     });
     return res.json({
       success: true,
@@ -76155,12 +76181,14 @@ function registerWbsedclRoutes(app, erpStore, requireAuth) {
     slab.version += 1;
     slab.updatedAt = now;
     slab.updatedBy = req.authUser?.userId || "ADMIN";
-    erpStore.addActivity({
+    erpStore.activities.unshift({
+      id: erpStore.nextNumericId("activity"),
       actorUserId: req.authUser?.userId || "ADMIN",
       actorRole: req.authUser?.role || "ADMIN",
       action: "WBSEDCL_SLAB_DISABLE",
-      reason: `Disabled WBSEDCL slab ${slab.slabId}`,
-      ipAddress: req.ip || "127.0.0.1"
+      newValue: `Disabled WBSEDCL slab ${slab.slabId}`,
+      ipAddress: req.ip || "127.0.0.1",
+      createdAt: now
     });
     return res.json({
       success: true,
@@ -78547,38 +78575,38 @@ function computePaymentStatus(totalAmount, totalPaid, refundedAmount = 0, explic
   return explicitDueFlag ? "Due" : "Unpaid";
 }
 var CscStore = class _CscStore {
+  categories = [];
+  services = [];
+  rateHistory = [];
+  serviceHistory = [];
+  pvcCardTypes = [];
+  pvcSlabs = [];
+  pvcRateHistory = [];
+  wholesaleShops = [];
+  pvcOrders = [];
+  customers = [];
+  orders = [];
+  grievances = [];
+  documents = [];
+  paymentMethods = [
+    { id: "PM-CASH", name: "Cash", active: true },
+    { id: "PM-UPI", name: "UPI", active: true },
+    { id: "PM-BANK", name: "Bank Transfer", active: true },
+    { id: "PM-CARD", name: "Debit / Credit Card", active: true }
+  ];
+  deletedSlabIds = /* @__PURE__ */ new Set();
+  deletedCategoryIds = /* @__PURE__ */ new Set();
+  deletedServiceIds = /* @__PURE__ */ new Set();
+  orderSeq = 1;
+  pvcOrderSeq = 1;
+  pvcOrderYearSeq = {};
+  grievanceSeq = 1;
+  receiptSeq = 1;
+  docSeq = 1;
+  customSvcSeq = 1e3;
+  shopSeq = 1;
+  custSeq = 1;
   constructor() {
-    this.categories = [];
-    this.services = [];
-    this.rateHistory = [];
-    this.serviceHistory = [];
-    this.pvcCardTypes = [];
-    this.pvcSlabs = [];
-    this.pvcRateHistory = [];
-    this.wholesaleShops = [];
-    this.pvcOrders = [];
-    this.customers = [];
-    this.orders = [];
-    this.grievances = [];
-    this.documents = [];
-    this.paymentMethods = [
-      { id: "PM-CASH", name: "Cash", active: true },
-      { id: "PM-UPI", name: "UPI", active: true },
-      { id: "PM-BANK", name: "Bank Transfer", active: true },
-      { id: "PM-CARD", name: "Debit / Credit Card", active: true }
-    ];
-    this.deletedSlabIds = /* @__PURE__ */ new Set();
-    this.deletedCategoryIds = /* @__PURE__ */ new Set();
-    this.deletedServiceIds = /* @__PURE__ */ new Set();
-    this.orderSeq = 1;
-    this.pvcOrderSeq = 1;
-    this.pvcOrderYearSeq = {};
-    this.grievanceSeq = 1;
-    this.receiptSeq = 1;
-    this.docSeq = 1;
-    this.customSvcSeq = 1e3;
-    this.shopSeq = 1;
-    this.custSeq = 1;
     const now = (/* @__PURE__ */ new Date()).toISOString();
     this.categories = buildInitialCscCategories(now);
     this.services = buildInitialCscServices(now);
@@ -80518,18 +80546,16 @@ var CscStore = class _CscStore {
     grv.updatedAt = now;
     return grv;
   }
-  static {
-    // ==========================================================================
-    // RECEIPT LOOKUP, PVC A4 INVOICE & REPRINT (PART 12)
-    // ==========================================================================
-    this.DEFAULT_CENTER = {
-      name: "MUN COMPUTER",
-      address: "Authorized CSC & Citizen Services Center, India",
-      mobile: "+91 9000000000",
-      email: "support@muncomputer.in",
-      website: ""
-    };
-  }
+  // ==========================================================================
+  // RECEIPT LOOKUP, PVC A4 INVOICE & REPRINT (PART 12)
+  // ==========================================================================
+  static DEFAULT_CENTER = {
+    name: "MUN COMPUTER",
+    address: "Authorized CSC & Citizen Services Center, India",
+    mobile: "+91 9000000000",
+    email: "support@muncomputer.in",
+    website: ""
+  };
   getReceiptPayload(receiptNumber, incrementReprint = false) {
     for (const ord of this.orders) {
       const p = ord.payments.find((pay) => pay.receiptNumber === receiptNumber);
@@ -82186,6 +82212,12 @@ var ReportDataEngine = class _ReportDataEngine {
     this.reportStore = reportStore;
     this.cscStore = cscStore;
   }
+  securityStore;
+  p3;
+  erp;
+  finance;
+  reportStore;
+  cscStore;
   getEnabledBusinessModules() {
     const hasLpg = this.finance.products.some(
       (p) => p.status === "active" && (p.category.toLowerCase().includes("lpg") || p.name.toLowerCase().includes("lpg") || p.name.toLowerCase().includes("cylinder"))
@@ -82317,16 +82349,14 @@ var ReportDataEngine = class _ReportDataEngine {
     }
     return out;
   }
-  static {
-    this.EMPTY_CUST_STATS = {
-      appCount: 0,
-      totalBilled: 0,
-      totalPaid: 0,
-      totalRefunded: 0,
-      netCollected: 0,
-      due: 0
-    };
-  }
+  static EMPTY_CUST_STATS = {
+    appCount: 0,
+    totalBilled: 0,
+    totalPaid: 0,
+    totalRefunded: 0,
+    netCollected: 0,
+    due: 0
+  };
   getCustomerFinancialStats(customerId) {
     const apps = this.erp.applications.filter(
       (a) => !a.archivedAt && a.customerId === customerId
@@ -88439,108 +88469,112 @@ var FinanceStore = class {
     this.securityStore = securityStore;
     this.phase03Store = phase03Store;
     this.erpStore = erpStore;
-    this.entities = [];
-    this.fiscalYears = [];
-    this.fiscalPeriods = [];
-    this.chartOfAccounts = [];
-    this.vouchers = [];
-    this.cashCounters = [];
-    this.cashTransfers = [];
-    this.pnbCspLedger = [];
-    this.paymentModes = [];
-    this.customerCredits = [];
-    this.suppliers = [];
-    this.supplierBills = [];
-    this.bankAccounts = [];
-    this.bankStatements = [];
-    this.cheques = [];
-    this.employees = [];
-    this.attendanceRecords = [];
-    this.payrollRuns = [];
-    this.taxEntries = [];
-    this.fixedAssets = [];
-    this.budgets = [];
-    this.recurringRules = [];
-    this.products = [];
-    this.inventoryMovements = [];
-    this.loans = [];
-    this.investments = [];
-    this.partners = [];
-    this.franchises = [];
-    this.subscriptions = [];
-    this.currencyRates = [];
-    this.approvalMatrix = [];
-    this.fraudAlerts = [];
-    this.compliancePolicies = [];
-    this.tasks = [];
-    this.documentVault = [];
-    this.importBatches = [];
-    this.auditObservations = [];
-    this.whiteLabelSettings = {
-      engineTitle: "MUN COMPUTER Financial Engine",
-      invoiceFooterTagline: "Village Mamudpur (Chowmatha More), Domkal, Murshidabad - 742406",
-      decimalPrecision: 2,
-      autoReconcileToleranceInr: 1,
-      makerCheckerThresholdInr: 5e3,
-      cspIsolationEnforced: true,
-      legalHoldRetentionYears: 8
-    };
-    this.workflowRules = [
-      {
-        ruleId: "WFR-01",
-        name: "Auto-Post Verified ERP Payment Receipts to GL",
-        trigger: "PAYMENT_CONFIRMED",
-        condition: "method !== PNB_CSP",
-        action: "POST_BALANCED_RECEIPT_VOUCHER",
-        enabled: true
-      },
-      {
-        ruleId: "WFR-02",
-        name: "Flag High-Value Cash Receipt >= \u20B950,000 for PAN & Anomaly Check",
-        trigger: "VOUCHER_POSTED",
-        condition: "cashAmount >= 50000",
-        action: "CREATE_HIGH_CASH_RISK_ALERT",
-        enabled: true
-      },
-      {
-        ruleId: "WFR-03",
-        name: "Enforce PNB CSP Trust Segregation",
-        trigger: "PNB_CSP_ENTRY",
-        condition: "principalAmount > 0",
-        action: "ISOLATE_TO_ENT_PNB_CSP_AND_POST_COMMISSION_ONLY",
-        enabled: true
-      }
-    ];
-    this.notificationRules = [
-      {
-        ruleCode: "FIN-NOTIF-01",
-        event: "Customer Overdue Receivable > 7 Days",
-        channel: "Consent-Gated SMS / Dashboard",
-        enabled: true,
-        lastTriggeredAt: "2026-11-16T09:00:00.000Z"
-      },
-      {
-        ruleCode: "FIN-NOTIF-02",
-        event: "GSTR-3B Monthly Return Due Reminder",
-        channel: "Admin Dashboard Alert",
-        enabled: true,
-        lastTriggeredAt: "2026-11-16T08:00:00.000Z"
-      },
-      {
-        ruleCode: "FIN-NOTIF-03",
-        event: "Loan EMI Maturity Warning (T-3 Days)",
-        channel: "Admin & Manager Calendar",
-        enabled: true,
-        lastTriggeredAt: "2026-11-15T18:00:00.000Z"
-      }
-    ];
-    this.latestAuditCertificate = null;
-    this.aiQueryHistory = [];
-    this.voucherCounter = 1;
-    this.seqCounters = {};
     this.cscStore = cscStore;
     this.seedInitialFinancialEngine();
   }
+  securityStore;
+  phase03Store;
+  erpStore;
+  entities = [];
+  fiscalYears = [];
+  fiscalPeriods = [];
+  chartOfAccounts = [];
+  vouchers = [];
+  cashCounters = [];
+  cashTransfers = [];
+  pnbCspLedger = [];
+  paymentModes = [];
+  customerCredits = [];
+  suppliers = [];
+  supplierBills = [];
+  bankAccounts = [];
+  bankStatements = [];
+  cheques = [];
+  employees = [];
+  attendanceRecords = [];
+  payrollRuns = [];
+  taxEntries = [];
+  fixedAssets = [];
+  budgets = [];
+  recurringRules = [];
+  products = [];
+  inventoryMovements = [];
+  loans = [];
+  investments = [];
+  partners = [];
+  franchises = [];
+  subscriptions = [];
+  currencyRates = [];
+  approvalMatrix = [];
+  fraudAlerts = [];
+  compliancePolicies = [];
+  tasks = [];
+  documentVault = [];
+  importBatches = [];
+  auditObservations = [];
+  whiteLabelSettings = {
+    engineTitle: "MUN COMPUTER Financial Engine",
+    invoiceFooterTagline: "Village Mamudpur (Chowmatha More), Domkal, Murshidabad - 742406",
+    decimalPrecision: 2,
+    autoReconcileToleranceInr: 1,
+    makerCheckerThresholdInr: 5e3,
+    cspIsolationEnforced: true,
+    legalHoldRetentionYears: 8
+  };
+  workflowRules = [
+    {
+      ruleId: "WFR-01",
+      name: "Auto-Post Verified ERP Payment Receipts to GL",
+      trigger: "PAYMENT_CONFIRMED",
+      condition: "method !== PNB_CSP",
+      action: "POST_BALANCED_RECEIPT_VOUCHER",
+      enabled: true
+    },
+    {
+      ruleId: "WFR-02",
+      name: "Flag High-Value Cash Receipt >= \u20B950,000 for PAN & Anomaly Check",
+      trigger: "VOUCHER_POSTED",
+      condition: "cashAmount >= 50000",
+      action: "CREATE_HIGH_CASH_RISK_ALERT",
+      enabled: true
+    },
+    {
+      ruleId: "WFR-03",
+      name: "Enforce PNB CSP Trust Segregation",
+      trigger: "PNB_CSP_ENTRY",
+      condition: "principalAmount > 0",
+      action: "ISOLATE_TO_ENT_PNB_CSP_AND_POST_COMMISSION_ONLY",
+      enabled: true
+    }
+  ];
+  notificationRules = [
+    {
+      ruleCode: "FIN-NOTIF-01",
+      event: "Customer Overdue Receivable > 7 Days",
+      channel: "Consent-Gated SMS / Dashboard",
+      enabled: true,
+      lastTriggeredAt: "2026-11-16T09:00:00.000Z"
+    },
+    {
+      ruleCode: "FIN-NOTIF-02",
+      event: "GSTR-3B Monthly Return Due Reminder",
+      channel: "Admin Dashboard Alert",
+      enabled: true,
+      lastTriggeredAt: "2026-11-16T08:00:00.000Z"
+    },
+    {
+      ruleCode: "FIN-NOTIF-03",
+      event: "Loan EMI Maturity Warning (T-3 Days)",
+      channel: "Admin & Manager Calendar",
+      enabled: true,
+      lastTriggeredAt: "2026-11-15T18:00:00.000Z"
+    }
+  ];
+  latestAuditCertificate = null;
+  aiQueryHistory = [];
+  voucherCounter = 1;
+  seqCounters = {};
+  cscStore;
   setCscStore(cscStore) {
     this.cscStore = cscStore;
   }
@@ -92367,19 +92401,18 @@ var import_node_path4 = __toESM(require("node:path"), 1);
 var import_node_crypto15 = __toESM(require("node:crypto"), 1);
 var MAX_REPORT_ARCHIVE_BLOB_BYTES = 35e5;
 var ReportStore = class {
+  templates = [];
+  schedules = [];
+  scheduleRuns = [];
+  archives = [];
+  auditLogs = [];
+  nextTemplateId = 1;
+  nextScheduleId = 1;
+  nextRunId = 1;
+  nextArchiveId = 1;
+  nextAuditId = 1;
+  archiveDir;
   constructor(options) {
-    this.templates = [];
-    this.schedules = [];
-    this.scheduleRuns = [];
-    this.archives = [];
-    this.auditLogs = [];
-    this.nextTemplateId = 1;
-    this.nextScheduleId = 1;
-    this.nextRunId = 1;
-    this.nextArchiveId = 1;
-    this.nextAuditId = 1;
-    // Fallback encrypted memory store if filesystem is unavailable
-    this.encryptedArchiveBlobs = /* @__PURE__ */ new Map();
     this.archiveDir = options?.archiveDir ?? null;
     this.seedDefaults();
   }
@@ -92392,6 +92425,8 @@ var ReportStore = class {
     } catch {
     }
   }
+  // Fallback encrypted memory store if filesystem is unavailable
+  encryptedArchiveBlobs = /* @__PURE__ */ new Map();
   seedDefaults() {
     const now = (/* @__PURE__ */ new Date()).toISOString();
     this.templates.push(
@@ -93018,9 +93053,14 @@ var ReportSchedulerService = class {
     this.reportStore = reportStore;
     this.dataEngine = dataEngine;
     this.hooks = hooks;
-    this.timer = null;
-    this.isTicking = false;
   }
+  securityStore;
+  phase03Store;
+  reportStore;
+  dataEngine;
+  hooks;
+  timer = null;
+  isTicking = false;
   start(intervalMs = 6e4) {
     if (this.timer) return;
     this.timer = setInterval(() => {
@@ -94404,67 +94444,6 @@ var Phase08Store = class _Phase08Store {
     this.erpStore = erpStore;
     this.financeStore = financeStore;
     this.reportStore = reportStore;
-    this.settings = {
-      loginSecurityMode: "OTP+PASSWORD+CAPTCHA",
-      twoFactorChannels: ["EMAIL", "SMS", "WHATSAPP"],
-      passwordPolicyMode: "Strong",
-      passwordMinLength: 12,
-      passwordExpiryDays: 90,
-      passwordHistoryCount: 5,
-      maxFailedLoginAttempts: 5,
-      accountLockoutMinutes: 3,
-      otpExpirySeconds: 300,
-      otpMaxAttempts: 5,
-      otpResendCooldownSeconds: 30,
-      otpMaxResendsPerHour: 6,
-      maxConcurrentSessions: 3,
-      activeEncryptionKeyVersion: "KEY-V1",
-      backupRetentionPolicy: "PERMANENT_VERSIONED",
-      restoreAuthority: "ADMIN_ONLY",
-      updatedBy: "MC2627110001",
-      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
-    this.keyRing = [
-      {
-        keyVersion: "KEY-V1",
-        algorithm: "AES-256-GCM",
-        status: "ACTIVE",
-        createdAt: "2026-04-01T09:00:00.000Z",
-        rotatedAt: null,
-        createdBy: "MC2627110001"
-      }
-    ];
-    this.passwordHistory = /* @__PURE__ */ new Map();
-    // userId -> recent hashes (newest first)
-    this.otpLogs = [];
-    this.registeredDevices = /* @__PURE__ */ new Map();
-    // key: `${userId}:${deviceId}`
-    this.otpResendWindows = /* @__PURE__ */ new Map();
-    // userId/target -> timestamps in last 1h
-    this.customRoles = [];
-    this.permissionGroups = [];
-    this.temporaryPermissions = [];
-    this.permissionChangeRequests = [];
-    this.tamperAuditLogs = [];
-    this.lastAuditHash = "0000000000000000000000000000000000000000000000000000000000000000";
-    this.backupSchedules = [];
-    this.storageLocations = [];
-    this.backupHistory = [];
-    this.backupIntegrityLogs = [];
-    this.restorePreviews = /* @__PURE__ */ new Map();
-    this.restoreHistory = [];
-    this.encryptedBackupPayloads = /* @__PURE__ */ new Map();
-    // fallback/fast lookup by backupCode
-    this.deletedRecords = [];
-    this.dataRecoveryLogs = [];
-    this.securityAlerts = [];
-    this.securityIncidents = [];
-    this.adminSecurityNotifications = [];
-    this.cloudCredentialEncrypted = process.env.CLOUD_BACKUP_TOKEN?.trim() ? encryptSensitiveField(process.env.CLOUD_BACKUP_TOKEN.trim()) : null;
-    this.nextSeq = 1;
-    this.backupVersionCounter = 1;
-    this.backupOperationActive = false;
-    this.restoreOperationActive = false;
     this.primaryBackupDir = options?.primaryBackupDir ?? null;
     this.secondaryBackupDir = options?.secondaryBackupDir ?? null;
     this.cscStore = options?.cscStore;
@@ -94474,6 +94453,79 @@ var Phase08Store = class _Phase08Store {
     this.testBeforeBackupCommitHook = process.env.NODE_ENV === "test" || Boolean(process.env.NODE_TEST_CONTEXT) ? options?.testBeforeBackupCommitHook : void 0;
     this.seedDefaults();
   }
+  securityStore;
+  phase03Store;
+  erpStore;
+  financeStore;
+  reportStore;
+  settings = {
+    loginSecurityMode: "OTP+PASSWORD+CAPTCHA",
+    twoFactorChannels: ["EMAIL", "SMS", "WHATSAPP"],
+    passwordPolicyMode: "Strong",
+    passwordMinLength: 12,
+    passwordExpiryDays: 90,
+    passwordHistoryCount: 5,
+    maxFailedLoginAttempts: 5,
+    accountLockoutMinutes: 3,
+    otpExpirySeconds: 300,
+    otpMaxAttempts: 5,
+    otpResendCooldownSeconds: 30,
+    otpMaxResendsPerHour: 6,
+    maxConcurrentSessions: 3,
+    activeEncryptionKeyVersion: "KEY-V1",
+    backupRetentionPolicy: "PERMANENT_VERSIONED",
+    restoreAuthority: "ADMIN_ONLY",
+    updatedBy: "MC2627110001",
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  keyRing = [
+    {
+      keyVersion: "KEY-V1",
+      algorithm: "AES-256-GCM",
+      status: "ACTIVE",
+      createdAt: "2026-04-01T09:00:00.000Z",
+      rotatedAt: null,
+      createdBy: "MC2627110001"
+    }
+  ];
+  passwordHistory = /* @__PURE__ */ new Map();
+  // userId -> recent hashes (newest first)
+  otpLogs = [];
+  registeredDevices = /* @__PURE__ */ new Map();
+  // key: `${userId}:${deviceId}`
+  otpResendWindows = /* @__PURE__ */ new Map();
+  // userId/target -> timestamps in last 1h
+  customRoles = [];
+  permissionGroups = [];
+  temporaryPermissions = [];
+  permissionChangeRequests = [];
+  tamperAuditLogs = [];
+  lastAuditHash = "0000000000000000000000000000000000000000000000000000000000000000";
+  backupSchedules = [];
+  storageLocations = [];
+  backupHistory = [];
+  backupIntegrityLogs = [];
+  restorePreviews = /* @__PURE__ */ new Map();
+  restoreHistory = [];
+  encryptedBackupPayloads = /* @__PURE__ */ new Map();
+  // fallback/fast lookup by backupCode
+  deletedRecords = [];
+  dataRecoveryLogs = [];
+  securityAlerts = [];
+  securityIncidents = [];
+  adminSecurityNotifications = [];
+  cloudCredentialEncrypted = process.env.CLOUD_BACKUP_TOKEN?.trim() ? encryptSensitiveField(process.env.CLOUD_BACKUP_TOKEN.trim()) : null;
+  primaryBackupDir;
+  secondaryBackupDir;
+  nextSeq = 1;
+  backupVersionCounter = 1;
+  backupOperationActive = false;
+  restoreOperationActive = false;
+  cscStore;
+  annapurnaStore;
+  qaStore;
+  distributedLock;
+  testBeforeBackupCommitHook;
   ensureDir(dirPath) {
     if (!dirPath) return false;
     try {
@@ -94702,12 +94754,8 @@ var Phase08Store = class _Phase08Store {
     this.otpLogs.unshift(rec);
     return rec;
   }
-  static {
-    this.MAX_GLOBAL_APPROVED_DEVICES = 3;
-  }
-  static {
-    this.OPERATIONAL_DEVICE_ROLES = /* @__PURE__ */ new Set(["ADMIN", "MANAGER", "STAFF"]);
-  }
+  static MAX_GLOBAL_APPROVED_DEVICES = 3;
+  static OPERATIONAL_DEVICE_ROLES = /* @__PURE__ */ new Set(["ADMIN", "MANAGER", "STAFF"]);
   isOperationalDeviceOwner(userId) {
     const user = this.securityStore.findUserByUserId(userId);
     if (!user) return true;
@@ -96544,8 +96592,10 @@ var BackupSchedulerService = class {
   constructor(p8, hooks) {
     this.p8 = p8;
     this.hooks = hooks;
-    this.timer = null;
   }
+  p8;
+  hooks;
+  timer = null;
   start(intervalMs = 12e4) {
     if (this.timer) return;
     this.timer = setInterval(() => {
@@ -98591,17 +98641,20 @@ var BACKUP_COLLECTIONS = {
   locks: "system_backup_locks"
 };
 var BackupMetadataStore = class {
+  config;
+  jobs = [];
+  history = [];
+  manifests = [];
+  restoreHistory = [];
+  alerts = [];
+  auditLogs = [];
+  locks = /* @__PURE__ */ new Map();
+  restorePreviews = /* @__PURE__ */ new Map();
+  persistencePath;
+  useAdminFirestore;
+  hydrationPromise = null;
+  hydratedFromCloud = false;
   constructor(options) {
-    this.jobs = [];
-    this.history = [];
-    this.manifests = [];
-    this.restoreHistory = [];
-    this.alerts = [];
-    this.auditLogs = [];
-    this.locks = /* @__PURE__ */ new Map();
-    this.restorePreviews = /* @__PURE__ */ new Map();
-    this.hydrationPromise = null;
-    this.hydratedFromCloud = false;
     const resolved = getResolvedFirebaseAdminConfig();
     const envBucket = (process.env.BACKUP_GCS_BUCKET || "").replace(/^gs:\/\//i, "").trim();
     const defaultBucket = (options?.defaultBackupBucket || envBucket || (resolved.projectId ? `${resolved.projectId}-mun-backups` : "")).replace(/^gs:\/\//i, "").trim();
@@ -99251,6 +99304,9 @@ var FirestoreBackupService = class {
     this.gcs = gcs;
     this.pollIntervalMs = pollIntervalMs;
   }
+  firestoreRest;
+  gcs;
+  pollIntervalMs;
   buildDestinationUri(backupBucket, now = /* @__PURE__ */ new Date(), uniqueSuffix) {
     const cleanBucket = backupBucket.replace(/^gs:\/\//i, "").trim();
     if (!cleanBucket) {
@@ -99408,6 +99464,7 @@ var StorageBackupService = class {
   constructor(gcs) {
     this.gcs = gcs;
   }
+  gcs;
   buildBackupPrefix(now = /* @__PURE__ */ new Date(), uniqueSuffix) {
     const ist = formatIstParts(now);
     const folder = uniqueSuffix ? `${ist.timestampFolder}-${uniqueSuffix}` : ist.timestampFolder;
@@ -99631,6 +99688,8 @@ var RetentionService = class {
     this.store = store;
     this.gcs = gcs;
   }
+  store;
+  gcs;
   async applyRetentionPolicy(params) {
     const now = params?.now ?? /* @__PURE__ */ new Date();
     const cfg = this.store.config;
@@ -99896,6 +99955,11 @@ var FirebaseAdminGcsBackupAdapter = class {
 
 // server/backup/backupOrchestrator.ts
 var BackupOrchestrator = class {
+  store;
+  firestoreService;
+  storageService;
+  retentionService;
+  healthChecker;
   constructor(options) {
     this.store = options?.store ?? new BackupMetadataStore();
     const firestoreRest = options?.firestoreRest ?? new GoogleFirestoreManagedRestAdapter();
@@ -101831,25 +101895,25 @@ function verifyBuildArtifactsOnDisk() {
 
 // server/phase09/qaStore.ts
 var QaStore = class {
+  environments = [];
+  suites = [];
+  testCases = [];
+  executions = [];
+  results = [];
+  bugs = [];
+  securityFindings = [];
+  performanceResults = [];
+  financialReconciliations = [];
+  backupDrills = [];
+  regressionRuns = [];
+  uatSessions = [];
+  browserMatrix = [];
+  attachments = [];
+  latestApproval = null;
+  releaseHistory = [];
+  bugNotifications = [];
+  nextSeq = 1;
   constructor() {
-    this.environments = [];
-    this.suites = [];
-    this.testCases = [];
-    this.executions = [];
-    this.results = [];
-    this.bugs = [];
-    this.securityFindings = [];
-    this.performanceResults = [];
-    this.financialReconciliations = [];
-    this.backupDrills = [];
-    this.regressionRuns = [];
-    this.uatSessions = [];
-    this.browserMatrix = [];
-    this.attachments = [];
-    this.latestApproval = null;
-    this.releaseHistory = [];
-    this.bugNotifications = [];
-    this.nextSeq = 1;
     this.seedConfigurationAndRegister();
   }
   nextCode(prefix) {
@@ -106090,7 +106154,13 @@ var ADMIN_MANAGER_ONLY_ANNAPURNA_STATUSES = /* @__PURE__ */ new Set([
   "Disposed / Closed",
   "Rejected"
 ]);
-var CASE_MANAGEMENT_RATION_CATEGORIES = ["PHH", "AAY"];
+var CASE_MANAGEMENT_RATION_CATEGORIES = [
+  "PHH",
+  "AAY",
+  "SPHH",
+  "RKSY-I",
+  "RKSY-II"
+];
 var RATION_CARD_CATEGORIES = [
   "PHH",
   "AAY",
@@ -106250,16 +106320,14 @@ function getCurrentFinancialYearIst(date = /* @__PURE__ */ new Date()) {
   return `${startYear}-${String(startYear + 1).slice(-2)}`;
 }
 var AnnapurnaStore = class {
-  constructor() {
-    this.cases = [];
-    this.references = [];
-    this.followUps = [];
-    this.settings = createDefaultAnnapurnaSettings();
-    this.auditLogs = [];
-    this.caseCounter = 0;
-    this.fyCounters = {};
-    this.atomicMutex = Promise.resolve();
-  }
+  cases = [];
+  references = [];
+  followUps = [];
+  settings = createDefaultAnnapurnaSettings();
+  auditLogs = [];
+  caseCounter = 0;
+  fyCounters = {};
+  atomicMutex = Promise.resolve();
   async runAtomic(fn) {
     const prev = this.atomicMutex;
     let release;
@@ -106973,7 +107041,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       body.rationCardCategory || (isCaseManagementMode ? "PHH" : "Annapurna")
     ).trim();
     if (isCaseManagementMode && !CASE_MANAGEMENT_RATION_CATEGORIES.includes(categoryRaw)) {
-      return fail9(res, "Ration Card Category must be PHH or AAY.", 422);
+      return fail9(res, "Ration Card Category must be PHH, AAY, SPHH, RKSY-I, or RKSY-II.", 422);
     }
     const rationCardCategory = RATION_CARD_CATEGORIES.includes(categoryRaw) ? categoryRaw : isCaseManagementMode ? "PHH" : "Annapurna";
     const portalClaimRefNo = body.portalClaimRefNo ? sanitizeText(String(body.portalClaimRefNo)).trim().slice(0, 80) : void 0;
@@ -107899,6 +107967,26 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     }
     if (typeof body.headOfFamilyName === "string") {
       target.headOfFamilyName = sanitizeText(body.headOfFamilyName).trim().slice(0, 120);
+    }
+    if (body.rationCardCategory !== void 0) {
+      const nextCat = sanitizeText(String(body.rationCardCategory || "")).trim();
+      if (nextCat !== target.rationCardCategory) {
+        if (!CASE_MANAGEMENT_RATION_CATEGORIES.includes(nextCat)) {
+          return fail9(res, "Ration Card Category must be PHH, AAY, SPHH, RKSY-I, or RKSY-II.", 422);
+        }
+        const catAudit = annapurnaStore.appendAuditLog({
+          timestamp: now,
+          actorUserId: actor.userId,
+          actorRole: actor.role,
+          action: "RATION_CARD_CATEGORY_UPDATED",
+          caseId: target.caseId,
+          beforeValues: { rationCardCategory: target.rationCardCategory },
+          afterValues: { rationCardCategory: nextCat },
+          note: `Ration Card Category updated from ${target.rationCardCategory} to ${nextCat}`
+        });
+        target.auditTrail.push(catAudit);
+        target.rationCardCategory = nextCat;
+      }
     }
     if (typeof body.village === "string") {
       target.village = sanitizeText(body.village).slice(0, 120);
@@ -109162,6 +109250,9 @@ var UnifiedServicesStore = class {
     this.csc = csc;
     this.p3 = p3;
   }
+  erp;
+  csc;
+  p3;
   buildCscLookups() {
     const byId = /* @__PURE__ */ new Map();
     const byCode = /* @__PURE__ */ new Map();

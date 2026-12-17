@@ -11,8 +11,13 @@ import {
   UserProfile,
 } from '../modules/types';
 import { QuickCreateMode } from '../components/QuickCreateModal';
+import { ScreenBrightnessOverlay } from '../components/ScreenBrightnessControl';
 import { LanguageCode } from '../i18n/translations';
 import { useCloudSync } from '../services/cloudSync';
+import { DEFAULT_SCREEN_BRIGHTNESS, useScreenBrightness } from '../services/screenBrightness';
+
+const useIsomorphicLayoutEffect =
+  typeof window !== 'undefined' ? React.useLayoutEffect : React.useEffect;
 
 interface DashboardLayoutProps {
   activePage: PageKey;
@@ -60,6 +65,51 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
   children,
 }) => {
   const cloudSync = useCloudSync();
+  const { brightness } = useScreenBrightness();
+
+  useIsomorphicLayoutEffect(() => {
+    if (typeof document === 'undefined') return;
+    const overlays = Array.from(
+      document.querySelectorAll<HTMLElement>('[data-testid="mun-brightness-overlay"]')
+    );
+    if (overlays.length === 0) return;
+
+    const [primary, ...duplicates] = overlays;
+    duplicates.forEach((dup) => {
+      dup.style.display = 'none';
+      dup.setAttribute('data-brightness-duplicate', 'true');
+    });
+
+    if (brightness !== DEFAULT_SCREEN_BRIGHTNESS) {
+      primary.style.display = '';
+      primary.style.backdropFilter = 'none';
+      primary.style.setProperty('-webkit-backdrop-filter', 'none');
+      if (brightness < DEFAULT_SCREEN_BRIGHTNESS) {
+        const dimAlpha = ((DEFAULT_SCREEN_BRIGHTNESS - brightness) / 100).toFixed(3);
+        primary.style.backgroundColor = `rgba(0, 0, 0, ${dimAlpha})`;
+        primary.style.mixBlendMode = 'normal';
+        primary.setAttribute('data-brightness-mode', 'dim-scrim');
+      } else {
+        const boostAlpha = (((brightness - DEFAULT_SCREEN_BRIGHTNESS) / 100) * 0.45).toFixed(3);
+        primary.style.backgroundColor = `rgba(255, 255, 255, ${boostAlpha})`;
+        primary.style.mixBlendMode = 'screen';
+        primary.setAttribute('data-brightness-mode', 'brighten-screen');
+      }
+    }
+
+    return () => {
+      overlays.forEach((el) => {
+        el.style.display = '';
+        el.style.backdropFilter = '';
+        el.style.removeProperty('-webkit-backdrop-filter');
+        el.style.backgroundColor = '';
+        el.style.mixBlendMode = '';
+        el.removeAttribute('data-brightness-mode');
+        el.removeAttribute('data-brightness-duplicate');
+      });
+    };
+  }, [brightness]);
+
   const unreadNotifications = notifications.filter((n) => !n.isRead).length;
   const remainingMinutes = sessionExpiresAt
     ? Math.max(0, Math.ceil((Date.parse(sessionExpiresAt) - Date.now()) / 60000))
@@ -68,6 +118,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
 
   return (
     <div className="min-h-screen flex bg-white dark:bg-neutral-950 text-neutral-950 dark:text-neutral-100 transition-colors">
+      <ScreenBrightnessOverlay />
       <Sidebar
         activePage={activePage}
         user={user}

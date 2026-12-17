@@ -132,7 +132,23 @@ export type RationCardCategory =
   | 'Annapurna'
   | 'BPL';
 
-export const CASE_MANAGEMENT_RATION_CATEGORIES: Array<'PHH' | 'AAY'> = ['PHH', 'AAY'];
+export type CaseManagementRationCategory = 'PHH' | 'AAY' | 'SPHH' | 'RKSY-I' | 'RKSY-II';
+
+export const CASE_MANAGEMENT_RATION_CATEGORIES: CaseManagementRationCategory[] = [
+  'PHH',
+  'AAY',
+  'SPHH',
+  'RKSY-I',
+  'RKSY-II',
+];
+
+export const CASE_MANAGEMENT_RATION_CATEGORY_LABELS: Record<CaseManagementRationCategory, string> = {
+  PHH: 'PHH — Priority Household',
+  AAY: 'AAY — Antyodaya Anna Yojana',
+  SPHH: 'SPHH — Special Priority Household',
+  'RKSY-I': 'RKSY-I — Rajya Khadya Suraksha Yojana I',
+  'RKSY-II': 'RKSY-II — Rajya Khadya Suraksha Yojana II',
+};
 
 export const RATION_CARD_CATEGORIES: RationCardCategory[] = [
   'PHH',

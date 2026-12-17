@@ -620,3 +620,182 @@ test('Annapurna Case Management E2E: Customer link & sync prompt, Financial/Rati
     await new Promise<void>((r) => env.server.close(() => r()));
   }
 });
+
+test('Annapurna Ration Card Categories: supports PHH, AAY, SPHH, RKSY-I, RKSY-II, rejects GEN/None, filters, and audits PATCH updates', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { CASE_MANAGEMENT_RATION_CATEGORIES } = await import('../shared/annapurnaTypes.js');
+
+  assert.deepEqual(CASE_MANAGEMENT_RATION_CATEGORIES, ['PHH', 'AAY', 'SPHH', 'RKSY-I', 'RKSY-II']);
+  assert.equal((CASE_MANAGEMENT_RATION_CATEGORIES as string[]).includes('GEN'), false);
+  assert.equal((CASE_MANAGEMENT_RATION_CATEGORIES as string[]).includes('None'), false);
+
+  const pageSrc = fs.readFileSync(
+    path.join(process.cwd(), 'frontend/pages/csc/AnnapurnaYojanaPage.tsx'),
+    'utf8'
+  );
+  const modalSrc = fs.readFileSync(
+    path.join(process.cwd(), 'frontend/components/annapurna/AnnapurnaCaseDossierModal.tsx'),
+    'utf8'
+  );
+  assert.ok(pageSrc.includes('useState<CaseManagementRationCategory>'));
+  assert.ok(pageSrc.includes('CASE_MANAGEMENT_RATION_CATEGORY_LABELS'));
+  assert.ok(modalSrc.includes('CASE_MANAGEMENT_RATION_CATEGORIES'));
+
+  const env = buildTestEnvironment();
+  await new Promise<void>((r) => env.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${(env.server.address() as AddressInfo).port}`;
+
+  try {
+    const admin = await performFourLayerLogin(
+      baseUrl,
+      env.securityStore,
+      'MC2627110001',
+      process.env.ADMIN_DEFAULT_PASSWORD || '8101352105'
+    );
+
+    const custRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/erp/customers',
+      {
+        fullName: 'Sufiya Khatun',
+        fatherOrHusbandName: 'Karim Ali',
+        mobile: '9830998877',
+        village: 'Domkal',
+        district: 'Murshidabad',
+        pinCode: '742406',
+      },
+      admin.cookies
+    );
+    assert.equal(custRes.status, 201);
+    const customerId = custRes.body.data.customerId;
+
+    // Default when omitted in CASE_MANAGEMENT is PHH
+    const defaultCatRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId,
+        rationCardNumber: 'DEF-WB-10001',
+      },
+      admin.cookies
+    );
+    assert.equal(defaultCatRes.status, 201);
+    assert.equal(defaultCatRes.body.data.rationCardCategory, 'PHH');
+
+    // Create cases for each new category (SPHH, RKSY-I, RKSY-II) and AAY
+    const createdByCategory: Record<string, string> = {};
+    for (const [idx, cat] of ['AAY', 'SPHH', 'RKSY-I', 'RKSY-II'].entries()) {
+      const res = await apiJson(
+        baseUrl,
+        'POST',
+        '/api/annapurna/cases',
+        {
+          caseFormMode: 'CASE_MANAGEMENT',
+          customerId,
+          rationCardCategory: cat,
+          rationCardNumber: `${cat}-WB-900${idx}`,
+          duplicateOverride: true,
+          duplicateOverrideReason: `Testing category ${cat}`,
+        },
+        admin.cookies
+      );
+      assert.equal(res.status, 201, `Expected 201 for category ${cat}`);
+      assert.equal(res.body.data.rationCardCategory, cat);
+      createdByCategory[cat] = res.body.data.caseId;
+    }
+
+    // Filter by RKSY-I and SPHH via API
+    const rksy1List = await apiJson(
+      baseUrl,
+      'GET',
+      '/api/annapurna/cases?rationCardCategory=RKSY-I',
+      undefined,
+      admin.cookies
+    );
+    assert.equal(rksy1List.status, 200);
+    assert.equal(rksy1List.body.data.length, 1);
+    assert.equal(rksy1List.body.data[0].caseId, createdByCategory['RKSY-I']);
+
+    // Reject GEN, None, Annapurna in CASE_MANAGEMENT create with updated 422 message
+    for (const invalidCat of ['GEN', 'None', 'Annapurna', 'INVALID_CAT']) {
+      const badRes = await apiJson(
+        baseUrl,
+        'POST',
+        '/api/annapurna/cases',
+        {
+          caseFormMode: 'CASE_MANAGEMENT',
+          customerId,
+          rationCardCategory: invalidCat,
+          rationCardNumber: `BAD-${invalidCat}-101`,
+          duplicateOverride: true,
+          duplicateOverrideReason: 'Negative validation test',
+        },
+        admin.cookies
+      );
+      assert.equal(badRes.status, 422, `Expected 422 for invalid category ${invalidCat}`);
+      assert.equal(
+        badRes.body.message,
+        'Ration Card Category must be PHH, AAY, SPHH, RKSY-I, or RKSY-II.'
+      );
+    }
+
+    // PATCH category update succeeds for RKSY-II -> SPHH and rejects GEN
+    const patchBad = await apiJson(
+      baseUrl,
+      'PATCH',
+      `/api/annapurna/cases/${createdByCategory['RKSY-II']}`,
+      { rationCardCategory: 'GEN' },
+      admin.cookies
+    );
+    assert.equal(patchBad.status, 422);
+    assert.equal(
+      patchBad.body.message,
+      'Ration Card Category must be PHH, AAY, SPHH, RKSY-I, or RKSY-II.'
+    );
+
+    const patchGood = await apiJson(
+      baseUrl,
+      'PATCH',
+      `/api/annapurna/cases/${createdByCategory['RKSY-II']}`,
+      { rationCardCategory: 'SPHH' },
+      admin.cookies
+    );
+    assert.equal(patchGood.status, 200);
+    assert.equal(patchGood.body.data.rationCardCategory, 'SPHH');
+    assert.ok(
+      patchGood.body.data.auditTrail.some((a: any) => a.action === 'RATION_CARD_CATEGORY_UPDATED')
+    );
+
+    // Legacy Annapurna category preserved untouched if edited without changing category
+    const legacyRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        beneficiaryName: 'Legacy Beneficiary',
+        mobile: '9830112299',
+        rationCardNumber: 'LEG-ANN-0001',
+        rationCardCategory: 'Annapurna',
+      },
+      admin.cookies
+    );
+    assert.equal(legacyRes.status, 201);
+    assert.equal(legacyRes.body.data.rationCardCategory, 'Annapurna');
+
+    const patchLegacyRemarks = await apiJson(
+      baseUrl,
+      'PATCH',
+      `/api/annapurna/cases/${legacyRes.body.data.caseId}`,
+      { rationCardCategory: 'Annapurna', remarks: 'Preserved legacy category' },
+      admin.cookies
+    );
+    assert.equal(patchLegacyRemarks.status, 200);
+    assert.equal(patchLegacyRemarks.body.data.rationCardCategory, 'Annapurna');
+  } finally {
+    await new Promise<void>((r) => env.server.close(() => r()));
+  }
+});
