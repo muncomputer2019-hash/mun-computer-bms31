@@ -106434,6 +106434,99 @@ function maskRationCardNumber(raw) {
   if (clean.length <= 4) return clean;
   return `${"X".repeat(Math.max(4, clean.length - 4))}${clean.slice(-4)}`;
 }
+var MERGED_WCD_SWM_DEPT_CODE = "WCD_SOCIAL_WELFARE_MAIL";
+var MERGED_WCD_SWM_DEPT_NAME = "Women & Child Department / Social Welfare Mail";
+function isWcdSocialWelfareDepartment(value) {
+  const clean = String(value || "").trim();
+  if (!clean) return false;
+  const upper = clean.toUpperCase();
+  const normalizedCode = upper.replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "");
+  if (normalizedCode === "WCD" || normalizedCode === "SOCIAL_WELFARE_MAIL" || normalizedCode === MERGED_WCD_SWM_DEPT_CODE) {
+    return true;
+  }
+  const lower = clean.toLowerCase().replace(/\s+/g, " ");
+  return lower === "women & child development" || lower === "women and child development" || lower === "social welfare mail" || lower === "women & child department / social welfare mail" || lower === "women and child department / social welfare mail";
+}
+function normalizePortalDepartmentScope(scope) {
+  const upper = String(scope || "").trim().toUpperCase();
+  if (!upper) return "";
+  if (isWcdSocialWelfareDepartment(upper)) {
+    return MERGED_WCD_SWM_DEPT_CODE;
+  }
+  return upper;
+}
+function mergeWcdAndSocialWelfareDepartments(departments, nowIso = (/* @__PURE__ */ new Date()).toISOString()) {
+  const list = Array.isArray(departments) ? departments : [];
+  const matching = list.filter(
+    (d) => isWcdSocialWelfareDepartment(d.code) || isWcdSocialWelfareDepartment(d.name)
+  );
+  if (matching.length === 0) {
+    return { departments: [...list], changed: false };
+  }
+  const alreadySingleCanonical = matching.length === 1 && String(matching[0].code || "").trim().toUpperCase() === MERGED_WCD_SWM_DEPT_CODE && String(matching[0].name || "").trim() === MERGED_WCD_SWM_DEPT_NAME;
+  if (alreadySingleCanonical) {
+    return { departments: [...list], changed: false };
+  }
+  const contactMethods = [];
+  const seenMethods = /* @__PURE__ */ new Set();
+  for (const d of matching) {
+    for (const m of d.contactMethods || []) {
+      const cleanM = String(m || "").trim();
+      if (cleanM && !seenMethods.has(cleanM.toLowerCase())) {
+        seenMethods.add(cleanM.toLowerCase());
+        contactMethods.push(cleanM);
+      }
+    }
+  }
+  for (const defM of [
+    "Official Email",
+    "Department Portal",
+    "District Office Mail",
+    "Block Office Submission"
+  ]) {
+    if (!seenMethods.has(defM.toLowerCase())) {
+      seenMethods.add(defM.toLowerCase());
+      contactMethods.push(defM);
+    }
+  }
+  const existingCanonical = matching.find(
+    (d) => String(d.code || "").trim().toUpperCase() === MERGED_WCD_SWM_DEPT_CODE
+  );
+  const firstInterval = matching.find(
+    (d) => d.defaultFollowUpIntervalDays !== null && d.defaultFollowUpIntervalDays !== void 0
+  )?.defaultFollowUpIntervalDays ?? 10;
+  const firstEmail = matching.map((d) => String(d.defaultRecipientEmail || "").trim()).find(Boolean) || "";
+  const anyActive = matching.some((d) => d.active !== false && !d.archivedAt);
+  const minDisplayOrder = matching.reduce(
+    (min, d) => Math.min(min, Number(d.displayOrder) || 999),
+    999
+  );
+  const mergedEntry = {
+    ...existingCanonical || matching[0],
+    code: MERGED_WCD_SWM_DEPT_CODE,
+    name: MERGED_WCD_SWM_DEPT_NAME,
+    contactMethods,
+    defaultFollowUpIntervalDays: firstInterval,
+    ...firstEmail ? { defaultRecipientEmail: firstEmail } : {},
+    active: anyActive,
+    archivedAt: anyActive ? null : matching[0]?.archivedAt || nowIso,
+    displayOrder: minDisplayOrder === 999 ? 5 : minDisplayOrder,
+    updatedAt: nowIso
+  };
+  let inserted = false;
+  const nextList = [];
+  for (const d of list) {
+    if (isWcdSocialWelfareDepartment(d.code) || isWcdSocialWelfareDepartment(d.name)) {
+      if (!inserted) {
+        nextList.push(mergedEntry);
+        inserted = true;
+      }
+    } else {
+      nextList.push(d);
+    }
+  }
+  return { departments: nextList, changed: true };
+}
 function createDefaultAnnapurnaDepartments() {
   const now = "2026-04-01T00:00:00.000Z";
   return [
@@ -106474,21 +106567,18 @@ function createDefaultAnnapurnaDepartments() {
       updatedAt: now
     },
     {
-      code: "WCD",
-      name: "Women & Child Development",
-      contactMethods: ["Department Portal", "Official Email", "Block Office Submission"],
+      code: MERGED_WCD_SWM_DEPT_CODE,
+      name: MERGED_WCD_SWM_DEPT_NAME,
+      contactMethods: [
+        "Official Email",
+        "Department Portal",
+        "District Office Mail",
+        "Block Office Submission"
+      ],
       defaultFollowUpIntervalDays: 10,
+      defaultRecipientEmail: "",
       active: true,
       displayOrder: 5,
-      updatedAt: now
-    },
-    {
-      code: "SOCIAL_WELFARE_MAIL",
-      name: "Social Welfare Mail",
-      contactMethods: ["Official Email", "District Office Mail"],
-      defaultFollowUpIntervalDays: 10,
-      active: true,
-      displayOrder: 6,
       updatedAt: now
     },
     {
@@ -106499,7 +106589,7 @@ function createDefaultAnnapurnaDepartments() {
       isOtherType: true,
       otherSubOptions: ["BDO Office Desk", "SDO Office Desk", "DM Grievance Cell", "Food & Supplies Inspector"],
       active: true,
-      displayOrder: 7,
+      displayOrder: 6,
       updatedAt: now
     },
     {
@@ -106508,7 +106598,7 @@ function createDefaultAnnapurnaDepartments() {
       contactMethods: ["WBSEDCL Online Portal", "Electricity Office Desk", "Official Email"],
       defaultFollowUpIntervalDays: 7,
       active: true,
-      displayOrder: 8,
+      displayOrder: 7,
       updatedAt: now
     }
   ];
@@ -107146,21 +107236,21 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     return matches;
   };
   const checkUniqueDepartmentReference = (departmentCode, referenceNumber, excludeRefId, excludeCaseId) => {
-    const dept = sanitizeText(departmentCode).trim().toUpperCase();
+    const dept = normalizePortalDepartmentScope(sanitizeText(departmentCode));
     const refNo = sanitizeText(referenceNumber).trim().toUpperCase();
     if (!dept || !refNo) return void 0;
     const existingRef = annapurnaStore.references.find(
-      (r) => !r.isArchived && r.referenceId !== excludeRefId && (!excludeCaseId || r.caseId !== excludeCaseId) && r.departmentCode.trim().toUpperCase() === dept && r.referenceNumber.trim().toUpperCase() === refNo
+      (r) => !r.isArchived && r.referenceId !== excludeRefId && (!excludeCaseId || r.caseId !== excludeCaseId) && normalizePortalDepartmentScope(r.departmentCode) === dept && r.referenceNumber.trim().toUpperCase() === refNo
     );
     if (existingRef) return existingRef;
     const existingCase = annapurnaStore.cases.find((c) => {
       if (c.isArchived) return false;
       if (excludeCaseId && c.caseId === excludeCaseId) return false;
-      const legacyMatch = Boolean(c.portalClaimRefNo) && c.portalClaimRefNo.trim().toUpperCase() === refNo && String(c.portalClaimDepartmentCode || "CITIZEN_PORTAL").trim().toUpperCase() === dept;
+      const legacyMatch = Boolean(c.portalClaimRefNo) && c.portalClaimRefNo.trim().toUpperCase() === refNo && normalizePortalDepartmentScope(c.portalClaimDepartmentCode || "CITIZEN_PORTAL") === dept;
       if (legacyMatch) return true;
       if (Array.isArray(c.portalReferences)) {
         return c.portalReferences.some(
-          (pr) => String(pr.scope || "").trim().toUpperCase() === dept && String(pr.refNo || "").trim().toUpperCase() === refNo
+          (pr) => normalizePortalDepartmentScope(pr.scope) === dept && String(pr.refNo || "").trim().toUpperCase() === refNo
         );
       }
       return false;
@@ -107232,11 +107322,60 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     }
     return !hasWbsedcl;
   };
+  const ensureWcdSocialWelfareDepartmentMerged = (persistIfChanged = false) => {
+    if (annapurnaStore.settings.wcdSocialWelfareMerged) return false;
+    if (!Array.isArray(annapurnaStore.settings.departments)) {
+      annapurnaStore.settings.departments = [];
+    }
+    const { departments: mergedList, changed } = mergeWcdAndSocialWelfareDepartments(
+      annapurnaStore.settings.departments
+    );
+    let didChange = changed;
+    annapurnaStore.settings.departments = mergedList;
+    const hasMerged = annapurnaStore.settings.departments.some(
+      (d) => normalizePortalDepartmentScope(d.code) === MERGED_WCD_SWM_DEPT_CODE
+    );
+    if (!hasMerged) {
+      const maxOrder = annapurnaStore.settings.departments.reduce(
+        (max, d) => Math.max(max, Number(d.displayOrder) || 0),
+        0
+      );
+      annapurnaStore.settings.departments.push({
+        code: MERGED_WCD_SWM_DEPT_CODE,
+        name: MERGED_WCD_SWM_DEPT_NAME,
+        contactMethods: [
+          "Official Email",
+          "Department Portal",
+          "District Office Mail",
+          "Block Office Submission"
+        ],
+        defaultFollowUpIntervalDays: 10,
+        defaultRecipientEmail: "",
+        active: true,
+        displayOrder: maxOrder + 1,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      });
+      didChange = true;
+    }
+    annapurnaStore.settings.wcdSocialWelfareMerged = true;
+    if (didChange && persistIfChanged) {
+      void persistAuxSettingsIfPossible().catch(() => {
+      });
+      onPersistRuntime?.();
+    }
+    return didChange;
+  };
   ensureWbsedclDepartmentMigrated(false);
+  ensureWcdSocialWelfareDepartmentMerged(false);
+  const isValidOptionalEmail = (email) => {
+    if (!email) return true;
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+  };
   const validatePortalReferencesInput = (rawInput, options2) => {
     ensureWbsedclDepartmentMigrated(false);
+    ensureWcdSocialWelfareDepartmentMerged(false);
     const activeDeptCodes = new Set(
-      (annapurnaStore.settings.departments || []).filter((d) => d.active && !d.archivedAt).map((d) => String(d.code || "").trim().toUpperCase()).filter(Boolean)
+      (annapurnaStore.settings.departments || []).filter((d) => d.active && !d.archivedAt).map((d) => normalizePortalDepartmentScope(d.code)).filter(Boolean)
     );
     const isValidScope = (scope) => {
       if (!scope || scope === "GEN" || scope === "NONE") return false;
@@ -107248,12 +107387,23 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       for (const item of rawInput) {
         if (!item || typeof item !== "object") continue;
         const row = item;
-        const scope = sanitizeText(String(row.scope ?? "")).trim().toUpperCase().slice(0, 40);
+        const rawScope = sanitizeText(String(row.scope ?? "")).trim().toUpperCase().slice(0, 40);
+        const scope = normalizePortalDepartmentScope(rawScope);
         const refNo = sanitizeText(String(row.refNo ?? "")).trim().slice(0, 80);
-        if (!scope && !refNo) {
+        const isWcdMailRow = isWcdSocialWelfareDepartment(scope);
+        const recipientEmail = isWcdMailRow ? sanitizeText(String(row.recipientEmail ?? "")).trim().slice(0, 160) : "";
+        const mailSubject = isWcdMailRow ? sanitizeText(String(row.mailSubject ?? "")).trim().slice(0, 240) : "";
+        const rawMailStatus = isWcdMailRow ? String(row.mailStatus ?? "").trim().toUpperCase() : "";
+        const mailStatus = rawMailStatus === "SENT" || rawMailStatus === "LOGGED" || rawMailStatus === "DRAFT" ? rawMailStatus : void 0;
+        const mailSentAt = isWcdMailRow ? sanitizeText(String(row.mailSentAt ?? "")).trim().slice(0, 64) : "";
+        const mailLoggedBy = isWcdMailRow ? sanitizeText(String(row.mailLoggedBy ?? "")).trim().slice(0, 64) : "";
+        const rawDelivery = isWcdMailRow ? String(row.mailDeliveryMethod ?? "").trim().toUpperCase() : "";
+        const mailDeliveryMethod = rawDelivery === "MAILTO" || rawDelivery === "EMAIL_SERVICE" || rawDelivery === "MANUAL_LOG" ? rawDelivery : void 0;
+        const hasLoggedMailPayload = isWcdMailRow && Boolean(mailSubject || mailSentAt || mailStatus === "SENT" || mailStatus === "LOGGED");
+        if (!rawScope && !refNo && !hasLoggedMailPayload) {
           continue;
         }
-        if (refNo && !scope) {
+        if (refNo && !rawScope) {
           return {
             ok: false,
             status: 422,
@@ -107261,7 +107411,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
             message: `Portal / Dept Scope is required for Reference Number "${refNo}".`
           };
         }
-        if (!refNo) {
+        if (!refNo && !hasLoggedMailPayload) {
           continue;
         }
         if (!isValidScope(scope)) {
@@ -107269,37 +107419,59 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
             ok: false,
             status: 422,
             code: "INVALID_PORTAL_SCOPE",
-            message: `Invalid or archived Portal / Dept Scope "${scope}".`
+            message: `Invalid or archived Portal / Dept Scope "${rawScope || scope}".`
           };
         }
-        const pairKey = `${scope}::${refNo.toUpperCase()}`;
-        if (seenPairs.has(pairKey)) {
+        if (isWcdMailRow && recipientEmail && !isValidOptionalEmail(recipientEmail)) {
           return {
             ok: false,
-            status: 409,
-            code: "DUPLICATE_REFERENCE_NO",
-            message: `Duplicate Portal / Department Reference Number "${refNo}" under ${scope} in the same submission.`
+            status: 422,
+            code: "INVALID_RECIPIENT_EMAIL",
+            message: `Invalid Recipient Department Email "${recipientEmail}".`
           };
         }
-        seenPairs.add(pairKey);
-        const conflict = checkUniqueDepartmentReference(scope, refNo, void 0, options2?.excludeCaseId);
-        if (conflict) {
-          return {
-            ok: false,
-            status: 409,
-            code: "DUPLICATE_REFERENCE_NO",
-            message: `Duplicate Citizen Portal / Department Reference Number "${refNo}" under ${scope} (Case ${conflict.caseId}).`
-          };
+        if (refNo) {
+          const pairKey = `${scope}::${refNo.toUpperCase()}`;
+          if (seenPairs.has(pairKey)) {
+            return {
+              ok: false,
+              status: 409,
+              code: "DUPLICATE_REFERENCE_NO",
+              message: `Duplicate Portal / Department Reference Number "${refNo}" under ${scope} in the same submission.`
+            };
+          }
+          seenPairs.add(pairKey);
+          const conflict = checkUniqueDepartmentReference(
+            scope,
+            refNo,
+            void 0,
+            options2?.excludeCaseId
+          );
+          if (conflict) {
+            return {
+              ok: false,
+              status: 409,
+              code: "DUPLICATE_REFERENCE_NO",
+              message: `Duplicate Citizen Portal / Department Reference Number "${refNo}" under ${scope} (Case ${conflict.caseId}).`
+            };
+          }
         }
+        const effectiveMailStatus = isWcdMailRow ? mailStatus || (mailSentAt ? "LOGGED" : mailSubject || recipientEmail ? "DRAFT" : void 0) : void 0;
         result.push({
           scope,
-          refNo
+          refNo,
+          ...isWcdMailRow && recipientEmail ? { recipientEmail } : {},
+          ...isWcdMailRow && mailSubject ? { mailSubject } : {},
+          ...isWcdMailRow && effectiveMailStatus ? { mailStatus: effectiveMailStatus } : {},
+          ...isWcdMailRow && mailSentAt ? { mailSentAt } : {},
+          ...isWcdMailRow && mailLoggedBy ? { mailLoggedBy } : {},
+          ...isWcdMailRow && mailDeliveryMethod ? { mailDeliveryMethod } : {}
         });
       }
       return { ok: true, portalReferences: result };
     }
     const legacyRefNo = options2?.fallbackRefNo ? sanitizeText(String(options2.fallbackRefNo)).trim().slice(0, 80) : "";
-    const legacyScope = options2?.fallbackScope ? sanitizeText(String(options2.fallbackScope)).trim().toUpperCase().slice(0, 40) : "CITIZEN_PORTAL";
+    const legacyScope = options2?.fallbackScope ? normalizePortalDepartmentScope(sanitizeText(String(options2.fallbackScope)).slice(0, 40)) : "CITIZEN_PORTAL";
     if (legacyRefNo) {
       if (!isValidScope(legacyScope)) {
         return {
@@ -107358,8 +107530,8 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     const categoryParam = typeof req.query.rationCardCategory === "string" ? req.query.rationCardCategory.trim() : "";
     const includeArchived = req.query.includeArchived === "true";
     const items = annapurnaStore.cases.filter((c) => includeArchived || !c.isArchived).filter((c) => resolveCustomerOwnershipFilter(actor, c)).filter((c) => !statusParam || statusParam === "ALL" || c.status === statusParam).filter((c) => !categoryParam || categoryParam === "ALL" || c.rationCardCategory === categoryParam).filter(
-      (c) => !q || c.caseId.toLowerCase().includes(q) || c.beneficiaryName.toLowerCase().includes(q) || c.rationCardNumber.toLowerCase().includes(q) || c.mobile.toLowerCase().includes(q) || (c.customerId || "").toLowerCase().includes(q) || (c.portalClaimRefNo || "").toLowerCase().includes(q) || Array.isArray(c.portalReferences) && c.portalReferences.some(
-        (pr) => String(pr.refNo || "").toLowerCase().includes(q) || String(pr.scope || "").toLowerCase().includes(q)
+      (c) => !q || c.caseId.toLowerCase().includes(q) || c.beneficiaryName.toLowerCase().includes(q) || c.rationCardNumber.toLowerCase().includes(q) || c.mobile.toLowerCase().includes(q) || (c.customerId || "").toLowerCase().includes(q) || (c.portalClaimRefNo || "").toLowerCase().includes(q) || (c.portalClaimDepartmentCode || "").toLowerCase().includes(q) || isWcdSocialWelfareDepartment(c.portalClaimDepartmentCode) && (MERGED_WCD_SWM_DEPT_NAME.toLowerCase().includes(q) || "women & child development".includes(q) || "social welfare mail".includes(q)) || Array.isArray(c.portalReferences) && c.portalReferences.some(
+        (pr) => String(pr.refNo || "").toLowerCase().includes(q) || String(pr.scope || "").toLowerCase().includes(q) || String(pr.recipientEmail || "").toLowerCase().includes(q) || String(pr.mailSubject || "").toLowerCase().includes(q) || isWcdSocialWelfareDepartment(pr.scope) && (MERGED_WCD_SWM_DEPT_NAME.toLowerCase().includes(q) || "women & child development".includes(q) || "social welfare mail".includes(q))
       )
     ).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((c) => projectCaseForActor(c, actor));
     return ok9(res, items);
@@ -107534,9 +107706,9 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       return fail9(res, portalValidation.message, portalValidation.status, portalValidation.code);
     }
     const validatedPortalRefs = portalValidation.portalReferences;
-    const latestPortalRef = validatedPortalRefs.length > 0 ? validatedPortalRefs[validatedPortalRefs.length - 1] : void 0;
-    const portalClaimRefNo = latestPortalRef?.refNo;
-    const portalClaimDepartmentCode = latestPortalRef?.scope;
+    const latestPortalRef = [...validatedPortalRefs].reverse().find((r) => Boolean(r.refNo)) || (validatedPortalRefs.length > 0 ? validatedPortalRefs[validatedPortalRefs.length - 1] : void 0);
+    const portalClaimRefNo = latestPortalRef?.refNo || void 0;
+    const portalClaimDepartmentCode = latestPortalRef?.refNo ? latestPortalRef.scope : void 0;
     const todayIstForFollowUp = AnnapurnaCalendarEngine.getTodayIstDate();
     const hasIntervalInput = body.followUpIntervalDays !== void 0 && body.followUpIntervalDays !== null && body.followUpIntervalDays !== "";
     const manualFollowUpDateRaw = typeof body.nextFollowUpDate === "string" ? sanitizeText(body.nextFollowUpDate).trim() : "";
@@ -108253,14 +108425,16 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       return fail9(res, "Re-appeal is only allowed for Rejected cases.", 422);
     }
     const body = req.body ?? {};
-    const departmentCode = sanitizeText(String(body.departmentCode || "")).trim().toUpperCase();
+    const departmentCode = normalizePortalDepartmentScope(
+      sanitizeText(String(body.departmentCode || ""))
+    );
     const contactMethod = sanitizeText(String(body.contactMethod || "")).trim();
     const referenceNumber = sanitizeText(String(body.referenceNumber || "")).trim();
     const otherOptionName = sanitizeText(String(body.otherOptionName || "")).trim();
     const filingDate = sanitizeText(String(body.filingDate || AnnapurnaCalendarEngine.getTodayIstDate())).trim();
     const remarks = sanitizeText(String(body.remarks || "")).trim();
     const deptCfg = annapurnaStore.settings.departments.find(
-      (d) => d.active && !d.archivedAt && d.code.toUpperCase() === departmentCode
+      (d) => d.active && !d.archivedAt && normalizePortalDepartmentScope(d.code) === departmentCode
     );
     if (!deptCfg) return fail9(res, "Select a valid active Department.", 422);
     if (deptCfg.isOtherType) {
@@ -108675,9 +108849,9 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
         return fail9(res, portalValidation.message, portalValidation.status, portalValidation.code);
       }
       target.portalReferences = portalValidation.portalReferences;
-      const latest = portalValidation.portalReferences.length > 0 ? portalValidation.portalReferences[portalValidation.portalReferences.length - 1] : void 0;
+      const latest = [...portalValidation.portalReferences].reverse().find((r) => Boolean(r.refNo)) || (portalValidation.portalReferences.length > 0 ? portalValidation.portalReferences[portalValidation.portalReferences.length - 1] : void 0);
       target.portalClaimRefNo = latest?.refNo || void 0;
-      target.portalClaimDepartmentCode = latest ? latest.scope : void 0;
+      target.portalClaimDepartmentCode = latest?.refNo ? latest.scope : void 0;
     } else if (typeof body.portalClaimRefNo === "string") {
       const refNo = sanitizeText(body.portalClaimRefNo).trim().slice(0, 80);
       const dept = sanitizeText(
@@ -108811,7 +108985,9 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     const target = annapurnaStore.cases.find((c) => c.caseId === caseId && !c.isArchived);
     if (!target) return fail9(res, "Annapurna case not found.", 404);
     const body = req.body ?? {};
-    const departmentCode = sanitizeText(String(body.departmentCode || "")).trim().toUpperCase();
+    const departmentCode = normalizePortalDepartmentScope(
+      sanitizeText(String(body.departmentCode || ""))
+    );
     const contactMethod = sanitizeText(String(body.contactMethod || "")).trim();
     const referenceNumber = sanitizeText(String(body.referenceNumber || "")).trim();
     const otherOptionName = sanitizeText(String(body.otherOptionName || "")).trim();
@@ -108819,7 +108995,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     const status = sanitizeText(String(body.status || "Open")).trim() || "Open";
     const remarks = sanitizeText(String(body.remarks || "")).trim();
     const deptCfg = annapurnaStore.settings.departments.find(
-      (d) => d.active && !d.archivedAt && d.code.toUpperCase() === departmentCode
+      (d) => d.active && !d.archivedAt && normalizePortalDepartmentScope(d.code) === departmentCode
     );
     if (!deptCfg) return fail9(res, "Select a valid active Department.", 422);
     if (deptCfg.isOtherType) {
@@ -108938,6 +109114,96 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       { reference: refRecord, followUp: createdFollowUp },
       `Reference ${referenceNumber} added to ${target.caseId}.`,
       201
+    );
+  });
+  app.post("/api/annapurna/portal-mail/log", requireAuth, async (req, res) => {
+    const actor = req.authUser;
+    if (actor.role === "CUSTOMER" || actor.role === "AUDITOR" || !canAccessAnnapurna(actor, "ADD") && !canAccessAnnapurna(actor, "EDIT")) {
+      return fail9(res, "Forbidden: insufficient permission to send or log department mail.", 403);
+    }
+    const body = req.body ?? {};
+    const rawScope = sanitizeText(String(body.scope || MERGED_WCD_SWM_DEPT_CODE)).trim().toUpperCase().slice(0, 40);
+    const scope = normalizePortalDepartmentScope(rawScope);
+    if (!isWcdSocialWelfareDepartment(scope)) {
+      return fail9(
+        res,
+        "Portal mail dispatch is only enabled for Women & Child Department / Social Welfare Mail.",
+        422
+      );
+    }
+    const recipientEmail = sanitizeText(String(body.recipientEmail ?? "")).trim().slice(0, 160);
+    if (recipientEmail && !isValidOptionalEmail(recipientEmail)) {
+      return fail9(res, `Invalid Recipient Department Email "${recipientEmail}".`, 422);
+    }
+    const mailSubject = sanitizeText(String(body.mailSubject ?? "")).trim().slice(0, 240);
+    const refNo = sanitizeText(String(body.refNo ?? "")).trim().slice(0, 80);
+    const beneficiaryName = sanitizeText(String(body.beneficiaryName ?? "")).trim().slice(0, 140);
+    const actionRaw = String(body.action ?? "LOG").trim().toUpperCase();
+    const isSendAction = actionRaw === "SEND";
+    const mailStatus = isSendAction ? "SENT" : "LOGGED";
+    const mailDeliveryMethod = isSendAction ? "MAILTO" : "MANUAL_LOG";
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const optionalCaseId = sanitizeText(String(body.caseId ?? "")).trim();
+    if (optionalCaseId) {
+      const target = annapurnaStore.cases.find(
+        (c) => c.caseId === optionalCaseId && !c.isArchived
+      );
+      if (!target) {
+        return fail9(res, "Annapurna case not found.", 404);
+      }
+      const nextEntry = {
+        scope,
+        refNo,
+        ...recipientEmail ? { recipientEmail } : {},
+        ...mailSubject ? { mailSubject } : {},
+        mailStatus,
+        mailSentAt: now,
+        mailLoggedBy: actor.userId,
+        mailDeliveryMethod
+      };
+      const refs = Array.isArray(target.portalReferences) ? [...target.portalReferences] : [];
+      const matchIdx = refs.findIndex(
+        (pr) => normalizePortalDepartmentScope(pr.scope) === scope && (!refNo || String(pr.refNo || "").trim().toUpperCase() === refNo.toUpperCase())
+      );
+      if (matchIdx >= 0) {
+        refs[matchIdx] = { ...refs[matchIdx], ...nextEntry };
+      } else {
+        refs.push(nextEntry);
+      }
+      target.portalReferences = refs;
+      target.updatedAt = now;
+      await commitRecordRevision({
+        req,
+        collection: "annapurnaCases",
+        docId: target.caseId,
+        record: target,
+        actorUserId: actor.userId
+      });
+    }
+    annapurnaStore.appendAuditLog({
+      timestamp: now,
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: "PORTAL_MAIL_LOGGED",
+      ...optionalCaseId ? { caseId: optionalCaseId } : {},
+      note: `${mailStatus} mail for ${MERGED_WCD_SWM_DEPT_NAME}${refNo ? ` (${refNo})` : ""}${recipientEmail ? ` -> ${recipientEmail}` : ""}${mailSubject ? ` | Subject: ${mailSubject}` : ""}${beneficiaryName ? ` | Beneficiary: ${beneficiaryName}` : ""}`
+    });
+    await persistAuxSettingsIfPossible();
+    onPersistRuntime?.();
+    return ok9(
+      res,
+      {
+        scope,
+        ...refNo ? { refNo } : {},
+        ...recipientEmail ? { recipientEmail } : {},
+        ...mailSubject ? { mailSubject } : {},
+        mailStatus,
+        mailSentAt: now,
+        mailLoggedBy: actor.userId,
+        mailDeliveryMethod
+      },
+      isSendAction ? "Portal mail client launched & logged." : "Portal mail entry logged.",
+      200
     );
   });
   app.patch("/api/annapurna/cases/:caseId/references/:referenceId", requireAuth, async (req, res) => {
@@ -109172,6 +109438,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     const actor = req.authUser;
     if (!canAccessAnnapurna(actor, "VIEW")) return fail9(res, "Forbidden.", 403);
     ensureWbsedclDepartmentMigrated(true);
+    ensureWcdSocialWelfareDepartmentMerged(true);
     const schedulerSettings = erpStore?.appointmentSettings;
     const todayIst = AnnapurnaCalendarEngine.getTodayIstDate();
     const daySchedule = schedulerSettings ? AnnapurnaCalendarEngine.resolveScheduleForDate(schedulerSettings, annapurnaStore.settings.calendar, todayIst) : null;
@@ -109263,12 +109530,21 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       const name = sanitizeText(String(d.name || "")).trim();
       const code = sanitizeText(String(d.code || name)).toUpperCase().replace(/[^A-Z0-9_]+/g, "_");
       if (!name || !code) return fail9(res, "Each department requires a valid name and code.", 422);
+      const defaultRecipientEmail = sanitizeText(String(d.defaultRecipientEmail || "")).trim().slice(0, 160);
+      if (defaultRecipientEmail && !isValidOptionalEmail(defaultRecipientEmail)) {
+        return fail9(
+          res,
+          `Invalid default recipient email "${defaultRecipientEmail}" on department "${name}".`,
+          422
+        );
+      }
       const interval = d.defaultFollowUpIntervalDays === null || d.defaultFollowUpIntervalDays === void 0 ? null : Math.max(0, Math.trunc(Number(d.defaultFollowUpIntervalDays)));
       cleaned.push({
         code,
         name,
         contactMethods: Array.isArray(d.contactMethods) && d.contactMethods.length > 0 ? d.contactMethods.map((m) => sanitizeText(String(m)).trim()).filter(Boolean) : ["Official Portal"],
         defaultFollowUpIntervalDays: interval,
+        ...defaultRecipientEmail ? { defaultRecipientEmail } : {},
         isOtherType: Boolean(d.isOtherType),
         otherSubOptions: Array.isArray(d.otherSubOptions) ? d.otherSubOptions.map((o) => sanitizeText(String(o)).trim()).filter(Boolean) : void 0,
         active: d.active !== false,
@@ -109278,8 +109554,9 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
         updatedAt: now
       });
     }
-    annapurnaStore.settings.departments = cleaned;
+    annapurnaStore.settings.departments = mergeWcdAndSocialWelfareDepartments(cleaned, now).departments;
     annapurnaStore.settings.wbsedclDepartmentMigrated = true;
+    annapurnaStore.settings.wcdSocialWelfareMerged = true;
     annapurnaStore.settings.updatedAt = now;
     annapurnaStore.settings.updatedBy = actor.userId;
     annapurnaStore.appendAuditLog({

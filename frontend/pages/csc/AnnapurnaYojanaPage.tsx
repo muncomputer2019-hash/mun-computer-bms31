@@ -6,9 +6,11 @@ import {
   ClipboardCheck,
   Clock,
   FilePlus2,
+  Mail,
   Plus,
   RefreshCw,
   Search,
+  Send,
   Settings,
   ShieldCheck,
   Trash2,
@@ -25,7 +27,13 @@ import {
   CASE_MANAGEMENT_RATION_CATEGORY_LABELS,
   CaseManagementRationCategory,
   DEFAULT_ANNAPURNA_CHECKLIST,
+  MERGED_WCD_SWM_DEPT_CODE,
+  MERGED_WCD_SWM_DEPT_NAME,
   createDefaultAnnapurnaSettings,
+  formatPortalScopeLabel,
+  isWcdSocialWelfareDepartment,
+  mergeWcdAndSocialWelfareDepartments,
+  normalizePortalDepartmentScope,
 } from '../../../shared/annapurnaTypes';
 import { Button } from '../../components/Button';
 import { MobileNumberInput } from '../../components/MobileNumberInput';
@@ -403,9 +411,127 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
     const latestValid = [...nextRows].reverse().find((r) => r.refNo.trim() !== '');
     setPortalClaimRefNo(latestValid ? latestValid.refNo.trim() : '');
     setPortalClaimDepartmentCode(
-      latestValid ? (latestValid.scope || 'CITIZEN_PORTAL').trim().toUpperCase() : 'CITIZEN_PORTAL'
+      latestValid
+        ? normalizePortalDepartmentScope(latestValid.scope || 'CITIZEN_PORTAL')
+        : 'CITIZEN_PORTAL'
     );
   }, []);
+
+  const [loggingMailRowIdx, setLoggingMailRowIdx] = useState<number | null>(null);
+
+  const wcdDefaultRecipientEmail = useMemo(() => {
+    const dept = (settings.departments || []).find(
+      (d) => normalizePortalDepartmentScope(d.code) === MERGED_WCD_SWM_DEPT_CODE
+    );
+    return String(dept?.defaultRecipientEmail || '').trim();
+  }, [settings.departments]);
+
+  const handlePortalRowMailAction = useCallback(
+    async (idx: number, action: 'SEND' | 'LOG') => {
+      const row = portalReferences[idx];
+      if (!row || !isWcdSocialWelfareDepartment(row.scope)) return;
+      const recipientEmail = String(row.recipientEmail || '').trim();
+      if (recipientEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
+        onShowToast(
+          'error',
+          'Invalid Recipient Email',
+          `Enter a valid Recipient Department Email before ${action === 'SEND' ? 'sending' : 'logging'}.`
+        );
+        return;
+      }
+      const mailSubject = String(row.mailSubject || '').trim();
+      const refNo = String(row.refNo || '').trim();
+      const nowIso = new Date().toISOString();
+      const optimisticStatus: 'SENT' | 'LOGGED' = action === 'SEND' ? 'SENT' : 'LOGGED';
+      const optimisticMethod: 'MAILTO' | 'MANUAL_LOG' =
+        action === 'SEND' ? 'MAILTO' : 'MANUAL_LOG';
+
+      if (action === 'SEND') {
+        const subjectLine =
+          mailSubject ||
+          `Annapurna Yojana Case Reference${refNo ? ` (${refNo})` : ''} — ${beneficiaryName || 'Beneficiary'}`;
+        const bodyLines = [
+          `Department: ${MERGED_WCD_SWM_DEPT_NAME}`,
+          beneficiaryName ? `Beneficiary Name: ${beneficiaryName}` : '',
+          selectedCustomer?.customerId ? `Customer ID: ${selectedCustomer.customerId}` : '',
+          mobile ? `Mobile: ${mobile}` : '',
+          refNo ? `Reference / Mail Ref ID: ${refNo}` : '',
+          mailSubject ? `Summary: ${mailSubject}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+        const mailtoHref = `mailto:${encodeURIComponent(recipientEmail)}?subject=${encodeURIComponent(subjectLine)}&body=${encodeURIComponent(bodyLines)}`;
+        if (typeof document !== 'undefined') {
+          const anchor = document.createElement('a');
+          anchor.href = mailtoHref;
+          anchor.style.display = 'none';
+          document.body.appendChild(anchor);
+          anchor.click();
+          document.body.removeChild(anchor);
+        }
+      }
+
+      setPortalReferences((prev) =>
+        prev.map((item, i) =>
+          i === idx
+            ? {
+                ...item,
+                scope: MERGED_WCD_SWM_DEPT_CODE,
+                recipientEmail,
+                mailSubject,
+                mailStatus: optimisticStatus,
+                mailSentAt: nowIso,
+                mailLoggedBy: currentUser.userId,
+                mailDeliveryMethod: optimisticMethod,
+              }
+            : item
+        )
+      );
+
+      setLoggingMailRowIdx(idx);
+      try {
+        const res = await annapurnaApi.logPortalMail({
+          scope: MERGED_WCD_SWM_DEPT_CODE,
+          refNo: refNo || undefined,
+          recipientEmail: recipientEmail || undefined,
+          mailSubject: mailSubject || undefined,
+          beneficiaryName: beneficiaryName || undefined,
+          action,
+        });
+        const logged = res.data;
+        if (logged) {
+          setPortalReferences((prev) =>
+            prev.map((item, i) =>
+              i === idx
+                ? {
+                    ...item,
+                    scope: MERGED_WCD_SWM_DEPT_CODE,
+                    mailStatus: logged.mailStatus,
+                    mailSentAt: logged.mailSentAt,
+                    mailLoggedBy: logged.mailLoggedBy,
+                    mailDeliveryMethod: logged.mailDeliveryMethod,
+                  }
+                : item
+            )
+          );
+        }
+        onShowToast(
+          'success',
+          action === 'SEND' ? 'Mail Client Opened & Logged' : 'Mail Action Logged',
+          `Status & timestamp recorded (${MERGED_WCD_SWM_DEPT_NAME}).`
+        );
+      } catch (err) {
+        onShowToast(
+          'info',
+          action === 'SEND' ? 'Mail Client Opened (Local Log Recorded)' : 'Mail Logged Locally',
+          `${extractFriendlyErrorMessage(err)} — timestamp will be saved with the case.`
+        );
+      } finally {
+        setLoggingMailRowIdx((curr) => (curr === idx ? null : curr));
+      }
+    },
+    [beneficiaryName, currentUser.userId, mobile, onShowToast, portalReferences, selectedCustomer?.customerId]
+  );
 
   const previewFollowUpReqIdRef = React.useRef(0);
 
@@ -534,23 +660,53 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
     const cleanedPortalRefs: AnnapurnaPortalReference[] = [];
     const seenPairs = new Set<string>();
     for (const row of portalReferences) {
-      const scope = String(row.scope || '').trim().toUpperCase();
+      const rawScope = String(row.scope || '').trim().toUpperCase();
+      const scope = normalizePortalDepartmentScope(rawScope);
       const refNo = String(row.refNo || '').trim();
-      if (!scope && !refNo) continue;
-      if (refNo && !scope) {
+      const isWcdMailRow = isWcdSocialWelfareDepartment(scope);
+      const recipientEmail = isWcdMailRow ? String(row.recipientEmail || '').trim() : '';
+      const mailSubject = isWcdMailRow ? String(row.mailSubject || '').trim() : '';
+      const hasLoggedMailPayload =
+        isWcdMailRow &&
+        Boolean(
+          mailSubject ||
+            row.mailSentAt ||
+            row.mailStatus === 'SENT' ||
+            row.mailStatus === 'LOGGED'
+        );
+
+      if (!rawScope && !refNo && !hasLoggedMailPayload) continue;
+      if (refNo && !rawScope) {
         onShowToast('error', 'Portal Scope Required', `Select a Portal / Dept Scope for Reference "${refNo}".`);
         return;
       }
-      if (!refNo) continue;
-      const pairKey = `${scope}::${refNo.toUpperCase()}`;
-      if (seenPairs.has(pairKey)) {
-        onShowToast('error', 'Duplicate Reference', `Same scope + ref no (${scope}: ${refNo}) cannot repeat.`);
+      if (!refNo && !hasLoggedMailPayload) continue;
+      if (isWcdMailRow && recipientEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
+        onShowToast('error', 'Invalid Recipient Email', `Invalid Recipient Department Email "${recipientEmail}".`);
         return;
       }
-      seenPairs.add(pairKey);
+      if (refNo) {
+        const pairKey = `${scope}::${refNo.toUpperCase()}`;
+        if (seenPairs.has(pairKey)) {
+          onShowToast('error', 'Duplicate Reference', `Same scope + ref no (${scope}: ${refNo}) cannot repeat.`);
+          return;
+        }
+        seenPairs.add(pairKey);
+      }
+
+      const mailStatus = isWcdMailRow
+        ? row.mailStatus || (row.mailSentAt ? 'LOGGED' : mailSubject || recipientEmail ? 'DRAFT' : undefined)
+        : undefined;
+
       cleanedPortalRefs.push({
         scope,
         refNo,
+        ...(isWcdMailRow && recipientEmail ? { recipientEmail } : {}),
+        ...(isWcdMailRow && mailSubject ? { mailSubject } : {}),
+        ...(isWcdMailRow && mailStatus ? { mailStatus } : {}),
+        ...(isWcdMailRow && row.mailSentAt ? { mailSentAt: row.mailSentAt } : {}),
+        ...(isWcdMailRow && row.mailLoggedBy ? { mailLoggedBy: row.mailLoggedBy } : {}),
+        ...(isWcdMailRow && row.mailDeliveryMethod ? { mailDeliveryMethod: row.mailDeliveryMethod } : {}),
       });
     }
 
@@ -565,7 +721,7 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
     }
 
     const latestPortalRow =
-      cleanedPortalRefs.length > 0 ? cleanedPortalRefs[cleanedPortalRefs.length - 1] : undefined;
+      [...cleanedPortalRefs].reverse().find((r) => Boolean(r.refNo)) || undefined;
     const effectiveWhatsapp = (whatsappSameAsMobile ? mobile : whatsapp).replace(/\D/g, '').slice(-10);
 
     setSavingCreate(true);
@@ -660,11 +816,22 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
         c.mobile.toLowerCase().includes(q) ||
         c.village.toLowerCase().includes(q) ||
         (c.portalClaimRefNo || '').toLowerCase().includes(q) ||
+        (c.portalClaimDepartmentCode || '').toLowerCase().includes(q) ||
+        (isWcdSocialWelfareDepartment(c.portalClaimDepartmentCode) &&
+          (MERGED_WCD_SWM_DEPT_NAME.toLowerCase().includes(q) ||
+            'women & child development'.includes(q) ||
+            'social welfare mail'.includes(q))) ||
         (Array.isArray(c.portalReferences) &&
           c.portalReferences.some(
             (pr) =>
               String(pr.refNo || '').toLowerCase().includes(q) ||
-              String(pr.scope || '').toLowerCase().includes(q)
+              String(pr.scope || '').toLowerCase().includes(q) ||
+              String(pr.recipientEmail || '').toLowerCase().includes(q) ||
+              String(pr.mailSubject || '').toLowerCase().includes(q) ||
+              (isWcdSocialWelfareDepartment(pr.scope) &&
+                (MERGED_WCD_SWM_DEPT_NAME.toLowerCase().includes(q) ||
+                  'women & child development'.includes(q) ||
+                  'social welfare mail'.includes(q)))
           ))
       );
     });
@@ -715,8 +882,8 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
 
   const activeDepartmentsForDropdown = useMemo(
     () =>
-      settings.departments
-        .filter((d) => d.active && !d.archivedAt)
+      mergeWcdAndSocialWelfareDepartments(settings.departments)
+        .departments.filter((d) => d.active && !d.archivedAt)
         .filter((d) => {
           const code = String(d.code || '').trim().toUpperCase();
           return code !== 'GEN' && code !== 'NONE';
@@ -1033,14 +1200,33 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
                                 <span
                                   key={`${pr.scope}-${pr.refNo}-${idx}`}
                                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-[11px] font-semibold text-neutral-900 dark:text-neutral-100"
+                                  title={
+                                    pr.recipientEmail || pr.mailSubject
+                                      ? [pr.recipientEmail, pr.mailSubject, pr.mailStatus]
+                                          .filter(Boolean)
+                                          .join(' · ')
+                                      : undefined
+                                  }
                                 >
-                                  <span>{pr.scope}: {pr.refNo}</span>
+                                  <span>
+                                    {formatPortalScopeLabel(pr.scope, settings.departments)}
+                                    {pr.refNo ? `: ${pr.refNo}` : ''}
+                                  </span>
+                                  {pr.mailStatus && pr.mailStatus !== 'DRAFT' && (
+                                    <span className="px-1 py-0.2 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 text-[10px]">
+                                      {pr.mailStatus}
+                                    </span>
+                                  )}
                                 </span>
                               ))}
                             </div>
                           ) : c.portalClaimRefNo ? (
                             <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-[11px] font-semibold">
-                              {c.portalClaimDepartmentCode || 'CITIZEN_PORTAL'}: {c.portalClaimRefNo}
+                              {formatPortalScopeLabel(
+                                c.portalClaimDepartmentCode || 'CITIZEN_PORTAL',
+                                settings.departments
+                              )}
+                              : {c.portalClaimRefNo}
                             </span>
                           ) : (
                             <div>—</div>
@@ -1687,76 +1873,202 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
               Portal / Department References
             </div>
             <div className="space-y-2.5">
-              {portalReferences.map((row, idx) => (
-                <div
-                  key={idx}
-                  className="p-2.5 rounded bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 space-y-2"
-                >
-                  {idx === 0 && (
-                    <div className="text-[11px] font-semibold text-blue-700 dark:text-blue-400 uppercase tracking-wide">
-                      Primary
-                    </div>
-                  )}
-                  <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-                    <div className="sm:w-56 shrink-0">
-                      <select
-                        aria-label={`Portal / Dept Scope ${idx === 0 ? 'Primary' : idx + 1}`}
-                        value={row.scope}
-                        onChange={(e) => {
-                          const nextScope = e.target.value;
-                          const nextRows = portalReferences.map((item, i) =>
-                            i === idx
-                              ? {
+              {portalReferences.map((row, idx) => {
+                const isWcdMailRow = isWcdSocialWelfareDepartment(row.scope);
+                return (
+                  <div
+                    key={idx}
+                    className="p-2.5 rounded bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 space-y-2.5"
+                  >
+                    {idx === 0 && (
+                      <div className="text-[11px] font-semibold text-blue-700 dark:text-blue-400 uppercase tracking-wide">
+                        Primary
+                      </div>
+                    )}
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                      <div className={isWcdMailRow ? 'flex-1' : 'sm:w-64 shrink-0'}>
+                        <select
+                          aria-label={`Portal / Dept Scope ${idx === 0 ? 'Primary' : idx + 1}`}
+                          value={
+                            isWcdMailRow
+                              ? normalizePortalDepartmentScope(row.scope)
+                              : row.scope
+                          }
+                          onChange={(e) => {
+                            const nextScope = e.target.value;
+                            const nextIsWcdMail = isWcdSocialWelfareDepartment(nextScope);
+                            const nextRows = portalReferences.map((item, i) => {
+                              if (i !== idx) return item;
+                              if (nextIsWcdMail) {
+                                return {
                                   ...item,
-                                  scope: nextScope,
-                                }
-                              : item
-                          );
-                          syncPortalReferencesState(nextRows);
+                                  scope: MERGED_WCD_SWM_DEPT_CODE,
+                                  recipientEmail:
+                                    item.recipientEmail !== undefined
+                                      ? item.recipientEmail
+                                      : wcdDefaultRecipientEmail,
+                                };
+                              }
+                              return {
+                                scope: nextScope,
+                                refNo: item.refNo,
+                              };
+                            });
+                            syncPortalReferencesState(nextRows);
+                          }}
+                          className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                        >
+                          <option value="CITIZEN_PORTAL">Citizen Portal</option>
+                          {activeDepartmentsForDropdown.map((d) => (
+                            <option key={d.code} value={d.code}>
+                              {d.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      {!isWcdMailRow && (
+                        <div className="flex-1">
+                          <input
+                            aria-label={`Reference No ${idx === 0 ? 'Primary' : idx + 1}`}
+                            value={row.refNo}
+                            onChange={(e) => {
+                              const nextRefNo = e.target.value;
+                              const nextRows = portalReferences.map((item, i) =>
+                                i === idx ? { ...item, refNo: nextRefNo } : item
+                              );
+                              syncPortalReferencesState(nextRows);
+                            }}
+                            placeholder="Reference No (unique per scope)"
+                            className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                          />
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        aria-label={`Remove Reference Row ${idx + 1}`}
+                        onClick={() => {
+                          if (portalReferences.length === 1) {
+                            syncPortalReferencesState([{ scope: 'CITIZEN_PORTAL', refNo: '' }]);
+                          } else {
+                            syncPortalReferencesState(portalReferences.filter((_, i) => i !== idx));
+                          }
                         }}
-                        className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                        className="h-9 px-2.5 inline-flex items-center justify-center rounded-md border border-neutral-200 dark:border-neutral-700 text-neutral-500 hover:text-red-600 hover:border-red-300 dark:hover:border-red-800 cursor-pointer shrink-0"
+                        title={portalReferences.length === 1 ? 'Clear row' : 'Remove row'}
                       >
-                        <option value="CITIZEN_PORTAL">Citizen Portal</option>
-                        {activeDepartmentsForDropdown.map((d) => (
-                          <option key={d.code} value={d.code}>
-                            {d.name}
-                          </option>
-                        ))}
-                      </select>
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
                     </div>
-                    <div className="flex-1">
-                      <input
-                        aria-label={`Reference No ${idx === 0 ? 'Primary' : idx + 1}`}
-                        value={row.refNo}
-                        onChange={(e) => {
-                          const nextRefNo = e.target.value;
-                          const nextRows = portalReferences.map((item, i) =>
-                            i === idx ? { ...item, refNo: nextRefNo } : item
-                          );
-                          syncPortalReferencesState(nextRows);
-                        }}
-                        placeholder="Reference No (unique per scope)"
-                        className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      aria-label={`Remove Reference Row ${idx + 1}`}
-                      onClick={() => {
-                        if (portalReferences.length === 1) {
-                          syncPortalReferencesState([{ scope: 'CITIZEN_PORTAL', refNo: '' }]);
-                        } else {
-                          syncPortalReferencesState(portalReferences.filter((_, i) => i !== idx));
-                        }
-                      }}
-                      className="h-9 px-2.5 inline-flex items-center justify-center rounded-md border border-neutral-200 dark:border-neutral-700 text-neutral-500 hover:text-red-600 hover:border-red-300 dark:hover:border-red-800 cursor-pointer shrink-0"
-                      title={portalReferences.length === 1 ? 'Clear row' : 'Remove row'}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+
+                    {isWcdMailRow && (
+                      <div className="p-3 rounded-md bg-blue-50/70 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-800 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-semibold text-blue-900 dark:text-blue-200 flex items-center gap-1.5">
+                            <Mail className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" />
+                            <span>
+                              Inline Mail Sending Service ({MERGED_WCD_SWM_DEPT_NAME})
+                            </span>
+                          </div>
+                          {row.mailStatus && row.mailStatus !== 'DRAFT' && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 font-mono text-[11px] font-semibold">
+                              <CheckCircle2 className="h-3 w-3" />
+                              <span>
+                                {row.mailStatus}
+                                {row.mailSentAt ? ` · ${formatTime12hIST(row.mailSentAt)}` : ''}
+                              </span>
+                            </span>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                          <div>
+                            <label className="block font-medium mb-1">
+                              Recipient Department Email
+                            </label>
+                            <input
+                              type="email"
+                              aria-label={`Recipient Department Email ${idx === 0 ? 'Primary' : idx + 1}`}
+                              value={row.recipientEmail ?? ''}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                syncPortalReferencesState(
+                                  portalReferences.map((item, i) =>
+                                    i === idx ? { ...item, recipientEmail: val } : item
+                                  )
+                                );
+                              }}
+                              placeholder={
+                                wcdDefaultRecipientEmail || 'dept-mail@example.gov.in (optional)'
+                              }
+                              className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                            />
+                          </div>
+                          <div>
+                            <label className="block font-medium mb-1">
+                              Mail Subject / Brief Summary
+                            </label>
+                            <input
+                              aria-label={`Mail Subject / Brief Summary ${idx === 0 ? 'Primary' : idx + 1}`}
+                              value={row.mailSubject ?? ''}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                syncPortalReferencesState(
+                                  portalReferences.map((item, i) =>
+                                    i === idx ? { ...item, mailSubject: val } : item
+                                  )
+                                );
+                              }}
+                              placeholder="Subject or brief summary of mail..."
+                              className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                            />
+                          </div>
+                          <div>
+                            <label className="block font-medium mb-1">
+                              Reference No / Mail Ref ID
+                            </label>
+                            <input
+                              aria-label={`Reference No ${idx === 0 ? 'Primary' : idx + 1}`}
+                              value={row.refNo}
+                              onChange={(e) => {
+                                const nextRefNo = e.target.value;
+                                syncPortalReferencesState(
+                                  portalReferences.map((item, i) =>
+                                    i === idx ? { ...item, refNo: nextRefNo } : item
+                                  )
+                                );
+                              }}
+                              placeholder="Mail Ref ID (unique per scope)"
+                              className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                            />
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={loggingMailRowIdx === idx}
+                            onClick={() => void handlePortalRowMailAction(idx, 'SEND')}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-blue-800 hover:bg-blue-900 text-white font-medium cursor-pointer disabled:opacity-60"
+                          >
+                            <Send className="h-3.5 w-3.5" />
+                            <span>Send Mail</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={loggingMailRowIdx === idx}
+                            onClick={() => void handlePortalRowMailAction(idx, 'LOG')}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-blue-300 dark:border-blue-700 bg-white dark:bg-neutral-900 text-blue-900 dark:text-blue-200 hover:bg-blue-50 dark:hover:bg-blue-950/40 font-medium cursor-pointer disabled:opacity-60"
+                          >
+                            <Mail className="h-3.5 w-3.5" />
+                            <span>Log Mail</span>
+                          </button>
+                          <span className="text-[11px] text-neutral-600 dark:text-neutral-400">
+                            Send opens mail client (mailto:) and logs timestamp; saved cleanly to Firestore on case creation.
+                          </span>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <button

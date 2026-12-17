@@ -1,0 +1,1979 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Calendar,
+  CheckCircle2,
+  ClipboardCheck,
+  Clock,
+  FilePlus2,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings,
+  ShieldCheck,
+  Trash2,
+  UserCheck,
+} from 'lucide-react';
+import {
+  AnnapurnaCaseAuditEntry,
+  AnnapurnaCaseRecord,
+  AnnapurnaFollowUpTask,
+  AnnapurnaModuleSettings,
+  AnnapurnaPortalReference,
+  AnnapurnaRoleKey,
+  CASE_MANAGEMENT_RATION_CATEGORIES,
+  CASE_MANAGEMENT_RATION_CATEGORY_LABELS,
+  CaseManagementRationCategory,
+  DEFAULT_ANNAPURNA_CHECKLIST,
+  createDefaultAnnapurnaSettings,
+} from '../../../shared/annapurnaTypes';
+import { Button } from '../../components/Button';
+import { MobileNumberInput } from '../../components/MobileNumberInput';
+import { Modal } from '../../components/Modal';
+import { StatusText } from '../../components/StatusText';
+import { AnnapurnaCalendarAdminTab } from '../../components/annapurna/AnnapurnaCalendarAdminTab';
+import { AnnapurnaCaseDossierModal } from '../../components/annapurna/AnnapurnaCaseDossierModal';
+import { AnnapurnaSettingsAdminTab } from '../../components/annapurna/AnnapurnaSettingsAdminTab';
+import { UserProfile } from '../../modules/types';
+import {
+  annapurnaApi,
+  AnnapurnaCustomerSearchItem,
+  AnnapurnaDuplicateCheckResult,
+  AnnapurnaFollowUpsResponse,
+  AnnapurnaSchedulerSnapshot,
+  saveAnnapurnaCaseToFirestore,
+  subscribeAnnapurnaCasesFromFirestore,
+} from '../../services/annapurnaFirestore';
+import { useCloudSync } from '../../services/cloudSync';
+import { extractFriendlyErrorMessage } from '../../services/firebase';
+import { formatDateIST, formatINR, getCurrentFyLabelIST, getTodayIsoIST } from '../../services/formatters';
+import {
+  BlockAreaType,
+  getBlockMunicipalityDropdownOptions,
+  getWardDropdownOptions,
+  parseWardNumberValue,
+  resolveBlockMunicipalityDisplay,
+  useBlockMunicipalityMaster,
+  useWardMaster,
+} from '../../services/blockMunicipalityApi';
+
+interface AnnapurnaYojanaPageProps {
+  currentUser: UserProfile;
+  autoOpenCreate?: boolean;
+  onConsumeAutoOpenCreate?: () => void;
+  onShowToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
+}
+
+function formatTime12hIST(iso?: string | null): string {
+  if (!iso) return '—';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return String(iso);
+  const d = formatDateIST(dt);
+  const t = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  }).format(dt);
+  return `${d} ${t} IST`;
+}
+
+export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
+  currentUser,
+  autoOpenCreate = false,
+  onConsumeAutoOpenCreate,
+  onShowToast,
+}) => {
+  const cloudSync = useCloudSync();
+  const [activeTab, setActiveTab] = useState<'cases' | 'calendar' | 'settings' | 'audit'>('cases');
+  const [followUpBucket, setFollowUpBucket] = useState<'overdue' | 'today' | 'upcoming' | 'completed'>('today');
+
+  const [baseCases, setBaseCases] = useState<AnnapurnaCaseRecord[]>([]);
+  const [cloudCases, setCloudCases] = useState<AnnapurnaCaseRecord[]>([]);
+  const [settings, setSettings] = useState<AnnapurnaModuleSettings>(() => createDefaultAnnapurnaSettings());
+  const [schedulerSnapshot, setSchedulerSnapshot] = useState<AnnapurnaSchedulerSnapshot | null>(null);
+  const [followUpsData, setFollowUpsData] = useState<AnnapurnaFollowUpsResponse>({
+    todayIst: '',
+    overdue: [],
+    today: [],
+    upcoming: [],
+    completed: [],
+    all: [],
+  });
+  const [auditLogs, setAuditLogs] = useState<AnnapurnaCaseAuditEntry[]>([]);
+
+  const [loading, setLoading] = useState(true);
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [categoryFilter, setCategoryFilter] = useState('ALL');
+  const [showArchived, setShowArchived] = useState(false);
+
+  // Selected Case Dossier
+  const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null);
+
+  // New Case Modal State
+  const [createOpen, setCreateOpen] = useState(false);
+  const [savingCreate, setSavingCreate] = useState(false);
+
+  // Customer Search (Existing Customer Integration)
+  const [customerQuery, setCustomerQuery] = useState('');
+  const [customerResults, setCustomerResults] = useState<AnnapurnaCustomerSearchItem[]>([]);
+  const [searchingCustomers, setSearchingCustomers] = useState(false);
+  const [selectedCustomer, setSelectedCustomer] = useState<AnnapurnaCustomerSearchItem | null>(null);
+
+  // Case Form Fields
+  const { records: blockMasterRecords } = useBlockMunicipalityMaster();
+  const { wards: wardMasterRecords } = useWardMaster();
+  const [beneficiaryName, setBeneficiaryName] = useState('');
+  const [guardianName, setGuardianName] = useState('');
+  const [mobile, setMobile] = useState('');
+  const [whatsapp, setWhatsapp] = useState('');
+  const [whatsappSameAsMobile, setWhatsappSameAsMobile] = useState(false);
+  const [aadhaarMaskedView, setAadhaarMaskedView] = useState('');
+  const [panMaskedView, setPanMaskedView] = useState('');
+  const [village, setVillage] = useState('');
+  const [areaType, setAreaType] = useState<'' | BlockAreaType>('');
+  const [blockMunicipalityId, setBlockMunicipalityId] = useState('');
+  const [blockMunicipality, setBlockMunicipality] = useState('');
+  const [wardId, setWardId] = useState('');
+  const [wardNo, setWardNo] = useState('');
+  const [district, setDistrict] = useState('');
+  const [pinCode, setPinCode] = useState('');
+  const [country, setCountry] = useState('');
+  const [headOfFamilyName, setHeadOfFamilyName] = useState('');
+  const [rationCardNumber, setRationCardNumber] = useState('');
+  const [rationCardCategory, setRationCardCategory] = useState<CaseManagementRationCategory>('PHH');
+  const [aadhaarLast4, setAadhaarLast4] = useState('');
+  const [serviceCharge, setServiceCharge] = useState('');
+  const [govtFee, setGovtFee] = useState('');
+  const [portalClaimRefNo, setPortalClaimRefNo] = useState('');
+  const [portalClaimDepartmentCode, setPortalClaimDepartmentCode] = useState('CITIZEN_PORTAL');
+  const [portalReferences, setPortalReferences] = useState<AnnapurnaPortalReference[]>([
+    { scope: 'CITIZEN_PORTAL', refNo: '' },
+  ]);
+  const [initialStatus, setInitialStatus] = useState('New Application');
+  const [followUpIntervalDays, setFollowUpIntervalDays] = useState<number | null>(null);
+  const [followUpCustomDaysInput, setFollowUpCustomDaysInput] = useState('');
+  const [followUpManualDateInput, setFollowUpManualDateInput] = useState('');
+  const [nextFollowUpDate, setNextFollowUpDate] = useState('');
+  const [followUpShiftReason, setFollowUpShiftReason] = useState<string | null>(null);
+  const [followUpPreviewError, setFollowUpPreviewError] = useState<string | null>(null);
+  const [loadingFollowUpPreview, setLoadingFollowUpPreview] = useState(false);
+  const [remarks, setRemarks] = useState('');
+  const [smsConsentGranted, setSmsConsentGranted] = useState(false);
+  const [whatsappConsentGranted, setWhatsappConsentGranted] = useState(false);
+
+  // Duplicate Warning & Override State
+  const [dupCheck, setDupCheck] = useState<AnnapurnaDuplicateCheckResult | null>(null);
+  const [duplicateOverride, setDuplicateOverride] = useState(false);
+  const [duplicateOverrideReason, setDuplicateOverrideReason] = useState('');
+
+  const roleKey = currentUser.role as AnnapurnaRoleKey;
+  const hasPerm = useCallback(
+    (k: keyof AnnapurnaModuleSettings['permissionMatrix']) =>
+      (settings.permissionMatrix[k] || []).includes(roleKey),
+    [roleKey, settings.permissionMatrix]
+  );
+
+  const isAdmin = currentUser.role === 'ADMIN';
+  const canCreateCase = hasPerm('createCase');
+  const canEditCases = hasPerm('editCase');
+  const canFollowUp = hasPerm('createFollowUp');
+  const canViewAuditLogs = hasPerm('viewAuditLogs');
+
+  const cases = useMemo(() => {
+    const map = new Map<string, AnnapurnaCaseRecord>();
+    for (const c of baseCases) map.set(c.caseId, c);
+    for (const c of cloudCases) map.set(c.caseId, c);
+    return Array.from(map.values()).sort((a, b) =>
+      String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+    );
+  }, [baseCases, cloudCases]);
+
+  const selectedCase = useMemo(
+    () => (selectedCaseId ? cases.find((c) => c.caseId === selectedCaseId) ?? null : null),
+    [cases, selectedCaseId]
+  );
+
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
+  const loadAllData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [casesRes, settingsRes, fupsRes] = await Promise.all([
+        annapurnaApi.listCases({ includeArchived: showArchived }),
+        annapurnaApi.getSettings(),
+        annapurnaApi.listFollowUps().catch(() => null),
+      ]);
+      setBaseCases(casesRes.data || []);
+      if (settingsRes.data?.settings) {
+        setSettings(settingsRes.data.settings);
+        const defStatus = settingsRes.data.settings.statuses.find((s) => s.isDefault && s.active);
+        if (defStatus) setInitialStatus(defStatus.label);
+      }
+      setSchedulerSnapshot(settingsRes.data?.schedulerSnapshot || null);
+      if (fupsRes?.data) {
+        setFollowUpsData(fupsRes.data);
+      }
+    } catch (err) {
+      onShowToast('error', 'Failed to load Annapurna module', extractFriendlyErrorMessage(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [onShowToast, showArchived]);
+
+  useEffect(() => {
+    void loadAllData();
+  }, [loadAllData]);
+
+  useEffect(() => {
+    if (!activeSessionUid) return;
+    const unsub = subscribeAnnapurnaCasesFromFirestore(
+      (items) => setCloudCases(items),
+      () => {},
+      { uid: activeSessionUid, role: currentUser.role, status: currentUser.status }
+    );
+    return () => unsub();
+  }, [activeSessionUid, currentUser.role, currentUser.status]);
+
+  useEffect(() => {
+    if (activeTab !== 'audit' || !canViewAuditLogs) return;
+    annapurnaApi
+      .getAuditLogs()
+      .then((res) => setAuditLogs(res.data || []))
+      .catch(() => {});
+  }, [activeTab, canViewAuditLogs]);
+
+  // Customer Search Handler
+  const handleCustomerSearch = useCallback(async (q: string) => {
+    setSearchingCustomers(true);
+    try {
+      const res = await annapurnaApi.searchCustomers(q);
+      setCustomerResults(res.data || []);
+    } catch {
+      setCustomerResults([]);
+    } finally {
+      setSearchingCustomers(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!createOpen) return;
+    const t = setTimeout(() => {
+      void handleCustomerSearch(customerQuery);
+    }, 200);
+    return () => clearTimeout(t);
+  }, [createOpen, customerQuery, handleCustomerSearch]);
+
+  // Duplicate check trigger on Customer / Ration Card / Mobile changes
+  useEffect(() => {
+    if (!createOpen) return;
+    if (!selectedCustomer && !rationCardNumber && mobile.length < 10) {
+      setDupCheck(null);
+      return;
+    }
+    const t = setTimeout(() => {
+      annapurnaApi
+        .checkDuplicate({
+          customerId: selectedCustomer?.customerId,
+          rationCardNumber: rationCardNumber || undefined,
+          mobile: mobile || undefined,
+        })
+        .then((res) => setDupCheck(res.data))
+        .catch(() => {});
+    }, 250);
+    return () => clearTimeout(t);
+  }, [createOpen, selectedCustomer, rationCardNumber, mobile]);
+
+  const handleSelectCustomer = (c: AnnapurnaCustomerSearchItem) => {
+    setSelectedCustomer(c);
+    setBeneficiaryName(c.fullName || '');
+    setGuardianName(c.guardianName || '');
+    const mob10 = String(c.mobile || '').replace(/\D/g, '').slice(-10);
+    setMobile(mob10);
+    const wa10 = String(c.whatsapp || '').replace(/\D/g, '').slice(-10);
+    setWhatsapp(wa10);
+    setWhatsappSameAsMobile(Boolean(wa10 && mob10 && wa10 === mob10));
+    const last4 = String(c.aadhaarLast4 || '').replace(/\D/g, '').slice(-4);
+    setAadhaarLast4(last4);
+    setAadhaarMaskedView(c.aadhaarMasked || (last4 ? `XXXX XXXX ${last4}` : ''));
+    setPanMaskedView(c.panMasked || '');
+    setVillage(c.village || '');
+    const resolvedBlock = resolveBlockMunicipalityDisplay(blockMasterRecords, c);
+    setAreaType(resolvedBlock.areaType || '');
+    if (resolvedBlock.masterStatus === 'Inactive') {
+      setBlockMunicipalityId('');
+      setBlockMunicipality('');
+      setWardId('');
+      setWardNo(c.wardNo || '');
+    } else {
+      const mId = resolvedBlock.blockMunicipalityId || '';
+      setBlockMunicipalityId(mId);
+      setBlockMunicipality(resolvedBlock.blockMunicipality || c.blockMunicipality || '');
+      if (resolvedBlock.areaType === 'Urban' && mId) {
+        const wardOpts = getWardDropdownOptions(wardMasterRecords, mId, {
+          wardId: c.wardId,
+          wardNo: c.wardNo,
+        });
+        const cNum = parseWardNumberValue(c.wardNo);
+        const matchedWard =
+          wardOpts.find((opt) => c.wardId && opt.wardId === c.wardId) ||
+          wardOpts.find(
+            (opt) =>
+              c.wardNo &&
+              (opt.storedValue.toLowerCase() === c.wardNo.trim().toLowerCase() ||
+                opt.wardNo === c.wardNo.trim() ||
+                (cNum !== null && parseWardNumberValue(opt.wardNo) === cNum))
+          );
+        setWardId(matchedWard?.wardId || c.wardId || '');
+        setWardNo(matchedWard?.storedValue || c.wardNo || '');
+      } else {
+        setWardId(c.wardId || '');
+        setWardNo(c.wardNo || '');
+      }
+    }
+    setDistrict(c.district || '');
+    setPinCode(c.pinCode || '');
+    setCountry(c.country || '');
+    setSmsConsentGranted(Boolean(c.smsConsent));
+    setWhatsappConsentGranted(Boolean(c.whatsappConsent));
+    setDuplicateOverride(false);
+    setDuplicateOverrideReason('');
+  };
+
+  const resetCreateForm = useCallback(() => {
+    setSelectedCustomer(null);
+    setCustomerQuery('');
+    setBeneficiaryName('');
+    setGuardianName('');
+    setMobile('');
+    setWhatsapp('');
+    setWhatsappSameAsMobile(false);
+    setAadhaarMaskedView('');
+    setPanMaskedView('');
+    setVillage('');
+    setAreaType('');
+    setBlockMunicipalityId('');
+    setBlockMunicipality('');
+    setWardId('');
+    setWardNo('');
+    setDistrict('');
+    setPinCode('');
+    setCountry('');
+    setHeadOfFamilyName('');
+    setRationCardNumber('');
+    setRationCardCategory('PHH');
+    setAadhaarLast4('');
+    setServiceCharge(
+      settings.defaultServiceCharge !== null && settings.defaultServiceCharge !== undefined
+        ? String(settings.defaultServiceCharge)
+        : ''
+    );
+    setGovtFee(
+      settings.defaultGovtFee !== null && settings.defaultGovtFee !== undefined
+        ? String(settings.defaultGovtFee)
+        : ''
+    );
+    setPortalClaimRefNo('');
+    setPortalClaimDepartmentCode('CITIZEN_PORTAL');
+    setPortalReferences([{ scope: 'CITIZEN_PORTAL', refNo: '' }]);
+    setFollowUpIntervalDays(null);
+    setFollowUpCustomDaysInput('');
+    setFollowUpManualDateInput('');
+    setNextFollowUpDate('');
+    setFollowUpShiftReason(null);
+    setFollowUpPreviewError(null);
+    setLoadingFollowUpPreview(false);
+    setRemarks('');
+    setSmsConsentGranted(false);
+    setWhatsappConsentGranted(false);
+    setDupCheck(null);
+    setDuplicateOverride(false);
+    setDuplicateOverrideReason('');
+  }, [settings.defaultGovtFee, settings.defaultServiceCharge]);
+
+  const handleOpenCreate = useCallback(() => {
+    resetCreateForm();
+    setCreateOpen(true);
+  }, [resetCreateForm]);
+
+  const syncPortalReferencesState = useCallback((nextRows: AnnapurnaPortalReference[]) => {
+    setPortalReferences(nextRows);
+    const latestValid = [...nextRows].reverse().find((r) => r.refNo.trim() !== '');
+    setPortalClaimRefNo(latestValid ? latestValid.refNo.trim() : '');
+    setPortalClaimDepartmentCode(
+      latestValid ? (latestValid.scope || 'CITIZEN_PORTAL').trim().toUpperCase() : 'CITIZEN_PORTAL'
+    );
+  }, []);
+
+  const previewFollowUpReqIdRef = React.useRef(0);
+
+  const runFollowUpPreview = useCallback(
+    async (opts: { intervalDays?: number; manualDate?: string }) => {
+      const reqId = ++previewFollowUpReqIdRef.current;
+      setLoadingFollowUpPreview(true);
+      setFollowUpPreviewError(null);
+      try {
+        const res = await annapurnaApi.previewFollowUpDate(opts);
+        if (previewFollowUpReqIdRef.current !== reqId) return;
+        setNextFollowUpDate(res.data.scheduledDate);
+        setFollowUpShiftReason(res.data.shiftReason || null);
+      } catch (err) {
+        if (previewFollowUpReqIdRef.current !== reqId) return;
+        setNextFollowUpDate('');
+        setFollowUpShiftReason(null);
+        setFollowUpPreviewError(extractFriendlyErrorMessage(err));
+      } finally {
+        if (previewFollowUpReqIdRef.current === reqId) {
+          setLoadingFollowUpPreview(false);
+        }
+      }
+    },
+    []
+  );
+
+  const handleSelectQuickFollowUpDays = useCallback(
+    (days: number) => {
+      setFollowUpManualDateInput('');
+      setFollowUpCustomDaysInput('');
+      setFollowUpIntervalDays(days);
+      void runFollowUpPreview({ intervalDays: days });
+    },
+    [runFollowUpPreview]
+  );
+
+  const handleCustomFollowUpDaysChange = useCallback(
+    (raw: string) => {
+      const cleaned = raw.replace(/\D/g, '');
+      setFollowUpCustomDaysInput(cleaned);
+      setFollowUpManualDateInput('');
+      if (!cleaned) {
+        previewFollowUpReqIdRef.current += 1;
+        setFollowUpIntervalDays(null);
+        setNextFollowUpDate('');
+        setFollowUpShiftReason(null);
+        setFollowUpPreviewError(null);
+        setLoadingFollowUpPreview(false);
+        return;
+      }
+      const parsed = Math.min(3650, Math.max(0, Number(cleaned)));
+      setFollowUpIntervalDays(parsed);
+      void runFollowUpPreview({ intervalDays: parsed });
+    },
+    [runFollowUpPreview]
+  );
+
+  const handleManualFollowUpDateChange = useCallback(
+    (val: string) => {
+      setFollowUpIntervalDays(null);
+      setFollowUpCustomDaysInput('');
+      setFollowUpManualDateInput(val);
+      if (!val) {
+        previewFollowUpReqIdRef.current += 1;
+        setNextFollowUpDate('');
+        setFollowUpShiftReason(null);
+        setFollowUpPreviewError(null);
+        setLoadingFollowUpPreview(false);
+        return;
+      }
+      const todayIst = getTodayIsoIST();
+      if (val < todayIst) {
+        previewFollowUpReqIdRef.current += 1;
+        setNextFollowUpDate('');
+        setFollowUpShiftReason(null);
+        setFollowUpPreviewError('Past dates are not allowed. Choose today or a future date.');
+        setLoadingFollowUpPreview(false);
+        return;
+      }
+      void runFollowUpPreview({ manualDate: val });
+    },
+    [runFollowUpPreview]
+  );
+
+  const handleClearFollowUpSelection = useCallback(() => {
+    previewFollowUpReqIdRef.current += 1;
+    setFollowUpIntervalDays(null);
+    setFollowUpCustomDaysInput('');
+    setFollowUpManualDateInput('');
+    setNextFollowUpDate('');
+    setFollowUpShiftReason(null);
+    setFollowUpPreviewError(null);
+    setLoadingFollowUpPreview(false);
+  }, []);
+
+  useEffect(() => {
+    if (!autoOpenCreate || loading) return;
+    if (canCreateCase) {
+      handleOpenCreate();
+    }
+    onConsumeAutoOpenCreate?.();
+  }, [autoOpenCreate, canCreateCase, handleOpenCreate, loading, onConsumeAutoOpenCreate]);
+
+  const handleCreateCase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedCustomer) {
+      onShowToast('error', 'Select Existing Customer', 'Search and select an existing Customer first (no duplicate customer creation).');
+      return;
+    }
+    if (mobile.replace(/\D/g, '').length !== 10) {
+      onShowToast('error', 'Invalid Mobile', 'Mobile number must be exactly 10 digits.');
+      return;
+    }
+    if (pinCode && !/^\d{6}$/.test(pinCode)) {
+      onShowToast('error', 'Invalid PIN Code', 'PIN Code must be 6 digits.');
+      return;
+    }
+    const scNum = serviceCharge.trim() === '' ? null : Number(serviceCharge);
+    const gfNum = govtFee.trim() === '' ? null : Number(govtFee);
+    if ((scNum !== null && scNum < 0) || (gfNum !== null && gfNum < 0)) {
+      onShowToast('error', 'Invalid Fee', 'CSC Service Charge and Government Fee cannot be negative.');
+      return;
+    }
+
+    const cleanedPortalRefs: AnnapurnaPortalReference[] = [];
+    const seenPairs = new Set<string>();
+    for (const row of portalReferences) {
+      const scope = String(row.scope || '').trim().toUpperCase();
+      const refNo = String(row.refNo || '').trim();
+      if (!scope && !refNo) continue;
+      if (refNo && !scope) {
+        onShowToast('error', 'Portal Scope Required', `Select a Portal / Dept Scope for Reference "${refNo}".`);
+        return;
+      }
+      if (!refNo) continue;
+      const pairKey = `${scope}::${refNo.toUpperCase()}`;
+      if (seenPairs.has(pairKey)) {
+        onShowToast('error', 'Duplicate Reference', `Same scope + ref no (${scope}: ${refNo}) cannot repeat.`);
+        return;
+      }
+      seenPairs.add(pairKey);
+      cleanedPortalRefs.push({
+        scope,
+        refNo,
+      });
+    }
+
+    const todayIst = getTodayIsoIST();
+    if (followUpManualDateInput && followUpManualDateInput < todayIst) {
+      onShowToast('error', 'Invalid Follow-up Date', 'Next Follow-up Date cannot be in the past.');
+      return;
+    }
+    if (followUpPreviewError) {
+      onShowToast('error', 'Invalid Follow-up Date', followUpPreviewError);
+      return;
+    }
+
+    const latestPortalRow =
+      cleanedPortalRefs.length > 0 ? cleanedPortalRefs[cleanedPortalRefs.length - 1] : undefined;
+    const effectiveWhatsapp = (whatsappSameAsMobile ? mobile : whatsapp).replace(/\D/g, '').slice(-10);
+
+    setSavingCreate(true);
+    try {
+      const res = await annapurnaApi.createCase({
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: selectedCustomer.customerId,
+        customerDocId: selectedCustomer.customerDocId,
+        beneficiaryName,
+        guardianName,
+        mobile,
+        whatsapp: effectiveWhatsapp || undefined,
+        whatsappSameAsMobile,
+        village,
+        areaType: areaType || undefined,
+        blockMunicipalityId: blockMunicipalityId || undefined,
+        blockMunicipality: blockMunicipality || undefined,
+        wardId: wardId || undefined,
+        wardNo: wardNo || undefined,
+        district,
+        pinCode,
+        country: country || undefined,
+        headOfFamilyName,
+        rationCardNumber: settings.rationCardMode === 'HIDDEN' ? '' : rationCardNumber,
+        rationCardCategory,
+        aadhaarLast4: aadhaarLast4 || undefined,
+        serviceCharge: scNum,
+        govtFee: gfNum,
+        portalClaimRefNo: latestPortalRow?.refNo || portalClaimRefNo || undefined,
+        portalClaimDepartmentCode: latestPortalRow
+          ? latestPortalRow.scope
+          : portalClaimRefNo
+            ? portalClaimDepartmentCode
+            : undefined,
+        ...(cleanedPortalRefs.length > 0 ? { portalReferences: cleanedPortalRefs } : {}),
+        ...(followUpIntervalDays !== null ? { followUpIntervalDays } : {}),
+        ...(nextFollowUpDate ? { nextFollowUpDate } : {}),
+        status: initialStatus,
+        remarks,
+        smsConsentGranted,
+        whatsappConsentGranted,
+        duplicateOverride,
+        duplicateOverrideReason: duplicateOverride ? duplicateOverrideReason : undefined,
+        documentsChecklist: DEFAULT_ANNAPURNA_CHECKLIST,
+      });
+      await saveAnnapurnaCaseToFirestore(res.data);
+      setBaseCases((prev) => [res.data, ...prev]);
+      if (followUpIntervalDays !== null || nextFollowUpDate) {
+        annapurnaApi
+          .listFollowUps()
+          .then((fRes) => {
+            if (fRes?.data) setFollowUpsData(fRes.data);
+          })
+          .catch(() => {});
+      }
+      setCreateOpen(false);
+      resetCreateForm();
+      onShowToast(
+        'success',
+        'Annapurna Case Created',
+        `${res.data.caseId} linked to ${selectedCustomer.customerId} and saved atomically.`
+      );
+    } catch (err) {
+      onShowToast('error', 'Case Creation Failed', extractFriendlyErrorMessage(err));
+    } finally {
+      setSavingCreate(false);
+    }
+  };
+
+  const handleCompleteFollowUpQuick = async (f: AnnapurnaFollowUpTask) => {
+    try {
+      await annapurnaApi.completeFollowUp(f.followUpId, 'Marked done from Follow-ups queue');
+      await loadAllData();
+      onShowToast('success', 'Follow-up Completed', `${f.caseId} task closed.`);
+    } catch (err) {
+      onShowToast('error', 'Action Failed', extractFriendlyErrorMessage(err));
+    }
+  };
+
+  const filteredCases = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return cases.filter((c) => {
+      if (!showArchived && c.isArchived) return false;
+      if (statusFilter !== 'ALL' && c.status !== statusFilter) return false;
+      if (categoryFilter !== 'ALL' && c.rationCardCategory !== categoryFilter) return false;
+      if (!q) return true;
+      return (
+        c.caseId.toLowerCase().includes(q) ||
+        (c.customerId || '').toLowerCase().includes(q) ||
+        c.beneficiaryName.toLowerCase().includes(q) ||
+        c.rationCardNumber.toLowerCase().includes(q) ||
+        c.mobile.toLowerCase().includes(q) ||
+        c.village.toLowerCase().includes(q) ||
+        (c.portalClaimRefNo || '').toLowerCase().includes(q) ||
+        (Array.isArray(c.portalReferences) &&
+          c.portalReferences.some(
+            (pr) =>
+              String(pr.refNo || '').toLowerCase().includes(q) ||
+              String(pr.scope || '').toLowerCase().includes(q)
+          ))
+      );
+    });
+  }, [cases, showArchived, statusFilter, categoryFilter, search]);
+
+  const kpis = useMemo(() => {
+    const active = cases.filter((c) => !c.isArchived);
+    const inProgress = active.filter((c) =>
+      [
+        'New Application',
+        'Under Process',
+        'Under Further Verification',
+        'Document Verification Pending',
+        'Sent to Higher Authority',
+        'Draft',
+        'Submitted',
+        'Document Verification',
+        'On Hold',
+      ].includes(c.status)
+    ).length;
+    const approvedOrPaid = active.filter((c) =>
+      ['Approved', 'Payment Pending', 'Payment Released', 'Disposed / Closed', 'Verified', 'Disbursed', 'Completed'].includes(
+        c.status
+      )
+    ).length;
+    const openFollowUps = followUpsData.overdue.length + followUpsData.today.length + followUpsData.upcoming.length;
+    return {
+      totalActive: active.length,
+      inProgress,
+      approvedOrPaid,
+      openFollowUps,
+    };
+  }, [cases, followUpsData]);
+
+  const activeFollowUpList =
+    followUpBucket === 'overdue'
+      ? followUpsData.overdue
+      : followUpBucket === 'today'
+        ? followUpsData.today
+        : followUpBucket === 'upcoming'
+          ? followUpsData.upcoming
+          : followUpsData.completed;
+
+  const activeStatuses = useMemo(
+    () => settings.statuses.filter((s) => s.active && !s.archivedAt),
+    [settings.statuses]
+  );
+
+  const activeDepartmentsForDropdown = useMemo(
+    () =>
+      settings.departments
+        .filter((d) => d.active && !d.archivedAt)
+        .filter((d) => {
+          const code = String(d.code || '').trim().toUpperCase();
+          return code !== 'GEN' && code !== 'NONE';
+        }),
+    [settings.departments]
+  );
+
+  return (
+    <div className="space-y-5">
+      {/* Header */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-bold tracking-tight text-neutral-950 dark:text-white">
+            Annapurna Yojana Case Management
+          </h2>
+          <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
+            Integrated ERP Case Lifecycle ({getCurrentFyLabelIST()}) · Linked Existing Customers · Department References &amp; Re-appeals · IST Working Calendar &amp; Internal Follow-ups.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void loadAllData()}
+            loading={loading}
+            icon={<RefreshCw className="h-3.5 w-3.5" />}
+          >
+            Refresh
+          </Button>
+          {canCreateCase && (
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={handleOpenCreate}
+              icon={<FilePlus2 className="h-3.5 w-3.5" />}
+            >
+              New Annapurna Case
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* Top Module Tabs */}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-neutral-200 dark:border-neutral-800 pb-2 text-xs">
+        <button
+          type="button"
+          onClick={() => setActiveTab('cases')}
+          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium cursor-pointer ${
+            activeTab === 'cases'
+              ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+              : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+          }`}
+        >
+          <ClipboardCheck className="h-3.5 w-3.5" />
+          <span>Cases &amp; Follow-ups</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('calendar')}
+          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium cursor-pointer ${
+            activeTab === 'calendar'
+              ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+              : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+          }`}
+        >
+          <Calendar className="h-3.5 w-3.5" />
+          <span>Calendar &amp; Working Days</span>
+        </button>
+        {isAdmin && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('settings')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium cursor-pointer ${
+              activeTab === 'settings'
+                ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+                : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+            }`}
+          >
+            <Settings className="h-3.5 w-3.5" />
+            <span>Admin Settings</span>
+          </button>
+        )}
+        {canViewAuditLogs && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('audit')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium cursor-pointer ${
+              activeTab === 'audit'
+                ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+                : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+            }`}
+          >
+            <ShieldCheck className="h-3.5 w-3.5" />
+            <span>Append-Only Audit Log</span>
+          </button>
+        )}
+      </div>
+
+      {/* TAB 1: CASES & FOLLOW-UPS */}
+      {activeTab === 'cases' && (
+        <div className="space-y-5">
+          {/* KPI Row */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
+              <div className="text-xs text-neutral-500">Active Cases</div>
+              <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-neutral-950 dark:text-white">
+                {kpis.totalActive}
+              </div>
+              <div className="text-[11px] text-neutral-500 mt-0.5">Soft-archived excluded</div>
+            </div>
+            <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
+              <div className="text-xs text-neutral-500">Under Process / Verification</div>
+              <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-amber-700 dark:text-amber-400">
+                {kpis.inProgress}
+              </div>
+              <div className="text-[11px] text-neutral-500 mt-0.5">Active workflow queue</div>
+            </div>
+            <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
+              <div className="text-xs text-neutral-500">Approved / Payment / Closed</div>
+              <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                {kpis.approvedOrPaid}
+              </div>
+              <div className="text-[11px] text-neutral-500 mt-0.5">Verified outcomes</div>
+            </div>
+            <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4">
+              <div className="text-xs text-neutral-500">Internal Follow-ups</div>
+              <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-blue-800 dark:text-blue-400">
+                {kpis.openFollowUps}
+              </div>
+              <div className="text-[11px] text-neutral-500 mt-0.5 font-mono">
+                Overdue {followUpsData.overdue.length} · Today {followUpsData.today.length} · Upcoming {followUpsData.upcoming.length}
+              </div>
+            </div>
+          </div>
+
+          {/* Separate Overdue / Today / Upcoming Follow-up Queue */}
+          <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-semibold text-sm text-neutral-950 dark:text-white flex items-center gap-2">
+                <Clock className="h-4 w-4 text-blue-700" />
+                <span>Follow-up Task Queue (Internal Staff Tasks — Does Not Auto-Book Appointments)</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { id: 'overdue', label: `Overdue (${followUpsData.overdue.length})`, danger: followUpsData.overdue.length > 0 },
+                  { id: 'today', label: `Today (${followUpsData.today.length})` },
+                  { id: 'upcoming', label: `Upcoming (${followUpsData.upcoming.length})` },
+                  { id: 'completed', label: `Completed / Auto-Closed (${followUpsData.completed.length})` },
+                ].map((b) => (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() => setFollowUpBucket(b.id as typeof followUpBucket)}
+                    className={`px-2.5 py-1 rounded border font-medium cursor-pointer ${
+                      followUpBucket === b.id
+                        ? 'bg-blue-900 text-white border-blue-900'
+                        : b.danger
+                          ? 'border-red-300 bg-red-50 text-red-700 dark:bg-red-950/30 dark:text-red-300'
+                          : 'border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300'
+                    }`}
+                  >
+                    {b.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {activeFollowUpList.length === 0 ? (
+              <div className="text-neutral-500 py-2">No follow-ups in this bucket.</div>
+            ) : (
+              <div className="divide-y divide-neutral-100 dark:divide-neutral-800 max-h-48 overflow-y-auto">
+                {activeFollowUpList.map((f) => (
+                  <div key={f.followUpId} className="py-2 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="font-mono font-semibold">{f.caseId}</span> · {f.beneficiaryName} ({f.mobile}) ·{' '}
+                      <span className="font-mono text-blue-700 dark:text-blue-400">
+                        Due {formatDateIST(f.scheduledDate)}
+                      </span>
+                      {f.departmentName ? ` · ${f.departmentName} (${f.referenceNumber})` : ''}
+                      <div className="text-[11px] text-neutral-500">
+                        {f.notes}
+                        {f.shiftReason ? ` · Shifted from off/holiday: ${f.shiftReason}` : ''}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button variant="outline" size="sm" onClick={() => setSelectedCaseId(f.caseId)}>
+                        Open Case
+                      </Button>
+                      {f.status === 'Open' && canFollowUp && (
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          onClick={() => void handleCompleteFollowUpQuick(f)}
+                        >
+                          Done
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Filters */}
+          <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-3.5 flex flex-wrap items-center gap-3 text-xs">
+            <div className="relative flex-1 min-w-[220px]">
+              <Search className="h-3.5 w-3.5 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search Case ID, Customer ID, Beneficiary, Ration Card, Mobile, Portal Ref..."
+                className="w-full h-9 pl-9 pr-3 bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              />
+            </div>
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="h-9 px-3 bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+            >
+              <option value="ALL">All Statuses</option>
+              {settings.statuses.map((s) => (
+                <option key={s.code} value={s.label}>
+                  {s.label}{!s.active ? ' (Archived)' : ''}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Filter by Ration Card Category"
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              className="h-9 px-3 bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+            >
+              <option value="ALL">All Categories</option>
+              {CASE_MANAGEMENT_RATION_CATEGORIES.map((cat) => (
+                <option key={cat} value={cat}>
+                  {CASE_MANAGEMENT_RATION_CATEGORY_LABELS[cat]}
+                </option>
+              ))}
+            </select>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showArchived}
+                onChange={(e) => setShowArchived(e.target.checked)}
+              />
+              <span>Show Archived</span>
+            </label>
+          </div>
+
+          {/* Cases Table */}
+          <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-neutral-50 dark:bg-neutral-950 border-b border-neutral-200 dark:border-neutral-800 text-neutral-500">
+                  <tr>
+                    <th className="px-4 py-2.5">Temp App ID &amp; Customer</th>
+                    <th className="px-4 py-2.5">Beneficiary &amp; Address</th>
+                    <th className="px-4 py-2.5">Ration Card</th>
+                    <th className="px-4 py-2.5">Portal Ref</th>
+                    <th className="px-4 py-2.5">CSC / Govt Fee</th>
+                    <th className="px-4 py-2.5">Status</th>
+                    <th className="px-4 py-2.5 text-right">Manage</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-100 dark:divide-neutral-800">
+                  {filteredCases.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-8 text-center text-neutral-500">
+                        No Annapurna Yojana cases found. Click &ldquo;New Annapurna Case&rdquo; to link an existing Customer and create a case.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredCases.map((c) => (
+                      <tr key={c.caseId} className={`hover:bg-neutral-50 dark:hover:bg-neutral-800/40 ${c.isArchived ? 'opacity-60' : ''}`}>
+                        <td className="px-4 py-3 font-mono">
+                          <div className="font-semibold text-neutral-950 dark:text-white">{c.caseId}</div>
+                          <div className="text-[11px] text-neutral-500">
+                            {c.customerId || 'Legacy'} · {formatDateIST(c.createdAt)}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="font-semibold text-neutral-950 dark:text-white flex items-center gap-1.5">
+                            <span>{c.beneficiaryName}</span>
+                            {c.profileSyncAvailable && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px]">
+                                Profile Sync
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-neutral-500">
+                            {c.mobile} ·{' '}
+                            {[
+                              c.village,
+                              resolveBlockMunicipalityDisplay(blockMasterRecords, c).blockMunicipality,
+                            ]
+                              .filter(Boolean)
+                              .join(', ')}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 font-mono">
+                          <div className="font-semibold">
+                            {c.rationCardNumber || '—'}
+                          </div>
+                          <div className="text-[11px] text-neutral-500">
+                            {c.rationCardCategory}{c.rationCardRedacted ? ' (Masked)' : ''}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 font-mono">
+                          {Array.isArray(c.portalReferences) && c.portalReferences.length > 0 ? (
+                            <div className="flex flex-wrap gap-1">
+                              {c.portalReferences.map((pr, idx) => (
+                                <span
+                                  key={`${pr.scope}-${pr.refNo}-${idx}`}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-[11px] font-semibold text-neutral-900 dark:text-neutral-100"
+                                >
+                                  <span>{pr.scope}: {pr.refNo}</span>
+                                </span>
+                              ))}
+                            </div>
+                          ) : c.portalClaimRefNo ? (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-[11px] font-semibold">
+                              {c.portalClaimDepartmentCode || 'CITIZEN_PORTAL'}: {c.portalClaimRefNo}
+                            </span>
+                          ) : (
+                            <div>—</div>
+                          )}
+                          {c.references && c.references.length > 0 && (
+                            <div className="text-[11px] text-blue-700 dark:text-blue-400 mt-0.5">
+                              +{c.references.length} Ref(s)
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 font-mono tabular-nums">
+                          <div>{formatINR((c.serviceCharge ?? 0) + (c.govtFee ?? 0))}</div>
+                          <div className="text-[11px] text-neutral-500">
+                            SC {c.serviceCharge !== null ? c.serviceCharge : '—'} / Gov {c.govtFee !== null ? c.govtFee : '—'}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3">
+                          <StatusText status={c.status} />
+                          {c.isArchived && <div className="text-[10px] text-amber-600 mt-0.5">Archived</div>}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => setSelectedCaseId(c.caseId)}
+                            icon={<ClipboardCheck className="h-3.5 w-3.5" />}
+                          >
+                            Open Case
+                          </Button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: CALENDAR & WORKING DAYS */}
+      {activeTab === 'calendar' && (
+        <AnnapurnaCalendarAdminTab
+          calendar={settings.calendar}
+          schedulerSnapshot={schedulerSnapshot}
+          isAdmin={isAdmin}
+          canEditCases={canEditCases}
+          onCalendarUpdated={loadAllData}
+          onShowToast={onShowToast}
+        />
+      )}
+
+      {/* TAB 3: ADMIN SETTINGS */}
+      {activeTab === 'settings' && isAdmin && (
+        <AnnapurnaSettingsAdminTab
+          settings={settings}
+          onSettingsUpdated={loadAllData}
+          onShowToast={onShowToast}
+        />
+      )}
+
+      {/* TAB 4: APPEND-ONLY AUDIT LOG */}
+      {activeTab === 'audit' && canViewAuditLogs && (
+        <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg overflow-hidden text-xs">
+          <div className="px-4 py-3 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between">
+            <h3 className="font-semibold text-sm text-neutral-950 dark:text-white">
+              Annapurna Module Append-Only Audit Log ({auditLogs.length})
+            </h3>
+            <span className="text-[11px] text-neutral-500">Immutable · Read-Only</span>
+          </div>
+          <div className="overflow-x-auto max-h-[520px] overflow-y-auto">
+            <table className="w-full text-left border-collapse">
+              <thead className="bg-neutral-50 dark:bg-neutral-950 border-b border-neutral-200 dark:border-neutral-800 text-neutral-500">
+                <tr>
+                  <th className="px-3 py-2">Time (IST 12h)</th>
+                  <th className="px-3 py-2">Actor</th>
+                  <th className="px-3 py-2">Action</th>
+                  <th className="px-3 py-2">Case ID</th>
+                  <th className="px-3 py-2">Details / Before → After</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-neutral-100 dark:divide-neutral-800">
+                {auditLogs.map((log, i) => (
+                  <tr key={log.auditId || `${log.timestamp}-${i}`}>
+                    <td className="px-3 py-2 font-mono whitespace-nowrap">{formatTime12hIST(log.timestamp)}</td>
+                    <td className="px-3 py-2 font-mono">
+                      {log.actorUserId} ({log.actorRole})
+                    </td>
+                    <td className="px-3 py-2 font-mono font-semibold">{log.action}</td>
+                    <td className="px-3 py-2 font-mono">{log.caseId || 'SYSTEM'}</td>
+                    <td className="px-3 py-2">
+                      <div>{log.note || log.reason || '—'}</div>
+                      {(log.beforeValues || log.afterValues) && (
+                        <div className="text-[10px] font-mono text-neutral-500 mt-0.5">
+                          {log.beforeValues ? `Before: ${JSON.stringify(log.beforeValues)}` : ''}{' '}
+                          {log.afterValues ? `→ After: ${JSON.stringify(log.afterValues)}` : ''}
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* NEW CASE MODAL (EXISTING CUSTOMER SEARCH + 17 FIELDS + DUPLICATE WARNING) */}
+      <Modal
+        isOpen={createOpen}
+        onClose={() => setCreateOpen(false)}
+        title="New Annapurna Yojana Case"
+        description="Search & link an existing Customer first (never creates duplicate Customers). Temporary Application ID is generated atomically by Financial Year."
+        size="lg"
+      >
+        <form onSubmit={handleCreateCase} className="space-y-4 text-xs">
+          {/* Step 1: Existing Customer Search */}
+          <div className="p-3.5 rounded-md bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="font-semibold text-neutral-950 dark:text-white flex items-center gap-1.5">
+                <UserCheck className="h-4 w-4 text-blue-700" />
+                <span>1. Select Existing Customer from Register (Auto-Fills Beneficiary Details) *</span>
+              </label>
+              {selectedCustomer && (
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-emerald-700 dark:text-emerald-400 font-semibold flex items-center gap-1">
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    Linked: {selectedCustomer.customerId}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedCustomer(null);
+                      setAadhaarMaskedView('');
+                      setPanMaskedView('');
+                    }}
+                    className="text-[11px] px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
+              )}
+            </div>
+            {selectedCustomer && (
+              <div className="px-2.5 py-1.5 rounded bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-[11px] text-emerald-900 dark:text-emerald-200">
+                <span className="font-mono font-semibold">{selectedCustomer.customerId}</span> ·{' '}
+                <span className="font-semibold">{selectedCustomer.fullName}</span>
+                {selectedCustomer.guardianName ? ` (C/O ${selectedCustomer.guardianName})` : ''} ·{' '}
+                <span className="font-mono">{selectedCustomer.mobile}</span>
+                {(() => {
+                  const resolvedSelBlock = resolveBlockMunicipalityDisplay(
+                    blockMasterRecords,
+                    selectedCustomer
+                  );
+                  const addr = [
+                    selectedCustomer.village,
+                    resolvedSelBlock.blockMunicipality,
+                    selectedCustomer.district,
+                    selectedCustomer.pinCode,
+                  ]
+                    .filter(Boolean)
+                    .join(', ');
+                  return addr ? ` · ${addr}` : '';
+                })()}
+              </div>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div className="relative">
+                <Search className="h-3.5 w-3.5 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  value={customerQuery}
+                  onChange={(e) => setCustomerQuery(e.target.value)}
+                  placeholder="Search by Customer ID / Name / Mobile Number / Village..."
+                  className="w-full h-9 pl-9 pr-3 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+              <select
+                aria-label="Select Customer from Register"
+                value={selectedCustomer?.customerId || ''}
+                onChange={(e) => {
+                  const found = customerResults.find((c) => c.customerId === e.target.value);
+                  if (found) handleSelectCustomer(found);
+                }}
+                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              >
+                <option value="">
+                  {searchingCustomers
+                    ? 'Loading Customers register...'
+                    : `Select Customer (${customerResults.length} loaded)...`}
+                </option>
+                {customerResults.map((cust) => (
+                  <option key={cust.customerId} value={cust.customerId}>
+                    {cust.customerId} · {cust.fullName} ({cust.mobile})
+                    {cust.village ? ` · ${cust.village}` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {searchingCustomers ? (
+              <div className="text-neutral-500">Searching ERP customers...</div>
+            ) : customerResults.length > 0 ? (
+              <div className="max-h-32 overflow-y-auto divide-y divide-neutral-200 dark:divide-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded bg-white dark:bg-neutral-900">
+                {customerResults.map((cust) => {
+                  const chosen = selectedCustomer?.customerId === cust.customerId;
+                  const addressLine = [
+                    cust.village,
+                    resolveBlockMunicipalityDisplay(blockMasterRecords, cust).blockMunicipality,
+                    cust.district,
+                    cust.pinCode,
+                  ]
+                    .filter(Boolean)
+                    .join(', ');
+                  return (
+                    <button
+                      key={cust.customerId}
+                      type="button"
+                      onClick={() => handleSelectCustomer(cust)}
+                      className={`w-full px-3 py-2 text-left flex flex-wrap items-center justify-between gap-2 cursor-pointer ${
+                        chosen
+                          ? 'bg-blue-50 dark:bg-blue-950/40'
+                          : 'hover:bg-neutral-50 dark:hover:bg-neutral-800'
+                      }`}
+                    >
+                      <span>
+                        <span className="font-mono font-semibold">{cust.customerId}</span> ·{' '}
+                        <span className="font-semibold">{cust.fullName}</span>
+                        {cust.guardianName ? ` (C/O ${cust.guardianName})` : ''} ({cust.mobile})
+                      </span>
+                      <span className="text-[11px] text-neutral-500">
+                        {addressLine || 'Address not set'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="text-[11px] text-neutral-500">
+                No matching Customer found. Register the Customer in the Customers directory first if needed.
+              </div>
+            )}
+          </div>
+
+          {/* Duplicate Case Warning */}
+          {dupCheck?.hasDuplicates && (
+            <div className="p-3 rounded-md bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 space-y-2 text-amber-950 dark:text-amber-100">
+              <div className="font-semibold flex items-center gap-1.5">
+                <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" />
+                <span>Duplicate Open Case Warning ({dupCheck.matches.length} match)</span>
+              </div>
+              <div className="space-y-1 text-[11px]">
+                {dupCheck.matches.map((m) => {
+                  const reasons =
+                    m.matchedBy ||
+                    (m as unknown as { matchReasons?: string[] }).matchReasons ||
+                    [];
+                  return (
+                    <div key={m.caseId} className="font-mono">
+                      {m.caseId} — {m.beneficiaryName} [{m.status}] · Matched: {reasons.join(', ')}
+                    </div>
+                  );
+                })}
+              </div>
+              {dupCheck.canOverride ? (
+                <div className="pt-1 space-y-1.5">
+                  <label className="inline-flex items-center gap-1.5 font-semibold cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={duplicateOverride}
+                      onChange={(e) => setDuplicateOverride(e.target.checked)}
+                    />
+                    <span>Override Duplicate Warning (Authorized Role Only — Logged in Audit)</span>
+                  </label>
+                  {duplicateOverride && (
+                    <input
+                      required
+                      value={duplicateOverrideReason}
+                      onChange={(e) => setDuplicateOverrideReason(e.target.value)}
+                      placeholder="Mandatory reason for overriding duplicate case warning..."
+                      className="w-full h-8 px-2.5 bg-white dark:bg-neutral-900 border border-amber-400 rounded"
+                    />
+                  )}
+                </div>
+              ) : (
+                <div className="text-[11px] font-semibold text-red-700 dark:text-red-300">
+                  Your role cannot override duplicate cases. Please request a Manager or Admin.
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* A. Beneficiary Information (CRM Auto-fill) */}
+          <div className="p-3.5 rounded-md bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-3">
+            <div className="font-semibold text-neutral-950 dark:text-white">
+              A. Beneficiary Information
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              <div>
+                <label className="block font-medium mb-1">Temporary Application ID</label>
+                <input
+                  readOnly
+                  value="Auto-generated FY Atomic ID (ANN-YYYY-YY-######)"
+                  className="w-full h-9 px-2.5 font-mono text-[11px] bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-md text-neutral-500"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Linked Customer ID *</label>
+                <input
+                  readOnly
+                  value={selectedCustomer?.customerId || 'Select Customer above'}
+                  className="w-full h-9 px-2.5 font-mono bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Full Name *</label>
+                <input
+                  required
+                  value={beneficiaryName}
+                  onChange={(e) => setBeneficiaryName(e.target.value)}
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Father / Husband Name</label>
+                <input
+                  value={guardianName}
+                  onChange={(e) => setGuardianName(e.target.value)}
+                  placeholder="Editable if missing on Customer"
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Mobile *</label>
+                <MobileNumberInput
+                  required
+                  value={mobile}
+                  onChange={(val) => {
+                    setMobile(val);
+                    if (whatsappSameAsMobile) {
+                      setWhatsapp(val);
+                    }
+                  }}
+                  aria-label="Beneficiary Mobile Number"
+                />
+              </div>
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block font-medium">WhatsApp Number</label>
+                  <label className="inline-flex items-center gap-1 text-[11px] font-normal cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={whatsappSameAsMobile}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setWhatsappSameAsMobile(checked);
+                        if (checked) {
+                          setWhatsapp(mobile);
+                        }
+                      }}
+                    />
+                    <span>Same as Mobile Number</span>
+                  </label>
+                </div>
+                <MobileNumberInput
+                  value={whatsappSameAsMobile ? mobile : whatsapp}
+                  onChange={(val) => setWhatsapp(val)}
+                  disabled={whatsappSameAsMobile}
+                  aria-label="Beneficiary WhatsApp Number"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Aadhaar (Masked)</label>
+                <input
+                  readOnly
+                  aria-label="Aadhaar Masked"
+                  value={aadhaarMaskedView}
+                  placeholder="Not stored on CRM"
+                  className="w-full h-9 px-2.5 font-mono bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-md text-neutral-700 dark:text-neutral-200"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">PAN (Masked)</label>
+                <input
+                  readOnly
+                  aria-label="PAN Masked"
+                  value={panMaskedView}
+                  placeholder="Not stored on CRM"
+                  className="w-full h-9 px-2.5 font-mono bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-md text-neutral-700 dark:text-neutral-200"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Village / Locality</label>
+                <input
+                  value={village}
+                  onChange={(e) => setVillage(e.target.value)}
+                  placeholder="Editable for this case"
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Area Type</label>
+                <select
+                  aria-label="Annapurna Area Type"
+                  value={areaType}
+                  onChange={(e) => {
+                    const nextArea = e.target.value as '' | BlockAreaType;
+                    setAreaType(nextArea);
+                    setBlockMunicipalityId('');
+                    setBlockMunicipality('');
+                    setWardId('');
+                    setWardNo('');
+                  }}
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                >
+                  <option value="">Select Area Type</option>
+                  <option value="Rural">Rural Block</option>
+                  <option value="Urban">Urban Municipality</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Block / Municipality</label>
+                {(() => {
+                  const blockOptions = getBlockMunicipalityDropdownOptions(
+                    blockMasterRecords,
+                    areaType,
+                    null
+                  );
+                  const selectedOptId =
+                    blockOptions.find((opt) => opt.id === blockMunicipalityId)?.id ||
+                    blockOptions.find(
+                      (opt) =>
+                        blockMunicipality &&
+                        opt.name.toLowerCase() === blockMunicipality.trim().toLowerCase()
+                    )?.id ||
+                    '';
+                  const selectedCustResolved = selectedCustomer
+                    ? resolveBlockMunicipalityDisplay(blockMasterRecords, selectedCustomer)
+                    : null;
+                  return (
+                    <>
+                      <select
+                        aria-label="Annapurna Block / Municipality"
+                        disabled={!areaType}
+                        value={selectedOptId}
+                        onChange={(e) => {
+                          const chosen = blockOptions.find((opt) => opt.id === e.target.value);
+                          setBlockMunicipalityId(chosen?.id || '');
+                          setBlockMunicipality(chosen?.name || '');
+                          setWardId('');
+                          setWardNo('');
+                        }}
+                        className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md disabled:opacity-60"
+                      >
+                        <option value="">
+                          {areaType ? 'Select Block / Municipality' : 'Select Area Type first'}
+                        </option>
+                        {blockOptions.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      {selectedCustResolved?.masterStatus === 'Inactive' && !blockMunicipalityId && (
+                        <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-400">
+                          Customer&apos;s linked block ({selectedCustResolved.blockMunicipality}) is inactive — select an Active block above.
+                        </p>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Ward</label>
+                {(() => {
+                  const hasActiveUrbanWards =
+                    areaType === 'Urban' &&
+                    Boolean(blockMunicipalityId) &&
+                    wardMasterRecords.some(
+                      (w) => w.municipalityId === blockMunicipalityId && w.status === 'Active'
+                    );
+                  if (hasActiveUrbanWards) {
+                    const wardOptions = getWardDropdownOptions(
+                      wardMasterRecords,
+                      blockMunicipalityId,
+                      { wardId, wardNo }
+                    );
+                    const wardNum = parseWardNumberValue(wardNo);
+                    const selectedWardVal =
+                      wardOptions.find((opt) => wardId && opt.wardId === wardId)?.wardId ||
+                      wardOptions.find(
+                        (opt) =>
+                          wardNo &&
+                          (opt.storedValue.toLowerCase() === wardNo.trim().toLowerCase() ||
+                            opt.wardNo === wardNo.trim() ||
+                            (wardNum !== null && parseWardNumberValue(opt.wardNo) === wardNum))
+                      )?.wardId ||
+                      '';
+                    return (
+                      <select
+                        aria-label="Annapurna Ward"
+                        value={selectedWardVal}
+                        onChange={(e) => {
+                          const chosen = wardOptions.find((opt) => opt.wardId === e.target.value);
+                          setWardId(chosen && !chosen.isLegacyUnmatched ? chosen.wardId : '');
+                          setWardNo(chosen?.storedValue || '');
+                        }}
+                        className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                      >
+                        <option value="">Select Ward</option>
+                        {wardOptions.map((opt) => (
+                          <option key={opt.wardId} value={opt.wardId}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    );
+                  }
+                  return (
+                    <input
+                      aria-label="Annapurna Ward"
+                      value={wardNo}
+                      onChange={(e) => {
+                        setWardNo(e.target.value);
+                        setWardId('');
+                      }}
+                      placeholder="Ward (editable for this case)"
+                      className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                    />
+                  );
+                })()}
+              </div>
+              <div>
+                <label className="block font-medium mb-1">District</label>
+                <input
+                  value={district}
+                  onChange={(e) => setDistrict(e.target.value)}
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">PIN Code (6 digits)</label>
+                <input
+                  maxLength={6}
+                  value={pinCode}
+                  onChange={(e) => setPinCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="6-digit PIN"
+                  className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Country / Region</label>
+                <input
+                  value={country}
+                  onChange={(e) => setCountry(e.target.value)}
+                  placeholder="Country / Region"
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* B. Service Charges */}
+          <div className="p-3.5 rounded-md bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-3">
+            <div className="font-semibold text-neutral-950 dark:text-white">
+              B. Service Charges
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-medium mb-1">CSC Service Charge (₹ Optional)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={serviceCharge}
+                  onChange={(e) => setServiceCharge(e.target.value)}
+                  placeholder="Blank (no default)"
+                  className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Government Fee (₹ Optional)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={govtFee}
+                  onChange={(e) => setGovtFee(e.target.value)}
+                  placeholder="Blank or 0"
+                  className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* C. Ration Card */}
+          <div className="p-3.5 rounded-md bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-3">
+            <div className="font-semibold text-neutral-950 dark:text-white">
+              C. Ration Card
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block font-medium mb-1">Ration Card Category *</label>
+                <select
+                  aria-label="Ration Card Category"
+                  value={rationCardCategory}
+                  onChange={(e) => setRationCardCategory(e.target.value as CaseManagementRationCategory)}
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                >
+                  {CASE_MANAGEMENT_RATION_CATEGORIES.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {CASE_MANAGEMENT_RATION_CATEGORY_LABELS[cat]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {settings.rationCardMode !== 'HIDDEN' && (
+                <div>
+                  <label className="block font-medium mb-1">
+                    Ration Card Number {settings.rationCardMode === 'MANDATORY' ? '*' : '(Optional)'}
+                  </label>
+                  <input
+                    required={settings.rationCardMode === 'MANDATORY'}
+                    value={rationCardNumber}
+                    onChange={(e) => setRationCardNumber(e.target.value.toUpperCase())}
+                    placeholder="Ration Card Number"
+                    className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                  />
+                </div>
+              )}
+              <div>
+                <label className="block font-medium mb-1">Head of Family Name</label>
+                <input
+                  value={headOfFamilyName}
+                  onChange={(e) => setHeadOfFamilyName(e.target.value)}
+                  placeholder="Case-specific Head of Family"
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* SECTION 4: Portal / Department References */}
+          <div className="p-3.5 rounded-md bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-2.5">
+            <div className="font-semibold text-neutral-950 dark:text-white">
+              Portal / Department References
+            </div>
+            <div className="space-y-2.5">
+              {portalReferences.map((row, idx) => (
+                <div
+                  key={idx}
+                  className="p-2.5 rounded bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 space-y-2"
+                >
+                  {idx === 0 && (
+                    <div className="text-[11px] font-semibold text-blue-700 dark:text-blue-400 uppercase tracking-wide">
+                      Primary
+                    </div>
+                  )}
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                    <div className="sm:w-56 shrink-0">
+                      <select
+                        aria-label={`Portal / Dept Scope ${idx === 0 ? 'Primary' : idx + 1}`}
+                        value={row.scope}
+                        onChange={(e) => {
+                          const nextScope = e.target.value;
+                          const nextRows = portalReferences.map((item, i) =>
+                            i === idx
+                              ? {
+                                  ...item,
+                                  scope: nextScope,
+                                }
+                              : item
+                          );
+                          syncPortalReferencesState(nextRows);
+                        }}
+                        className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                      >
+                        <option value="CITIZEN_PORTAL">Citizen Portal</option>
+                        {activeDepartmentsForDropdown.map((d) => (
+                          <option key={d.code} value={d.code}>
+                            {d.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="flex-1">
+                      <input
+                        aria-label={`Reference No ${idx === 0 ? 'Primary' : idx + 1}`}
+                        value={row.refNo}
+                        onChange={(e) => {
+                          const nextRefNo = e.target.value;
+                          const nextRows = portalReferences.map((item, i) =>
+                            i === idx ? { ...item, refNo: nextRefNo } : item
+                          );
+                          syncPortalReferencesState(nextRows);
+                        }}
+                        placeholder="Reference No (unique per scope)"
+                        className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      aria-label={`Remove Reference Row ${idx + 1}`}
+                      onClick={() => {
+                        if (portalReferences.length === 1) {
+                          syncPortalReferencesState([{ scope: 'CITIZEN_PORTAL', refNo: '' }]);
+                        } else {
+                          syncPortalReferencesState(portalReferences.filter((_, i) => i !== idx));
+                        }
+                      }}
+                      className="h-9 px-2.5 inline-flex items-center justify-center rounded-md border border-neutral-200 dark:border-neutral-700 text-neutral-500 hover:text-red-600 hover:border-red-300 dark:hover:border-red-800 cursor-pointer shrink-0"
+                      title={portalReferences.length === 1 ? 'Clear row' : 'Remove row'}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  syncPortalReferencesState([
+                    ...portalReferences,
+                    { scope: 'CITIZEN_PORTAL', refNo: '' },
+                  ])
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 font-medium text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>+ Add Another Portal / Reference</span>
+              </button>
+            </div>
+            <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+              Dropdown list comes from Admin Settings departments. Same scope + ref no cannot repeat.
+            </p>
+          </div>
+
+          {/* SECTION 5: Application Status and Follow-up */}
+          <div className="p-3.5 rounded-md bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-3">
+            <div className="font-semibold text-neutral-950 dark:text-white">
+              Application Status and Follow-up
+            </div>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-medium mb-1">19. Initial Application Status *</label>
+                <select
+                  value={initialStatus}
+                  onChange={(e) => setInitialStatus(e.target.value)}
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                >
+                  {activeStatuses.map((s) => (
+                    <option key={s.code} value={s.label}>
+                      {s.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block font-medium">20. Next Follow-up Date</label>
+                  {(followUpIntervalDays !== null || nextFollowUpDate || followUpManualDateInput) && (
+                    <button
+                      type="button"
+                      onClick={handleClearFollowUpSelection}
+                      className="text-[11px] text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 underline cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[7, 14, 16, 30, 35, 45].map((days) => {
+                    const isActiveQuick =
+                      followUpIntervalDays === days &&
+                      followUpCustomDaysInput === '' &&
+                      !followUpManualDateInput;
+                    return (
+                      <button
+                        key={days}
+                        type="button"
+                        onClick={() => handleSelectQuickFollowUpDays(days)}
+                        className={`px-2.5 py-1 rounded border font-mono text-[11px] cursor-pointer ${
+                          isActiveQuick
+                            ? 'bg-blue-900 text-white border-blue-900'
+                            : 'bg-white dark:bg-neutral-900 border-neutral-300 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                        }`}
+                      >
+                        {days} days
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] text-neutral-500 mb-1">Custom days</label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="3650"
+                      aria-label="Custom days"
+                      value={followUpCustomDaysInput}
+                      onChange={(e) => handleCustomFollowUpDaysChange(e.target.value)}
+                      placeholder="Custom days"
+                      className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-neutral-500 mb-1">Or pick date manually</label>
+                    <input
+                      type="date"
+                      aria-label="Or pick date manually"
+                      min={getTodayIsoIST()}
+                      value={followUpManualDateInput}
+                      onChange={(e) => handleManualFollowUpDateChange(e.target.value)}
+                      className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                    />
+                  </div>
+                </div>
+                {loadingFollowUpPreview && (
+                  <div className="text-[11px] text-neutral-500">Calculating working follow-up date...</div>
+                )}
+                {followUpPreviewError && (
+                  <div className="text-[11px] text-red-700 dark:text-red-400 font-medium">
+                    {followUpPreviewError}
+                  </div>
+                )}
+                {nextFollowUpDate && !followUpPreviewError && (
+                  <div className="px-2.5 py-1.5 rounded bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-[11px] text-blue-900 dark:text-blue-200 space-y-0.5">
+                    <div>
+                      Scheduled Date:{' '}
+                      <span className="font-mono font-semibold">
+                        {formatDateIST(nextFollowUpDate)} ({nextFollowUpDate})
+                      </span>
+                      {followUpIntervalDays !== null ? ` · ${followUpIntervalDays}d interval` : ' · Manual date'}
+                    </div>
+                    {followUpShiftReason && (
+                      <div className="text-amber-800 dark:text-amber-300">
+                        Shifted to next working day: {followUpShiftReason}
+                      </div>
+                    )}
+                  </div>
+                )}
+                <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                  Date follows calendar rules: Sunday or holiday moves to the next working day, with the reason shown.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* SECTION 6: Aadhaar and Remarks */}
+          <div className="p-3.5 rounded-md bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-3">
+            <div className="font-semibold text-neutral-950 dark:text-white">
+              Aadhaar and Remarks
+            </div>
+            <div>
+              <label className="block font-medium mb-1">
+                21. Aadhaar Last 4 Digits (Optional, Masked Only)
+                {aadhaarLast4.length === 4 && (
+                  <span className="ml-1.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-400">
+                    XXXX-XXXX-{aadhaarLast4}
+                  </span>
+                )}
+              </label>
+              <input
+                maxLength={4}
+                value={aadhaarLast4}
+                onChange={(e) => setAadhaarLast4(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                placeholder="Last 4 digits only"
+                className="w-full h-9 px-2.5 font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              />
+            </div>
+
+            <div>
+              <label className="block font-medium mb-1">22. Case Remarks / Intake Notes</label>
+              <textarea
+                rows={2}
+                value={remarks}
+                onChange={(e) => setRemarks(e.target.value)}
+                placeholder="Document remarks, citizen portal notes, or special instructions..."
+                className="w-full p-2.5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-4 p-2.5 rounded bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={smsConsentGranted}
+                onChange={(e) => setSmsConsentGranted(e.target.checked)}
+              />
+              <span>SMS Notification Consent Granted</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={whatsappConsentGranted}
+                onChange={(e) => setWhatsappConsentGranted(e.target.checked)}
+              />
+              <span>WhatsApp Notification Consent Granted</span>
+            </label>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <Button type="button" variant="outline" onClick={() => setCreateOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" loading={savingCreate}>
+              Create Case &amp; Sync Snapshot
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Case Dossier Modal */}
+      {selectedCase && (
+        <AnnapurnaCaseDossierModal
+          caseItem={selectedCase}
+          settings={settings}
+          currentUser={currentUser}
+          onClose={() => setSelectedCaseId(null)}
+          onCaseUpdated={(updated) => {
+            setBaseCases((prev) => {
+              const exists = prev.some((c) => c.caseId === updated.caseId);
+              return exists
+                ? prev.map((c) => (c.caseId === updated.caseId ? updated : c))
+                : [updated, ...prev];
+            });
+          }}
+          onGlobalRefresh={loadAllData}
+          onShowToast={onShowToast}
+        />
+      )}
+    </div>
+  );
+};

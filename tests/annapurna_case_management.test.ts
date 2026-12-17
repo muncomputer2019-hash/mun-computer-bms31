@@ -1328,3 +1328,327 @@ test('Annapurna CRM Auto-Fill, Masked Aadhaar/PAN Security, Ward/Country, Immuta
   }
 });
 
+test('Annapurna Merged WCD / Social Welfare Mail Department, Legacy Mapping, Inline Mail Service & Firestore Reference Metadata', async () => {
+  const {
+    MERGED_WCD_SWM_DEPT_CODE,
+    MERGED_WCD_SWM_DEPT_NAME,
+    createDefaultAnnapurnaDepartments,
+    mergeWcdAndSocialWelfareDepartments,
+  } = await import('../shared/annapurnaTypes.js');
+
+  // 1. Default departments contain ONLY the single combined option
+  const defaultDepts = createDefaultAnnapurnaDepartments();
+  const matchingDefaults = defaultDepts.filter(
+    (d) =>
+      d.code === MERGED_WCD_SWM_DEPT_CODE ||
+      d.code === 'WCD' ||
+      d.code === 'SOCIAL_WELFARE_MAIL' ||
+      d.name === 'Women & Child Development' ||
+      d.name === 'Social Welfare Mail' ||
+      d.name === MERGED_WCD_SWM_DEPT_NAME
+  );
+  assert.equal(matchingDefaults.length, 1);
+  assert.equal(matchingDefaults[0].code, MERGED_WCD_SWM_DEPT_CODE);
+  assert.equal(matchingDefaults[0].name, MERGED_WCD_SWM_DEPT_NAME);
+
+  // 2. Legacy settings migration merges separate WCD & SOCIAL_WELFARE_MAIL cleanly + preserves legacy cases
+  const env = buildTestEnvironment();
+  env.annapurnaStore.hydrateSnapshot({
+    cases: [
+      {
+        id: 1,
+        caseId: 'ANN-2025-26-000501',
+        beneficiaryName: 'Legacy WCD Case',
+        guardianName: 'Guardian One',
+        mobile: '9830101010',
+        rationCardNumber: 'PHH-WCD-1',
+        rationCardCategory: 'PHH',
+        familyMembersCount: 1,
+        village: 'Domkal',
+        blockMunicipality: 'Domkal',
+        district: 'Murshidabad',
+        pinCode: '742406',
+        entitlementKgPerMonth: 0,
+        monthlySubsidyAmount: 0,
+        serviceCharge: null,
+        govtFee: null,
+        totalFee: 0,
+        paidAmount: 0,
+        portalClaimRefNo: 'LEGACY-WCD-501',
+        portalClaimDepartmentCode: 'WCD',
+        portalReferences: [{ scope: 'WCD', refNo: 'LEGACY-WCD-501' }],
+        status: 'New Application',
+        trancheHistory: [],
+        documentsChecklist: [],
+        createdBy: 'MC2627110001',
+        createdByUid: 'uid-admin',
+        createdAt: '2026-02-01T10:00:00.000Z',
+        updatedAt: '2026-02-01T10:00:00.000Z',
+        auditTrail: [],
+      },
+      {
+        id: 2,
+        caseId: 'ANN-2025-26-000502',
+        beneficiaryName: 'Legacy SWM Case',
+        guardianName: 'Guardian Two',
+        mobile: '9830202020',
+        rationCardNumber: 'AAY-SWM-2',
+        rationCardCategory: 'AAY',
+        familyMembersCount: 1,
+        village: 'Domkal',
+        blockMunicipality: 'Domkal',
+        district: 'Murshidabad',
+        pinCode: '742406',
+        entitlementKgPerMonth: 0,
+        monthlySubsidyAmount: 0,
+        serviceCharge: null,
+        govtFee: null,
+        totalFee: 0,
+        paidAmount: 0,
+        portalClaimRefNo: 'LEGACY-SWM-502',
+        portalClaimDepartmentCode: 'SOCIAL_WELFARE_MAIL',
+        portalReferences: [{ scope: 'SOCIAL_WELFARE_MAIL', refNo: 'LEGACY-SWM-502' }],
+        status: 'New Application',
+        trancheHistory: [],
+        documentsChecklist: [],
+        createdBy: 'MC2627110001',
+        createdByUid: 'uid-admin',
+        createdAt: '2026-02-02T10:00:00.000Z',
+        updatedAt: '2026-02-02T10:00:00.000Z',
+        auditTrail: [],
+      },
+    ],
+    caseCounter: 2,
+    settings: {
+      ...createDefaultAnnapurnaSettings(),
+      wcdSocialWelfareMerged: undefined,
+      departments: [
+        {
+          code: 'CMO',
+          name: 'CMO',
+          contactMethods: ['CMO Portal'],
+          defaultFollowUpIntervalDays: 7,
+          active: true,
+          displayOrder: 1,
+        },
+        {
+          code: 'WCD',
+          name: 'Women & Child Development',
+          contactMethods: ['Department Portal'],
+          defaultFollowUpIntervalDays: 10,
+          active: true,
+          displayOrder: 2,
+        },
+        {
+          code: 'SOCIAL_WELFARE_MAIL',
+          name: 'Social Welfare Mail',
+          contactMethods: ['Official Email', 'District Office Mail'],
+          defaultFollowUpIntervalDays: 12,
+          defaultRecipientEmail: 'sw-district@wb.gov.in',
+          active: true,
+          displayOrder: 3,
+        },
+      ],
+    },
+  });
+
+  await new Promise<void>((r) => env.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${(env.server.address() as AddressInfo).port}`;
+
+  try {
+    const admin = await performFourLayerLogin(
+      baseUrl,
+      env.securityStore,
+      'MC2627110001',
+      process.env.ADMIN_DEFAULT_PASSWORD || '8101352105'
+    );
+    const staffAcc = await createTestUser(baseUrl, admin.cookies, {
+      role: 'STAFF',
+      fullName: 'WCD Mail Staff',
+      password: 'StaffWcdMail#2026',
+    });
+    const staff = await performFourLayerLogin(
+      baseUrl,
+      env.securityStore,
+      staffAcc.userId,
+      'StaffWcdMail#2026'
+    );
+
+    // Settings GET merges WCD & SOCIAL_WELFARE_MAIL into one combined entry and retains defaultRecipientEmail
+    const settingsRes = await apiJson(baseUrl, 'GET', '/api/annapurna/settings', undefined, admin.cookies);
+    assert.equal(settingsRes.status, 200);
+    const depts: any[] = settingsRes.body.data.settings.departments;
+    assert.equal(depts.some((d) => d.code === 'WCD'), false);
+    assert.equal(depts.some((d) => d.code === 'SOCIAL_WELFARE_MAIL'), false);
+    const mergedDept = depts.find((d) => d.code === MERGED_WCD_SWM_DEPT_CODE);
+    assert.ok(mergedDept);
+    assert.equal(mergedDept.name, MERGED_WCD_SWM_DEPT_NAME);
+    assert.equal(mergedDept.defaultRecipientEmail, 'sw-district@wb.gov.in');
+    assert.equal(settingsRes.body.data.settings.wcdSocialWelfareMerged, true);
+
+    // Legacy filter compatibility: searching by old or new name matches both legacy cases
+    const searchOldWcd = await apiJson(
+      baseUrl,
+      'GET',
+      `/api/annapurna/cases?q=${encodeURIComponent('Women & Child Development')}`,
+      undefined,
+      staff.cookies
+    );
+    assert.equal(searchOldWcd.status, 200);
+    assert.equal(searchOldWcd.body.data.length, 2);
+
+    const searchOldSwm = await apiJson(
+      baseUrl,
+      'GET',
+      `/api/annapurna/cases?q=${encodeURIComponent('Social Welfare Mail')}`,
+      undefined,
+      staff.cookies
+    );
+    assert.equal(searchOldSwm.status, 200);
+    assert.equal(searchOldSwm.body.data.length, 2);
+
+    // Create customer for mail-enabled case creation
+    const custRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/erp/customers',
+      {
+        fullName: 'Rina Bibi',
+        fatherOrHusbandName: 'Karim Sk',
+        mobile: '9830991122',
+        village: 'Domkal',
+        district: 'Murshidabad',
+        pinCode: '742406',
+      },
+      staff.cookies
+    );
+    assert.equal(custRes.status, 201);
+    const customerId = custRes.body.data.customerId;
+
+    // Duplicate ref check still catches conflict between legacy WCD refNo and new merged WCD_SOCIAL_WELFARE_MAIL scope
+    const dupLegacyRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId,
+        rationCardCategory: 'PHH',
+        portalReferences: [
+          {
+            scope: MERGED_WCD_SWM_DEPT_CODE,
+            refNo: 'LEGACY-WCD-501',
+            recipientEmail: 'sw-district@wb.gov.in',
+            mailSubject: 'Duplicate ref check',
+          },
+        ],
+      },
+      staff.cookies
+    );
+    assert.equal(dupLegacyRes.status, 409);
+
+    // Invalid recipient email rejected
+    const badEmailLogRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/portal-mail/log',
+      {
+        scope: MERGED_WCD_SWM_DEPT_CODE,
+        recipientEmail: 'not-an-email',
+        mailSubject: 'Test',
+        action: 'SEND',
+      },
+      staff.cookies
+    );
+    assert.equal(badEmailLogRes.status, 422);
+
+    // Valid Send Mail log endpoint records status SENT, MAILTO method, and timestamp
+    const mailLogRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/portal-mail/log',
+      {
+        scope: MERGED_WCD_SWM_DEPT_CODE,
+        recipientEmail: 'sw-district@wb.gov.in',
+        mailSubject: 'Annapurna Application Submission for Rina Bibi',
+        refNo: 'WCD-MAIL-2026-01',
+        beneficiaryName: 'Rina Bibi',
+        action: 'SEND',
+      },
+      staff.cookies
+    );
+    assert.equal(mailLogRes.status, 200);
+    assert.equal(mailLogRes.body.data.mailStatus, 'SENT');
+    assert.equal(mailLogRes.body.data.mailDeliveryMethod, 'MAILTO');
+    assert.ok(mailLogRes.body.data.mailSentAt);
+
+    // Create case saving mail metadata in merged entry, alongside a non-mail CMO entry
+    const caseRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId,
+        rationCardCategory: 'PHH',
+        portalReferences: [
+          {
+            scope: MERGED_WCD_SWM_DEPT_CODE,
+            refNo: 'WCD-MAIL-2026-01',
+            recipientEmail: 'sw-district@wb.gov.in',
+            mailSubject: 'Annapurna Application Submission for Rina Bibi',
+            mailStatus: mailLogRes.body.data.mailStatus,
+            mailSentAt: mailLogRes.body.data.mailSentAt,
+            mailLoggedBy: mailLogRes.body.data.mailLoggedBy,
+            mailDeliveryMethod: mailLogRes.body.data.mailDeliveryMethod,
+          },
+          {
+            scope: 'CMO',
+            refNo: 'CMO-8899',
+            // Should be stripped because CMO does not use inline mail service
+            recipientEmail: 'ignored@example.com',
+            mailSubject: 'Should not persist on CMO',
+          },
+        ],
+      },
+      staff.cookies
+    );
+    assert.equal(caseRes.status, 201);
+    const created = caseRes.body.data;
+    assert.equal(created.portalReferences.length, 2);
+    assert.deepEqual(created.portalReferences[0], {
+      scope: MERGED_WCD_SWM_DEPT_CODE,
+      refNo: 'WCD-MAIL-2026-01',
+      recipientEmail: 'sw-district@wb.gov.in',
+      mailSubject: 'Annapurna Application Submission for Rina Bibi',
+      mailStatus: 'SENT',
+      mailSentAt: mailLogRes.body.data.mailSentAt,
+      mailLoggedBy: mailLogRes.body.data.mailLoggedBy,
+      mailDeliveryMethod: 'MAILTO',
+    });
+    assert.deepEqual(created.portalReferences[1], {
+      scope: 'CMO',
+      refNo: 'CMO-8899',
+    });
+
+    // Helper merge idempotency check
+    const mergedTwice = mergeWcdAndSocialWelfareDepartments(depts);
+    assert.equal(mergedTwice.changed, false);
+
+    // UI contains conditional Inline Mail Sending Service, Send Mail / Log Mail, and merged constant
+    const pageSrc = fs.readFileSync(
+      path.join(process.cwd(), 'frontend/pages/csc/AnnapurnaYojanaPage.tsx'),
+      'utf8'
+    );
+    assert.ok(pageSrc.includes('Inline Mail Sending Service'));
+    assert.ok(pageSrc.includes('Recipient Department Email'));
+    assert.ok(pageSrc.includes('Mail Subject / Brief Summary'));
+    assert.ok(pageSrc.includes('Reference No / Mail Ref ID'));
+    assert.ok(pageSrc.includes('Send Mail'));
+    assert.ok(pageSrc.includes('Log Mail'));
+    assert.ok(pageSrc.includes('mailto:'));
+  } finally {
+    await new Promise<void>((r) => env.server.close(() => r()));
+  }
+});
+

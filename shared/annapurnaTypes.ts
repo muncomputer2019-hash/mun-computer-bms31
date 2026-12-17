@@ -336,6 +336,7 @@ export interface AnnapurnaDepartmentConfig {
   name: string;
   contactMethods: string[];
   defaultFollowUpIntervalDays: number | null;
+  defaultRecipientEmail?: string;
   isOtherType?: boolean;
   otherSubOptions?: string[];
   active: boolean;
@@ -423,6 +424,12 @@ export interface AnnapurnaPermissionMatrix {
 export interface AnnapurnaPortalReference {
   scope: string;
   refNo: string;
+  recipientEmail?: string;
+  mailSubject?: string;
+  mailStatus?: 'SENT' | 'LOGGED' | 'DRAFT';
+  mailSentAt?: string;
+  mailLoggedBy?: string;
+  mailDeliveryMethod?: 'MAILTO' | 'EMAIL_SERVICE' | 'MANUAL_LOG';
 }
 
 export interface AnnapurnaModuleSettings {
@@ -431,6 +438,7 @@ export interface AnnapurnaModuleSettings {
   defaultGovtFee: number | null;
   departments: AnnapurnaDepartmentConfig[];
   wbsedclDepartmentMigrated?: boolean;
+  wcdSocialWelfareMerged?: boolean;
   statuses: AnnapurnaStatusConfig[];
   calendar: AnnapurnaCalendarSettings;
   permissionMatrix: AnnapurnaPermissionMatrix;
@@ -531,6 +539,150 @@ export function maskRationCardNumber(raw?: string | null): string {
   return `${'X'.repeat(Math.max(4, clean.length - 4))}${clean.slice(-4)}`;
 }
 
+export const MERGED_WCD_SWM_DEPT_CODE = 'WCD_SOCIAL_WELFARE_MAIL';
+export const MERGED_WCD_SWM_DEPT_NAME = 'Women & Child Department / Social Welfare Mail';
+
+export function isWcdSocialWelfareDepartment(value?: string | null): boolean {
+  const clean = String(value || '').trim();
+  if (!clean) return false;
+  const upper = clean.toUpperCase();
+  const normalizedCode = upper.replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '');
+  if (
+    normalizedCode === 'WCD' ||
+    normalizedCode === 'SOCIAL_WELFARE_MAIL' ||
+    normalizedCode === MERGED_WCD_SWM_DEPT_CODE
+  ) {
+    return true;
+  }
+  const lower = clean.toLowerCase().replace(/\s+/g, ' ');
+  return (
+    lower === 'women & child development' ||
+    lower === 'women and child development' ||
+    lower === 'social welfare mail' ||
+    lower === 'women & child department / social welfare mail' ||
+    lower === 'women and child department / social welfare mail'
+  );
+}
+
+export function normalizePortalDepartmentScope(scope?: string | null): string {
+  const upper = String(scope || '').trim().toUpperCase();
+  if (!upper) return '';
+  if (isWcdSocialWelfareDepartment(upper)) {
+    return MERGED_WCD_SWM_DEPT_CODE;
+  }
+  return upper;
+}
+
+export function formatPortalScopeLabel(
+  scope?: string | null,
+  departments?: AnnapurnaDepartmentConfig[]
+): string {
+  const raw = String(scope || '').trim();
+  if (!raw) return 'CITIZEN_PORTAL';
+  const upper = raw.toUpperCase();
+  if (upper === 'CITIZEN_PORTAL') return 'Citizen Portal';
+  if (isWcdSocialWelfareDepartment(raw)) {
+    const configured = (departments || []).find(
+      (d) => normalizePortalDepartmentScope(d.code) === MERGED_WCD_SWM_DEPT_CODE
+    );
+    return configured?.name || MERGED_WCD_SWM_DEPT_NAME;
+  }
+  const matched = (departments || []).find(
+    (d) => String(d.code || '').trim().toUpperCase() === upper
+  );
+  return matched?.name || raw;
+}
+
+export function mergeWcdAndSocialWelfareDepartments(
+  departments: AnnapurnaDepartmentConfig[],
+  nowIso: string = new Date().toISOString()
+): { departments: AnnapurnaDepartmentConfig[]; changed: boolean } {
+  const list = Array.isArray(departments) ? departments : [];
+  const matching = list.filter(
+    (d) => isWcdSocialWelfareDepartment(d.code) || isWcdSocialWelfareDepartment(d.name)
+  );
+  if (matching.length === 0) {
+    return { departments: [...list], changed: false };
+  }
+
+  const alreadySingleCanonical =
+    matching.length === 1 &&
+    String(matching[0].code || '').trim().toUpperCase() === MERGED_WCD_SWM_DEPT_CODE &&
+    String(matching[0].name || '').trim() === MERGED_WCD_SWM_DEPT_NAME;
+
+  if (alreadySingleCanonical) {
+    return { departments: [...list], changed: false };
+  }
+
+  const contactMethods: string[] = [];
+  const seenMethods = new Set<string>();
+  for (const d of matching) {
+    for (const m of d.contactMethods || []) {
+      const cleanM = String(m || '').trim();
+      if (cleanM && !seenMethods.has(cleanM.toLowerCase())) {
+        seenMethods.add(cleanM.toLowerCase());
+        contactMethods.push(cleanM);
+      }
+    }
+  }
+  for (const defM of [
+    'Official Email',
+    'Department Portal',
+    'District Office Mail',
+    'Block Office Submission',
+  ]) {
+    if (!seenMethods.has(defM.toLowerCase())) {
+      seenMethods.add(defM.toLowerCase());
+      contactMethods.push(defM);
+    }
+  }
+
+  const existingCanonical = matching.find(
+    (d) => String(d.code || '').trim().toUpperCase() === MERGED_WCD_SWM_DEPT_CODE
+  );
+  const firstInterval =
+    matching.find(
+      (d) =>
+        d.defaultFollowUpIntervalDays !== null &&
+        d.defaultFollowUpIntervalDays !== undefined
+    )?.defaultFollowUpIntervalDays ?? 10;
+  const firstEmail =
+    matching.map((d) => String(d.defaultRecipientEmail || '').trim()).find(Boolean) || '';
+  const anyActive = matching.some((d) => d.active !== false && !d.archivedAt);
+  const minDisplayOrder = matching.reduce(
+    (min, d) => Math.min(min, Number(d.displayOrder) || 999),
+    999
+  );
+
+  const mergedEntry: AnnapurnaDepartmentConfig = {
+    ...(existingCanonical || matching[0]),
+    code: MERGED_WCD_SWM_DEPT_CODE,
+    name: MERGED_WCD_SWM_DEPT_NAME,
+    contactMethods,
+    defaultFollowUpIntervalDays: firstInterval,
+    ...(firstEmail ? { defaultRecipientEmail: firstEmail } : {}),
+    active: anyActive,
+    archivedAt: anyActive ? null : matching[0]?.archivedAt || nowIso,
+    displayOrder: minDisplayOrder === 999 ? 5 : minDisplayOrder,
+    updatedAt: nowIso,
+  };
+
+  let inserted = false;
+  const nextList: AnnapurnaDepartmentConfig[] = [];
+  for (const d of list) {
+    if (isWcdSocialWelfareDepartment(d.code) || isWcdSocialWelfareDepartment(d.name)) {
+      if (!inserted) {
+        nextList.push(mergedEntry);
+        inserted = true;
+      }
+    } else {
+      nextList.push(d);
+    }
+  }
+
+  return { departments: nextList, changed: true };
+}
+
 export function createDefaultAnnapurnaDepartments(): AnnapurnaDepartmentConfig[] {
   const now = '2026-04-01T00:00:00.000Z';
   return [
@@ -571,21 +723,18 @@ export function createDefaultAnnapurnaDepartments(): AnnapurnaDepartmentConfig[]
       updatedAt: now,
     },
     {
-      code: 'WCD',
-      name: 'Women & Child Development',
-      contactMethods: ['Department Portal', 'Official Email', 'Block Office Submission'],
+      code: MERGED_WCD_SWM_DEPT_CODE,
+      name: MERGED_WCD_SWM_DEPT_NAME,
+      contactMethods: [
+        'Official Email',
+        'Department Portal',
+        'District Office Mail',
+        'Block Office Submission',
+      ],
       defaultFollowUpIntervalDays: 10,
+      defaultRecipientEmail: '',
       active: true,
       displayOrder: 5,
-      updatedAt: now,
-    },
-    {
-      code: 'SOCIAL_WELFARE_MAIL',
-      name: 'Social Welfare Mail',
-      contactMethods: ['Official Email', 'District Office Mail'],
-      defaultFollowUpIntervalDays: 10,
-      active: true,
-      displayOrder: 6,
       updatedAt: now,
     },
     {
@@ -596,7 +745,7 @@ export function createDefaultAnnapurnaDepartments(): AnnapurnaDepartmentConfig[]
       isOtherType: true,
       otherSubOptions: ['BDO Office Desk', 'SDO Office Desk', 'DM Grievance Cell', 'Food & Supplies Inspector'],
       active: true,
-      displayOrder: 7,
+      displayOrder: 6,
       updatedAt: now,
     },
     {
@@ -605,7 +754,7 @@ export function createDefaultAnnapurnaDepartments(): AnnapurnaDepartmentConfig[]
       contactMethods: ['WBSEDCL Online Portal', 'Electricity Office Desk', 'Official Email'],
       defaultFollowUpIntervalDays: 7,
       active: true,
-      displayOrder: 8,
+      displayOrder: 7,
       updatedAt: now,
     },
   ];

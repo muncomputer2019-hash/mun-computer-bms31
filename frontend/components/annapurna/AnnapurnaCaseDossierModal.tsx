@@ -26,6 +26,8 @@ import {
   CASE_MANAGEMENT_RATION_CATEGORY_LABELS,
   CaseManagementRationCategory,
   RationCardCategory,
+  formatPortalScopeLabel,
+  mergeWcdAndSocialWelfareDepartments,
 } from '../../../shared/annapurnaTypes';
 import { formatTime12h } from '../../../shared/appointmentHelpers';
 import {
@@ -149,7 +151,10 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
 
   // Re-appeal Form (only when Rejected)
   const activeDepts = useMemo(
-    () => settings.departments.filter((d) => d.active && !d.archivedAt),
+    () =>
+      mergeWcdAndSocialWelfareDepartments(settings.departments).departments.filter(
+        (d) => d.active && !d.archivedAt
+      ),
     [settings.departments]
   );
   const [reappealDept, setReappealDept] = useState(activeDepts[0]?.code || 'CMO');
@@ -702,22 +707,44 @@ export const AnnapurnaCaseDossierModal: React.FC<AnnapurnaCaseDossierModalProps>
               <div>
                 <span className="text-neutral-500">Portal / Dept References:</span>{' '}
                 {Array.isArray(caseItem.portalReferences) && caseItem.portalReferences.length > 0 ? (
-                  <span className="inline-flex flex-wrap gap-1 ml-1">
+                  <div className="mt-1 flex flex-wrap gap-1.5">
                     {caseItem.portalReferences.map((pr, idx) => (
-                      <span
+                      <div
                         key={`${pr.scope}-${pr.refNo}-${idx}`}
-                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 font-mono text-[11px] font-semibold"
+                        className="inline-flex flex-col gap-0.5 px-2 py-1 rounded bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-[11px]"
                       >
-                        <span>
-                          {pr.scope}: {pr.refNo}
-                        </span>
-                      </span>
+                        <div className="font-mono font-semibold flex items-center gap-1.5">
+                          <span>
+                            {formatPortalScopeLabel(pr.scope, settings.departments)}
+                            {pr.refNo ? `: ${pr.refNo}` : ''}
+                          </span>
+                          {pr.mailStatus && (
+                            <span className="px-1 py-0.2 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 text-[10px]">
+                              {pr.mailStatus}
+                            </span>
+                          )}
+                        </div>
+                        {(pr.recipientEmail || pr.mailSubject || pr.mailSentAt) && (
+                          <div className="text-[10px] text-neutral-600 dark:text-neutral-400">
+                            {[
+                              pr.recipientEmail ? `To: ${pr.recipientEmail}` : '',
+                              pr.mailSubject ? `Subject: ${pr.mailSubject}` : '',
+                              pr.mailSentAt ? `Logged: ${formatDateTime12hIST(pr.mailSentAt)}` : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </div>
+                        )}
+                      </div>
                     ))}
-                  </span>
+                  </div>
                 ) : (
                   <span className="font-mono font-semibold">
                     {caseItem.portalClaimRefNo
-                      ? `${caseItem.portalClaimDepartmentCode ? `${caseItem.portalClaimDepartmentCode}: ` : ''}${caseItem.portalClaimRefNo}`
+                      ? `${formatPortalScopeLabel(
+                          caseItem.portalClaimDepartmentCode || 'CITIZEN_PORTAL',
+                          settings.departments
+                        )}: ${caseItem.portalClaimRefNo}`
                       : '—'}
                   </span>
                 )}

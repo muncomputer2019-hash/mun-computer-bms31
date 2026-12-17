@@ -406,6 +406,29 @@ export const annapurnaApi = {
       }
     ),
 
+  logPortalMail: (payload: {
+    caseId?: string;
+    scope: string;
+    refNo?: string;
+    recipientEmail?: string;
+    mailSubject?: string;
+    beneficiaryName?: string;
+    action: 'SEND' | 'LOG';
+  }) =>
+    securityRequest<{
+      scope: string;
+      refNo?: string;
+      recipientEmail?: string;
+      mailSubject?: string;
+      mailStatus: 'SENT' | 'LOGGED';
+      mailSentAt: string;
+      mailLoggedBy: string;
+      mailDeliveryMethod: 'MAILTO' | 'EMAIL_SERVICE' | 'MANUAL_LOG';
+    }>('/api/annapurna/portal-mail/log', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   listFollowUps: (caseId?: string) =>
     securityRequest<AnnapurnaFollowUpsResponse>(
       `/api/annapurna/follow-ups${caseId ? `?caseId=${encodeURIComponent(caseId)}` : ''}`

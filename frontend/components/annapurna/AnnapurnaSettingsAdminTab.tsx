@@ -15,6 +15,7 @@ import {
   AnnapurnaRoleKey,
   AnnapurnaStatusConfig,
   RationCardFieldMode,
+  mergeWcdAndSocialWelfareDepartments,
 } from '../../../shared/annapurnaTypes';
 import { annapurnaApi } from '../../services/annapurnaFirestore';
 import { extractFriendlyErrorMessage } from '../../services/firebase';
@@ -63,9 +64,12 @@ export const AnnapurnaSettingsAdminTab: React.FC<AnnapurnaSettingsAdminTabProps>
   const [savingGeneral, setSavingGeneral] = useState(false);
 
   // Departments
-  const [departments, setDepartments] = useState<AnnapurnaDepartmentConfig[]>(settings.departments);
+  const [departments, setDepartments] = useState<AnnapurnaDepartmentConfig[]>(
+    () => mergeWcdAndSocialWelfareDepartments(settings.departments).departments
+  );
   const [newDeptName, setNewDeptName] = useState('');
   const [newDeptMethods, setNewDeptMethods] = useState('Official Portal, Email');
+  const [newDeptEmail, setNewDeptEmail] = useState('');
   const [newDeptInterval, setNewDeptInterval] = useState('7');
   const [savingDepts, setSavingDepts] = useState(false);
 
@@ -92,7 +96,7 @@ export const AnnapurnaSettingsAdminTab: React.FC<AnnapurnaSettingsAdminTabProps>
         ? ''
         : String(settings.defaultGovtFee)
     );
-    setDepartments(settings.departments);
+    setDepartments(mergeWcdAndSocialWelfareDepartments(settings.departments).departments);
     setStatuses([...settings.statuses].sort((a, b) => a.displayOrder - b.displayOrder));
     setMatrix(settings.permissionMatrix);
   }, [settings]);
@@ -141,11 +145,13 @@ export const AnnapurnaSettingsAdminTab: React.FC<AnnapurnaSettingsAdminTabProps>
         name: clean,
         contactMethods: methods.length > 0 ? methods : ['Official Portal'],
         defaultFollowUpIntervalDays: interval,
+        ...(newDeptEmail.trim() ? { defaultRecipientEmail: newDeptEmail.trim() } : {}),
         active: true,
         displayOrder: prev.length + 1,
       },
     ]);
     setNewDeptName('');
+    setNewDeptEmail('');
   };
 
   const handleSaveDepartments = async () => {
@@ -310,6 +316,7 @@ export const AnnapurnaSettingsAdminTab: React.FC<AnnapurnaSettingsAdminTabProps>
               <tr>
                 <th className="px-3 py-2">Department</th>
                 <th className="px-3 py-2">Contact Methods (comma-separated)</th>
+                <th className="px-3 py-2">Default Recipient Email</th>
                 <th className="px-3 py-2">Default Follow-up (Days)</th>
                 <th className="px-3 py-2">&ldquo;Other&rdquo; Admin List</th>
                 <th className="px-3 py-2 text-right">State</th>
@@ -349,6 +356,21 @@ export const AnnapurnaSettingsAdminTab: React.FC<AnnapurnaSettingsAdminTabProps>
                         )
                       }
                       className="w-full min-w-[200px] h-8 px-2 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
+                    />
+                  </td>
+                  <td className="px-3 py-2">
+                    <input
+                      type="email"
+                      value={d.defaultRecipientEmail || ''}
+                      onChange={(e) =>
+                        setDepartments((prev) =>
+                          prev.map((item, i) =>
+                            i === idx ? { ...item, defaultRecipientEmail: e.target.value } : item
+                          )
+                        )
+                      }
+                      placeholder="Optional dept email"
+                      className="w-48 h-8 px-2 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
                     />
                   </td>
                   <td className="px-3 py-2">
@@ -430,6 +452,13 @@ export const AnnapurnaSettingsAdminTab: React.FC<AnnapurnaSettingsAdminTabProps>
             onChange={(e) => setNewDeptMethods(e.target.value)}
             placeholder="Contact Methods (comma-separated)"
             className="h-8 px-2.5 flex-1 min-w-[180px] bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
+          />
+          <input
+            type="email"
+            value={newDeptEmail}
+            onChange={(e) => setNewDeptEmail(e.target.value)}
+            placeholder="Default Dept Email (optional)"
+            className="h-8 px-2.5 w-48 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
           />
           <input
             type="number"
