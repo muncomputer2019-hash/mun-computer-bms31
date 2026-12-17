@@ -2204,4 +2204,447 @@ test('Annapurna Follow-up Slot Booking: effective date shift, auto/manual reserv
   }
 });
 
+test('Annapurna Slot Booking: interval buttons (7/14/16/30/35/45), Manager advanceBooking RBAC, holiday/capacity block with override, idempotent double-click, snapshot immutability, Admin/Public/My visibility, old cases & modal lock', async () => {
+  const { seedLegacyTestUser } = await import('./testAuthHelper.js');
+  const env = buildTestEnvironment();
+  // Seed legacy pre-slot-feature case to verify old cases still work cleanly
+  env.annapurnaStore.hydrateSnapshot({
+    cases: [
+      {
+        id: 1,
+        caseId: 'ANN-2025-26-000123',
+        beneficiaryName: 'Old Legacy Case',
+        guardianName: 'Guardian Legacy',
+        mobile: '9830100100',
+        rationCardNumber: 'PHH-LEGACY-123',
+        rationCardCategory: 'PHH',
+        familyMembersCount: 2,
+        village: 'Domkal',
+        blockMunicipality: 'Domkal',
+        district: 'Murshidabad',
+        pinCode: '742406',
+        entitlementKgPerMonth: 0,
+        monthlySubsidyAmount: 0,
+        serviceCharge: 50,
+        govtFee: 0,
+        totalFee: 50,
+        paidAmount: 50,
+        nextFollowUpDate: '2026-03-10',
+        status: 'New Application',
+        trancheHistory: [],
+        documentsChecklist: [],
+        createdBy: 'MC2627110001',
+        createdByUid: 'uid-admin',
+        createdAt: '2026-02-15T08:00:00.000Z',
+        updatedAt: '2026-02-15T08:00:00.000Z',
+        auditTrail: [],
+      },
+    ],
+    caseCounter: 1,
+    settings: createDefaultAnnapurnaSettings(),
+  });
+  env.erpStore.appointmentSettings = {
+    ...env.erpStore.appointmentSettings,
+    workingDays: [1, 2, 3, 4, 5, 6],
+    startTime: '10:00',
+    endTime: '11:00',
+    lunchBreakEnabled: false,
+    slotDurationMinutes: 30,
+    maxCustomersPerSlot: 2,
+    dailyCapacity: 4,
+    advanceBookingDays: 14,
+  };
+  env.annapurnaStore.settings.calendar = {
+    ...env.annapurnaStore.settings.calendar,
+    weeklySchedule: [1, 2, 3, 4, 5, 6].map((d) => ({
+      dayOfWeek: d,
+      isOpen: true,
+      startTime: '10:00',
+      endTime: '11:00',
+      hasLunchBreak: false,
+      lunchStartTime: '13:00',
+      lunchEndTime: '14:00',
+      isHalfDay: false,
+    })),
+    holidays: [],
+  };
+
+  await new Promise<void>((r) => env.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${(env.server.address() as AddressInfo).port}`;
+
+  try {
+    const admin = await performFourLayerLogin(
+      baseUrl,
+      env.securityStore,
+      'MC2627110001',
+      process.env.ADMIN_DEFAULT_PASSWORD || '8101352105'
+    );
+    const managerAcc = await createTestUser(baseUrl, admin.cookies, {
+      role: 'MANAGER',
+      fullName: 'Slot Manager User',
+      password: 'ManagerSlot#2026',
+    });
+    const manager = await performFourLayerLogin(
+      baseUrl,
+      env.securityStore,
+      managerAcc.userId,
+      'ManagerSlot#2026'
+    );
+
+    // 1. Old legacy case still works cleanly in list and status history/dossier endpoints
+    const oldCasesList = await apiJson(
+      baseUrl,
+      'GET',
+      '/api/annapurna/cases?q=ANN-2025-26-000123',
+      undefined,
+      admin.cookies
+    );
+    assert.equal(oldCasesList.status, 200);
+    assert.equal(oldCasesList.body.data.length, 1);
+    assert.equal(oldCasesList.body.data[0].caseId, 'ANN-2025-26-000123');
+    assert.equal(oldCasesList.body.data[0].followUpAppointmentId ?? null, null);
+
+    // 2. All interval buttons (7, 14, 16, 30, 35, 45) & custom days (e.g. 9) resolve effective date first & load slots
+    for (const days of [7, 14, 16, 30, 35, 45, 9]) {
+      const prev = await apiJson(
+        baseUrl,
+        'GET',
+        `/api/annapurna/follow-ups/preview?intervalDays=${days}`,
+        undefined,
+        admin.cookies
+      );
+      assert.equal(prev.status, 200);
+      assert.ok(/^\d{4}-\d{2}-\d{2}$/.test(prev.body.data.scheduledDate));
+      const sl = await apiJson(
+        baseUrl,
+        'GET',
+        `/api/annapurna/slots?date=${prev.body.data.scheduledDate}&context=followup`,
+        undefined,
+        admin.cookies
+      );
+      assert.equal(sl.status, 200);
+      assert.equal(sl.body.data.date, prev.body.data.scheduledDate);
+      assert.ok(sl.body.data.slots.length >= 2);
+      assert.equal(sl.body.data.slots[0].label, '10:00 AM - 10:30 AM');
+    }
+
+    // Create a linked CRM customer + matching CUSTOMER portal account + a second unrelated customer
+    const custLinkedRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/erp/customers',
+      {
+        fullName: 'Amina Khatun Portal',
+        fatherOrHusbandName: 'Rahim Sk',
+        mobile: '9830222201',
+        village: 'Domkal',
+        district: 'Murshidabad',
+        pinCode: '742406',
+      },
+      admin.cookies
+    );
+    assert.equal(custLinkedRes.status, 201);
+    const linkedCustomerId = custLinkedRes.body.data.customerId as string;
+
+    const custOtherRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/erp/customers',
+      {
+        fullName: 'Other Confidential Citizen',
+        fatherOrHusbandName: 'Other Guardian',
+        mobile: '9830222299',
+        village: 'Domkal',
+        district: 'Murshidabad',
+        pinCode: '742406',
+      },
+      admin.cookies
+    );
+    assert.equal(custOtherRes.status, 201);
+    const otherCustomerId = custOtherRes.body.data.customerId as string;
+
+    const portalCustAcc = seedLegacyTestUser(env.securityStore, {
+      role: 'CUSTOMER',
+      fullName: 'Amina Khatun Portal',
+      mobile: '9830222201',
+      customerId: linkedCustomerId,
+      password: 'AminaPortal#2026',
+    });
+    const portalCust = await performFourLayerLogin(
+      baseUrl,
+      env.securityStore,
+      portalCustAcc.userId,
+      'AminaPortal#2026'
+    );
+
+    const todayIst = AnnapurnaCalendarEngine.getTodayIstDate();
+    const nearDate = AnnapurnaCalendarEngine.computeNextWorkingFollowUpDate(
+      todayIst,
+      3,
+      env.erpStore.appointmentSettings,
+      env.annapurnaStore.settings.calendar
+    ).scheduledDate;
+    const farDate = AnnapurnaCalendarEngine.computeNextWorkingFollowUpDate(
+      todayIst,
+      20,
+      env.erpStore.appointmentSettings,
+      env.annapurnaStore.settings.calendar
+    ).scheduledDate;
+
+    // 3. Double-click idempotency: two submits with identical Idempotency-Key book ONCE
+    const idempCookieHeader = Object.entries(admin.cookies)
+      .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
+      .join('; ');
+    const createPayload = JSON.stringify({
+      caseFormMode: 'CASE_MANAGEMENT',
+      customerId: linkedCustomerId,
+      rationCardCategory: 'PHH',
+      remarks: 'CONFIDENTIAL OPERATOR INTERNAL NOTE DO NOT SHOW CUSTOMER',
+      nextFollowUpDate: nearDate,
+      followUpSlotMode: 'MANUAL',
+      followUpSlotStartTime: '10:00',
+    });
+    const headers = {
+      'Content-Type': 'application/json',
+      Cookie: idempCookieHeader,
+      'X-CSRF-Token': admin.cookies.mun_csrf,
+      'Idempotency-Key': 'annapurna-double-click-key-1',
+    };
+    const [dc1Res, dc2Res] = await Promise.all([
+      fetch(`${baseUrl}/api/annapurna/cases`, { method: 'POST', headers, body: createPayload }),
+      fetch(`${baseUrl}/api/annapurna/cases`, { method: 'POST', headers, body: createPayload }),
+    ]);
+    const dc1Body = await dc1Res.json();
+    const dc2Body = await dc2Res.json();
+    const dcStatuses = [dc1Res.status, dc2Res.status].sort((a, b) => a - b);
+    assert.deepEqual(dcStatuses, [200, 201]);
+    assert.equal(dc1Body.data.caseId, dc2Body.data.caseId);
+    assert.equal(dc1Body.data.followUpAppointmentId, dc2Body.data.followUpAppointmentId);
+    assert.equal(
+      env.erpStore.appointments.filter((a) => a.referenceNumber === dc1Body.data.caseId).length,
+      1
+    );
+
+    const savedCaseId = dc1Body.data.caseId as string;
+    const savedApptId = dc1Body.data.followUpAppointmentId as string;
+
+    // Book another case for unrelated customer to confirm cross-customer isolation
+    const otherCaseRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: otherCustomerId,
+        rationCardCategory: 'AAY',
+        nextFollowUpDate: nearDate,
+        followUpSlotMode: 'MANUAL',
+        followUpSlotStartTime: '10:30',
+      },
+      admin.cookies
+    );
+    assert.equal(otherCaseRes.status, 201);
+
+    // 4. Visibility checks: Admin register + Public capacity reduction + Customer My Appointments (no internal remarks, no other customers)
+    const adminApptsRes = await apiJson(
+      baseUrl,
+      'GET',
+      `/api/appointments?date=${nearDate}`,
+      undefined,
+      admin.cookies
+    );
+    assert.equal(adminApptsRes.status, 200);
+    const regAppt = adminApptsRes.body.data.appointments.find(
+      (a: any) => a.appointmentId === savedApptId
+    );
+    assert.ok(regAppt);
+    assert.equal(regAppt.bookingSource, 'Admin Created Booking');
+    assert.equal(regAppt.referenceNumber, savedCaseId);
+
+    const publicSlotsRes = await apiJson(
+      baseUrl,
+      'GET',
+      `/api/public/appointments/slots?date=${nearDate}`
+    );
+    assert.equal(publicSlotsRes.status, 200);
+    assert.equal(publicSlotsRes.body.data.slots[0].bookedCount, 1);
+    assert.equal(publicSlotsRes.body.data.slots[1].bookedCount, 1);
+    assert.equal(publicSlotsRes.body.data.remainingCapacity, 2);
+
+    const myApptsRes = await apiJson(
+      baseUrl,
+      'GET',
+      '/api/appointments/my',
+      undefined,
+      portalCust.cookies
+    );
+    assert.equal(myApptsRes.status, 200);
+    assert.equal(myApptsRes.body.data.appointments.length, 1);
+    const myAppt = myApptsRes.body.data.appointments[0];
+    assert.equal(myAppt.appointmentId, savedApptId);
+    assert.equal(myAppt.appointmentDate, nearDate);
+    assert.equal(myAppt.slotLabelDisplay, '10:00 AM - 10:30 AM');
+    assert.equal(myAppt.status, 'Confirmed');
+    assert.equal(myAppt.referenceNumber, savedCaseId);
+    const myJson = JSON.stringify(myApptsRes.body);
+    assert.equal(myJson.includes('CONFIDENTIAL OPERATOR INTERNAL NOTE DO NOT SHOW CUSTOMER'), false);
+    assert.equal(myJson.includes('Other Confidential Citizen'), false);
+
+    // 5. Manager blocked by default until Admin enables advanceBooking in permission matrix; Admin override still blocked on holiday / full capacity
+    const mgrBlockedRes = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: linkedCustomerId,
+        rationCardCategory: 'PHH',
+        duplicateOverride: true,
+        duplicateOverrideReason: 'Manager beyond window check',
+        nextFollowUpDate: farDate,
+        followUpSlotMode: 'MANUAL',
+        followUpSlotStartTime: '10:00',
+        advanceBookingReason: 'Manager trying before enabled',
+      },
+      manager.cookies
+    );
+    assert.equal(mgrBlockedRes.status, 403);
+    assert.equal(mgrBlockedRes.body.data.code, 'ADVANCE_BOOKING_FORBIDDEN');
+
+    // Beyond-window day marked as FULL_DAY holiday STILL blocks even Admin with advanceBooking + reason
+    const holidayFarDate = AnnapurnaCalendarEngine.addCalendarDays(farDate, 1);
+    await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/calendar/holidays',
+      {
+        date: holidayFarDate,
+        name: 'Beyond Window Closure',
+        category: 'GOVERNMENT_HOLIDAY',
+        closureType: 'FULL_DAY',
+      },
+      admin.cookies
+    );
+    const adminHolidayFarBlocked = await apiJson(
+      baseUrl,
+      'POST',
+      `/api/annapurna/cases/${savedCaseId}/appointments`,
+      {
+        appointmentDate: holidayFarDate,
+        slotStartTime: '10:00',
+        advanceBookingReason: 'Override must never bypass holiday',
+      },
+      admin.cookies
+    );
+    assert.equal(adminHolidayFarBlocked.status, 422);
+
+    // Enable MANAGER in permissionMatrix -> Manager can now book beyond window + full audit logged
+    const curSettings = await apiJson(baseUrl, 'GET', '/api/annapurna/settings', undefined, admin.cookies);
+    assert.deepEqual(curSettings.body.data.settings.permissionMatrix.advanceBooking, ['ADMIN']);
+    const enableMgr = await apiJson(
+      baseUrl,
+      'PATCH',
+      '/api/annapurna/settings/permissions',
+      {
+        permissionMatrix: {
+          ...curSettings.body.data.settings.permissionMatrix,
+          advanceBooking: ['ADMIN', 'MANAGER'],
+        },
+      },
+      admin.cookies
+    );
+    assert.equal(enableMgr.status, 200);
+
+    const mgrFarOk = await apiJson(
+      baseUrl,
+      'POST',
+      '/api/annapurna/cases',
+      {
+        caseFormMode: 'CASE_MANAGEMENT',
+        customerId: linkedCustomerId,
+        rationCardCategory: 'PHH',
+        duplicateOverride: true,
+        duplicateOverrideReason: 'Manager beyond window enabled check',
+        nextFollowUpDate: farDate,
+        followUpSlotMode: 'MANUAL',
+        followUpSlotStartTime: '10:00',
+        advanceBookingReason: 'Manager enabled by Admin for district camp',
+      },
+      manager.cookies
+    );
+    assert.equal(mgrFarOk.status, 201);
+    const mgrCase = mgrFarOk.body.data;
+    const mgrAdvAudit = mgrCase.auditTrail.find((e: any) => e.action === 'ADVANCE_BOOKING_OVERRIDE');
+    assert.ok(mgrAdvAudit);
+    assert.equal(mgrAdvAudit.actorUserId, managerAcc.userId);
+    assert.equal(mgrAdvAudit.actorRole, 'MANAGER');
+    assert.equal(mgrAdvAudit.caseId, mgrCase.caseId);
+    assert.equal(mgrAdvAudit.customerId, linkedCustomerId);
+    assert.equal(mgrAdvAudit.date, farDate);
+    assert.ok(String(mgrAdvAudit.slot).includes('10:00'));
+    assert.equal(mgrAdvAudit.reason, 'Manager enabled by Admin for district camp');
+    assert.equal(mgrAdvAudit.window, 14);
+
+    // 6. Post-save Snapshot Immutability: Admin changes slotDurationMinutes/startTime/endTime and closes working day -> saved case & appointment stay untouched & active
+    const updateSchedAfterSave = await apiJson(
+      baseUrl,
+      'PUT',
+      '/api/appointments/settings',
+      {
+        startTime: '11:00',
+        endTime: '12:00',
+        slotDurationMinutes: 60,
+        workingDays: [1],
+      },
+      admin.cookies
+    );
+    assert.equal(updateSchedAfterSave.status, 200);
+
+    const refetchSavedAppt = env.erpStore.appointments.find((a) => a.appointmentId === savedApptId);
+    assert.ok(refetchSavedAppt);
+    assert.equal(refetchSavedAppt!.status, 'Confirmed');
+    assert.equal(refetchSavedAppt!.appointmentDate, nearDate);
+    assert.equal(refetchSavedAppt!.slotStartTime, '10:00');
+    assert.equal(refetchSavedAppt!.slotLabelDisplay, '10:00 AM - 10:30 AM');
+
+    const refetchSavedCase = await apiJson(
+      baseUrl,
+      'GET',
+      `/api/annapurna/cases?q=${encodeURIComponent(savedCaseId)}`,
+      undefined,
+      admin.cookies
+    );
+    assert.equal(refetchSavedCase.status, 200);
+    const persistedCase = refetchSavedCase.body.data.find((c: any) => c.caseId === savedCaseId);
+    assert.equal(persistedCase.scheduledDate, nearDate);
+    assert.equal(persistedCase.followUpSlotLabel, '10:00 AM - 10:30 AM');
+    assert.equal(persistedCase.followUpSlotStatus, 'CONFIRMED');
+
+    // 7. Strict Modal Lock Verification: all other sections & buttons untouched
+    const pageSrc = fs.readFileSync(
+      path.join(process.cwd(), 'frontend/pages/csc/AnnapurnaYojanaPage.tsx'),
+      'utf8'
+    );
+    for (const lockedMarker of [
+      'A. Beneficiary Information',
+      'B. Service Charges',
+      'C. Ration Card',
+      'Application Status and Follow-up',
+      '19. Initial Application Status *',
+      '20. Next Follow-up Date',
+      'Aadhaar and Remarks',
+      'SMS Notification Consent Granted',
+      'WhatsApp Notification Consent Granted',
+      'Cancel',
+      'Create Case &amp; Sync Snapshot',
+      'Follow-up Slot Booking',
+    ]) {
+      assert.ok(pageSrc.includes(lockedMarker), `Missing locked marker: ${lockedMarker}`);
+    }
+  } finally {
+    await new Promise<void>((r) => env.server.close(() => r()));
+  }
+});
+
+
 

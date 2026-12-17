@@ -200,6 +200,10 @@ export interface AnnapurnaCaseAuditEntry {
   actorRole: string;
   action: string;
   caseId?: string;
+  customerId?: string;
+  date?: string;
+  slot?: string;
+  window?: number;
   fromStatus?: string;
   toStatus?: string;
   reason?: string;

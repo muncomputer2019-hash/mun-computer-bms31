@@ -107143,9 +107143,9 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
         actorUserId: actor.userId,
         actorRole: actor.role,
         action: "ADVANCE_BOOKING_OVERRIDE",
-        newValue: `${appointmentDate} (>${slotsInfo.advanceBookingDays}d limit)`,
+        newValue: `${appointmentDate} ${matchedSlot.label} IST (>${slotsInfo.advanceBookingDays}d limit)`,
         reason: cleanAdvReason,
-        notes: `Advance booking beyond ${slotsInfo.advanceBookingDays} days approved by ${actor.userId}`
+        notes: `ADVANCE_BOOKING_OVERRIDE actor=${actor.userId} role=${actor.role} caseId=${params.caseId} customerId=${params.customerId || ""} date=${appointmentDate} slot=${matchedSlot.slotStartTime} (${matchedSlot.label}) window=${slotsInfo.advanceBookingDays}d reason=${cleanAdvReason}`
       });
     }
     const apptRecord = {
@@ -107226,6 +107226,8 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     });
     targetCase.auditTrail.push(apptAudit);
     if (params.isBeyondAdvanceWindow && params.advanceBookingReason) {
+      const windowDays = params.advanceBookingDays ?? 14;
+      const slotDesc = `${matchedSlot.slotStartTime} (${matchedSlot.label})`;
       const advAudit = annapurnaStore.appendAuditLog({
         timestamp: nowIso,
         actorUserId: actor.userId,
@@ -107233,8 +107235,22 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
         action: "ADVANCE_BOOKING_OVERRIDE",
         caseId: targetCase.caseId,
         reason: params.advanceBookingReason,
-        note: `Advance booking beyond ${params.advanceBookingDays ?? 14} days approved (${params.advanceBookingReason})`
+        afterValues: {
+          actor: actor.userId,
+          role: actor.role,
+          caseId: targetCase.caseId,
+          customerId: targetCase.customerId || null,
+          date: appointmentDate,
+          slot: slotDesc,
+          reason: params.advanceBookingReason,
+          window: windowDays
+        },
+        note: `ADVANCE_BOOKING_OVERRIDE actor=${actor.userId} role=${actor.role} caseId=${targetCase.caseId} customerId=${targetCase.customerId || ""} date=${appointmentDate} slot=${slotDesc} window=${windowDays}d reason=${params.advanceBookingReason}`
       });
+      advAudit.customerId = targetCase.customerId;
+      advAudit.date = appointmentDate;
+      advAudit.slot = slotDesc;
+      advAudit.window = windowDays;
       targetCase.auditTrail.push(advAudit);
     }
     if (params.followUpId) {
@@ -108203,7 +108219,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
                     totalFee: savedCase.totalFee,
                     appointmentDate: effectiveDate,
                     slotStartTime: chosenSlot.slotStartTime,
-                    remarks: savedCase.remarks || `Auto-linked follow-up visit for ${allocatedCaseId}`,
+                    remarks: `Follow-up visit for ${allocatedCaseId}`,
                     advanceBookingReason: advanceBookingReasonInput,
                     bookingNote: `Follow-up slot booked during creation of Annapurna Case ${allocatedCaseId}`,
                     nowIso: now,
