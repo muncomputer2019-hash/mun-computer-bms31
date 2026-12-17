@@ -1,27 +1,26 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "useDefineForClassFields": true,
-    "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "module": "ESNext",
-    "skipLibCheck": true,
     "moduleResolution": "bundler",
-    "allowImportingTsExtensions": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "strict": false,
+    "strictNullChecks": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
     "noEmit": true,
-    "jsx": "react-jsx",
-    "esModuleInterop": true,
-    "allowSyntheticDefaultImports": true,
-    "strict": false,
-    "strictNullChecks": true,
+    "allowImportingTsExtensions": true,
     "types": ["node"]
   },
   "include": [
-    "src",
-    "frontend",
-    "server",
-    "shared",
+    "src/**/*",
+    "frontend/**/*",
+    "shared/**/*",
+    "server/**/*",
     "server.ts",
     "vite.config.ts"
   ],
@@ -29,8 +28,6 @@
     "node_modules",
     "dist",
     ".backups",
-    "tests",
-    "app",
     "cloud-run-backup"
   ]
 }

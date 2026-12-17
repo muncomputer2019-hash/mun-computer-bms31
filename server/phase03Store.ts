@@ -29,12 +29,14 @@ import {
   BlockMunicipalityAuditEntry,
   BlockMunicipalityRecord,
   BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ,
-  WardRecord,
+  BLOCK_MUNICIPALITY_SEED_TIMESTAMP,
   cloneDefaultBlockMunicipalitySeed,
   formatBlockIstTimestamp,
   formatBlockMunicipalityId,
   parseBlockMunicipalitySeq,
+  parseWardNumberValue,
   resolveBlockMunicipalityDisplay,
+  WardRecord,
 } from '../shared/blockMunicipalityMaster.js';
 import { decryptSensitiveField, encryptSensitiveField, sha256 } from './crypto.js';
 import { cleanFast2SmsApiKey } from './fast2smsService.js';
@@ -679,8 +681,9 @@ export class Phase03Store {
   public blockMunicipalityMaster: BlockMunicipalityRecord[] = cloneDefaultBlockMunicipalitySeed();
   public blockMunicipalityMasterSeeded = true;
   public blockMunicipalityAuditLogs: BlockMunicipalityAuditEntry[] = [];
-  public wardMaster: WardRecord[] = [];
   private blockMunicipalityNextSeq = BLOCK_MUNICIPALITY_INITIAL_NEXT_SEQ;
+  public wardMaster: WardRecord[] = [];
+  public wardMasterSeeded = false;
 
   private nextHistoryId = 2;
   private nextProposalNum = 1;
@@ -759,6 +762,32 @@ export class Phase03Store {
     areaType?: unknown;
   } | null) {
     return resolveBlockMunicipalityDisplay(this.blockMunicipalityMaster, input);
+  }
+
+  public ensureDomkalWardsSeeded(): void {
+    const domkalMId = 'BM-0005';
+    const hasAnyDomkal = this.wardMaster.some((w) => w.municipalityId === domkalMId);
+    if (!hasAnyDomkal) {
+      const now = BLOCK_MUNICIPALITY_SEED_TIMESTAMP;
+      for (let i = 1; i <= 21; i += 1) {
+        const exists = this.wardMaster.some(
+          (w) => w.municipalityId === domkalMId && parseWardNumberValue(w.wardNo) === i
+        );
+        if (!exists) {
+          this.wardMaster.push({
+            wardId: `WARD-${domkalMId}-${String(i).padStart(2, '0')}`,
+            municipalityId: domkalMId,
+            wardNo: i,
+            wardName: `Ward ${i}`,
+            status: 'Active',
+            createdAt: now,
+            updatedAt: now,
+            updatedBy: 'SYSTEM',
+          });
+        }
+      }
+    }
+    this.wardMasterSeeded = true;
   }
 
   public saveIntegrationCredential(channel: string, rawSecret: string): void {
@@ -1050,6 +1079,8 @@ export class Phase03Store {
       blockMunicipalityMasterSeeded: this.blockMunicipalityMasterSeeded,
       blockMunicipalityAuditLogs: this.blockMunicipalityAuditLogs,
       blockMunicipalityNextSeq: this.blockMunicipalityNextSeq,
+      wardMaster: this.wardMaster,
+      wardMasterSeeded: this.wardMasterSeeded,
       nextHistoryId: this.nextHistoryId,
       nextProposalNum: this.nextProposalNum,
       nextRateId: this.nextRateId,
@@ -1160,6 +1191,12 @@ export class Phase03Store {
         : Math.max(this.blockMunicipalityNextSeq, snapshot.blockMunicipalityNextSeq, maxItemSeq);
     } else {
       this.blockMunicipalityNextSeq = Math.max(this.blockMunicipalityNextSeq, maxItemSeq);
+    }
+    if (Array.isArray(snapshot.wardMaster)) {
+      this.wardMaster = snapshot.wardMaster.map((w) => ({ ...w }));
+      this.wardMasterSeeded = true;
+    } else if (snapshot.wardMasterSeeded === true) {
+      this.wardMasterSeeded = true;
     }
   }
 }

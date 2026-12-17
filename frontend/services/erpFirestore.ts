@@ -686,8 +686,8 @@ export function mapFirestoreDailyCashDoc(
     approvalStatus:
       (data.approvalStatus as DailyCashClosingRecord['approvalStatus']) || 'Pending Admin Approval',
     ...(typeof data.isLocked === 'boolean' ? { isLocked: data.isLocked } : {}),
-    ...(typeof data.editedBy === 'string' || data.editedBy === null ? { editedBy: data.editedBy } : {}),
-    ...(typeof data.editedAt === 'string' || data.editedAt === null ? { editedAt: data.editedAt } : {}),
+    ...(typeof data.editedBy === 'string' ? { editedBy: data.editedBy } : {}),
+    ...(typeof data.editedAt === 'string' ? { editedAt: data.editedAt } : {}),
     ...(typeof data.editReason === 'string' ? { editReason: data.editReason } : {}),
     createdAt: timestampToIso(data.createdAt),
     correctionAudit: Array.isArray(data.correctionAudit)

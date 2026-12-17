@@ -1,15 +1,8 @@
 import type {
   AppointmentHolidayRecord,
-  AppointmentServiceItem,
-  AppointmentServiceItemStatus,
   ServiceAppointmentSetting,
 } from '../shared/appointmentHelpers.js';
-export type {
-  AppointmentHolidayRecord,
-  AppointmentServiceItem,
-  AppointmentServiceItemStatus,
-  ServiceAppointmentSetting,
-};
+export type { AppointmentHolidayRecord, ServiceAppointmentSetting };
 export type {
   CanonicalPaymentStatus,
   PaymentStatusDisplay,
@@ -913,8 +906,6 @@ export interface AppointmentSettings {
   minAdvanceBookingMinutes?: number; // default 30
   cancelCutoffMinutes?: number; // default 60
   maxCustomersPerSlot?: number; // default 1
-  maxServicesPerAppointment?: number; // default 5
-  publicSlotsRequireOtp?: boolean; // default true
   perServiceSettings?: Record<string, ServiceAppointmentSetting>;
   holidays?: AppointmentHolidayRecord[];
   updatedAt: string;
@@ -935,11 +926,6 @@ export interface AppointmentRecord {
   serviceName: string;
   categoryName: string;
   estimatedCharge: number;
-  serviceItems?: AppointmentServiceItem[];
-  totalServices?: number;
-  totalFee?: number;
-  totalDurationMinutes?: number;
-  totalCapacityUnits?: number;
   appointmentDate: string; // YYYY-MM-DD (IST)
   slotStartTime: string; // HH:mm (IST)
   slotEndTime: string; // HH:mm (IST)
@@ -977,10 +963,8 @@ export interface AppointmentRecord {
 export interface AppointmentSlotInfo {
   slotStartTime: string;
   slotEndTime: string;
-  bookingEndTime?: string;
   slotStartTimeDisplay?: string;
   slotEndTimeDisplay?: string;
-  bookingEndTimeDisplay?: string;
   session?: 'MORNING' | 'AFTERNOON';
   label: string;
   status: 'AVAILABLE' | 'BOOKED' | 'PAST' | 'CLOSED';
@@ -989,9 +973,6 @@ export interface AppointmentSlotInfo {
   remainingSlotCapacity?: number;
   capacityRemainingForDay: number;
   dailyCapacity: number;
-  requiredDurationMinutes?: number;
-  requiredUnits?: number;
-  contiguousFit?: boolean;
   appointmentId?: string;
 }
 

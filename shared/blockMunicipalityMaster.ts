@@ -24,59 +24,38 @@ export type BlockMunicipalityAuditAction =
   | 'RENAME'
   | 'DEACTIVATE'
   | 'ACTIVATE'
-  | 'DELETE';
+  | 'DELETE'
+  | 'WARD_ADD'
+  | 'WARD_RANGE_ADD'
+  | 'WARD_EDIT';
 
 export interface BlockMunicipalityAuditEntry {
   id: string;
   action: BlockMunicipalityAuditAction;
   recordId: string;
-  recordName: string;
-  areaType: BlockAreaType;
-  actorUserId: string;
-  actorName: string;
-  actorRole: string;
-  oldValue: string;
-  newValue: string;
-  timestampIso: string;
-  timestampIst: string;
-  timestamp?: string;
+  recordName?: string;
+  areaType?: BlockAreaType;
+  actorUserId?: string;
   actorId?: string;
+  actorName?: string;
+  actorRole?: string;
+  oldValue?: string;
+  newValue?: string;
   details?: string;
+  timestampIso?: string;
+  timestampIst?: string;
+  timestamp?: string;
 }
-
-export type WardStatus = 'Active' | 'Inactive';
 
 export interface WardRecord {
   wardId: string;
   municipalityId: string;
-  wardNo: string | number;
+  wardNo: number;
   wardName: string;
-  status: WardStatus;
-  createdAt?: string;
-  updatedAt?: string;
-  updatedBy?: string;
-}
-
-export function parseWardNumberValue(raw?: string | number | null): number | null {
-  if (typeof raw === 'number') {
-    return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : null;
-  }
-  const clean = String(raw ?? '').trim();
-  if (!clean) return null;
-  const match = /\b(\d{1,4})\b/.exec(clean);
-  if (!match) return null;
-  const num = Number(match[1]);
-  return Number.isFinite(num) && num > 0 ? num : null;
-}
-
-export function formatWardLabel(wardNo?: string | number | null, wardName?: string | null): string {
-  const num = parseWardNumberValue(wardNo);
-  const numText = num !== null ? `Ward ${num}` : String(wardNo ?? '').trim();
-  const cleanName = String(wardName ?? '').trim();
-  if (cleanName && cleanName.toLowerCase() !== numText.toLowerCase()) {
-    return numText ? `${numText} — ${cleanName}` : cleanName;
-  }
-  return numText || cleanName;
+  status: 'Active' | 'Inactive';
+  createdAt: string;
+  updatedAt: string;
+  updatedBy: string;
 }
 
 export interface BlockMunicipalityDropdownOption {
@@ -379,4 +358,30 @@ export function getBlockMunicipalityDropdownOptions(
   }
 
   return options;
+}
+
+export function parseWardNumberValue(value: unknown): number | null {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null;
+    const n = Math.trunc(value);
+    return n > 0 ? n : null;
+  }
+  const raw = String(value ?? '').trim();
+  if (!raw) return null;
+  const direct = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (Number.isFinite(direct) && direct > 0) return Math.trunc(direct);
+  const match = /\b(?:ward\s*(?:no\.?|number|#)?\s*)?(\d+)\b/i.exec(raw);
+  if (!match) return null;
+  const num = Number(match[1]);
+  return Number.isFinite(num) && num > 0 ? Math.trunc(num) : null;
+}
+
+export function formatWardLabel(wardNo: unknown, wardName?: string | null): string {
+  const num = parseWardNumberValue(wardNo);
+  const base = num !== null ? `Ward ${num}` : String(wardNo ?? '').trim();
+  const cleanName = String(wardName ?? '').trim();
+  if (cleanName && cleanName.toLowerCase() !== base.toLowerCase()) {
+    return `${base} (${cleanName})`;
+  }
+  return base || cleanName;
 }
