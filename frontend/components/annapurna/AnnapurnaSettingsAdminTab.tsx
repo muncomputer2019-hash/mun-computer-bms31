@@ -41,6 +41,7 @@ const PERMISSION_LABELS: Array<{ key: keyof AnnapurnaPermissionMatrix; label: st
   { key: 'viewFullRationCard', label: 'View Unmasked Ration Card Number' },
   { key: 'viewFamilyDetails', label: 'View Head of Family & Household Details' },
   { key: 'bookAppointment', label: 'Book Optional Customer Appointment' },
+  { key: 'advanceBooking', label: 'Book Follow-up Slots Beyond 14 Days (Advance Booking)' },
   { key: 'viewAuditLogs', label: 'View Append-Only Audit Logs' },
 ];
 

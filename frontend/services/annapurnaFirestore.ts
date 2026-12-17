@@ -1,6 +1,7 @@
 import {
   collection,
   doc,
+  limit,
   onSnapshot,
   query,
   where,
@@ -102,6 +103,7 @@ export interface AnnapurnaFollowUpPreviewResponse {
   shiftReason: string | null;
   advanceBookingDays?: number;
   maxAdvanceDate?: string;
+  daysFromToday?: number;
   isBeyondAdvanceWindow?: boolean;
   canOverrideAdvanceBooking?: boolean;
 }
@@ -174,6 +176,7 @@ export interface AnnapurnaDayScheduleResponse {
   isPastDate?: boolean;
   advanceBookingDays?: number;
   maxAdvanceDate?: string;
+  daysFromToday?: number;
   isBeyondAdvanceWindow?: boolean;
   canOverrideAdvanceBooking?: boolean;
   advanceBookingNotice?: string;
@@ -315,7 +318,7 @@ export function subscribeAnnapurnaFollowUpSlotsLive(
     let apptsInitialized = false;
     unsubscribers.push(
       onSnapshot(
-        query(collection(db, 'appointments'), where('appointmentDate', '==', cleanDate)),
+        query(collection(db, 'appointments'), where('appointmentDate', '==', cleanDate), limit(200)),
         () => {
           if (!apptsInitialized) {
             apptsInitialized = true;
@@ -330,10 +333,40 @@ export function subscribeAnnapurnaFollowUpSlotsLive(
     let casesInitialized = false;
     unsubscribers.push(
       onSnapshot(
-        query(collection(db, 'annapurnaCases'), where('followUpDate', '==', cleanDate)),
+        query(collection(db, 'annapurnaCases'), where('followUpDate', '==', cleanDate), limit(200)),
         () => {
           if (!casesInitialized) {
             casesInitialized = true;
+            return;
+          }
+          onChanged();
+        },
+        handleSnapshotErr
+      )
+    );
+
+    let annSettingsInitialized = false;
+    unsubscribers.push(
+      onSnapshot(
+        doc(db, 'masterSettings', 'annapurnaSettings'),
+        () => {
+          if (!annSettingsInitialized) {
+            annSettingsInitialized = true;
+            return;
+          }
+          onChanged();
+        },
+        handleSnapshotErr
+      )
+    );
+
+    let apptSettingsInitialized = false;
+    unsubscribers.push(
+      onSnapshot(
+        doc(db, 'masterSettings', 'appointmentSettings'),
+        () => {
+          if (!apptSettingsInitialized) {
+            apptSettingsInitialized = true;
             return;
           }
           onChanged();

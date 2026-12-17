@@ -418,6 +418,7 @@ export interface AnnapurnaPermissionMatrix {
   viewFullRationCard: AnnapurnaRoleKey[];
   viewFamilyDetails: AnnapurnaRoleKey[];
   bookAppointment: AnnapurnaRoleKey[];
+  advanceBooking: AnnapurnaRoleKey[];
   viewAuditLogs: AnnapurnaRoleKey[];
 }
 
@@ -440,6 +441,7 @@ export interface AnnapurnaModuleSettings {
   wbsedclDepartmentMigrated?: boolean;
   wbsedclRemovedFromDefaults?: boolean;
   wcdSocialWelfareMerged?: boolean;
+  advanceBookingStaffMigrated?: boolean;
   statuses: AnnapurnaStatusConfig[];
   calendar: AnnapurnaCalendarSettings;
   permissionMatrix: AnnapurnaPermissionMatrix;
@@ -833,6 +835,7 @@ export function createDefaultAnnapurnaSettings(): AnnapurnaModuleSettings {
       viewFullRationCard: ['ADMIN', 'MANAGER'],
       viewFamilyDetails: ['ADMIN', 'MANAGER', 'STAFF'],
       bookAppointment: ['ADMIN', 'MANAGER', 'STAFF'],
+      advanceBooking: ['ADMIN', 'MANAGER', 'STAFF'],
       viewAuditLogs: ['ADMIN', 'MANAGER', 'AUDITOR'],
     },
     updatedAt: now,
