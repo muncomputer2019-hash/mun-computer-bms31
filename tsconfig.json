@@ -7,18 +7,14 @@
     "skipLibCheck": true,
     "moduleResolution": "bundler",
     "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
     "isolatedModules": true,
     "moduleDetection": "force",
     "noEmit": true,
     "jsx": "react-jsx",
-    "resolveJsonModule": true,
     "esModuleInterop": true,
-    "allowSyntheticDefaultImports": true,
-    "strict": false,
-    "strictNullChecks": true,
-    "noUnusedLocals": false,
-    "noUnusedParameters": false
+    "allowSyntheticDefaultImports": true
   },
-  "include": ["src", "frontend", "server", "shared", "server.ts", "vite.config.ts"],
-  "exclude": ["node_modules", "dist", ".backups", "app", "cloud-run-backup", "tests"]
+  "include": ["src", "frontend", "shared", "server.ts", "vite.config.ts"],
+  "exclude": ["node_modules", "dist", ".backups", "app", "cloud-run-backup", "api"]
 }

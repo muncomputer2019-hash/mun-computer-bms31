@@ -495,11 +495,15 @@ export interface AnnapurnaCaseRecord {
   portalReferences?: AnnapurnaPortalReference[];
   followUpIntervalDays?: number | null;
   nextFollowUpDate?: string | null;
-  scheduledDate?: string | null;
   followUpDate?: string | null;
-  followUpSlotStatus?: 'CONFIRMED' | 'PENDING_SLOT_ALLOCATION' | string | null;
-  followUpAppointmentId?: string | null;
+  scheduledDate?: string | null;
+  followUpSlotId?: string | null;
   followUpSlotLabel?: string | null;
+  followUpAppointmentId?: string | null;
+  followUpSlotStatus?: 'CONFIRMED' | 'PENDING_SLOT_ALLOCATION' | 'CANCELLED' | null;
+  slotAutoSyncedAt?: string | null;
+  followUpOriginalComputedDate?: string | null;
+  followUpShiftReason?: string | null;
   smsConsentGranted?: boolean;
   whatsappConsentGranted?: boolean;
   status: AnnapurnaCaseStatus;

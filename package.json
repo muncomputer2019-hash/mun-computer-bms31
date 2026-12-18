@@ -8,8 +8,8 @@
   },
   "scripts": {
     "dev": "tsx server.ts",
-    "start": "NODE_ENV=production node dist/server.cjs",
-    "build": "vite build && node scripts/build-api.mjs && npm run smoke:serverless",
+    "start": "NODE_ENV=production node server.ts",
+    "build": "vite build && npm run smoke:serverless",
     "smoke:serverless": "node -e \"const h = require('./api/_serverHandler.cjs'); const fn = h.default || h; console.log('CJS require smoke check passed:', typeof fn); if (typeof fn !== 'function') process.exit(1);\" && node -e \"import('./api/index.js').then(m => { console.log('ESM import smoke check passed:', typeof m.default); if (typeof m.default !== 'function') process.exit(1); }).catch(err => { console.error('Smoke check failed:', err); process.exit(1); })\"",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

@@ -354,6 +354,14 @@ export interface ApplicationRecord {
   status: ApplicationStatus;
   submittedAt: string;
   dueDate: string;
+  completedAt?: string;
+  liveStatus?: string;
+  erpApplication?: {
+    status?: string;
+    financialSummary?: {
+      balanceDue?: number;
+    };
+  };
   notes?: string;
 }
 
