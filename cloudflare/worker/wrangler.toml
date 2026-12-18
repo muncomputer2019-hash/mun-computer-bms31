@@ -16,7 +16,7 @@ CAPTCHA_PROVIDER = "svg"
 CAPTCHA_SITE_KEY = ""
 # Existing Vercel backend origin for all non-captcha /api/* routes (login, OTP, TOTP, ERP)
 # Replace with your exact Vercel deployment hostname (never set to https://app.muncomputer.org)
-BACKEND_ORIGIN = "https://mun-computer-bms.vercel.app"
+BACKEND_ORIGIN = "https://mun-computer-bms31.vercel.app"
 # Optional extra allowed HTTPS origins (comma-separated)
 ALLOWED_ORIGINS = "https://app.muncomputer.org"
 
